@@ -46,9 +46,8 @@
     {
       "issue": 296,
       "title": "Historical DAILY settlement and first expense pilot",
-      "mode": "MIGRATION_PENDING",
-      "primary_branch": null,
-      "proposed_branch": "codex/issue296-historical-pilot-handover",
+      "mode": "MANAGED",
+      "primary_branch": "codex/issue296-historical-pilot-handover",
       "target_branch": "main",
       "coordination_chat": "[ผู้ประสานงาน] MaliPang ทีม Dev/QA",
       "reason": "PR #370 shipped the dormant audit guards. The new branch prepares the historical settlement workflow and first pilot on release schema 0068 under DEV_OWNED. Production preflight and rehearsal have separate scoped approval."
@@ -80,6 +79,17 @@
     }
   ],
   "branches": [
+    {
+      "scope": "remote",
+      "source": "canonical-github",
+      "branch": "codex/issue296-historical-pilot-handover",
+      "source_sha": "233d98ce65f047fbaf645d3d99493132545ab341",
+      "issues": [296],
+      "pull_requests": [],
+      "status": "ACTIVE",
+      "observed_at": "2026-11-28T20:17:22Z",
+      "reason": "Implementation commit verified on the remote before registering the branch. Target main and authority DEV_OWNED."
+    },
     {
       "scope": "local",
       "source": "issue296-historical-pilot-handover",

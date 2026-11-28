@@ -1,5 +1,6 @@
 import {createHash} from 'node:crypto';
 import {pathToFileURL} from 'node:url';
+import {requireVerifiedBackup} from './prod-monthly-report.mjs';
 
 export const HISTORICAL_DAILY_PIN='EXACT_DAILY_HISTORICAL_RECEIPT_SHA256';
 const hex64=/^[a-f0-9]{64}$/;
@@ -12,6 +13,12 @@ const heldStages=new Set([
 const hash=value=>createHash('sha256').update(value).digest('hex');
 const validHash=value=>typeof value==='string'&&hex64.test(value);
 const fail=code=>{throw Error(code)};
+export const HISTORICAL_BACKUP_MAX_AGE_MS=60*60*1000;
+export function historicalBackupFresh(createdAt,now=Date.now()){
+ return Number.isFinite(createdAt)&&now>=createdAt&&now-createdAt<=HISTORICAL_BACKUP_MAX_AGE_MS;
+}
+export const settlementDigest=({receipt,pin,preimageDigest})=>
+ hash(JSON.stringify(['issue296-historical-daily-settlement-v1',receipt.incidentFingerprint,pin,preimageDigest]));
 
 class UnverifiedProbeResult extends Error{
  constructor(status,result){
@@ -31,16 +38,23 @@ export function parseProbeEvidence(raw){
  return {receipt,preimageDigest,pin};
 }
 
-export async function runHistoricalDailyProbe(env=process.env,send=fetch){
+export async function runHistoricalDailyProbe(env=process.env,send=fetch,verifyBackup=requireVerifiedBackup){
  const sha=env.EXPECTED_SHA??'';
+ const action=env.HISTORICAL_DAILY_ACTION??'PROBE';
  if(!/^[a-f0-9]{40}$/.test(sha)||sha!==env.GITHUB_SHA||env.GITHUB_REF!=='refs/heads/main'||
-  env.GITHUB_RUN_ATTEMPT!=='1'||env.CONFIRMATION!==`OWNER APPROVES HISTORICAL DAILY PROBE ${sha.slice(0,7)}`||
-  env.EXTERNAL_WRITERS_FENCED!=='true'||env.OWNER_SUPERVISING!=='true'||
+  !['PROBE','SETTLE_HISTORICAL','INSPECT_HISTORICAL'].includes(action)||env.GITHUB_RUN_ATTEMPT!=='1'||
+  env.CONFIRMATION!==`OWNER APPROVES HISTORICAL DAILY ${action} ${sha.slice(0,7)}`||
+  (action!=='INSPECT_HISTORICAL'&&(env.EXTERNAL_WRITERS_FENCED!=='true'||env.OWNER_SUPERVISING!=='true'))||
   !validHash(env.EXPECTED_WORKER_VERSION_SHA256))fail('PROBE_INPUT_INVALID');
+ if(action==='SETTLE_HISTORICAL'&&(!/^[1-9][0-9]{0,19}$/.test(env.BACKUP_RUN_ID??'')||!env.GITHUB_TOKEN))fail('PROBE_INPUT_INVALID');
  const evidence=parseProbeEvidence(env.MALIPANG_HISTORICAL_DAILY_PROBE);
  if(!evidence||!env.MALIPANG_ADMIN_TOKEN||!env.CLOUDFLARE_ACCOUNT_ID||!env.CLOUDFLARE_API_TOKEN)fail('PROBE_ENV_INVALID');
  let url;try{url=new URL(env.MALIPANG_WORKER_URL)}catch{fail('PROBE_URL_INVALID');}
  if(url.protocol!=='https:'||url.username||url.password||url.search||url.hash||url.pathname!=='/')fail('PROBE_URL_INVALID');
+ let backupCreatedAt;
+ if(action==='SETTLE_HISTORICAL'){
+  try{backupCreatedAt=await verifyBackup(env,send,HISTORICAL_BACKUP_MAX_AGE_MS);}catch{fail('HISTORICAL_BACKUP_UNVERIFIED');}
+ }
 
  const {receipt,preimageDigest,pin}=evidence;
  const before=async()=>{
@@ -59,26 +73,44 @@ export async function runHistoricalDailyProbe(env=process.env,send=fetch){
   return id;
  };
  const worker=await before(),fingerprint=receipt.incidentFingerprint;
- let result,status,ok=false;
- try{
-  const response=await send(new URL('/admin/stable-sync/exact-daily-settlement',url),{method:'POST',
-   headers:{authorization:'Bearer '+env.MALIPANG_ADMIN_TOKEN,'content-type':'application/json',
-    'x-malipang-expected-worker-version':worker},redirect:'error',signal:AbortSignal.timeout(240000),
-   body:JSON.stringify({action:'PROBE',fingerprint,historicalReceipt:receipt})});
-  status=response.status;
-  ok=response.ok;
-  if(ok||status===409)result=await response.json();
- }catch{}
- if(!ok||result?.ok!==true||result.outcome!=='MATCHED'||result.servedVersion!==worker||
-  result.fingerprint!==fingerprint||result.historicalReceiptDigest!==pin||
-  result.preimageDigest!==preimageDigest)throw new UnverifiedProbeResult(status,result);
+ const request=async body=>{
+  let result,status,ok=false;
+  try{
+   const response=await send(new URL('/admin/stable-sync/exact-daily-settlement',url),{method:'POST',
+    headers:{authorization:'Bearer '+env.MALIPANG_ADMIN_TOKEN,'content-type':'application/json',
+     'x-malipang-expected-worker-version':worker},redirect:'error',signal:AbortSignal.timeout(240000),
+    body:JSON.stringify({fingerprint,...body})});
+   status=response.status;
+   ok=response.ok;
+   if(ok||status===409)result=await response.json();
+  }catch{/* A missing response never authorizes another mutation. */}
+  return {status,result,ok:ok&&result?.ok===true&&result.servedVersion===worker&&
+   result.fingerprint===fingerprint&&result.historicalReceiptDigest===pin&&result.preimageDigest===preimageDigest};
+ };
+ if(action!=='INSPECT_HISTORICAL'){
+  const proof=await request({action:'PROBE',historicalReceipt:receipt});
+  if(!proof.ok||proof.result.outcome!=='MATCHED')throw new UnverifiedProbeResult(proof.status,proof.result);
+  await before();
+  if(action==='PROBE')return 'MATCHED';
+  if(!historicalBackupFresh(backupCreatedAt))fail('HISTORICAL_BACKUP_UNVERIFIED');
+  await request({action:'SETTLE_HISTORICAL',historicalReceipt:receipt,preimageDigest,
+   externalWritersFenced:true,ownerSupervising:true});
+ }
+ const readback=await request({action:'INSPECT_HISTORICAL'});
+ if(!readback.ok||readback.result.outcome!=='INSPECTED'||readback.result.projectionState!=='VERIFIED'||
+  readback.result.historicalSettlementDigest!==settlementDigest(evidence))fail('HISTORICAL_SETTLEMENT_UNKNOWN_NO_RETRY');
  await before();
+ return 'VERIFIED';
 }
 
 if(import.meta.url===pathToFileURL(process.argv[1]??'').href){
- try{await runHistoricalDailyProbe();console.log('HISTORICAL_DAILY_PROBE: MATCHED; WORKER_VERSION_MATCH; EVIDENCE_MATCH');}
+ try{
+  const outcome=await runHistoricalDailyProbe();
+  console.log(outcome==='MATCHED'?'HISTORICAL_DAILY_PROBE: MATCHED; WORKER_VERSION_MATCH; EVIDENCE_MATCH':
+   'HISTORICAL_DAILY_SETTLEMENT: VERIFIED; WORKER_VERSION_MATCH; AUDIT_MATCH');
+ }
  catch(error){
-  const allowed=error instanceof UnverifiedProbeResult||/^PROBE_[A-Z_]+$/.test(error?.message??'');
+  const allowed=error instanceof UnverifiedProbeResult||/^(PROBE_[A-Z_]+|HISTORICAL_BACKUP_UNVERIFIED|HISTORICAL_SETTLEMENT_UNKNOWN_NO_RETRY)$/.test(error?.message??'');
   console.error(allowed?error.message:'PROBE_FAILED');
   process.exitCode=1;
  }

@@ -988,15 +988,28 @@ test('failed-hold read-only proof selects exactly one pinned row and rejects all
 
  assert.equal(h.writes(),1);
  }finally{h.close();}}});
-async function failedDailyProbeFixture(){
- const h=await fixture(false,true,'claim-token-recovery');
+async function failedDailyProbeFixture(dailySheet,pilotJobId){
+ const h=await fixture(false,true,'claim-token-recovery',false,dailySheet);
  try{
   h.setMode('timeout');await assert.rejects(h.run(),/synthetic lost response/);
+  if(pilotJobId){
+   seedPilotCutoverPrerequisites(h.sqlite);
+   h.sqlite.exec("INSERT INTO expense_events(expense_id,message_id,line_user_id,description,amount_satang,payment_key,source_wallet,category,transaction_date,status,created_at,version) VALUES('exp_historical_b','msg_b','local','B',120,'transfer','SHOP_BANK','ingredients',date('now','+7 hours'),'CONFIRMED','now',1)");
+   h.sqlite.prepare("INSERT INTO sync_jobs(job_id,entity_type,entity_key,entity_version,trace_id,status,updated_at) VALUES(?,'EXPENSE','exp_historical_b',1,'trace-b','PENDING','now')").run(pilotJobId);
+  }
   h.sqlite.prepare("UPDATE stable_workbook_claims SET state='REVIEW',phase='OPERATION',review_reason='INSERT_DAILY_SNAPSHOT_UNVERIFIED',notice_stamp='stamp',notice_identity='identity',updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE operation_token=?").run(h.claim);
   h.sqlite.exec("UPDATE sync_jobs SET status='REVIEW',lease_token=NULL,lease_until=NULL,last_error='STABLE_SYNC_REVIEW',updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE job_id='job'");
   h.sqlite.prepare("INSERT INTO failed_jobs(id,queue_name,trace_id,job_key,payload_json,error,status,attempt_count,created_at,updated_at) VALUES('failed','malipang-jobs','fixture','EXPENSE:exp_test:1',?,'Error: STABLE_JOB_HOLD_UNCERTAIN','OPEN',1,strftime('%Y-%m-%dT%H:%M:%fZ','now'),strftime('%Y-%m-%dT%H:%M:%fZ','now'))").run(JSON.stringify(h.job));
   return h;
  }catch(error){h.close();throw error;}
+}
+
+function seedPilotCutoverPrerequisites(sqlite){
+ sqlite.exec(`INSERT INTO continuous_cutover_operator(spreadsheet_id,operation_token,origin,state,created_at,updated_at) VALUES('book','claim-token-recovery','NEW','STARTING','now','now');
+  UPDATE continuous_cutover_operator SET state='HELD'; UPDATE continuous_cutover_operator SET state='RELEASING'; UPDATE continuous_cutover_operator SET state='COMPLETE';
+  INSERT INTO continuous_canary_operator(spreadsheet_id,expense_id,document_id,item_id,line_user_id,transaction_date,trace_id,state,created_at,updated_at) VALUES('book','exp_canary_test','doc_canary_test','item_canary_test','CANARY_NO_LINE_test','2026-11-15','trace_canary_test','DRAFT','now','now');
+  UPDATE continuous_canary_operator SET state='CONFIRMING';UPDATE continuous_canary_operator SET state='CONFIRMED';UPDATE continuous_canary_operator SET state='ARMED_CONFIRM';
+  UPDATE continuous_canary_operator SET state='DUPLICATE_ARMED',duplicate_epoch_id='duplicate_epoch';UPDATE continuous_canary_operator SET state='DUPLICATE_SEEN';UPDATE continuous_canary_operator SET state='DUPLICATE_VERIFIED';UPDATE continuous_canary_operator SET state='UNDOING';UPDATE continuous_canary_operator SET state='UNDONE';UPDATE continuous_canary_operator SET state='ARMED_UNDO';UPDATE continuous_canary_operator SET state='VERIFIED';`);
 }
 test('failed-hold provider probe is read-only and rejects changed failed row',async()=>{const h=await failedDailyProbeFixture(),oldStyle=notice.stableNoticeStyleFingerprint;try{
  h.formula().push(Array(29).fill(null));h.effective().push(Array(29).fill(null));
@@ -1131,7 +1144,8 @@ async function miniflareDailyFixture(sqlite){
 }
 
 for(const mode of ['received','lost','audit-rejected'])test(`historical DAILY settlement on Miniflare ${mode} preserves the original hold`,async()=>{
- const h=await failedDailyProbeFixture(),oldStyle=notice.stableNoticeStyleFingerprint;
+ const jobId='10000000-1111-2222-3333-444444444444';
+ const h=await failedDailyProbeFixture('รายวันต่อเนื่อง_แบบร่าง',mode==='received'?jobId:undefined),oldStyle=notice.stableNoticeStyleFingerprint;
  const {handleAdmin}=require('../dist/admin/handler.js');
  const {verifiedHeldDailyGuard}=require('../dist/admin/exact-daily-settlement.js');
  let local;
@@ -1226,6 +1240,39 @@ for(const mode of ['received','lost','audit-rejected'])test(`historical DAILY se
    await db.prepare("INSERT INTO admin_audit(id,action,entity_key,reason,created_at) VALUES('unrelated','fixture','entity','fixture','now')").run();
    await assert.rejects(db.prepare("UPDATE OR REPLACE admin_audit SET rowid=? WHERE id='unrelated'")
     .bind(entries[0].rowid).run(),/historical daily audit is immutable/);
+   if(mode==='received'){
+    const {parseParkedPilot,operateParkedPilot}=require('../dist/admin/parked-expense-handover.js');
+    const handover={...settle,action:'HANDOVER_HISTORICAL_ONE',jobId};
+    assert.deepEqual(parseParkedPilot(handover),handover);
+    assert.equal(parseParkedPilot({...handover,roundId:jobId}),null);
+    Object.assign(h.env,{CONTINUOUS_NORMAL_QUEUE_PILOT_ENABLED:'true',CONTINUOUS_NORMAL_EXPENSE_RECOVERY_ENABLED:'false',
+     SHEETS_SYNC_ENABLED:'true',UNWRITTEN_EXPENSE_AUTO_CANCEL_ENABLED:'false',EXACT_DAILY_HISTORICAL_RECEIPT_SHA256:pin,EXACT_DAILY_HISTORICAL_SETTLEMENT_SHA256:approval});
+    const pilot=action=>operateParkedPilot(h.env,action,h.env.CF_VERSION_METADATA.id);
+    const status={action:'FINISH_STATUS',jobId,fingerprint};
+    assert.equal((await pilot(status)).outcome,'NOT_STARTED');
+    assert.equal((await pilot({...handover,action:'HANDOVER_ONE',historicalReceipt:undefined})).outcome,'HELD');
+    assert.equal((await pilot({...handover,historicalReceipt:{...receipt,archiveIdentityDigest:'9'.repeat(64)}})).outcome,'HELD');
+    assert.equal((await pilot({...handover,preimageDigest:'9'.repeat(64)})).outcome,'HELD');
+    h.formula()[0][0]='changed after settlement';
+    assert.equal((await pilot(handover)).outcome,'HELD');
+    h.formula()[0][0]='synthetic approved header edit';
+    const batch=h.env.DB.batch;
+    h.env.DB.batch=statements=>batch(statements.length===10?
+     [db.prepare('DROP TRIGGER issue296_historical_daily_audit_no_delete'),...statements]:statements);
+    try{assert.equal((await pilot(handover)).outcome,'UNCERTAIN');}finally{h.env.DB.batch=batch;}
+    assert.equal((await pilot(status)).outcome,'NOT_STARTED');
+    assert.equal((await db.prepare("SELECT state FROM stable_workbook_claims WHERE operation_token='claim-token-recovery'").first()).state,'REVIEW');
+    h.env.DB.batch=async statements=>{const result=await batch(statements);if(statements.length===10)throw Error('synthetic handover ACK lost');return result;};
+    try{assert.equal((await pilot(handover)).outcome,'UNCERTAIN');}finally{h.env.DB.batch=batch;}
+    assert.equal((await pilot({action:'INSPECT_HANDOVER',jobId,fingerprint})).outcome,'RESERVED');
+    assert.equal((await pilot(status)).outcome,'IN_PROGRESS');
+    assert.equal((await pilot(handover)).outcome,'HELD');
+    assert.equal((await db.prepare("SELECT count(*) n FROM admin_audit WHERE action='ISSUE296_PAUSED_NOTICE_HANDOVER'").first()).n,1);
+    assert.equal((await db.prepare("SELECT status FROM sync_jobs WHERE job_id='job'").first()).status,'REVIEW');
+    assert.equal((await db.prepare("SELECT status FROM failed_jobs WHERE id='failed'").first()).status,'OPEN');
+    assert.equal(h.writes(),1);
+    return;
+   }
    await db.prepare('DROP TRIGGER issue296_historical_daily_audit_no_delete').run();
    assert.equal((await call(inspect)).outcome,'HELD');
   }
@@ -1491,12 +1538,8 @@ test('Miniflare exact DAILY settlement preserves both holds when the commit ACK 
  try{
   h.setMode('timeout');await assert.rejects(h.run(),/synthetic lost response/);
   const pilotId='10000000-1111-2222-3333-444444444444';
-  h.sqlite.exec(`INSERT INTO continuous_cutover_operator(spreadsheet_id,operation_token,origin,state,created_at,updated_at) VALUES('book','claim-token-recovery','NEW','STARTING','now','now');
-   UPDATE continuous_cutover_operator SET state='HELD'; UPDATE continuous_cutover_operator SET state='RELEASING'; UPDATE continuous_cutover_operator SET state='COMPLETE';
-   INSERT INTO continuous_canary_operator(spreadsheet_id,expense_id,document_id,item_id,line_user_id,transaction_date,trace_id,state,created_at,updated_at) VALUES('book','exp_canary_test','doc_canary_test','item_canary_test','CANARY_NO_LINE_test','2026-11-15','trace_canary_test','DRAFT','now','now');
-   UPDATE continuous_canary_operator SET state='CONFIRMING';UPDATE continuous_canary_operator SET state='CONFIRMED';UPDATE continuous_canary_operator SET state='ARMED_CONFIRM';
-   UPDATE continuous_canary_operator SET state='DUPLICATE_ARMED',duplicate_epoch_id='duplicate_epoch';UPDATE continuous_canary_operator SET state='DUPLICATE_SEEN';UPDATE continuous_canary_operator SET state='DUPLICATE_VERIFIED';UPDATE continuous_canary_operator SET state='UNDOING';UPDATE continuous_canary_operator SET state='UNDONE';UPDATE continuous_canary_operator SET state='ARMED_UNDO';UPDATE continuous_canary_operator SET state='VERIFIED';
-   INSERT INTO expense_events(expense_id,message_id,line_user_id,description,amount_satang,payment_key,source_wallet,category,transaction_date,status,created_at,version) VALUES('exp_pilot','pilot-msg','owner','pilot',120,'transfer','SHOP_BANK','ingredients',date('now','+7 hours'),'CONFIRMED','now',1);
+  seedPilotCutoverPrerequisites(h.sqlite);
+  h.sqlite.exec(`INSERT INTO expense_events(expense_id,message_id,line_user_id,description,amount_satang,payment_key,source_wallet,category,transaction_date,status,created_at,version) VALUES('exp_pilot','pilot-msg','owner','pilot',120,'transfer','SHOP_BANK','ingredients',date('now','+7 hours'),'CONFIRMED','now',1);
    INSERT INTO expense_documents(document_id,message_id,line_user_id,document_type,status,created_at,expense_id) VALUES('doc_pilot','doc-msg','owner','RECEIPT','CONFIRMED','now','exp_pilot');
    INSERT INTO expense_document_items(item_id,document_id,expense_id,description,line_total_satang,created_at,updated_at) VALUES('item_pilot','doc_pilot','exp_pilot','item',120,'now','now');
    INSERT INTO expense_document_links(link_id,expense_id,document_id,relation_type,match_method,created_at) VALUES('link_pilot','exp_pilot','doc_pilot','PRIMARY_PURCHASE_DOCUMENT','EXACT_IDENTIFIER','now');
@@ -1647,7 +1690,7 @@ test('Miniflare exact DAILY settlement preserves both holds when the commit ACK 
   }
   const action={...settle,action:'HANDOVER_ONE',jobId:pilotId,...(roundMode?{roundId}:{})};
   const check={action:'INSPECT_HANDOVER',jobId:pilotId,fingerprint:inspect.fingerprint};
-  const finish={...check,action:'FINISH_STATUS'};
+  const finish={...check,action:'FINISH_STATUS',...(roundMode?{roundId}:{})};
   if(!whole){
   assert.deepEqual(parseParkedPilot(finish),finish);
   assert.equal(parseParkedPilot({...finish,extra:true}),null);
@@ -1657,18 +1700,6 @@ test('Miniflare exact DAILY settlement preserves both holds when the commit ACK 
   Object.assign(h.env,{CONTINUOUS_NORMAL_QUEUE_PILOT_ENABLED:'true',SHEETS_SYNC_ENABLED:'true',UNWRITTEN_EXPENSE_AUTO_CANCEL_ENABLED:'false'});
   }
   const operate=value=>operateParkedPilot(h.env,value,version);
-  if(releaseSchemaOnly&&!roundMode){
-   // Release schema: INSPECT, PROBE and SETTLE above ran on Miniflare D1.
-   // KNOWN GAP (#296 phase B, not released): FINISH_STATUS reads serial tables and stays UNVERIFIED,
-   // yet HANDOVER still reserves the pilot (claim HELD, epoch ARMED). The route is unreachable while
-   // CONTINUOUS_NORMAL_QUEUE_PILOT_ENABLED is unset and the recovery gate is false. A separate runtime
-   // change must make HANDOVER refuse here before phase B; it will flip these assertions.
-   assert.deepEqual(await operate(finish),{ok:false,outcome:'UNVERIFIED'});
-   assert.deepEqual(await operate(action),{ok:true,outcome:'RESERVED'});
-   assert.deepEqual(await operate(finish),{ok:false,outcome:'UNVERIFIED'});
-   assert.equal((await db.prepare("SELECT count(*) n FROM stable_workbook_claims WHERE state='HELD' AND phase='PILOT_RESERVED'").first()).n,1);
-   return;
-  }
   if(!whole){
   assert.deepEqual(await operate(finish),{ok:true,outcome:'NOT_STARTED'});
   assert.deepEqual(await operate(check),{ok:true,outcome:'ABSENT'});
@@ -2481,6 +2512,10 @@ test('Miniflare exact DAILY settlement preserves both holds when the commit ACK 
   const progress=await operate({...finish,action:'FINISH_PROGRESS'});
   assert.equal(progress.outcome,'PROGRESS');assert.equal(progress.verifiedStages,0);assert.deepEqual(progress.stageProofs,[]);
   assert.deepEqual(await operate(finish),{ok:true,outcome:'IN_PROGRESS'});
+  if(roundMode){
+   assert.deepEqual(await operate({...check,action:'FINISH_STATUS'}),{ok:false,outcome:'UNVERIFIED'});
+   assert.deepEqual(await operate({...finish,roundId:successorId}),{ok:false,outcome:'UNVERIFIED'});
+  }
   assert.deepEqual(await operate({...finish,fingerprint:'f'.repeat(64)}),{ok:false,outcome:'UNVERIFIED'});
   const otherVersion='bbbbbbbb-bbbb-cccc-dddd-eeeeeeeeeeee';
   assert.deepEqual(await operateParkedPilot({...h.env,CF_VERSION_METADATA:{id:otherVersion}},finish,otherVersion),{ok:false,outcome:'UNVERIFIED'});

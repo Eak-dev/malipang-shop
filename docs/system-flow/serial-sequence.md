@@ -4,6 +4,8 @@
 
 [เปิดฉบับ PDF](serial-sequence.pdf) · [ภาพรวมระบบ](README.md) · [คู่มือ UAT และการใช้งาน](../ISSUE296_NORMAL_QUEUE_PILOT_TH.md)
 
+[กู้ DAILY ย้อนหลังแล้วจอง B หนึ่งรายการ](#7-กู้-daily-ย้อนหลังแล้วจอง-b-หนึ่งรายการ)
+
 ## 1. จากการกดยืนยันใน LINE ถึงงานรอใน D1
 
 ```mermaid
@@ -200,3 +202,35 @@ sequenceDiagram
 การอ่านก่อนเซ็นและการอ่านซ้ำของ helper ต้องพบว่า B ยังมี attempt เป็น 0 และไม่มี projection, cancellation, row index, intent, notice handoff, notice dispatch หรือ failed job ตามคีย์ที่กำหนด ถ้าการอ่านก่อนเซ็นคืน context เป็น null ให้หยุดโดยงดเซ็นและงดเรียกจอง C ถ้าการอ่านซ้ำหลังเซ็นไม่ผ่าน ให้ helper คืน HELD โดยงดส่ง batch ถ้าหลักฐาน B ทำให้ batch ไม่ผ่าน ให้ย้อนทั้ง batch และเก็บ claim เดิม เมื่อได้ UNCERTAIN ให้หยุดจอง ตรวจหลักฐานเดิม และห้ามส่งซ้ำ หาก lease ของ C หมดและ intent ค้างตรงสาย ให้พัก C เป็น REVIEW พร้อมเก็บ claim และ intent แม้ Worker เปลี่ยนรุ่น
 
 PARKED หมายถึง B ถูกพักและมี mock handoff ที่บันทึกไว้ ไม่ยืนยันว่า C สำเร็จ; VERIFIED เป็นผลที่ Worker บันทึก ณ เวลาตรวจ ไม่ยืนยันสถานะชีตปัจจุบัน. NOT_STARTED ต้องมี positive birth/lease provenance และไม่มี intent ที่เกี่ยวข้อง; legacy หรือข้อมูลขัดกันเป็น RECONCILE. การปล่อยจริงและเขียน Google/D1 จริงต้องผ่าน authority และ external-writer fence ของ #296 แยกต่างหาก. [Acceptance audit](../ISSUE348_ACCEPTANCE_AUDIT_TH.md) · [ตรวจและโอนสิทธิ์จำลอง](../../src/admin/serial-attested-handoff.ts) · [ทดสอบหลักฐาน B](../../tests/helpers/serial-handoff-b-predicates.mjs) · [รหัสปิดรอบ](../../src/admin/serial-expense-handover.ts)
+
+## 7. กู้ DAILY ย้อนหลังแล้วจอง B หนึ่งรายการ
+
+```mermaid
+sequenceDiagram
+    actor O as ผู้ดูแล
+    participant R as GitHub Actions
+    participant W as Worker
+    participant D as D1
+    participant S as Google Sheets
+    O->>R: อนุมัติ SETTLE_HISTORICAL พร้อม backup และพักเขียน
+    R->>W: PROBE สดกับใบรับและ Worker ที่ตรึงไว้
+    W->>S: ตรวจกริด A สูตร และค่าที่แสดง
+    W-->>R: MATCHED เมื่อหลักฐานตรง
+    R->>W: SETTLE_HISTORICAL หนึ่งครั้ง
+    W->>D: บันทึก VERIFIED, preimage และ audit คง claim A
+    R->>W: INSPECT_HISTORICAL แม้คำตอบ SETTLE หาย
+    W-->>R: VERIFIED เมื่อหลักฐานครบ
+    O->>R: อนุมัติ pilot หนึ่งรายการบน Worker สำหรับ pilot
+    R->>W: HANDOVER_HISTORICAL_ONE ระบุ B และใบรับ A
+    W->>D: ตรวจว่าอ่านผล B บน schema 0068 ได้
+    W->>S: ตรวจกริด A ใหม่
+    W->>D: ตรวจหลักฐาน A ซ้ำในธุรกรรมที่จอง B
+    alt หลักฐานครบและจองได้
+        W-->>R: RESERVED หรืออ่าน audit เดิมเมื่อคำตอบหาย
+        R->>W: ติดตาม B ด้วย FINISH_STATUS และอ่าน DAILY เทียบ D1
+    else หลักฐานไม่ตรงหรือผลไม่ชัด
+        W-->>R: หยุดและกระทบยอดก่อนส่งคำสั่งอีกครั้ง
+    end
+```
+
+การบันทึกผลย้อนหลังกับการจอง B ใช้ profile และคำอนุมัติคนละขั้น. A คง REVIEW และ failed job คง OPEN. ตัวรันยังปิดการส่งต่อหาก `INSPECT_HISTORICAL` ยืนยันไม่ได้. การตรวจจบ B อาศัย journal ของ DAILY, RAW, DETAIL และ FINAL ใน D1 และการอ่าน DAILY สดจาก Sheets. การเทียบ RAW และ DETAIL จาก Sheets เป็นส่วนของการกระทบยอดก่อนอนุมัติส่งรายการถัดไป.

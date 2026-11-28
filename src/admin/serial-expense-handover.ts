@@ -14,18 +14,19 @@ export type RecordVerifiedPilot=PilotIdentity & {action:'RECORD_VERIFIED';roundI
 /** Read one D1 snapshot. A verified first stage can coexist with a failed later
  * stage. Only FINAL closes both the job and its epoch; the runner then compares
  * the displayed DAILY row against D1 in a separate provider read. */
-const observation=`WITH roots AS MATERIALIZED (
+const observation=(id:PilotIdentity)=>`WITH roots AS MATERIALIZED (
    SELECT * FROM admin_audit WHERE action=?
  ), audits AS MATERIALIZED (
    SELECT * FROM roots
    UNION ALL SELECT child.* FROM admin_audit child JOIN roots root
      ON root.reason=child.reason AND json_extract(root.before_json,'$.book')=json_extract(child.before_json,'$.book')
      AND json_extract(root.before_json,'$.oldToken')=json_extract(child.before_json,'$.oldToken')
+     AND json_extract(root.after_json,'$.roundId') IS json_extract(child.after_json,'$.roundId')
      WHERE child.action=? AND child.id='issue296:serial:'||json_extract(child.before_json,'$.predecessorJobId')
  ), target AS MATERIALIZED (
    SELECT j.entity_key AS expense,j.status AS job,j.last_error,j.lease_token,j.lease_until,j.next_attempt_at,
           ep.epoch_id,ep.state AS epoch,w.spreadsheet_id AS book,a.id AS audit_id,a.action AS audit_action,
-          json_extract(a.after_json,'$.roundId') AS round_id,(SELECT ordinal FROM serial_pilot_round_items ri WHERE ri.round_id=json_extract(a.after_json,'$.roundId') AND ri.job_id=j.job_id) AS ordinal,
+          json_extract(a.after_json,'$.roundId') AS round_id,${id.roundId?'ri.ordinal':'NULL'} AS ordinal,
           CASE WHEN a.action=? THEN json_extract(a.after_json,'$.token') ELSE (
             SELECT p.operation_token FROM stable_projection_writes p
             JOIN stable_recovery_operations op ON op.epoch_id=ep.epoch_id AND op.operation_token=p.operation_token
@@ -35,9 +36,11 @@ const observation=`WITH roots AS MATERIALIZED (
           rev.revision AS revision,json_array(e.expense_id,e.version,e.status,e.transaction_date,e.description,
             e.amount_satang,e.payment_key,e.source_wallet,e.category,e.branch_id,e.updated_at) AS source_fields
    FROM audits a ${parkedSourceJoins}
+   ${id.roundId?'JOIN serial_pilot_round_items ri ON ri.round_id=? AND ri.job_id=j.job_id':''}
    JOIN expense_events e ON e.expense_id=j.entity_key AND e.version=1 AND e.status='CONFIRMED'
    JOIN stable_source_revision rev ON rev.singleton=1
    WHERE a.entity_key=? AND a.reason=? AND w.spreadsheet_id=? AND json_extract(a.after_json,'$.version')=?
+     AND ${id.roundId?"json_extract(a.after_json,'$.roundId')=ri.round_id":"json_type(a.after_json,'$.roundId') IS NULL"}
      AND ep.epoch_id GLOB 'normal_pilot296_*' AND w.sheet_id=? AND w.sheet_name=?
  ), expected AS MATERIALIZED (
    SELECT expense AS entity_id,'DAILY' AS projection,? AS sheet_name,? AS sheet_id FROM target
@@ -94,7 +97,7 @@ type Observation={audit_count:number;target_count:number;job:string|null;epoch:s
    claim:string|null;open_failure:number;unfinished:number;all_written:number;revision:number;revision_valid:number;proof_inputs:string;epoch_id:string;audit_id:string;verified_count:number;last_verified_at:string|null;verified_digests:number;verified_unique:number;verified_snapshot:string};
 
 function bindings(env:ParkedPilotEnv,id:PilotIdentity,version:string){
- return [parkedAuditAction,serialAuditAction,parkedAuditAction,id.jobId,id.fingerprint,env.GOOGLE_SPREADSHEET_ID,version,
+ return [parkedAuditAction,serialAuditAction,parkedAuditAction,...(id.roundId?[id.roundId]:[]),id.jobId,id.fingerprint,env.GOOGLE_SPREADSHEET_ID,version,
   Number(env.CONTINUOUS_DAILY_SHEET_ID),env.CONTINUOUS_DAILY_SHEET,env.CONTINUOUS_DAILY_SHEET,Number(env.CONTINUOUS_DAILY_SHEET_ID),
   env.CONTINUOUS_RAW_SHEET,Number(env.CONTINUOUS_RAW_SHEET_ID),env.CONTINUOUS_DETAIL_SHEET,Number(env.CONTINUOUS_DETAIL_SHEET_ID)];
 }
@@ -102,7 +105,7 @@ function completionProof(version:string,id:PilotIdentity,row:Observation){
  return dailyFailedPayloadDigest(JSON.stringify(['pilot-finish-v2',version,id.jobId,id.fingerprint,row.revision,row.proof_inputs]));
 }
 export async function finishStatus(env:ParkedPilotEnv,action:PilotIdentity,version:string){
- const result=await env.DB.prepare(observation+' SELECT * FROM observed').bind(...bindings(env,action,version)).all<Observation>();
+ const result=await env.DB.prepare(observation(action)+' SELECT * FROM observed').bind(...bindings(env,action,version)).all<Observation>();
  const row=result.results?.[0];
  if(result.success!==true||result.results?.length!==1||!row)return 'UNVERIFIED';
  if(row.audit_count===0&&row.target_count===0)return 'NOT_STARTED';
@@ -126,7 +129,7 @@ export async function finishStatus(env:ParkedPilotEnv,action:PilotIdentity,versi
 
 /** Progress is diagnostic only. It grants no right to release or reserve. */
 export async function finishProgress(env:ParkedPilotEnv,action:PilotIdentity,version:string){
- const result=await env.DB.prepare(observation+' SELECT * FROM observed').bind(...bindings(env,action,version)).all<Observation>();
+ const result=await env.DB.prepare(observation(action)+' SELECT * FROM observed').bind(...bindings(env,action,version)).all<Observation>();
  const row=result.results?.[0];
  const progressing=!!row&&(row.epoch==='ARMED'&&(row.job==='PENDING'&&row.unleased===1||row.job==='PROCESSING'&&row.leased===1)||
   row.job==='COMPLETED'&&row.unleased===1&&row.clean===1&&row.all_written===1&&row.claim==='HELD'&&
@@ -164,11 +167,11 @@ export async function recordVerifiedPilot(env:ParkedPilotEnv,action:RecordVerifi
   if(typeof first==='string'||first.proof!==action.proof||!valid()||!await verifyNormalPilotRow(env,action)||!valid())return held();
   const second=await finishStatus(env,action,version);
   if(typeof second==='string'||second.proof!==action.proof||!valid())return held();
-  const observed=await db.prepare(observation+' SELECT * FROM observed WHERE '+complete).bind(...bindings(env,action,version)).all<Observation>();
+  const observed=await db.prepare(observation(action)+' SELECT * FROM observed WHERE '+complete).bind(...bindings(env,action,version)).all<Observation>();
   const row=observed.results?.[0];
   if(observed.success!==true||observed.results?.length!==1||!row||!row.audit_id||!row.epoch_id||await completionProof(version,action,row)!==action.proof||!valid())return held();
   const now=new Date().toISOString();
-  const insert=db.prepare(observation+` INSERT INTO serial_pilot_verified_evidence(round_id,job_id,audit_id,epoch_id,worker_version,proof,source_revision,verified_at,proof_algorithm,proof_inputs)
+  const insert=db.prepare(observation(action)+` INSERT INTO serial_pilot_verified_evidence(round_id,job_id,audit_id,epoch_id,worker_version,proof,source_revision,verified_at,proof_algorithm,proof_inputs)
    SELECT ?,?,t.audit_id,t.epoch_id,?,?,t.revision,?,'pilot-finish-v2',t.proof_inputs FROM observed t JOIN admin_audit a ON a.id=t.audit_id
    JOIN serial_pilot_rounds r ON r.round_id=? AND r.state='OPEN'
    JOIN serial_pilot_round_bindings b ON b.round_id=r.round_id AND b.spreadsheet_id=? AND b.fingerprint=?
@@ -229,9 +232,9 @@ export async function closeAllVerifiedRound(env:ParkedPilotEnv,roundId:string,ve
   if(receipts.size!==snap.items.length)return held();
   const fingerprint=snap.binding.fingerprint,observed:Observation[]=[];
   for(const item of snap.items){
-   const receipt=receipts.get(item.job_id),identity={jobId:item.job_id,fingerprint};
+   const receipt=receipts.get(item.job_id),identity={jobId:item.job_id,fingerprint,roundId};
    if(!receipt||receipt.worker_version!==version||receipt.proof_algorithm!=='pilot-finish-v2'||!valid())return held();
-   const result=await db.prepare(observation+' SELECT * FROM observed WHERE '+complete).bind(...bindings(env,identity,version)).all<Observation>();
+   const result=await db.prepare(observation(identity)+' SELECT * FROM observed WHERE '+complete).bind(...bindings(env,identity,version)).all<Observation>();
    const row=result.results?.[0];
    if(result.success!==true||result.results?.length!==1||!row||row.audit_id!==receipt.audit_id||row.epoch_id!==receipt.epoch_id||row.revision!==receipt.source_revision||await completionProof(version,identity,row)!==receipt.proof||!valid())return held();
    observed.push(row);
@@ -246,8 +249,8 @@ export async function closeAllVerifiedRound(env:ParkedPilotEnv,roundId:string,ve
     THEN 1 ELSE json_extract('invalid','$') END AS ok`).bind(parkedAuditAction,serialAuditAction,roundId,snap.items.length,receipt.audit_id,item.job_id,fingerprint,
      previous?serialAuditAction:parkedAuditAction,book,roundId,version,previous?.job_id??null,previous?.job_id??null,previous?.job_id??null,previousReceipt?.proof??null);
    statements.push(chain);
-   const identity={jobId:item.job_id,fingerprint};
-   const insert=db.prepare(observation+` INSERT INTO serial_pilot_round_results(round_id,job_id,category,evidence,successor_job_id)
+   const identity={jobId:item.job_id,fingerprint,roundId};
+   const insert=db.prepare(observation(identity)+` INSERT INTO serial_pilot_round_results(round_id,job_id,category,evidence,successor_job_id)
     SELECT ?,?,'VERIFIED','VERIFIED_RECEIPT',(SELECT a.entity_key FROM admin_audit a WHERE a.action=? AND json_extract(a.after_json,'$.roundId')=? AND json_extract(a.before_json,'$.predecessorJobId')=?)
     FROM observed t JOIN serial_pilot_verified_evidence v ON v.round_id=? AND v.job_id=?
     WHERE ${complete} AND t.audit_id=? AND t.epoch_id=? AND t.revision=? AND t.proof_inputs=?
@@ -289,7 +292,7 @@ export async function advancePilot(env:ParkedPilotEnv,action:AdvancePilot,versio
   const first=await finishStatus(env,action,version);
   if(typeof first==='string'||first.proof!==action.proof||!valid())return held();
   if(!await verifyNormalPilotRow(env,action)||!valid())return held();
-  const result=await db.prepare(observation+' SELECT * FROM observed t WHERE '+complete+receiptPredicate)
+  const result=await db.prepare(observation(action)+' SELECT * FROM observed t WHERE '+complete+receiptPredicate)
    .bind(...bindings(env,action,version),...receiptArgs).all<Observation>();
   const row=result.results?.[0];
   if(result.success!==true||result.results?.length!==1||!row||!row.epoch_id||
@@ -297,7 +300,7 @@ export async function advancePilot(env:ParkedPilotEnv,action:AdvancePilot,versio
   const epoch='normal_pilot296_'+crypto.randomUUID(),now=new Date().toISOString();
   // One unique child per predecessor, even on concurrent calls, ACK loss or
   // replay after the child completes. Keep A, B, their epochs and audit intact.
-  const audit=db.prepare(observation+`
+  const audit=db.prepare(observation(action)+`
    INSERT INTO admin_audit(id,action,entity_key,reason,before_json,after_json,created_at)
    SELECT ?,?,?,?,json_set(a.before_json,'$.predecessorJobId',?,'$.proof',?),${action.roundId?"json_object('epoch',?,'version',?,'roundId',?)":"json_object('epoch',?,'version',?)"},?
    FROM observed t JOIN admin_audit a ON a.id=t.audit_id
@@ -368,8 +371,8 @@ export async function closeMockParkedRound(env:ParkedPilotEnv,roundId:string,ver
   let verified:{row:Observation;proof:string}|null=null;
   const matches=snap.verifiedEvidence.filter(x=>x.job_id===t.successor_job_id);
   if(matches.length===1&&matches[0]!.worker_version===version&&matches[0]!.proof_algorithm==='pilot-finish-v2'){
-   const receipt=matches[0]!,identity={jobId:t.successor_job_id,fingerprint:snap.binding.fingerprint};
-   const rows=await db.prepare(observation+' SELECT * FROM observed WHERE '+complete).bind(...bindings(env,identity,version)).all<Observation>(),row=rows.results?.[0];
+   const receipt=matches[0]!,identity={jobId:t.successor_job_id,fingerprint:snap.binding.fingerprint,roundId};
+   const rows=await db.prepare(observation(identity)+' SELECT * FROM observed WHERE '+complete).bind(...bindings(env,identity,version)).all<Observation>(),row=rows.results?.[0];
    if(rows.success!==true||!rows.results||rows.results.length>1||!valid())return held();
    if(row&&row.audit_id===receipt.audit_id&&row.epoch_id===receipt.epoch_id&&row.revision===receipt.source_revision&&await completionProof(version,identity,row)===receipt.proof)verified={row,proof:receipt.proof};
   }
@@ -382,8 +385,8 @@ export async function closeMockParkedRound(env:ParkedPilotEnv,roundId:string,ver
    statements.push(db.prepare(`INSERT INTO serial_pilot_classification_evidence SELECT ?,?,'NOT_STARTED','MOCK_NEVER_STARTED',NULL,?,?,?,?,?,? WHERE EXISTS(${predicate})`).bind(roundId,item.job_id,t.source_namespace,t.source_revision,t.fence_digest,t.fence_generation,t.nonce,t.worker_version,...args));
   }
   for(const item of snap.items){
-   const identity={jobId:item.job_id,fingerprint:snap.binding.fingerprint};
-   statements.push(item.job_id===t.job_id?db.prepare("INSERT INTO serial_pilot_round_results VALUES(?,?,'PARKED','MOCK_ATTESTED_HANDOFF',?)").bind(roundId,item.job_id,t.successor_job_id):verified&&item.job_id===t.successor_job_id?db.prepare(observation+` INSERT INTO serial_pilot_round_results SELECT ?,?,'VERIFIED','VERIFIED_RECEIPT',NULL FROM observed t JOIN serial_pilot_verified_evidence v ON v.round_id=? AND v.job_id=? WHERE ${complete} AND t.audit_id=? AND t.epoch_id=? AND t.revision=? AND t.proof_inputs=? AND v.audit_id=t.audit_id AND v.epoch_id=t.epoch_id AND v.source_revision=t.revision AND v.worker_version=? AND v.proof=? AND v.proof_algorithm='pilot-finish-v2' AND v.proof_inputs IS t.proof_inputs AND NOT EXISTS(SELECT 1 FROM stable_workbook_claims c WHERE c.spreadsheet_id=?)`).bind(...bindings(env,identity,version),roundId,item.job_id,roundId,item.job_id,verified.row.audit_id,verified.row.epoch_id,verified.row.revision,verified.row.proof_inputs,version,verified.proof,book):db.prepare(`INSERT INTO serial_pilot_round_results SELECT ?,?,CASE WHEN e.job_id IS NULL THEN 'RECONCILE' ELSE 'NOT_STARTED' END,CASE WHEN e.job_id IS NULL THEN 'UNVERIFIED' ELSE 'MOCK_NEVER_STARTED' END,(SELECT a.entity_key FROM admin_audit a WHERE a.action=? AND json_extract(a.after_json,'$.roundId')=? AND json_extract(a.before_json,'$.predecessorJobId')=?) FROM (SELECT 1) anchor LEFT JOIN serial_pilot_classification_evidence e ON e.round_id=? AND e.job_id=? AND e.category='NOT_STARTED'`).bind(roundId,item.job_id,serialAuditAction,roundId,item.job_id,roundId,item.job_id));
+   const identity={jobId:item.job_id,fingerprint:snap.binding.fingerprint,roundId};
+   statements.push(item.job_id===t.job_id?db.prepare("INSERT INTO serial_pilot_round_results VALUES(?,?,'PARKED','MOCK_ATTESTED_HANDOFF',?)").bind(roundId,item.job_id,t.successor_job_id):verified&&item.job_id===t.successor_job_id?db.prepare(observation(identity)+` INSERT INTO serial_pilot_round_results SELECT ?,?,'VERIFIED','VERIFIED_RECEIPT',NULL FROM observed t JOIN serial_pilot_verified_evidence v ON v.round_id=? AND v.job_id=? WHERE ${complete} AND t.audit_id=? AND t.epoch_id=? AND t.revision=? AND t.proof_inputs=? AND v.audit_id=t.audit_id AND v.epoch_id=t.epoch_id AND v.source_revision=t.revision AND v.worker_version=? AND v.proof=? AND v.proof_algorithm='pilot-finish-v2' AND v.proof_inputs IS t.proof_inputs AND NOT EXISTS(SELECT 1 FROM stable_workbook_claims c WHERE c.spreadsheet_id=?)`).bind(...bindings(env,identity,version),roundId,item.job_id,roundId,item.job_id,verified.row.audit_id,verified.row.epoch_id,verified.row.revision,verified.row.proof_inputs,version,verified.proof,book):db.prepare(`INSERT INTO serial_pilot_round_results SELECT ?,?,CASE WHEN e.job_id IS NULL THEN 'RECONCILE' ELSE 'NOT_STARTED' END,CASE WHEN e.job_id IS NULL THEN 'UNVERIFIED' ELSE 'MOCK_NEVER_STARTED' END,(SELECT a.entity_key FROM admin_audit a WHERE a.action=? AND json_extract(a.after_json,'$.roundId')=? AND json_extract(a.before_json,'$.predecessorJobId')=?) FROM (SELECT 1) anchor LEFT JOIN serial_pilot_classification_evidence e ON e.round_id=? AND e.job_id=? AND e.category='NOT_STARTED'`).bind(roundId,item.job_id,serialAuditAction,roundId,item.job_id,roundId,item.job_id));
    statements.push(db.prepare("SELECT CASE WHEN changes()=1 THEN 1 ELSE json_extract('invalid','$') END"));
   }
   statements.push(db.prepare("UPDATE serial_pilot_rounds SET state='CLOSED',closed_at=?,reason='MOCK_CLASSIFIED' WHERE round_id=? AND state='OPEN' AND EXISTS(SELECT 1 FROM serial_pilot_round_bindings b WHERE b.round_id=serial_pilot_rounds.round_id AND b.spreadsheet_id=? AND b.fingerprint=?)").bind(new Date().toISOString(),roundId,book,snap.binding.fingerprint),db.prepare("SELECT CASE WHEN changes()=1 THEN 1 ELSE json_extract('invalid','$') END"));

@@ -34,8 +34,10 @@
 
 `SETTLE_HISTORICAL` ใช้ `fingerprint`, `historicalReceipt`, `preimageDigest` และคำยืนยัน `externalWritersFenced` กับ `ownerSupervising` ของเหตุเดียว. Worker ต้องเป็นรุ่นที่ยืนยันแล้ว เปิด exact DAILY settlement กับ recovery gate และปิดตัวดำเนินการที่อาจแข่งกัน. Pin บันทึกแยกจาก pin อ่าน โดยผูก fingerprint, digest ของใบรับ และ preimage digest จาก PROBE.
 
-เมื่อเปิดใช้ในขอบเขตที่อนุมัติและ D1 มี trigger จาก migration `0068`, Worker เทียบกริดหลักและหลักฐานเดิมใหม่ก่อนส่ง D1 batch เดียว. Batch เปลี่ยน DAILY จาก `IN_FLIGHT` เป็น `VERIFIED` และเพิ่ม preimage กับ audit ที่แก้หรือลบด้วยคำสั่งปกติไม่ได้. claim, sync job, failed job และ epoch เดิมคงอยู่. ผลย้อนหลังยังใช้กับการจองปกติไม่ได้.
+เมื่อเปิดใช้ในขอบเขตที่อนุมัติและ D1 มี trigger จาก migration `0068`, Worker เทียบกริดหลักและหลักฐานเดิมใหม่ก่อนส่ง D1 batch เดียว. Batch เปลี่ยน DAILY จาก `IN_FLIGHT` เป็น `VERIFIED` และเพิ่ม preimage กับ audit ที่แก้หรือลบด้วยคำสั่งปกติไม่ได้. claim, sync job, failed job และ epoch เดิมคงอยู่.
 
-ถ้าคำตอบหาย ให้ใช้ `INSPECT_HISTORICAL` กับ fingerprint เดิมและ Worker รุ่นที่รับทราฟฟิกทั้งหมดในขณะนั้น. ตรวจว่า `VERIFIED`, preimage และ digest ใน audit ตรงกับหลักฐานที่อนุมัติ. ถ้ายัง `IN_FLIGHT` หรือหลักฐานไม่ครบ ให้คง hold ไว้เพื่อกระทบยอดโดยไม่ส่ง SETTLE ซ้ำ.
+ใน workflow `prod-historical-daily-probe.yml` เลือก `PROBE`, `SETTLE_HISTORICAL` หรือ `INSPECT_HISTORICAL` และยืนยัน `OWNER APPROVES HISTORICAL DAILY <action> <sha7>` พร้อม SHA เต็มและ hash ของ Worker ที่รับทราฟฟิก 100%. ใบรับและ preimage มาจาก secret เดิม. `SETTLE_HISTORICAL` ต้องมี backup/restore ที่ผ่านบน SHA เดียวกันและอายุไม่เกินหนึ่งชั่วโมง เมื่อเจ้าของยืนยันการพักเขียนและเฝ้าดู ให้ตรวจ PROBE สดและ Worker อีกครั้งก่อนส่ง SETTLE หนึ่งครั้ง.
 
-การเปิด operator และการส่งคำสั่งจริงใช้คำอนุมัติแยกใน #296.
+ตัวรันใช้ `INSPECT_HISTORICAL` หลังส่ง SETTLE ทั้งเมื่อได้รับและเมื่อไม่ได้รับคำตอบ. ต้องเห็น `VERIFIED`, preimage และ digest ใน audit ตรงหลักฐานที่อนุมัติ. หากผลไม่ครบ ให้คง hold และอ่านด้วย `INSPECT_HISTORICAL` ของ fingerprint เดิมโดยผูก Worker ปัจจุบัน งดส่ง SETTLE ซ้ำ. ขั้นอ่านอย่างเดียวใช้ตรวจผลก่อนพิจารณาส่งต่อหนึ่งรายการตาม [คู่มือคิว](ISSUE296_NORMAL_QUEUE_PILOT_TH.md#ส่งต่องานแรกจากหลักฐานย้อนหลัง).
+
+การเปิด operator, การส่ง SETTLE และการเปิด pilot ใช้คำอนุมัติแยกใน #296. ทดสอบ UAT ด้วย Miniflare ที่ลงเฉพาะ release schema `0068` เพื่อให้ได้ `MATCHED` → `VERIFIED` แม้คำตอบหาย จากนั้นตรวจว่า A ยังเป็น REVIEW และ audit ครบ. หากต้องย้อน Worker ก่อนส่งต่อ ให้ใช้รุ่นหลัง cutover ที่ระบุใน release record และคง audit/trigger. หลังจอง B ต้องกระทบยอด claim, epoch และ journal ของ B ก่อนเลือกรุ่นที่จะย้อน.

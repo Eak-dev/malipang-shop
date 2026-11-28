@@ -45,12 +45,13 @@
     },
     {
       "issue": 296,
-      "title": "Pre-deploy fixes R1-R7 for the continuous daily sync release",
-      "mode": "MANAGED",
-      "primary_branch": "codex/issue296-release-historical-audit",
+      "title": "Historical DAILY settlement and first expense pilot",
+      "mode": "MIGRATION_PENDING",
+      "primary_branch": null,
+      "proposed_branch": "codex/issue296-historical-pilot-handover",
       "target_branch": "main",
       "coordination_chat": "[ผู้ประสานงาน] MaliPang ทีม Dev/QA",
-      "reason": "PR #368 merged and shipped dormant. The active #296 follow-up adds only the historical audit guards and preserves the live release profile. AUTO_RELEASE covers backup, migration and dormant Worker deployment."
+      "reason": "PR #370 shipped the dormant audit guards. The new branch prepares the historical settlement workflow and first pilot on release schema 0068 under DEV_OWNED. Production preflight and rehearsal have separate scoped approval."
     },
     {
       "issue": 299,
@@ -80,17 +81,28 @@
   ],
   "branches": [
     {
+      "scope": "local",
+      "source": "issue296-historical-pilot-handover",
+      "branch": "codex/issue296-historical-pilot-handover",
+      "source_sha": "c53bcd4fd9baaf5b3a07b65690063e95abc20945",
+      "issues": [296],
+      "pull_requests": [],
+      "status": "ACTIVE",
+      "observed_at": "2026-11-28T19:56:49Z",
+      "reason": "Observed branch creation from synchronized canonical main. Target main. This SHA records the branch start."
+    },
+    {
       "scope": "remote",
       "source": "canonical-github",
       "branch": "codex/issue296-release-historical-audit",
-      "source_sha": "f4a1d0b54c707db529b94506bf963994847023ad",
+      "source_sha": "d9a63bff85d5bcdb07004115c8478be4dcf3b182",
       "issues": [
         296
       ],
-      "pull_requests": [],
-      "status": "ACTIVE",
-      "observed_at": "2026-11-28T14:07:14Z",
-      "reason": "Observed implementation head before registry commit, from canonical f718e642. Target main; audit-only migration and dormant release."
+      "pull_requests": [370],
+      "status": "INTEGRATED",
+      "observed_at": "2026-11-28T20:14:16Z",
+      "reason": "Verified source ref and squash merge #370 at c53bcd4. Preserve the ref pending lifecycle audit."
     },
     {
       "scope": "local",

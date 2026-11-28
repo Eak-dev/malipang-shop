@@ -44,6 +44,16 @@ Worker ตรวจข้อมูล D1 แถวในชีตและป้
 รอบ Production จะเริ่มหลัง UAT และการทบทวน release ของรุ่นนี้ผ่าน ด้วยขั้น ขนาดการส่ง และหลักฐานเช่นเดียวกัน ก่อนขยายงาน 29 รายการที่สร้างก่อน cutover ให้ตรวจประวัติแถวเก่าและจัดทำวิธีนำเข้าแท็บใหม่โดยเก็บประวัติการซิงก์เดิมไว้
 
 
+## ส่งต่องานแรกจากหลักฐานย้อนหลัง
+
+`HANDOVER_HISTORICAL_ONE` ใน `prod-normal-queue-pilot.yml` ใช้หลัง `INSPECT_HISTORICAL` ยืนยันว่า DAILY ของ A เป็น `VERIFIED` และ preimage กับ audit ตรงใบรับ. เปิด profile pilot ใน release แยกโดยคง recovery gate, exact DAILY operator และทั้งสอง pin พร้อมปิดตัวเขียนอื่นตาม production gate. `SETTLE_HISTORICAL` หยุดเมื่อ pilot เปิด. ขั้นนี้ต้องได้อนุมัติการส่งเพียงหนึ่งรายการ มี backup/restore ของ SHA เดียวกันไม่เกินหนึ่งชั่วโมง และเจ้าของยืนยันพักเขียนและเฝ้าดู. ใช้ `OWNER APPROVES HANDOVER_HISTORICAL_ONE <sha7>` พร้อม SHA เต็มและ hash ของ Worker ที่รับทราฟฟิกทั้งหมด.
+
+Worker ตรวจว่ามองเห็นผลของงานบน release schema ได้ก่อนจอง อ่านกริด A ตามใบรับใหม่ และตรวจหลักฐานย้อนหลังซ้ำใน D1 batch เดียวกับการจอง B. เมื่อหลักฐานขัดกัน claim ของ A ยังอยู่. หลังจอง A คง REVIEW และ failed job ยังคง OPEN. หากคำตอบหาย ให้อ่าน audit การจองที่ตรงกับ Worker, งาน และหลักฐานเดิม แล้วติดตาม B ด้วย `FINISH_PILOT` โดยไม่ส่ง handover ซ้ำ. ขั้นนี้ติดตาม DAILY, RAW, DETAIL และ FINAL จาก D1 และเทียบ DAILY กลับจาก Sheets. ก่อนอนุมัติขยายคิว ให้เทียบ RAW และ DETAIL ที่เกี่ยวข้องใน Sheets ตามเกณฑ์ #296.
+
+Fingerprint ของ A ผูกกับ revision ต้นทางของ D1 หากมีธุรกรรมเปลี่ยน revision ระหว่างออกใบรับ, SETTLE และจอง B ให้หยุดตรวจหลักฐานและขออนุมัติสำหรับหลักฐานใหม่ ผล `MATCHED` เดิมใช้ข้าม revision ไม่ได้.
+
+`FINISH_STATUS` และ `FINISH_PROGRESS` สำหรับงานนอกรอบใช้ release schema `0068`. การตรวจในรอบต้องผูก `roundId` กับสมาชิกในรอบและยังใช้ schema ทดลองของ #348 ตามเดิม. การใช้ผลจบรอบเพื่อสืบทอดสิทธิ์เขียนยังใช้ guard ของรอบ.
+
 ## RUN_SERIAL
 
 [ลำดับการเรียก LINE, Worker, D1 และ Google Sheets พร้อมวิธีรับช่วงเมื่อคำตอบหาย](system-flow/serial-sequence.md)

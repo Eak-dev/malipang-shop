@@ -107,12 +107,16 @@ function exactEvidenceGuard(e:FailedDailyIncidentEvidence){
  };
 }
 
-/** Atomic D1 predicate for the same verified projection and immutable preimage while both original holds remain. */
-export function verifiedHeldDailyGuard(e:FailedDailyIncidentEvidence,preimageDigest:string){
+/** Atomic D1 predicate for the verified projection, immutable preimage and exact proof kind. */
+export function verifiedHeldDailyGuard(e:FailedDailyIncidentEvidence,preimageDigest:string,
+ historical?:{receiptDigest:string;settlementDigest:string}){
  if(e.projection_state!=='VERIFIED'||!hash.test(preimageDigest))throw Error('EXACT_HELD_DAILY_INVALID');
  const guard=exactEvidenceGuard(e);
- return {sql:`(${guard.sql} AND EXISTS(${storedPreimage} AND preimage_digest=?) AND NOT EXISTS(SELECT 1 FROM admin_audit WHERE id=?))`,
-  args:[...guard.args,e.spreadsheet_id,e.entity_id,e.sheet_id,e.sheet_name,e.source_version,e.source_digest,e.before_columns,preimageDigest,historicalAuditId(e)]};
+ const auditCondition=historical?`${historicalAuditGuard} AND EXISTS(${historicalAuditProof})`:
+  'NOT EXISTS(SELECT 1 FROM admin_audit WHERE id=?)';
+ const auditArgs=historical?historicalAuditArgs(e,historical.receiptDigest,historical.settlementDigest,preimageDigest):[historicalAuditId(e)];
+ return {sql:`(${guard.sql} AND EXISTS(${storedPreimage} AND preimage_digest=?) AND ${auditCondition})`,
+  args:[...guard.args,e.spreadsheet_id,e.entity_id,e.sheet_id,e.sheet_name,e.source_version,e.source_digest,e.before_columns,preimageDigest,...auditArgs]};
 }
 
 /** D1-only settlement of a previously dispatched projection. The claim, source, failed job

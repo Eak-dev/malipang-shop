@@ -86,6 +86,30 @@ test('operator sends only one historical PROBE between exact live-version reads'
  assert.deepEqual(JSON.parse(r.options.body),{action:'PROBE',fingerprint:receipt.incidentFingerprint,historicalReceipt:receipt});
 });
 
+test('historical settlement requires a fresh MATCHED proof and reads back once after a lost acknowledgement',async()=>{
+ const approval=createHash('sha256').update(JSON.stringify(['issue296-historical-daily-settlement-v1',receipt.incidentFingerprint,expectedHash,digest(6)])).digest('hex');
+ const config={...env,HISTORICAL_DAILY_ACTION:'SETTLE_HISTORICAL',CONFIRMATION:'OWNER APPROVES HISTORICAL DAILY SETTLE_HISTORICAL '+sha.slice(0,7),
+  BACKUP_RUN_ID:'123',GITHUB_TOKEN:'fixture'};
+ for(const mode of ['lost','missing-audit','bad-probe','expired-backup']){
+  const actions=[],original=world().send;
+  const send=async(url,options)=>{
+   if(String(url).includes('api.cloudflare.com'))return original(url,options);
+   const body=JSON.parse(options.body);actions.push(body.action);
+   if(body.action==='PROBE')return world({response:mode==='bad-probe'?{preimageDigest:digest(9)}:{}}).send(url,options);
+   if(body.action==='SETTLE_HISTORICAL')throw Error('private timeout');
+   assert.deepEqual(body,{action:'INSPECT_HISTORICAL',fingerprint:receipt.incidentFingerprint});
+   return Response.json({ok:true,outcome:'INSPECTED',servedVersion:version,fingerprint:receipt.incidentFingerprint,
+    projectionState:'VERIFIED',preimageDigest:digest(6),historicalReceiptDigest:expectedHash,
+    historicalSettlementDigest:mode==='missing-audit'?null:approval});
+  };
+  const verifyBackup=async()=>Date.now()-(mode==='expired-backup'?3600001:0);
+  if(mode==='lost')assert.equal(await runHistoricalDailyProbe(config,send,verifyBackup),'VERIFIED');
+  else await assert.rejects(runHistoricalDailyProbe(config,send,verifyBackup),
+   mode==='bad-probe'?/PROBE_RESULT_UNVERIFIED/:mode==='expired-backup'?/HISTORICAL_BACKUP_UNVERIFIED/:/HISTORICAL_SETTLEMENT_UNKNOWN_NO_RETRY/);
+  assert.deepEqual(actions,['bad-probe','expired-backup'].includes(mode)?['PROBE']:['PROBE','SETTLE_HISTORICAL','INSPECT_HISTORICAL']);
+ }
+});
+
 test('operator rejects wrong authority or Worker before dispatch, and never retries a mismatched proof',async()=>{
  for(const bad of [{GITHUB_SHA:'b'.repeat(40)},{OWNER_SUPERVISING:'false'},{GITHUB_RUN_ATTEMPT:'2'}]){
   const w=world();await assert.rejects(runHistoricalDailyProbe({...env,...bad},w.send),/PROBE_INPUT_INVALID/);

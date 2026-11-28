@@ -1,6 +1,6 @@
 import type {SheetsSyncJob} from '../types';
 import {readFailedDailyIncidentEvidence,dailyFailedPayloadDigest} from './exact-daily-proof-evidence';
-import {dailyIncidentScope,verifiedHeldDailyGuard} from './exact-daily-settlement';
+import {dailyIncidentScope,historicalDailySettlementDigest,verifiedHeldDailyGuard} from './exact-daily-settlement';
 import {normalExpenseEpochStatements} from '../sheets/continuous-normal-recovery';
 import {advancePilot,finishProgress,finishStatus,recordVerifiedPilot,type AdvancePilot,type RecordVerifiedPilot} from './serial-expense-handover';
 import {parkedAuditAction,parkedPilotEnabled,parkedSourceJoins,pilotWriteJoins,type ParkedPilotEnv} from '../sheets/parked-notice-adoption';
@@ -9,11 +9,14 @@ import {ReviewRequestBudget} from '../sheets/review-request-budget';
 import {assertContinuousDailyActivated} from '../sheets/continuous-daily-route';
 import {readObservedDailyIncidentSource} from '../sheets/stable-expense-source';
 import {proveDailyProviderPostimage} from '../sheets/exact-daily-provider-proof';
+import {historicalDailyReceiptDigest,parseHistoricalDailyReceipt,type HistoricalDailyReceipt} from '../sheets/exact-daily-historical-receipt';
 
 const digest=/^[0-9a-f]{64}$/;
 const uuid=/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
 type Select={jobId:string;fingerprint:string;roundId?:string};
-type Action=AdvancePilot | RecordVerifiedPilot | Select & ({action:'INSPECT_HANDOVER'}|{action:'FINISH_STATUS'}|{action:'FINISH_PROGRESS'}|{action:'HANDOVER_ONE';preimageDigest:string;ownerSupervising:true;externalWritersFenced:true});
+type HandoverProof={preimageDigest:string;ownerSupervising:true;externalWritersFenced:true};
+type Action=AdvancePilot | RecordVerifiedPilot | Select & ({action:'INSPECT_HANDOVER'}|{action:'FINISH_STATUS'}|{action:'FINISH_PROGRESS'}|
+ HandoverProof & ({action:'HANDOVER_ONE'}|{action:'HANDOVER_HISTORICAL_ONE';roundId?:never;historicalReceipt:HistoricalDailyReceipt}));
 export function parseParkedPilot(value:unknown):Action|null{
  if(!value||typeof value!=='object'||Array.isArray(value))return null;
  const v=value as Record<string,unknown>,n=Object.keys(v).length;
@@ -27,8 +30,14 @@ export function parseParkedPilot(value:unknown):Action|null{
  if(v.action==='ADVANCE_ONE'&&n===7+base&&typeof v.nextJobId==='string'&&uuid.test(v.nextJobId)&&v.nextJobId!==v.jobId&&
    typeof v.proof==='string'&&digest.test(v.proof)&&v.externalWritersFenced===true&&v.ownerSupervising===true)
   return {...select,action:v.action,nextJobId:v.nextJobId,proof:v.proof,externalWritersFenced:true,ownerSupervising:true};
- if(v.action==='HANDOVER_ONE'&&n===6+base&&typeof v.preimageDigest==='string'&&digest.test(v.preimageDigest)&&v.externalWritersFenced===true&&v.ownerSupervising===true)
-  return {...select,action:v.action,preimageDigest:v.preimageDigest,externalWritersFenced:true,ownerSupervising:true};
+ if(typeof v.preimageDigest==='string'&&digest.test(v.preimageDigest)&&v.externalWritersFenced===true&&v.ownerSupervising===true){
+  const proof={preimageDigest:v.preimageDigest,externalWritersFenced:true,ownerSupervising:true} as const;
+  if(v.action==='HANDOVER_ONE'&&n===6+base)return {...select,action:v.action,...proof};
+  if(v.action==='HANDOVER_HISTORICAL_ONE'&&n===7&&base===0){
+   const historicalReceipt=parseHistoricalDailyReceipt(v.historicalReceipt);
+   if(historicalReceipt?.incidentFingerprint===v.fingerprint)return {jobId:v.jobId,fingerprint:v.fingerprint,action:v.action,...proof,historicalReceipt};
+  }
+ }
  return null;
 }
 
@@ -56,7 +65,11 @@ async function inspect(env:ParkedPilotEnv,action:Select){
 export async function operateParkedPilot(env:ParkedPilotEnv,action:Action,version:string){
  const db=env.DB,book=env.GOOGLE_SPREADSHEET_ID;
  const prior=dailyIncidentScope(env);
- const valid=()=>env.DB===db&&env.GOOGLE_SPREADSHEET_ID===book&&dailyIncidentScope(env)===prior&&parkedPilotEnabled(env,version);
+ const historicalHandover=action.action==='HANDOVER_HISTORICAL_ONE';
+ const valid=()=>env.DB===db&&env.GOOGLE_SPREADSHEET_ID===book&&dailyIncidentScope(env)===prior&&parkedPilotEnabled(env,version)&&
+  (!historicalHandover||(env.EXACT_DAILY_SETTLEMENT_ENABLED==='true'&&
+   [env.CONTINUOUS_REVIEW_CLOSE_ENABLED,env.CONTINUOUS_REVOKE_REVIEW_CLOSE_ENABLED,env.CONTINUOUS_NOTICE_DISPATCH_ENABLED,
+    env.SERIAL_ATTESTED_HANDOFF_ENABLED].every(flag=>flag===undefined||flag==='false')));
  if(action.action==='ADVANCE_ONE')return advancePilot(env,action,version,valid);
  if(action.action==='RECORD_VERIFIED')return recordVerifiedPilot(env,action,version,valid);
  if(action.action==='FINISH_PROGRESS'){
@@ -76,7 +89,18 @@ export async function operateParkedPilot(env:ParkedPilotEnv,action:Action,versio
   if(action.action==='INSPECT_HANDOVER'){const outcome=await inspect(env,action);return valid()?{ok:true,outcome}:held();}
   const e=await readFailedDailyIncidentEvidence(env,action.fingerprint);
   if(!e||e.projection_state!=='VERIFIED'||!valid())return held();
-  const guard=verifiedHeldDailyGuard(e,action.preimageDigest);
+  let historicalProof;
+  if(action.action==='HANDOVER_HISTORICAL_ONE'){
+   const receiptDigest=await historicalDailyReceiptDigest(action.historicalReceipt);
+   const settlementDigest=await historicalDailySettlementDigest(action.fingerprint,receiptDigest,action.preimageDigest);
+   if(action.historicalReceipt.incidentFingerprint!==action.fingerprint||receiptDigest!==env.EXACT_DAILY_HISTORICAL_RECEIPT_SHA256||
+    settlementDigest!==env.EXACT_DAILY_HISTORICAL_SETTLEMENT_SHA256||!valid())return held();
+   historicalProof={receiptDigest,settlementDigest};
+  }
+  const guard=verifiedHeldDailyGuard(e,action.preimageDigest,historicalProof);
+  // Confirm the observation query is usable on this schema before giving B the claim.
+  if(await finishStatus(env,action,version)!=='NOT_STARTED'||
+   !await db.prepare(`SELECT 1 WHERE ${guard.sql}`).bind(...guard.args).first()||!valid())return held();
   const job:SheetsSyncJob={kind:'SHEETS_SYNC',entityType:'EXPENSE',entityKey:e.entity_id,entityVersion:e.source_version,traceId:e.trace_id};
   const readSource=()=>readObservedDailyIncidentSource(env,job,e.claim_token,e.source_digest,e.marker,'VERIFIED');
   const source=await readSource(),target=await assertContinuousDailyActivated(env);
@@ -85,13 +109,15 @@ export async function operateParkedPilot(env:ParkedPilotEnv,action:Action,versio
   const style=await notice();
   if(!style||!valid())return held();
   const proof=await proveDailyProviderPostimage(env,job,e.claim_token,{...e,operation_token:e.claim_token},source,target,{kind:'continuous-expense',budget},
-   valid,readSource,async()=>await notice()===style,true,()=>{},true);
+   valid,readSource,async()=>await notice()===style,true,()=>{},true,
+   action.action==='HANDOVER_HISTORICAL_ONE'?{fingerprint:action.fingerprint,receipt:action.historicalReceipt}:undefined);
   const row=proof?.snapshot.formula[e.target_row-1];
   if(!row||row.length>e.before_columns||await dailyFailedPayloadDigest(JSON.stringify(Array.from({length:e.before_columns},(_,i)=>row[i]===''||row[i]===undefined?null:row[i])))!==action.preimageDigest||!valid())return held();
 
   const now=new Date().toISOString(),epoch='normal_pilot296_'+crypto.randomUUID(),token=crypto.randomUUID();
   const before=JSON.stringify({book,oldToken:e.claim_token,job:e.job_id,failed:e.failed_id,failedUpdated:e.failed_updated,
-   stamp:e.notice_stamp,identity:e.notice_identity,style,revision:e.source_revision,preimage:action.preimageDigest});
+   stamp:e.notice_stamp,identity:e.notice_identity,style,revision:e.source_revision,preimage:action.preimageDigest,
+   ...(historicalProof?{historicalSettlementDigest:historicalProof.settlementDigest}:{})});
   const auditId='issue296:parked:'+e.claim_token,after=JSON.stringify({version,epoch,token,...(action.roundId?{roundId:action.roundId}:{})});
   const advance=db.prepare("SELECT CASE WHEN changes()=1 THEN 1 ELSE json_extract('invalid','$') END AS ok");
   const [arm,admit]=normalExpenseEpochStatements(env,epoch,now,action.jobId);

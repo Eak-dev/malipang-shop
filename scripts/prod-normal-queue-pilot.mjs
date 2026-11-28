@@ -3,12 +3,13 @@ import {appendFileSync,readFileSync} from 'node:fs';
 import {setTimeout as delay} from 'node:timers/promises';
 import {pathToFileURL} from 'node:url';
 import {requireVerifiedBackup} from './prod-monthly-report.mjs';
+import {HISTORICAL_BACKUP_MAX_AGE_MS,historicalBackupFresh,parseProbeEvidence,settlementDigest} from './prod-historical-daily-probe.mjs';
 
-const phases=['PROBE','SETTLE','HANDOVER_ONE','INSPECT_HANDOVER','READBACK','READ_HISTORICAL','FINISH_PILOT','RUN_SERIAL','RECOVER_ROUND','DISCOVER_ROUND','READ_ROUND','HOLD_RESERVED','CLOSE_MOCK_ROUND'];
+const phases=['PROBE','SETTLE','HANDOVER_ONE','HANDOVER_HISTORICAL_ONE','INSPECT_HANDOVER','READBACK','READ_HISTORICAL','FINISH_PILOT','RUN_SERIAL','RECOVER_ROUND','DISCOVER_ROUND','READ_ROUND','HOLD_RESERVED','CLOSE_MOCK_ROUND'];
 const uuid=/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
 const digest=/^[a-f0-9]{64}$/;
 const recordedTime=value=>typeof value==='string'&&/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{3})?Z$/.test(value)&&Number.isFinite(Date.parse(value));
-const mutating=phase=>['SETTLE','HANDOVER_ONE','RUN_SERIAL','HOLD_RESERVED','CLOSE_MOCK_ROUND'].includes(phase);
+const mutating=phase=>['SETTLE','HANDOVER_ONE','HANDOVER_HISTORICAL_ONE','RUN_SERIAL','HOLD_RESERVED','CLOSE_MOCK_ROUND'].includes(phase);
 function stop(code){throw Error(code);}
 export function pilotInputs(env){
   const phase=env.PILOT_PHASE;
@@ -16,6 +17,8 @@ export function pilotInputs(env){
     !/^[a-f0-9]{40}$/.test(env.EXPECTED_SHA)||env.EXPECTED_SHA!==env.GITHUB_SHA||
     !digest.test(env.EXPECTED_WORKER_VERSION_SHA256))stop('PILOT_INPUT_INVALID');
   if(['RECOVER_ROUND','READ_ROUND','HOLD_RESERVED','CLOSE_MOCK_ROUND'].includes(phase)&&!uuid.test(env.PILOT_ROUND_ID||''))stop('PILOT_INPUT_INVALID');
+  if(phase==='HANDOVER_HISTORICAL_ONE'&&(env.PILOT_ROUND_ID||env.PILOT_ROUND_MODE==='true'||env.PILOT_CLOSE_VERIFIED==='true'||
+    env.PILOT_CONFIRMATION!==`OWNER APPROVES HANDOVER_HISTORICAL_ONE ${env.EXPECTED_SHA.slice(0,7)}`))stop('PILOT_INPUT_INVALID');
   if(!env.CLOUDFLARE_ACCOUNT_ID||!env.CLOUDFLARE_API_TOKEN||!env.MALIPANG_ADMIN_TOKEN)stop('PILOT_AUTH_UNAVAILABLE');
   if(mutating(phase)&&(!/^[1-9][0-9]{0,19}$/.test(env.BACKUP_RUN_ID||'')||!env.GITHUB_TOKEN||
     env.OWNER_SUPERVISING!=='true'||env.EXTERNAL_WRITERS_FENCED!=='true'))stop('PILOT_PREFLIGHT_MISSING');
@@ -36,6 +39,8 @@ const queueOrder=' ORDER BY j.updated_at,j.entity_key';
 const candidates=pending+" AND NOT EXISTS(SELECT 1 FROM admin_audit WHERE action='ISSUE296_PAUSED_NOTICE_HANDOVER')"+queueOrder+' LIMIT 1';
 const serialCandidates=pending+" AND length(e.transaction_date)=10 AND date(e.transaction_date,'+0 days')=e.transaction_date"+queueOrder;
 const reserved="SELECT entity_key AS job_id,reason AS fingerprint FROM admin_audit WHERE action='ISSUE296_PAUSED_NOTICE_HANDOVER' LIMIT 2";
+const historicalReservation=`SELECT entity_key AS job_id,reason AS fingerprint,json_extract(before_json,'$.historicalSettlementDigest') AS settlement,
+ json_extract(after_json,'$.version') AS version FROM admin_audit WHERE action='ISSUE296_PAUSED_NOTICE_HANDOVER' AND json_type(after_json,'$.roundId') IS NULL LIMIT 2`;
 
 const rootAction='ISSUE296_PAUSED_NOTICE_HANDOVER';
 const successorAction='ISSUE296_SERIAL_EXPENSE_HANDOVER';
@@ -79,7 +84,8 @@ export async function runNormalPilot(env,fetchImpl=fetch,sleep=delay,mockCoordin
   const localScope=()=>JSON.stringify([env.PILOT_PHASE,env.PILOT_ROUND_ID,env.PILOT_LOCAL_MOCK,env.PILOT_LOCAL_IDENTITY,env.PILOT_ROUND_MODE,env.MALIPANG_WORKER_URL,env.GITHUB_REF,env.GITHUB_RUN_ATTEMPT,env.GITHUB_SHA,env.EXPECTED_SHA,env.EXPECTED_WORKER_VERSION_SHA256,env.BACKUP_RUN_ID,env.GITHUB_TOKEN,env.OWNER_SUPERVISING,env.EXTERNAL_WRITERS_FENCED,env.CLOUDFLARE_ACCOUNT_ID,env.CLOUDFLARE_API_TOKEN,env.MALIPANG_ADMIN_TOKEN]);
   const initialLocalScope=localScope(),assertLocalScope=()=>{if(localScopeBound&&localScope()!==initialLocalScope)stop('PILOT_MOCK_SCOPE_CHANGED');};
   const checkLocalAfterDispatch=()=>{if(localScopeBound&&localScope()!==initialLocalScope)stop('PILOT_RESPONSE_UNKNOWN_NO_RETRY');};
-  if(mutating(phase))await requireVerifiedBackup(env,fetchImpl);
+  const backupCreatedAt=mutating(phase)?await requireVerifiedBackup(env,fetchImpl,
+    phase==='HANDOVER_HISTORICAL_ONE'?HISTORICAL_BACKUP_MAX_AGE_MS:undefined):undefined;
   const cfg=JSON.parse(readFileSync(new URL('../wrangler.jsonc',import.meta.url),'utf8'));
   const db=cfg.d1_databases?.find(x=>x.binding==='DB'&&x.database_name==='malipang-v5-2');
   if(!uuid.test(db?.database_id||'')||cfg.name!=='malipang-backend-v5-2')stop('PILOT_BINDINGS_INVALID');
@@ -98,10 +104,14 @@ export async function runNormalPilot(env,fetchImpl=fetch,sleep=delay,mockCoordin
     if(result?.length!==1||result[0]?.success!==true||!Array.isArray(result[0]?.results))stop('PILOT_D1_UNVERIFIED');
     return result[0].results;
   };
-  const deployments=await cf('/workers/scripts/'+cfg.name+'/deployments?per_page=2');
-  const versions=deployments.deployments?.[0]?.versions, version=versions?.[0]?.version_id;
-  if(versions?.length!==1||versions[0].percentage!==100||!uuid.test(version)||
-    createHash('sha256').update(version).digest('hex')!==env.EXPECTED_WORKER_VERSION_SHA256)stop('PILOT_WORKER_CHANGED');
+  const liveVersion=async()=>{
+    const deployments=await cf('/workers/scripts/'+cfg.name+'/deployments?per_page=2');
+    const versions=deployments.deployments?.[0]?.versions, id=versions?.[0]?.version_id;
+    if(versions?.length!==1||versions[0].percentage!==100||!uuid.test(id)||
+      createHash('sha256').update(id).digest('hex')!==env.EXPECTED_WORKER_VERSION_SHA256)stop('PILOT_WORKER_CHANGED');
+    return id;
+  };
+  const version=await liveVersion();
   const request=async(route,body,expected)=>{
     let response,out;
     try{
@@ -242,9 +252,11 @@ export async function runNormalPilot(env,fetchImpl=fetch,sleep=delay,mockCoordin
     }
     return {outcome:result.selected===0?'PILOT_ROUND_EMPTY':'PILOT_ROUND_RECONCILIATION_REQUIRED',selected:progress.selected,observedAt:progress.observedAt,jobs:progress.jobs};
   }
-  const finish=async(jobId,fingerprint,serial=false,progressAware=false)=>{
+  const finish=async(jobId,fingerprint,serial=false,roundId)=>{
     const identity=serial?{jobId,fingerprint}:undefined;
-    const status=()=>takeover({action:'FINISH_STATUS',jobId,fingerprint},
+    const scope={jobId,fingerprint,...(roundId?{roundId}:{})};
+    const progressAware=!!roundId&&phase==='RUN_SERIAL';
+    const status=()=>takeover({action:'FINISH_STATUS',...scope},
       ['NOT_STARTED','IN_PROGRESS','JOB_REVIEW','JOB_FAILED','JOB_COMPLETE','UNVERIFIED']);
     // Observe one identity throughout. No provider writes, enrollment or replay in this loop.
     let oldProofs=[],idle=0,scopeProof;const deadline=Date.now()+120*60000,limit=progressAware?120:16;
@@ -268,7 +280,7 @@ export async function runNormalPilot(env,fetchImpl=fetch,sleep=delay,mockCoordin
       }
       if(current!=='IN_PROGRESS')stop('PILOT_FINISH_'+current);
       if(progressAware){
-        const progress=await takeover({action:'FINISH_PROGRESS',jobId,fingerprint},['PROGRESS']);
+        const progress=await takeover({action:'FINISH_PROGRESS',...scope},['PROGRESS']);
         if(!Number.isSafeInteger(progress.verifiedStages)||progress.verifiedStages<0||!Array.isArray(progress.stageProofs)||
           progress.stageProofs.length!==progress.verifiedStages||progress.stageProofs.some(x=>!digest.test(x))||new Set(progress.stageProofs).size!==progress.stageProofs.length||!digest.test(progress.scopeProof))stop('PILOT_PROGRESS_UNVERIFIED');
         if(scopeProof&&scopeProof!==progress.scopeProof)stop('PILOT_PROGRESS_CHANGED');scopeProof=progress.scopeProof;
@@ -296,7 +308,8 @@ export async function runNormalPilot(env,fetchImpl=fetch,sleep=delay,mockCoordin
   if(phase==='FINISH_PILOT'){
     const tip=(await readChain()).at(-1);
     if(!tip)stop('PILOT_FINISH_NOT_STARTED');
-    await finish(tip.job_id,tip.fingerprint,true);
+    if(tip.round_id&&!uuid.test(tip.round_id))stop('PILOT_SERIAL_CHAIN_UNVERIFIED');
+    await finish(tip.job_id,tip.fingerprint,true,tip.round_id);
     return 'PILOT_JOB_COMPLETE_DAILY_MATCHED';
   }
   if(phase==='INSPECT_HANDOVER'){
@@ -332,14 +345,16 @@ export async function runNormalPilot(env,fetchImpl=fetch,sleep=delay,mockCoordin
     }
     return {label:'PILOT_ORIGINAL_SETTLED_JOB_HELD',preimageDigest:proof.preimageDigest};
   };
-  const reserveFirst=async(jobId,fingerprint,preimageDigest,roundId)=>{
+  const reserveFirst=async(jobId,fingerprint,preimageDigest,roundId,historical)=>{
     assertLocalScope();try{
-      await takeover({action:'HANDOVER_ONE',jobId,fingerprint,preimageDigest,
-        externalWritersFenced:true,ownerSupervising:true,...(roundId?{roundId}:{})},['RESERVED']);
+      await takeover({action:historical?'HANDOVER_HISTORICAL_ONE':'HANDOVER_ONE',jobId,fingerprint,preimageDigest,
+        externalWritersFenced:true,ownerSupervising:true,...(roundId?{roundId}:{}),
+        ...(historical?{historicalReceipt:historical.receipt}:{})},['RESERVED']);
       checkLocalAfterDispatch();
     }catch(error){
-      checkLocalAfterDispatch();const audit=await rows(reserved);checkLocalAfterDispatch();
+      checkLocalAfterDispatch();const audit=await rows(historical?historicalReservation:reserved);checkLocalAfterDispatch();
       if(audit.length!==1||audit[0].job_id!==jobId||audit[0].fingerprint!==fingerprint)throw error;
+      if(historical&&(audit[0].settlement!==settlementDigest(historical)||audit[0].version!==version))throw error;
       if(roundId){const root=(await readChain())[0];checkLocalAfterDispatch();if(root?.job_id!==jobId||root.fingerprint!==fingerprint||root.round_id!==roundId)throw error;}
     }
   };
@@ -434,7 +449,7 @@ export async function runNormalPilot(env,fetchImpl=fetch,sleep=delay,mockCoordin
         if(intent&&(intent.nonce!==expected.nonce||intent.payloadDigest!==expected.payloadDigest))stop('PILOT_MOCK_HANDOFF_UNVERIFIED');
         const evidence=await mockCoordinator.inspect(expected);
         if(!mockStable()||!evidence||evidence.outcome!=='RESERVATION_RECORDED'||Object.entries(expected).some(([key,value])=>evidence[key]!==value)||!digest.test(evidence.claimDigest||'')||intent&&intent.claimDigest!==evidence.claimDigest)stop('PILOT_MOCK_HANDOFF_UNVERIFIED');
-        const proof=await finish(successorJobId,fingerprint,true,true);
+        const proof=await finish(successorJobId,fingerprint,true,roundId);
         const matchingReceipt=saved=>saved.fingerprint===fingerprint&&JSON.stringify(saved.members)===JSON.stringify(plan)&&Array.isArray(saved.receipts)&&saved.receipts.filter(x=>x.jobId===successorJobId).length===1&&saved.receipts.some(x=>x.jobId===successorJobId&&x.proof===proof&&x.workerVersion===version&&x.proofAlgorithm==='pilot-finish-v2');
         if(tip){
           // A previous process may have sent RECORD before dying. An absent
@@ -460,7 +475,7 @@ export async function runNormalPilot(env,fetchImpl=fetch,sleep=delay,mockCoordin
       if(start<0)stop('PILOT_ROUND_CHAIN_UNVERIFIED');
       const deadline=Date.now()+5*60*60*1000;
       for(let index=start;index<plan.length;index++){
-        const jobId=plan[index],proof=await finish(jobId,fingerprint,true,true),nextJobId=plan[index+1];
+        const jobId=plan[index],proof=await finish(jobId,fingerprint,true,roundId),nextJobId=plan[index+1];
         const exactReceipt=saved=>saved.fingerprint===fingerprint&&JSON.stringify(saved.members)===JSON.stringify(plan)&&Array.isArray(saved.receipts)&&saved.receipts.filter(x=>x.jobId===jobId).length===1&&saved.receipts.some(x=>x.jobId===jobId&&x.proof===proof&&x.workerVersion===version&&x.proofAlgorithm==='pilot-finish-v2');
         if(tip&&index===start){
           // The interrupted process may already have sent RECORD. A single
@@ -531,6 +546,22 @@ export async function runNormalPilot(env,fetchImpl=fetch,sleep=delay,mockCoordin
       throw error;
     }
   }
+  if(phase==='HANDOVER_HISTORICAL_ONE'){
+    const evidence=parseProbeEvidence(env.MALIPANG_HISTORICAL_DAILY_PROBE);
+    if(!evidence)stop('PILOT_HISTORICAL_SETTLEMENT_UNVERIFIED');
+    const {receipt,pin,preimageDigest}=evidence,fingerprint=receipt.incidentFingerprint;
+    const state=await incident({action:'INSPECT_HISTORICAL',fingerprint},'INSPECTED');
+    if(state.projectionState!=='VERIFIED'||state.fingerprint!==fingerprint||state.preimageDigest!==preimageDigest||
+      state.historicalReceiptDigest!==pin||state.historicalSettlementDigest!==settlementDigest(evidence))stop('PILOT_HISTORICAL_SETTLEMENT_UNVERIFIED');
+    const found=await rows(candidates);
+    if(found.length!==1||!uuid.test(found[0].job_id))stop('PILOT_NO_EXACT_CANDIDATE');
+    await liveVersion();
+    if(!historicalBackupFresh(backupCreatedAt))stop('PILOT_HISTORICAL_BACKUP_EXPIRED');
+    await reserveFirst(found[0].job_id,fingerprint,preimageDigest,undefined,evidence);
+    await finish(found[0].job_id,fingerprint,true);
+    await liveVersion();
+    return 'PILOT_JOB_COMPLETE_DAILY_MATCHED';
+  }
   const state=await inspectOriginal();
   if(phase==='HANDOVER_ONE'){
     if(state.projectionState!=='VERIFIED'||!digest.test(state.preimageDigest))stop('PILOT_ORIGINAL_UNVERIFIED');
@@ -571,7 +602,7 @@ export function describeResult(phase,label){
     return 'งานทดลองยังไม่สำเร็จ 1 รายการ '+row+' ผู้ดูแลตรวจเหตุใน sync_jobs และ failed_jobs ของงานทดลองก่อนดำเนินการต่อ';
   }
   if(label==='PILOT_FINISH_NOT_STARTED'||label==='PILOT_NO_HANDOVER_RECORDED')return 'ยังไม่มีหลักฐานการจองงานทดลอง';
-  if(phase==='HANDOVER_ONE'||phase==='FINISH_PILOT')return 'ยังยืนยันผลจบงานทดลองไม่ได้ ตรวจหลักฐานการส่งมอบและใช้ FINISH_PILOT เพื่อติดตามงานที่จองไว้';
+  if(phase==='HANDOVER_ONE'||phase==='HANDOVER_HISTORICAL_ONE'||phase==='FINISH_PILOT')return 'ยังยืนยันผลจบงานทดลองไม่ได้ ตรวจหลักฐานการส่งมอบและใช้ FINISH_PILOT เพื่อติดตามงานที่จองไว้';
   return 'ผลของขั้นตรวจที่เลือกแสดงในรหัสด้านล่าง';
 }
 

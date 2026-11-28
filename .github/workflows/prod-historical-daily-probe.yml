@@ -2,6 +2,15 @@ name: "MaliPang #296 historical DAILY probe"
 on:
   workflow_dispatch:
     inputs:
+      action:
+        description: Read evidence, settle the held incident once, or inspect the recorded settlement
+        type: choice
+        options: [PROBE, SETTLE_HISTORICAL, INSPECT_HISTORICAL]
+        default: PROBE
+      backup_run_id:
+        description: Successful private backup and restore run on this SHA within one hour (required for SETTLE_HISTORICAL)
+        type: string
+        required: false
       expected_sha:
         description: Exact reviewed main commit SHA
         type: string
@@ -11,7 +20,7 @@ on:
         type: string
         required: true
       confirmation:
-        description: "OWNER APPROVES HISTORICAL DAILY PROBE <sha7>"
+        description: "OWNER APPROVES HISTORICAL DAILY <action> <sha7>"
         type: string
         required: true
       external_writers_fenced:
@@ -24,6 +33,7 @@ on:
         default: false
 permissions:
   contents: read
+  actions: read
 concurrency:
   group: malipang-release-control
   cancel-in-progress: false
@@ -31,7 +41,7 @@ jobs:
   probe:
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 16
     environment: production
     steps:
       - name: Pin the reviewed main SHA
@@ -55,6 +65,9 @@ jobs:
       - name: Read the held DAILY incident
         shell: bash
         env:
+          HISTORICAL_DAILY_ACTION: ${{ inputs.action }}
+          BACKUP_RUN_ID: ${{ inputs.backup_run_id }}
+          GITHUB_TOKEN: ${{ github.token }}
           EXPECTED_SHA: ${{ inputs.expected_sha }}
           EXPECTED_WORKER_VERSION_SHA256: ${{ inputs.expected_worker_version_sha256 }}
           CONFIRMATION: ${{ inputs.confirmation }}

@@ -6,6 +6,7 @@ import {mkdtempSync,readFileSync,rmSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {pilotInputs,runNormalPilot as runPilot,summarize,describeResult} from '../scripts/prod-normal-queue-pilot.mjs';
+import {parseProbeEvidence,settlementDigest} from '../scripts/prod-historical-daily-probe.mjs';
 // Unit fixtures explicitly inject a synthetic identity; durable filesystem behavior is tested separately.
 const runNormalPilot=(input,fetcher,sleep,coordinator,store)=>{if(input.PILOT_PHASE==='RUN_SERIAL'&&input.PILOT_ROUND_MODE==='true'){input.PILOT_LOCAL_IDENTITY='true';input.MALIPANG_WORKER_URL='https://localhost/';store??={claim:async()=>({state:'FRESH',roundId:'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee'})};}return runPilot(input,fetcher,sleep,coordinator,store);};
 
@@ -17,7 +18,7 @@ const env={GITHUB_SHA:sha,EXPECTED_SHA:sha,GITHUB_REF:'refs/heads/main',GITHUB_R
 const fingerprint='b'.repeat(64),preimageDigest='c'.repeat(64),jobId='12345678-1234-1234-1234-123456789abc';
 const gates={BACKUP_RUN_ID:'123',GITHUB_TOKEN:'gh-test',EXTERNAL_WRITERS_FENCED:'true',OWNER_SUPERVISING:'true'};
 
-function provider({state='IN_FLIGHT',rows=[],outcome='MATCHED',missingAck=false,committed=false,proofKind,statuses=['JOB_COMPLETE'],finishProofs=[preimageDigest]}={}){
+function provider({state='IN_FLIGHT',rows=[],outcome='MATCHED',missingAck=false,committed=false,proofKind,statuses=['JOB_COMPLETE'],finishProofs=[preimageDigest],historical}={}){
   const calls=[];
   const reply=(data,status=200)=>Response.json(data,{status});
   const request=async(input,opts)=>{
@@ -40,11 +41,12 @@ function provider({state='IN_FLIGHT',rows=[],outcome='MATCHED',missingAck=false,
     calls.push(body);
     assert.equal(opts.headers['x-malipang-expected-worker-version'],version);
     if(body.action==='INSPECT')return reply({ok:true,outcome:'INSPECTED',fingerprint,projectionState:state,preimageDigest:state==='VERIFIED'?preimageDigest:null,proofKind:state==='VERIFIED'?proofKind:undefined,servedVersion:version});
+    if(body.action==='INSPECT_HISTORICAL')return reply({ok:true,outcome:'INSPECTED',fingerprint,projectionState:state,preimageDigest,servedVersion:version,...historical});
     if(missingAck&&['SETTLE','HANDOVER_ONE'].includes(body.action)){
       if(committed&&body.action==='SETTLE')state='VERIFIED';
       throw Error('sensitive test value');
     }
-    const results={PROBE:'MATCHED',SETTLE:'SETTLED',HANDOVER_ONE:'RESERVED',INSPECT_HANDOVER:'ADOPTED',READBACK:outcome,
+    const results={PROBE:'MATCHED',SETTLE:'SETTLED',HANDOVER_ONE:'RESERVED',HANDOVER_HISTORICAL_ONE:'RESERVED',INSPECT_HANDOVER:'ADOPTED',READBACK:outcome,
       FINISH_STATUS:body.action==='FINISH_STATUS'&&statuses.length>1?statuses.shift():statuses[0]};
     const proof=body.action==='FINISH_STATUS'&&results.FINISH_STATUS==='JOB_COMPLETE'
       ?(finishProofs.length>1?finishProofs.shift():finishProofs[0]):undefined;
@@ -61,6 +63,27 @@ test('mutation requires verified backup, correct revision, first attempt and act
       assert.throws(()=>pilotInputs({...ok,...partial}),/PILOT_/);
     }
   }
+});
+
+test('historical handover admits precisely one job only after matching the approved settlement audit',async()=>{
+  const receipt={incidentFingerprint:fingerprint,archiveIdentityDigest:'d'.repeat(64),archiveGridDigest:'e'.repeat(64),
+    approvedDeltaDigest:'f'.repeat(64),liveGridDigest:'0'.repeat(64)};
+  const raw=JSON.stringify({receipt,preimageDigest}), evidence=parseProbeEvidence(raw);
+  const config={...env,...gates,PILOT_PHASE:'HANDOVER_HISTORICAL_ONE',PILOT_CONFIRMATION:'OWNER APPROVES HANDOVER_HISTORICAL_ONE '+sha.slice(0,7),
+    MALIPANG_HISTORICAL_DAILY_PROBE:raw};
+  const historical={historicalReceiptDigest:evidence.pin,historicalSettlementDigest:settlementDigest(evidence)};
+  const unapproved=provider();
+  await assert.rejects(runNormalPilot({...config,PILOT_CONFIRMATION:''},unapproved.request),/PILOT_INPUT_INVALID/);
+  assert.deepEqual(unapproved.calls,[]);
+  const bad=provider({state:'VERIFIED',historical:{...historical,historicalSettlementDigest:null},rows:[{job_id:jobId}]});
+  await assert.rejects(runNormalPilot(config,bad.request),/PILOT_HISTORICAL_SETTLEMENT_UNVERIFIED/);
+  assert.deepEqual(bad.calls.map(c=>c.action),['INSPECT_HISTORICAL']);
+  const ok=provider({state:'VERIFIED',historical,rows:[{job_id:jobId}]});
+  assert.equal(await runNormalPilot(config,ok.request),'PILOT_JOB_COMPLETE_DAILY_MATCHED');
+  assert.deepEqual(ok.calls.map(c=>c.action),['INSPECT_HISTORICAL','HANDOVER_HISTORICAL_ONE','FINISH_STATUS','READBACK','FINISH_STATUS']);
+  assert.deepEqual(ok.calls[1],{action:'HANDOVER_HISTORICAL_ONE',jobId,fingerprint,preimageDigest,
+    externalWritersFenced:true,ownerSupervising:true,historicalReceipt:receipt});
+  assert.equal(ok.calls[3].jobId,jobId);
 });
 
 test('probe and final readback only succeed against their pinned exact receipts',async()=>{

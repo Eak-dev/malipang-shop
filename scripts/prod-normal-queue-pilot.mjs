@@ -10,6 +10,7 @@ const uuid=/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
 const digest=/^[a-f0-9]{64}$/;
 const serialJobId=id=>typeof id==='string'&&(uuid.test(id)||id.startsWith('sync_')&&uuid.test(id.slice(5)));
 const recordedTime=value=>typeof value==='string'&&/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{3})?Z$/.test(value)&&Number.isFinite(Date.parse(value));
+const candidateCutoffTime=value=>recordedTime(value)&&new Date(value).toISOString()===value;
 const mutating=phase=>['SETTLE','HANDOVER_ONE','HANDOVER_HISTORICAL_ONE','RUN_SERIAL','HOLD_RESERVED','CLOSE_MOCK_ROUND'].includes(phase);
 function stop(code){throw Error(code);}
 export function pilotInputs(env){
@@ -23,6 +24,11 @@ export function pilotInputs(env){
     historicalRoot===env.EXPECTED_WORKER_VERSION_SHA256||env.PILOT_ROUND_ID||env.PILOT_ROUND_MODE==='true'||
     env.PILOT_CLOSE_VERIFIED==='true'||env.PILOT_LOCAL_MOCK==='true'||
     env.PILOT_CONFIRMATION!==`OWNER APPROVES HISTORICAL SERIAL BRIDGE ${env.EXPECTED_SHA.slice(0,7)}`))stop('PILOT_INPUT_INVALID');
+  const candidateCutoff=env.PILOT_HISTORICAL_SERIAL_CANDIDATE_CUTOFF_UTC??'';
+  const candidateDigest=env.PILOT_HISTORICAL_SERIAL_CANDIDATE_SHA256??'';
+  if((candidateCutoff!==''||candidateDigest!=='')&&
+    (phase!=='RUN_SERIAL'||!historicalRoot||!candidateCutoffTime(candidateCutoff)||
+      typeof candidateDigest!=='string'||!digest.test(candidateDigest)))stop('PILOT_INPUT_INVALID');
   if(phase==='HANDOVER_HISTORICAL_ONE'&&(env.PILOT_ROUND_ID||env.PILOT_ROUND_MODE==='true'||env.PILOT_CLOSE_VERIFIED==='true'||
     env.PILOT_CONFIRMATION!==`OWNER APPROVES HANDOVER_HISTORICAL_ONE ${env.EXPECTED_SHA.slice(0,7)}`))stop('PILOT_INPUT_INVALID');
   if(phase==='FULL_READBACK'&&(env.PILOT_ROUND_ID||env.PILOT_ROUND_MODE==='true'||env.PILOT_CLOSE_VERIFIED==='true'||
@@ -34,7 +40,7 @@ export function pilotInputs(env){
   const base=new URL(env.MALIPANG_WORKER_URL);
   if(base.protocol!=='https:'||base.username||base.password||base.search||base.hash||base.pathname!=='/')stop('PILOT_URL_INVALID');
   if((phase==='CLOSE_MOCK_ROUND'||phase==='RUN_SERIAL'&&env.PILOT_LOCAL_MOCK==='true')&&(env.PILOT_LOCAL_MOCK!=='true'||!['localhost','127.0.0.1','[::1]'].includes(base.hostname)))stop('PILOT_INPUT_INVALID');
-  return {phase,base:base.origin};
+  return {phase,base:base.origin,candidateCutoff,candidateDigest};
 }
 
 const pending=`SELECT j.job_id FROM sync_jobs j JOIN expense_events e
@@ -46,7 +52,8 @@ const pending=`SELECT j.job_id FROM sync_jobs j JOIN expense_events e
     AND e.status='CONFIRMED' AND e.version=1 AND substr(e.transaction_date,1,7)=strftime('%Y-%m','now','+7 hours')`;
 const queueOrder=' ORDER BY j.updated_at,j.entity_key';
 const candidates=pending+" AND NOT EXISTS(SELECT 1 FROM admin_audit WHERE action='ISSUE296_PAUSED_NOTICE_HANDOVER')"+queueOrder+' LIMIT 1';
-const serialCandidates=pending+" AND length(e.transaction_date)=10 AND date(e.transaction_date,'+0 days')=e.transaction_date"+queueOrder;
+const serialCandidateFilter=pending+" AND length(e.transaction_date)=10 AND date(e.transaction_date,'+0 days')=e.transaction_date";
+const serialCandidates=serialCandidateFilter+queueOrder;
 const reserved="SELECT entity_key AS job_id,reason AS fingerprint FROM admin_audit WHERE action='ISSUE296_PAUSED_NOTICE_HANDOVER' LIMIT 2";
 const historicalReservation=`SELECT entity_key AS job_id,reason AS fingerprint,json_extract(before_json,'$.historicalSettlementDigest') AS settlement,
  json_extract(after_json,'$.version') AS version FROM admin_audit WHERE action='ISSUE296_PAUSED_NOTICE_HANDOVER' AND json_type(after_json,'$.roundId') IS NULL LIMIT 2`;
@@ -96,7 +103,7 @@ function orderedChain(audits,version,historical=false,historicalRoot){
 }
 
 export async function runNormalPilot(env,fetchImpl=fetch,sleep=delay,mockCoordinator,identityStore){
-  const {phase,base}=pilotInputs(env);
+  const {phase,base,candidateCutoff,candidateDigest}=pilotInputs(env);
   const historicalRoot=env.PILOT_HISTORICAL_SERIAL_ROOT_VERSION_SHA256||undefined;
   const bridge=historicalRoot?parseProbeEvidence(env.MALIPANG_HISTORICAL_DAILY_PROBE):null;
   if(historicalRoot&&!bridge)stop('PILOT_HISTORICAL_SETTLEMENT_UNVERIFIED');
@@ -542,12 +549,18 @@ export async function runNormalPilot(env,fetchImpl=fetch,sleep=delay,mockCoordin
       return {outcome:'PILOT_ROUND_FINISHED_VERIFIED',verified:plan.length,remaining:0};
     }
     const chain=await readChain(),tip=chain.at(-1);
-    const selected=(await rows(serialCandidates)).map(row=>row.job_id);
+    const query=candidateCutoff
+      ? serialCandidateFilter+` AND julianday(j.updated_at) <= julianday('${candidateCutoff}')`+queueOrder
+      : serialCandidates;
+    const selected=(await rows(query)).map(row=>row.job_id);
     if(selected.some(id=>!serialJobId(id))||new Set(selected).size!==selected.length)stop('PILOT_SERIAL_SELECTION_UNVERIFIED');
     const admitted=new Set(chain.map(row=>row.job_id));
     // The current tip may already be COMPLETED or in REVIEW and absent from pending.
     // New arrivals after selection are outside this protected invocation.
-    const plan=[...(tip?[tip.job_id]:[]),...selected.filter(id=>!admitted.has(id))];
+    const unreserved=selected.filter(id=>!admitted.has(id));
+    if(candidateDigest&&createHash('sha256').update(JSON.stringify(unreserved)).digest('hex')!==candidateDigest)
+      stop('PILOT_SERIAL_CANDIDATE_SCOPE_CHANGED');
+    const plan=[...(tip?[tip.job_id]:[]),...unreserved];
     let verified=0;
     if(plan.length===0)return {outcome:'PILOT_SERIAL_FINISHED',verified,remaining:0};
     try{
@@ -626,6 +639,7 @@ export function describeResult(phase,label){
   if(label==='PILOT_ROUND_RECORDED_READ_ONLY')return 'อ่านผลที่บันทึกไว้ ณ เวลาตรวจเท่านั้น ไม่ได้ตรวจหลักฐานซ้ำหรือยืนยันสถานะชีตปัจจุบัน และไม่ได้ให้สิทธิ์จองต่อ';
   if(label==='PILOT_ROUND_FINISHED_VERIFIED')return 'ปิดรอบพร้อมหลักฐานยืนยันทุกงาน ณ เวลาตรวจ ภายใต้การกันผู้เขียนอื่น';
   if(label==='PILOT_HISTORICAL_DAILY_MATCHED_READ_ONLY')return 'อ่านแถวรายวันย้อนหลังตรงกับ D1 การอ่านนี้ไม่ได้ยืนยันผลจบงานหรือให้สิทธิ์จองรายการถัดไป';
+  if(label==='PILOT_SERIAL_CANDIDATE_SCOPE_CHANGED')return 'ชุดงานตามเวลาที่ระบุไม่ตรงกับหลักฐานที่อนุมัติ จึงยังไม่มีการจองเพิ่ม';
   if(phase==='READ_HISTORICAL')return 'หลักฐานย้อนหลังไม่ครบหรืออ่านเทียบไม่ได้ ตรวจ audit, snapshot, epoch, admission และ journal เดิมก่อนกระทบยอด; ยังไม่ให้สิทธิ์จองรายการถัดไป';
   if(phase==='RECOVER_ROUND'&&label==='PILOT_ROUND_EMPTY')return 'จบรอบที่มีชุดงานว่าง ไม่ได้ยืนยันสถานะคิวงานอื่น';
   if(label==='PILOT_MOCK_ROUND_RECORDED')return 'ผลรอบจำลองภายใต้ oracle และ fence จำลอง ไม่ยืนยันสถานะชีตปัจจุบันหรือให้สิทธิ์เขียน';

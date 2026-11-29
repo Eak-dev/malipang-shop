@@ -45,12 +45,12 @@
     },
     {
       "issue": 296,
-      "title": "Resume a completed historical pilot across canonical job identities",
+      "title": "Resume the exact held historical serial RAW stage",
       "mode": "MANAGED",
-      "primary_branch": "codex/issue296-resume-serial-job-identities",
+      "primary_branch": "codex/issue296-resume-held-raw-stage",
       "target_branch": "main",
       "coordination_chat": "[ผู้ประสานงาน] MaliPang ทีม Dev/QA",
-      "reason": "The protected non-round runner stopped before reserving any successor. Preserve the completed B and canonical job IDs. AUTO_RELEASE limited to #296/#348 checklist."
+      "reason": "The original approved serial run completed 29 of 40 jobs and held its exact RAW tail. Scoped AUTO_RELEASE for #296/#348 preserves the original claim, epoch, audit and cohort."
     },
     {
       "issue": 299,
@@ -82,28 +82,58 @@
     {
       "scope": "remote",
       "source": "canonical-github",
-      "branch": "codex/issue296-resume-serial-job-identities",
-      "source_sha": "a6f2e9e3ed87241ccc13a5f3ad8733d41a5bab70",
+      "branch": "codex/issue296-resume-held-raw-stage",
+      "source_sha": "1fb473dfb9463c79725e9f612c63b1eb6087210c",
       "issues": [
         296
       ],
       "pull_requests": [],
       "status": "ACTIVE",
-      "observed_at": "2026-11-29T05:22:14Z",
-      "reason": "Verified exact remote implementation commit before registry update. AUTO_RELEASE scoped to #296/#348 checklist."
+      "observed_at": "2026-11-29T10:58:15Z",
+      "reason": "Exact implementation commit observed from canonical main 8fa82c0d7eeecbcd713516220c34a604250c31b5. Scoped #296/#348 AUTO_RELEASE."
+    },
+    {
+      "scope": "local",
+      "source": "issue348-sealed-advance-receipt",
+      "branch": "codex/issue296-resume-held-raw-stage",
+      "source_sha": "1fb473dfb9463c79725e9f612c63b1eb6087210c",
+      "issues": [
+        296
+      ],
+      "pull_requests": [],
+      "status": "ACTIVE",
+      "observed_at": "2026-11-29T10:58:15Z",
+      "reason": "Exact implementation commit observed from canonical main 8fa82c0d7eeecbcd713516220c34a604250c31b5. Scoped #296/#348 AUTO_RELEASE."
+    },
+    {
+      "scope": "remote",
+      "source": "canonical-github",
+      "branch": "codex/issue296-resume-serial-job-identities",
+      "source_sha": "b94dd6411d39f9afbb7e50f29dcc6f3ef63e1040",
+      "issues": [
+        296
+      ],
+      "pull_requests": [
+        379
+      ],
+      "status": "INTEGRATED",
+      "observed_at": "2026-11-29T10:58:15Z",
+      "reason": "PR #379 merged to 8fa82c0d7eeecbcd713516220c34a604250c31b5. The integrated bridge is still the version-bound Production serial lineage. No deletion authority."
     },
     {
       "scope": "local",
       "source": "issue348-sealed-advance-receipt",
       "branch": "codex/issue296-resume-serial-job-identities",
-      "source_sha": "a6f2e9e3ed87241ccc13a5f3ad8733d41a5bab70",
+      "source_sha": "b94dd6411d39f9afbb7e50f29dcc6f3ef63e1040",
       "issues": [
         296
       ],
-      "pull_requests": [],
-      "status": "ACTIVE",
-      "observed_at": "2026-11-29T05:22:14Z",
-      "reason": "Observed exact local implementation commit after verified canonical 87e456fd078d9cd067a716f0b5a334a4614250f8."
+      "pull_requests": [
+        379
+      ],
+      "status": "INTEGRATED",
+      "observed_at": "2026-11-29T10:58:15Z",
+      "reason": "PR #379 merged to 8fa82c0d7eeecbcd713516220c34a604250c31b5. The integrated bridge is still the version-bound Production serial lineage. No deletion authority."
     },
     {
       "scope": "remote",

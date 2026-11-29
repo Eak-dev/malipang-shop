@@ -24,6 +24,21 @@ export function stablePacingValid(env:Env):boolean{
 }
 function limit(env:Env):number{return Number(env.STABLE_SHEETS_READ_BUDGET_PER_MINUTE??DEFAULT_BUDGET);}
 
+/** The incident batch has already leased this job and taken back its original
+ * claim. Reserve the same pacing allowance without requiring a blank notice. */
+export function reserveHeldRawPacing(env:Env,token:string,epoch:string,nowMs:number):D1PreparedStatement{
+ const minute=Math.floor(nowMs/60_000),book=env.GOOGLE_SPREADSHEET_ID;
+ return env.DB.prepare(`UPDATE stable_sheet_pacing SET window_minute=?,
+   reserved_units=CASE WHEN window_minute=? THEN reserved_units+? ELSE ? END,
+   last_admission_ms=?,total_admissions=total_admissions+1
+   WHERE spreadsheet_id=? AND changes()=1 AND ?-last_admission_ms>=?
+   AND (CASE WHEN window_minute=? THEN reserved_units ELSE 0 END)+?<=?
+   AND EXISTS(SELECT 1 FROM stable_workbook_claims c JOIN stable_recovery_operations o ON o.operation_token=c.operation_token
+     WHERE c.spreadsheet_id=? AND c.state='HELD' AND c.operation_token=? AND c.phase='BEGIN_NOTICE'
+     AND c.notice_stamp IS NOT NULL AND c.notice_identity IS NOT NULL AND o.epoch_id=? AND o.state='ADMITTED')`)
+  .bind(minute,minute,DEFAULT_UNITS,DEFAULT_UNITS,nowMs,book,nowMs,DEFAULT_GAP_MS,minute,DEFAULT_UNITS,limit(env),book,token,epoch);
+}
+
 /** Read-only, fail-closed preflight when enabled without migration. */
 export async function pacingPreflightBlocked(env:Env):Promise<boolean>{
  if(!stablePacingConfigured(env))return false;

@@ -17,6 +17,7 @@ const {operateExactDailySettlement,parseExactDailyOperation}=require('../dist/ad
 const probeExactFailedDailyOnly=async(env,fingerprint,version)=>(await operateExactDailySettlement(env,{action:'PROBE',fingerprint},version)).outcome==='MATCHED';
 const {operateMonthlyReport}=require('../dist/sheets/monthly-report-operator.js'),googleAuth=require('../dist/sheets/google-auth.js');
 const {verifyReviewedDailyProjection}=require('../dist/sheets/continuous-daily-positive-recovery.js'),notice=require('../dist/sheets/stable-edit-notice.js');
+const realStableNoticeStyle=notice.stableNoticeStyleFingerprint;
 const {cancelAtomicDailyCandidateUnderClaim}=require('../dist/sheets/atomic-daily-cancellation-candidate.js');
 const {dispatchStablePhase1}=require('../dist/sheets/stable-phase1-dispatch.js');
 const {rawCarrierHeaders,detailCarrierHeaders,ledgerCarrierFormulas,ledgerCarrierMarker,decodeLedgerCarrier,ledgerCarrierDisplay}=require('../dist/sheets/atomic-expense-ledger-template.js');
@@ -1369,16 +1370,19 @@ for(const mode of ['received','lost','audit-rejected'])test(`historical DAILY se
 });
 
 async function completeHistoricalPilotFixture(h,db,jobId,writeModel,
- {mode='second-pilot',key='exp_pilot',traceId='trace-b',stages=4,offsetMs=0}={}){
+ {mode='second-pilot',key='exp_pilot',traceId='trace-b',stages=4,offsetMs=0,holdLastAtNotice=false}={}){
  const worker=require('../dist/index.js').default;
  const originalBegin=notice.beginStableNotice,originalEnd=notice.endStableNotice;
  const now=Date.now,model=client.batchUpdateSpreadsheetWithReply;
  h.setMode(mode);
  h.env.JOB_QUEUE={async send(){}};
  client.batchUpdateSpreadsheetWithReply=writeModel;
+ let started=0;
  notice.beginStableNotice=async(env,claim,_bounded,preflight)=>{
   await preflight();
-  await env.DB.prepare("UPDATE stable_workbook_claims SET notice_stamp='next',notice_identity='identity' WHERE state='HELD' AND operation_token=?").bind(claim).run();
+  const identity=holdLastAtNotice?JSON.stringify([1815870717,'status-id','time-id']):'identity';
+  await env.DB.prepare("UPDATE stable_workbook_claims SET notice_stamp='next',notice_identity=? WHERE state='HELD' AND operation_token=?").bind(identity,claim).run();
+  if(holdLastAtNotice&&++started===stages)throw Error('STABLE_NOTICE_UNVERIFIED');
  };
  notice.endStableNotice=async(_env,_claim,_bounded,preflight)=>{if(preflight)await preflight();};
  try{
@@ -1389,7 +1393,7 @@ async function completeHistoricalPilotFixture(h,db,jobId,writeModel,
     ack(){},retry(){assert.fail('unexpected continuation retry');},
    }]},h.env,{});
    const state=await db.prepare('SELECT status,last_error FROM sync_jobs WHERE job_id=?').bind(jobId).first();
-   assert.equal(state.status,step===stages-1?'COMPLETED':'PENDING',JSON.stringify(state));
+   assert.equal(state.status,step===stages-1?(holdLastAtNotice?'REVIEW':'COMPLETED'):'PENDING',JSON.stringify(state));
   }
  }finally{
   Date.now=now;client.batchUpdateSpreadsheetWithReply=model;notice.beginStableNotice=originalBegin;
@@ -1455,12 +1459,114 @@ async function assertHistoricalVersionBridge(h,db,read,full,status,writeModel){
   const child={...status,jobId:nextJobId};
   assert.equal((await invoke(child))[1].outcome,'IN_PROGRESS');
   assert.equal((await invoke({...child,roundId:status.jobId}))[0],400);
-  await completeHistoricalPilotFixture(h,db,nextJobId,writeModel,{mode:'third-pilot',key:'exp_serial',traceId:'trace-c',stages:3,offsetMs:360000});
+  await completeHistoricalPilotFixture(h,db,nextJobId,writeModel,{mode:'third-pilot',key:'exp_serial',traceId:'trace-c',stages:2,offsetMs:360000,holdLastAtNotice:true});
+  assert.equal((await invoke(child))[1].outcome,'JOB_REVIEW');
+  await assertHeldRawRecovery(h,db,nextJobId,status.fingerprint,newVersion,writeModel);
   assert.equal((await invoke(child))[1].outcome,'JOB_COMPLETE');
   assert.equal((await readDaily(nextJobId))[1].outcome,'MATCHED');
   assert.equal((await db.prepare("SELECT status FROM sync_jobs WHERE job_id='job'").first()).status,'REVIEW');
   assert.equal((await db.prepare("SELECT status FROM failed_jobs WHERE id='failed'").first()).status,'OPEN');
  }finally{for(const [i,name] of methods.entries())client[name]=originals[i];}
+}
+
+async function assertHeldRawRecovery(h,db,jobId,reservationFingerprint,reservationVersion,writeModel){
+ const stage=await db.prepare("SELECT c.operation_token, c.notice_stamp, c.notice_identity, ep.epoch_id FROM stable_workbook_claims c JOIN stable_recovery_operations o ON o.operation_token=c.operation_token JOIN stable_recovery_epochs ep ON ep.epoch_id=o.epoch_id WHERE c.state='REVIEW' AND c.phase='BEGIN_NOTICE' AND o.state='ADMITTED'").first();
+ assert.ok(stage);
+ const fingerprint=createHash('sha256').update(JSON.stringify(['MP296_SERIAL_HELD_RAW_V1',jobId,reservationFingerprint,reservationVersion,stage.epoch_id,stage.operation_token,stage.notice_stamp,stage.notice_identity])).digest('hex');
+ const tempVersion='bbbbbbbb-cccc-4444-8888-aaaaaaaaaaaa';
+ const {handleAdmin}=require('../dist/admin/handler.js');
+ const call=async(action,proof=fingerprint,version=tempVersion)=>{
+  const res=await handleAdmin(new Request('https://example.test/admin/stable-sync/serial-held-raw-recovery',{
+   method:'POST',headers:{authorization:'Bearer '+h.env.ADMIN_TOKEN,'x-malipang-expected-worker-version':version},
+   body:JSON.stringify({action,fingerprint:proof}),
+  }),h.env,{});
+  return [res.status,await res.json()];
+ };
+ h.env.CF_VERSION_METADATA={id:tempVersion};
+ h.env.SERIAL_HELD_RAW_RECOVERY_SHA256=fingerprint;
+ const {InvocationBindingBudget}=require('../dist/sheets/invocation-binding-budget.js');
+ const original={token:googleAuth.getGoogleAccessToken,style:notice.stableNoticeStyleFingerprint,fetch:globalThis.fetch,write:client.batchUpdateSpreadsheetWithReply,now:Date.now};
+ const sheetId=1815870717,sheetName=h.env.SHEET_EXPENSE_DAILY;
+ const ranges=['MLP_DAILY_STATUS','MLP_DAILY_STATUS_TIME'].map((name,i)=>({name,namedRangeId:i?'time-id':'status-id',
+  range:{sheetId,startRowIndex:0,endRowIndex:1,startColumnIndex:i+1,endColumnIndex:i+2}}));
+ let status='พักแก้ไฟล์',time=stage.notice_stamp,writes=0,noticeWrites=0,noticeRequests=0;
+ googleAuth.getGoogleAccessToken=async()=>'synthetic-sheets-token';
+ notice.stableNoticeStyleFingerprint=realStableNoticeStyle;
+ globalThis.fetch=async(address,init)=>{
+  noticeRequests++;
+  const url=new URL(String(address));
+  assert.equal(url.hostname,'sheets.googleapis.com');
+  assert.equal(new Headers(init.headers).get('authorization'),'Bearer synthetic-sheets-token');
+  if(init.method==='POST'){
+   assert.equal(url.pathname,'/v4/spreadsheets/book/values:batchUpdate');
+   const data=JSON.parse(init.body).data;
+   assert.deepEqual(data.map(row=>row.range),ranges.map(row=>row.name));
+   noticeWrites++;
+   [status,time]=data.map(row=>row.values[0][0]);
+   return Response.json({});
+  }
+  assert.equal(url.pathname,'/v4/spreadsheets/book');
+  const sheet={properties:{sheetId,title:sheetName,gridProperties:{rowCount:10,columnCount:29,frozenRowCount:2}}};
+  if(url.searchParams.has('ranges'))sheet.data=[status,time].map((stringValue,i)=>({
+   startRow:0,startColumn:i+1,rowData:[{values:[{userEnteredValue:{stringValue}}]}],
+  }));
+  return Response.json({spreadsheetId:'book',namedRanges:ranges,sheets:[sheet]});
+ };
+ client.batchUpdateSpreadsheetWithReply=async(...args)=>{writes++;return writeModel(...args);};
+ try{
+  Date.now=()=>original.now()+630000;
+  assert.equal((await call('PROBE',fingerprint,reservationVersion))[0],409);
+  assert.equal((await call('PROBE','c'.repeat(64)))[1].outcome,'UNVERIFIED');
+  status='พักแก้ไฟล์ผิดข้อความ';
+  assert.equal((await call('PROBE'))[1].outcome,'UNVERIFIED');
+  assert.equal(writes,0);
+  status='พักแก้ไฟล์';
+  assert.equal((await call('PROBE'))[1].outcome,'MATCHED');
+  assert.equal((await db.prepare("SELECT status FROM sync_jobs WHERE job_id=?").bind(jobId).first()).status,'REVIEW');
+  const daily=h.formula().find(row=>decodeAtomicDailyPayload(row[24])?.expenseId==='exp_serial');
+  const dailyCell=daily[4];
+  daily[4]='changed after PROBE';
+  try{assert.equal((await call('RESUME'))[1].outcome,'UNVERIFIED');}finally{daily[4]=dailyCell;}
+  assert.equal(writes,0);
+  const batch=h.env.DB.batch;
+  h.env.DB.batch=statements=>batch([
+   db.prepare("UPDATE sync_jobs SET updated_at='synthetic-race' WHERE job_id=?").bind(jobId),...statements,
+  ]);
+  try{assert.equal((await call('RESUME'))[1].outcome,'UNVERIFIED');}finally{h.env.DB.batch=batch;}
+  assert.equal(writes,0);
+  assert.equal((await db.prepare("SELECT count(*) n FROM admin_audit WHERE action='ISSUE296_SERIAL_HELD_RAW_RECOVERY'").first()).n,0);
+  assert.equal((await db.prepare("SELECT state FROM stable_workbook_claims WHERE operation_token=?").bind(stage.operation_token).first()).state,'REVIEW');
+  assert.equal((await call('PROBE'))[1].outcome,'MATCHED');
+  const originalDB=h.env.DB,budget=new InvocationBindingBudget({d1:50,queue:1});
+  const apiNames=['getSheetGridInfo','batchGetSheetFormulaValues','batchGetSheetEffectiveSerialValues'];
+  const originalApi=apiNames.map(name=>client[name]);
+  let sheetReads=0,resumed;
+  for(const [i,name] of apiNames.entries())client[name]=async(...args)=>{sheetReads++;return originalApi[i](...args);};
+  const beforeNotice=noticeRequests;
+  h.env.DB=budget.wrapD1(originalDB);
+  try{resumed=await call('RESUME');}finally{
+   h.env.DB=originalDB;
+   for(const [i,name] of apiNames.entries())client[name]=originalApi[i];
+  }
+  assert.equal(resumed[1].outcome,'ADVANCED',JSON.stringify(resumed));
+  assert.equal(writes,1);
+  assert.equal(noticeWrites,1,'ready is written once and pause is never rewritten');
+  assert.match(status,/^พร้อมแก้ไข/);
+  assert.ok(budget.snapshot().used.d1<=48,JSON.stringify(budget.snapshot()));
+  assert.ok(sheetReads+noticeRequests-beforeNotice+writes+1<=48,{sheetReads,noticeRequests});
+  assert.equal((await call('RESUME'))[1].outcome,'UNVERIFIED');
+  assert.equal(writes,1);
+  assert.equal((await call('INSPECT'))[1].outcome,'ADVANCED');
+  await completeHistoricalPilotFixture(h,db,jobId,writeModel,{mode:'third-pilot',key:'exp_serial',traceId:'trace-c',stages:1,offsetMs:180000});
+  assert.equal((await call('INSPECT'))[1].outcome,'RESOLVED');
+  const verified=await db.prepare("SELECT state FROM stable_recovery_operations WHERE operation_token=?").bind(stage.operation_token).first();
+  assert.equal(verified.state,'VERIFIED');
+  assert.equal((await db.prepare("SELECT count(*) n FROM admin_audit WHERE action='ISSUE296_SERIAL_HELD_RAW_RECOVERY'").first()).n,1);
+ }finally{
+  googleAuth.getGoogleAccessToken=original.token;notice.stableNoticeStyleFingerprint=original.style;
+  globalThis.fetch=original.fetch;client.batchUpdateSpreadsheetWithReply=original.write;Date.now=original.now;
+  h.env.CF_VERSION_METADATA={id:reservationVersion};delete h.env.SERIAL_HELD_RAW_RECOVERY_SHA256;
+ }
 }
 
 async function assertHistoricalPilotReadback(h,db,call,body,fingerprint){

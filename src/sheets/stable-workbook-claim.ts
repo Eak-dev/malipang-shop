@@ -106,7 +106,7 @@ export async function stableWorkbookClaimOwned(env:Env,token:string,budget?:Revi
  * human editor, an old deployment, or any writer not using this guard.
  * The caller must return only after all provider writes are read back and
  * verified; an exception retains the claim for review rather than retrying. */
-export async function withStableWorkbookClaim<T>(env:Env,operation:(token:string,captureFinalProof?: (proof:CapturedProjectionProof)=>Promise<void>)=>Promise<T>,identity?:RecoveryIdentity,onUntouchedNoticeFailure?:(token:string,error:unknown)=>Promise<{value:T}|null>,invocationBudget?:ReviewRequestBudget,expenseInvocation?:{job:SheetsSyncJob;lease:string}):Promise<T>{
+export async function withStableWorkbookClaim<T>(env:Env,operation:(token:string,captureFinalProof?: (proof:CapturedProjectionProof)=>Promise<void>)=>Promise<T>,identity?:RecoveryIdentity,onUntouchedNoticeFailure?:(token:string,error:unknown)=>Promise<{value:T}|null>,invocationBudget?:ReviewRequestBudget,expenseInvocation?:{job:SheetsSyncJob;lease:string},heldRaw?:{token:string;noticeStyle:string}):Promise<T>{
   const db=env.DB,book=env.GOOGLE_SPREADSHEET_ID,flag=env.STABLE_PHASE1_ENABLED,gateSetting=env.STABLE_RECOVERY_GATE_ENABLED,pacingSetting=env.STABLE_SHEETS_PACING_ENABLED;
   let token:string=crypto.randomUUID(),pilot:PausedPilot|null=null,continuation=false;
   let finalProof:CapturedProjectionProof|undefined;
@@ -128,67 +128,79 @@ export async function withStableWorkbookClaim<T>(env:Env,operation:(token:string
   if(await pacingPreflightBlocked(env))throw Error(STABLE_SHEETS_PACING_UNAVAILABLE);
   let claimed=false,phase:StableClaimPhase='ADMISSION',beginNoticeMayHaveWritten=false;
   try{
-    const admissionSql=sheetJob?`INSERT INTO stable_workbook_claims(spreadsheet_id,operation_token,state,created_at,updated_at)
-      SELECT ?,?,'HELD',strftime('%Y-%m-%dT%H:%M:%fZ','now'),strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE NOT EXISTS(SELECT 1 FROM failed_jobs f WHERE f.queue_name='malipang-jobs' AND f.job_key=? AND f.status='OPEN' AND f.error='DEAD_LETTER_MAX_RETRIES') ${guardedJob?"AND NOT EXISTS(SELECT 1 FROM sync_jobs j WHERE j.entity_type=? AND j.entity_key=? AND j.entity_version=? AND j.status IN ('REVIEW','COMPLETED'))":''} ON CONFLICT DO NOTHING`:`INSERT INTO stable_workbook_claims(spreadsheet_id,operation_token,state,created_at,updated_at)
-      VALUES(?,?,'HELD',strftime('%Y-%m-%dT%H:%M:%fZ','now'),strftime('%Y-%m-%dT%H:%M:%fZ','now')) ON CONFLICT DO NOTHING`;
-    const args:unknown[]=sheetJob?[book,token,`${sheetJob.entityType}:${sheetJob.entityKey}:${sheetJob.entityVersion}`,...(guardedJob?[guardedJob.entityType,guardedJob.entityKey,guardedJob.entityVersion]:[])]:[book,token];
-    let inserted:{success?:boolean;meta?:{changes?:number}};
-    if(mockEnabled){
-      const sessions=await db.prepare(`SELECT s.job_id,j.entity_type,j.entity_key,j.entity_version,j.trace_id FROM serial_pilot_continuation_sessions s LEFT JOIN sync_jobs j ON j.job_id=s.job_id WHERE s.spreadsheet_id=? AND NOT EXISTS(SELECT 1 FROM serial_pilot_continuation_completions x WHERE x.epoch_id=s.epoch_id) LIMIT 2`).bind(book).all<{job_id:string;entity_type:string;entity_key:string;entity_version:number;trace_id:string}>();
-      if(!mockStable()||sessions.success!==true||!Array.isArray(sessions.results)||sessions.results.length>1)throw Error('SERIAL_CONTINUATION_UNVERIFIED');
-      const active=sessions.results[0];
-      if(active){
-        if(!expenseInvocation||sheetJob!==expenseInvocation.job||active.entity_type!==expenseInvocation.job.entityType||active.entity_key!==expenseInvocation.job.entityKey||active.entity_version!==expenseInvocation.job.entityVersion||active.trace_id!==expenseInvocation.job.traceId)throw Error('SERIAL_CONTINUATION_FENCED');
-        if(await claimAttestedContinuationDraft(env,expenseInvocation.job,expenseInvocation.lease,token,mockStable)!=='CLAIMED')throw Error('SERIAL_CONTINUATION_CLAIM_UNVERIFIED');
-        continuation=true;rememberMockClaim(env,token,{scope:mockScope,check:async()=>await continuationFenceOwned(env,token,mockStable)==='OWNED'});inserted={success:true,meta:{changes:1}};
-      }else{
-        // A transferred claim is protected against every INSERT collision,
-        // including ON CONFLICT DO NOTHING. Inspect it without inserting so
-        // the exact takePausedPilot CAS can compete for the existing claim.
-        const transferred=await db.prepare(`SELECT 1 AS found FROM stable_workbook_claims c JOIN serial_pilot_attested_handoffs h ON h.spreadsheet_id=c.spreadsheet_id AND h.claim_token=c.operation_token WHERE c.spreadsheet_id=? LIMIT 1`).bind(book).first<{found:number}>();
-        if(!mockStable())throw Error('SERIAL_CONTINUATION_UNVERIFIED');
-        inserted=transferred?.found===1?{success:true,meta:{changes:0}}:await db.prepare(admissionSql).bind(...args).run();
-      }
-    }else inserted=await db.prepare(admissionSql).bind(...args).run();
-    if(inserted.success!==true||!Number.isSafeInteger(inserted.meta?.changes))throw new Error('STABLE_WORKBOOK_CLAIM_OUTCOME_UNKNOWN');
-    if(Number(inserted.meta?.changes)!==1&&sheetJob?.entityType==='EXPENSE'&&expenseInvocation&&sheetJob===expenseInvocation.job&&env.CONTINUOUS_NORMAL_QUEUE_PILOT_ENABLED==='true'){
-      pilot=await takePausedPilot(env,expenseInvocation.job,expenseInvocation.lease,mockEnabled?mockStable:undefined);
-      if(pilot){token=pilot.token;if(mockEnabled&&pilot.attestedMode){const ticket=pilot,invocation=expenseInvocation;rememberMockClaim(env,token,{scope:mockScope,check:()=>attestedPilotOwned(env,invocation.job,invocation.lease,ticket)});}}
-    }
-    if(Number(inserted.meta?.changes)!==1&&!pilot){
-      if(sheetJob&&await hasTerminalSheetHold(env,sheetJob))throw Error(STABLE_TERMINAL_HOLD);
-      if(guardedJob&&await nonfinancialJobClosed(db,guardedJob))throw Error(STABLE_NONFINANCIAL_JOB_CLOSED);
-      // A held claim is temporary; a review claim waits for an operator. An
-      // unreadable state is treated as temporary so it never escalates a job.
-      const current=await db.prepare('SELECT state FROM stable_workbook_claims WHERE spreadsheet_id=?').bind(book).first<{state:string}>().catch(()=>null);
-      throw new Error(current?.state==='REVIEW'?'STABLE_WORKBOOK_REVIEW':'STABLE_WORKBOOK_BUSY');
-    }
-    claimed=true;
-    const paced=await admitPacedWorkbookOperation(env,identity,token);
-    if(!paced){
-      if(pilot||continuation)throw Error('PILOT_PACING_REVIEW');
-      const released=await db.prepare("DELETE FROM stable_workbook_claims WHERE spreadsheet_id=? AND operation_token=? AND state='HELD' AND notice_stamp IS NULL").bind(book,token).run();
-      if(released.success!==true||Number(released.meta?.changes)!==1)throw Error('STABLE_SHEETS_PACING_RELEASE_UNCERTAIN');
-      claimed=false;
-      throw Error(STABLE_SHEETS_PACING_BLOCKED);
-    }
-    phase='BEGIN_NOTICE';
-    if(pilot&&expenseInvocation){
-      beginNoticeMayHaveWritten=true; // The original operation already paused this workbook.
-      await inheritPausedPilot(env,expenseInvocation.job,expenseInvocation.lease,pilot,invocationBudget);
-    }else if(flag==='true')await beginStableNotice(env,token,undefined,async()=>{
-      // The pre-image is verified and no provider POST has been sent yet.
-      // Admit here (not before the notice GETs) so a safe read deferral
-      // cannot strand an ADMITTED recovery epoch.
-      const terminalAtAdmission=!!sheetJob&&sheetJob.entityType==='EXPENSE'&&recoveryGateConfigured(env);
-      if(sheetJob&&!terminalAtAdmission&&await hasTerminalSheetHold(env,sheetJob))throw Error(STABLE_TERMINAL_HOLD);
-      if(guardedJob&&await nonfinancialJobClosed(db,guardedJob))throw Error(STABLE_NONFINANCIAL_JOB_CLOSED);
-      if(continuation&&(!mockStable()||await continuationFenceOwned(env,token,mockStable)!=='OWNED'))throw Error('SERIAL_CONTINUATION_FENCE_UNVERIFIED');
-      if(!await admitStableRecovery(env,identity,token)){if(terminalAtAdmission&&sheetJob&&await hasTerminalSheetHold(env,sheetJob))throw Error(STABLE_TERMINAL_HOLD);throw Error(STABLE_RECOVERY_BLOCKED);}
-      // MUST be the last instruction before returning to mutation dispatch:
-      // a lost POST acknowledgement must never look like a safe read defer.
+    if(heldRaw){
+      if(!env.SERIAL_HELD_RAW_RECOVERY_SHA256||!boundedNotice||!expenseInvocation||sheetJob!==expenseInvocation.job||
+        mockEnabled||handoffFlag==='true'||flag!=='true')throw Error('SERIAL_HELD_RAW_SCOPE_CHANGED');
+      token=heldRaw.token;
+      claimed=true;
       beginNoticeMayHaveWritten=true;
-    },boundedNotice,invocationBudget);
+      phase='BEGIN_NOTICE';
+      // The recovery CAS already acquired this lease and claim and reserved
+      // pacing. Recheck the existing notice without sending the pause again.
+      if(!await stableWorkbookClaimOwned(env,token))throw Error('SERIAL_HELD_RAW_PAUSE_CHANGED');
+    }else{
+      const admissionSql=sheetJob?`INSERT INTO stable_workbook_claims(spreadsheet_id,operation_token,state,created_at,updated_at)
+        SELECT ?,?,'HELD',strftime('%Y-%m-%dT%H:%M:%fZ','now'),strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE NOT EXISTS(SELECT 1 FROM failed_jobs f WHERE f.queue_name='malipang-jobs' AND f.job_key=? AND f.status='OPEN' AND f.error='DEAD_LETTER_MAX_RETRIES') ${guardedJob?"AND NOT EXISTS(SELECT 1 FROM sync_jobs j WHERE j.entity_type=? AND j.entity_key=? AND j.entity_version=? AND j.status IN ('REVIEW','COMPLETED'))":''} ON CONFLICT DO NOTHING`:`INSERT INTO stable_workbook_claims(spreadsheet_id,operation_token,state,created_at,updated_at)
+        VALUES(?,?,'HELD',strftime('%Y-%m-%dT%H:%M:%fZ','now'),strftime('%Y-%m-%dT%H:%M:%fZ','now')) ON CONFLICT DO NOTHING`;
+      const args:unknown[]=sheetJob?[book,token,`${sheetJob.entityType}:${sheetJob.entityKey}:${sheetJob.entityVersion}`,...(guardedJob?[guardedJob.entityType,guardedJob.entityKey,guardedJob.entityVersion]:[])]:[book,token];
+      let inserted:{success?:boolean;meta?:{changes?:number}};
+      if(mockEnabled){
+        const sessions=await db.prepare(`SELECT s.job_id,j.entity_type,j.entity_key,j.entity_version,j.trace_id FROM serial_pilot_continuation_sessions s LEFT JOIN sync_jobs j ON j.job_id=s.job_id WHERE s.spreadsheet_id=? AND NOT EXISTS(SELECT 1 FROM serial_pilot_continuation_completions x WHERE x.epoch_id=s.epoch_id) LIMIT 2`).bind(book).all<{job_id:string;entity_type:string;entity_key:string;entity_version:number;trace_id:string}>();
+        if(!mockStable()||sessions.success!==true||!Array.isArray(sessions.results)||sessions.results.length>1)throw Error('SERIAL_CONTINUATION_UNVERIFIED');
+        const active=sessions.results[0];
+        if(active){
+          if(!expenseInvocation||sheetJob!==expenseInvocation.job||active.entity_type!==expenseInvocation.job.entityType||active.entity_key!==expenseInvocation.job.entityKey||active.entity_version!==expenseInvocation.job.entityVersion||active.trace_id!==expenseInvocation.job.traceId)throw Error('SERIAL_CONTINUATION_FENCED');
+          if(await claimAttestedContinuationDraft(env,expenseInvocation.job,expenseInvocation.lease,token,mockStable)!=='CLAIMED')throw Error('SERIAL_CONTINUATION_CLAIM_UNVERIFIED');
+          continuation=true;rememberMockClaim(env,token,{scope:mockScope,check:async()=>await continuationFenceOwned(env,token,mockStable)==='OWNED'});inserted={success:true,meta:{changes:1}};
+        }else{
+          // A transferred claim is protected against every INSERT collision,
+          // including ON CONFLICT DO NOTHING. Inspect it without inserting so
+          // the exact takePausedPilot CAS can compete for the existing claim.
+          const transferred=await db.prepare(`SELECT 1 AS found FROM stable_workbook_claims c JOIN serial_pilot_attested_handoffs h ON h.spreadsheet_id=c.spreadsheet_id AND h.claim_token=c.operation_token WHERE c.spreadsheet_id=? LIMIT 1`).bind(book).first<{found:number}>();
+          if(!mockStable())throw Error('SERIAL_CONTINUATION_UNVERIFIED');
+          inserted=transferred?.found===1?{success:true,meta:{changes:0}}:await db.prepare(admissionSql).bind(...args).run();
+        }
+      }else inserted=await db.prepare(admissionSql).bind(...args).run();
+      if(inserted.success!==true||!Number.isSafeInteger(inserted.meta?.changes))throw new Error('STABLE_WORKBOOK_CLAIM_OUTCOME_UNKNOWN');
+      if(Number(inserted.meta?.changes)!==1&&sheetJob?.entityType==='EXPENSE'&&expenseInvocation&&sheetJob===expenseInvocation.job&&env.CONTINUOUS_NORMAL_QUEUE_PILOT_ENABLED==='true'){
+        pilot=await takePausedPilot(env,expenseInvocation.job,expenseInvocation.lease,mockEnabled?mockStable:undefined);
+        if(pilot){token=pilot.token;if(mockEnabled&&pilot.attestedMode){const ticket=pilot,invocation=expenseInvocation;rememberMockClaim(env,token,{scope:mockScope,check:()=>attestedPilotOwned(env,invocation.job,invocation.lease,ticket)});}}
+      }
+      if(Number(inserted.meta?.changes)!==1&&!pilot){
+        if(sheetJob&&await hasTerminalSheetHold(env,sheetJob))throw Error(STABLE_TERMINAL_HOLD);
+        if(guardedJob&&await nonfinancialJobClosed(db,guardedJob))throw Error(STABLE_NONFINANCIAL_JOB_CLOSED);
+        // A held claim is temporary; a review claim waits for an operator. An
+        // unreadable state is treated as temporary so it never escalates a job.
+        const current=await db.prepare('SELECT state FROM stable_workbook_claims WHERE spreadsheet_id=?').bind(book).first<{state:string}>().catch(()=>null);
+        throw new Error(current?.state==='REVIEW'?'STABLE_WORKBOOK_REVIEW':'STABLE_WORKBOOK_BUSY');
+      }
+      claimed=true;
+      const paced=await admitPacedWorkbookOperation(env,identity,token);
+      if(!paced){
+        if(pilot||continuation)throw Error('PILOT_PACING_REVIEW');
+        const released=await db.prepare("DELETE FROM stable_workbook_claims WHERE spreadsheet_id=? AND operation_token=? AND state='HELD' AND notice_stamp IS NULL").bind(book,token).run();
+        if(released.success!==true||Number(released.meta?.changes)!==1)throw Error('STABLE_SHEETS_PACING_RELEASE_UNCERTAIN');
+        claimed=false;
+        throw Error(STABLE_SHEETS_PACING_BLOCKED);
+      }
+      phase='BEGIN_NOTICE';
+      if(pilot&&expenseInvocation){
+        beginNoticeMayHaveWritten=true; // The original operation already paused this workbook.
+        await inheritPausedPilot(env,expenseInvocation.job,expenseInvocation.lease,pilot,invocationBudget);
+      }else if(flag==='true')await beginStableNotice(env,token,undefined,async()=>{
+        // The pre-image is verified and no provider POST has been sent yet.
+        // Admit here (not before the notice GETs) so a safe read deferral
+        // cannot strand an ADMITTED recovery epoch.
+        const terminalAtAdmission=!!sheetJob&&sheetJob.entityType==='EXPENSE'&&recoveryGateConfigured(env);
+        if(sheetJob&&!terminalAtAdmission&&await hasTerminalSheetHold(env,sheetJob))throw Error(STABLE_TERMINAL_HOLD);
+        if(guardedJob&&await nonfinancialJobClosed(db,guardedJob))throw Error(STABLE_NONFINANCIAL_JOB_CLOSED);
+        if(continuation&&(!mockStable()||await continuationFenceOwned(env,token,mockStable)!=='OWNED'))throw Error('SERIAL_CONTINUATION_FENCE_UNVERIFIED');
+        if(!await admitStableRecovery(env,identity,token)){if(terminalAtAdmission&&sheetJob&&await hasTerminalSheetHold(env,sheetJob))throw Error(STABLE_TERMINAL_HOLD);throw Error(STABLE_RECOVERY_BLOCKED);}
+        // MUST be the last instruction before returning to mutation dispatch:
+        // a lost POST acknowledgement must never look like a safe read defer.
+        beginNoticeMayHaveWritten=true;
+      },boundedNotice,invocationBudget);
+    }
     if(env.DB!==db||env.GOOGLE_SPREADSHEET_ID!==book||env.STABLE_PHASE1_ENABLED!==flag||continuation&&!mockStable())throw new Error('STABLE_WORKBOOK_SCOPE_CHANGED');
     phase='OPERATION';
     // Notice POST may already have been sent, so closed-state drift here must
@@ -234,7 +246,7 @@ export async function withStableWorkbookClaim<T>(env:Env,operation:(token:string
       if(result!=='CONTINUE'||mockEnabled&&!mockStable()||!await verifiedPilotStage(env,ticket)||mockEnabled&&!mockStable())throw Error('PILOT_STAGE_UNVERIFIED');
     }:continuation?async()=>{if(result!=='CONTINUE'||!mockStable()||await continuationFenceOwned(env,token,mockStable)!=='OWNED')throw Error('SERIAL_CONTINUATION_FENCE_UNVERIFIED');}:undefined;
     phase='END_NOTICE';
-    const noticeObservation=flag==='true'?await endStableNotice(env,token,boundedNotice,beforeReady,ticket?.style,!!ticket?.attestedMode||continuation):undefined;
+    const noticeObservation=flag==='true'?await endStableNotice(env,token,boundedNotice,beforeReady,heldRaw?.noticeStyle??ticket?.style,!!ticket?.attestedMode||continuation):undefined;
     if(ticket?.attestedMode){
       if(!mockEnabled||!mockStable()||!noticeObservation)throw Error('ATTESTED_PILOT_RELEASE_UNVERIFIED');
       if(await releaseAttestedNoticeDraft(env,ticket,noticeObservation,mockStable)!=='RELEASED')throw Error('ATTESTED_PILOT_RELEASE_UNVERIFIED');

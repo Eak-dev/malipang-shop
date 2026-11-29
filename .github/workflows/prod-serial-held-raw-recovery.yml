@@ -1,0 +1,83 @@
+name: 'MaliPang #296 held serial RAW recovery'
+on:
+  workflow_dispatch:
+    inputs:
+      action:
+        description: Read the held RAW stage, resume it once, or inspect its terminal outcome
+        type: choice
+        options: [PROBE, RESUME, INSPECT]
+        default: PROBE
+      backup_run_id:
+        description: Private backup and restore run on this SHA within one hour (required for RESUME)
+        type: string
+        required: false
+      expected_sha:
+        description: Exact reviewed main commit SHA
+        type: string
+        required: true
+      expected_worker_version_sha256:
+        description: SHA-256 of the temporary recovery Worker version receiving 100% of traffic
+        type: string
+        required: true
+      confirmation:
+        description: 'OWNER APPROVES SERIAL HELD RAW <action> <sha7>'
+        type: string
+        required: true
+      external_writers_fenced:
+        description: Owner confirms external and manual writers are fenced until the readback ends
+        type: boolean
+        default: false
+      owner_supervising:
+        description: Owner confirms they are supervising this run
+        type: boolean
+        default: false
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: malipang-release-control
+  cancel-in-progress: false
+jobs:
+  recover:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    environment: production
+    steps:
+      - name: Pin the reviewed main SHA
+        shell: bash
+        env:
+          EXPECTED_SHA: ${{ inputs.expected_sha }}
+        run: |
+          [[ "$EXPECTED_SHA" =~ ^[a-f0-9]{40}$ ]]
+          test "$EXPECTED_SHA" = "$GITHUB_SHA"
+          test "$GITHUB_RUN_ATTEMPT" = 1
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ inputs.expected_sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: 22
+      - name: Check recovery guards
+        run: node --test tests/prod-serial-held-raw-recovery.test.mjs
+      - name: Verify current main
+        shell: bash
+        run: test "$(git ls-remote origin refs/heads/main | cut -f1)" = "$GITHUB_SHA"
+      - name: Recover the exact held RAW stage
+        shell: bash
+        env:
+          SERIAL_HELD_RAW_RECOVERY_ACTION: ${{ inputs.action }}
+          BACKUP_RUN_ID: ${{ inputs.backup_run_id }}
+          GITHUB_TOKEN: ${{ github.token }}
+          EXPECTED_SHA: ${{ inputs.expected_sha }}
+          EXPECTED_WORKER_VERSION_SHA256: ${{ inputs.expected_worker_version_sha256 }}
+          CONFIRMATION: ${{ inputs.confirmation }}
+          EXTERNAL_WRITERS_FENCED: ${{ inputs.external_writers_fenced }}
+          OWNER_SUPERVISING: ${{ inputs.owner_supervising }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          MALIPANG_ADMIN_TOKEN: ${{ secrets.MALIPANG_ADMIN_TOKEN }}
+          MALIPANG_WORKER_URL: ${{ vars.MALIPANG_WORKER_URL }}
+          MALIPANG_SERIAL_HELD_RAW_RECOVERY_FINGERPRINT: ${{ secrets.MALIPANG_SERIAL_HELD_RAW_RECOVERY_FINGERPRINT }}
+        run: node scripts/prod-serial-held-raw-recovery.mjs | tee -a "$GITHUB_STEP_SUMMARY"

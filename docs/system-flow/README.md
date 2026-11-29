@@ -35,6 +35,8 @@
 
 การรับช่วงข้ามรุ่นใช้เฉพาะ B แรกที่จบแล้วจากการส่งต่อย้อนหลัง. Worker รุ่นเดิมตรวจ audit A และเทียบ B ครบสาม projection ขณะไฟล์ว่างจากงานที่กำลังทำและยังไม่มีลูก. ผ่าน Preflight และ backup/restore ของ SHA เดียวกันก่อน deploy โดยคง flag ของ pilot และเพิ่ม pin `HISTORICAL_SERIAL_ROOT_WORKER_VERSION`. Worker รุ่นใหม่ต้องตรวจ B และหลักฐานการจองเดิมซ้ำด้วยสิทธิ์ปัจจุบันก่อนจองลูกหนึ่งรายการใน D1. จากจุดนั้นสายงานผูกกับรุ่นใหม่. หากคำตอบไม่ชัดให้พักและอ่าน audit เดิม การย้อนกลับไป Worker รุ่น pilot เดิมทำได้ก่อนจองลูกเท่านั้น. [ขั้นตอน RUN_SERIAL](../ISSUE296_NORMAL_QUEUE_PILOT_TH.md#run_serial)
 
+หน้า 6 และ [sequence 8](serial-sequence.md#8-กู้เฉพาะ-raw-ของงานที่พัก) แสดงการกู้ RAW ของงานเดียว. Worker ชั่วคราวตรวจป้ายพักและ DAILY ก่อนรอ 65 วินาทีและใช้ RESUME ครั้งเดียวกับ claim และ epoch เดิม. INSPECT ต้องยืนยัน FINAL และ audit เดิมก่อนคืน Worker รุ่น bridge แล้วใช้ FINISH_PILOT ก่อนเดินคิวต่อ. การกู้เฉพาะงานเกิดที่ทางผู้ดูแล จึงใช้ภาพรวม SVG เดิม. [ขั้นตอนกู้ RAW](../ISSUE296_NORMAL_QUEUE_PILOT_TH.md#กู้เฉพาะ-raw-ของงานที่พัก)
+
 `CHECK_HISTORICAL_SETTLEMENT_PAIRED` ใน workflow ส่ง `PROBE` ก่อน เมื่อได้ `MATCHED` ตรงใบรับและรุ่น Worker ที่ตรึงไว้จึงตรวจรุ่นซ้ำและส่งคำสั่ง `CHECK_HISTORICAL_SETTLEMENT` หนึ่งครั้งทันที. ทั้งสองโหมดใช้เมื่อปิด SETTLE. หากการอ่านยืนยันช่วงท้ายจบที่ `HELD` ตัวรันรายงานเฉพาะขั้นย่อยและเหตุผลที่อยู่ในรายการอนุญาต.
 
 รันตรวจแบบคู่ `46224188833` บนโค้ด `29448ec` พบ HTTP 409 ที่ `FINAL_LEGACY_COVERAGE` โดยมีเหตุ `SHEETS_HTTP_429`. หลักฐานนี้มาจากการอ่านยืนยันกริดเดิมซ้ำ. [รันตรวจ](https://github.com/Eak-dev/malipang-shop/actions/runs/46224188833)

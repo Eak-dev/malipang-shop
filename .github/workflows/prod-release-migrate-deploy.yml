@@ -56,12 +56,20 @@ on:
         description: "Current facts for the serial bridge: owner supervising and external sheet writers fenced"
         type: boolean
         default: false
+      serial_held_raw_recovery_sha256:
+        description: "#296 exact held RAW incident digest, enables preflight or deploy only"
+        type: string
+        required: false
+      serial_held_raw_owner_and_fence:
+        description: "Current facts for held RAW: owner supervising and external sheet writers fenced"
+        type: boolean
+        default: false
       expected_worker_version_sha256:
-        description: "Historical settlement, pilot or bridge: SHA-256 of the current Worker version serving 100%"
+        description: "Protected profiles: SHA-256 of the current Worker version serving 100%"
         type: string
         required: false
       backup_run_id:
-        description: "Historical settlement, pilot or bridge deploy: successful backup/restore of this SHA within one hour"
+        description: "Protected deploy: successful backup/restore of this SHA within one hour"
         type: string
         required: false
 
@@ -92,15 +100,23 @@ jobs:
           HISTORICAL_DAILY_PILOT: ${{ inputs.historical_daily_pilot }}
           HISTORICAL_DAILY_SERIAL_BRIDGE: ${{ inputs.historical_daily_serial_bridge }}
           HISTORICAL_BRIDGE_OWNER_AND_FENCE: ${{ inputs.historical_bridge_owner_and_fence }}
+          SERIAL_HELD_RAW_RECOVERY_SHA256: ${{ inputs.serial_held_raw_recovery_sha256 }}
+          SERIAL_HELD_RAW_OWNER_AND_FENCE: ${{ inputs.serial_held_raw_owner_and_fence }}
           EXPECTED_WORKER_VERSION_SHA256: ${{ inputs.expected_worker_version_sha256 }}
           BACKUP_RUN_ID: ${{ inputs.backup_run_id }}
         run: |
           set -euo pipefail
           [[ "$EXPECTED_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo 'expected_sha must be 40 lowercase hex'; exit 1; }
           [ "$EXPECTED_SHA" = "$GITHUB_SHA" ] || { echo 'expected_sha does not match the main commit being run'; exit 1; }
+          held_raw=false
+          if [[ -n "${SERIAL_HELD_RAW_RECOVERY_SHA256:-}" || "${SERIAL_HELD_RAW_OWNER_AND_FENCE:-false}" = true ]]; then
+            [[ "${SERIAL_HELD_RAW_RECOVERY_SHA256:-}" =~ ^[0-9a-f]{64}$ ]] || exit 1
+            [[ "${SERIAL_HELD_RAW_OWNER_AND_FENCE:-false}" = true && "$GITHUB_REF" = refs/heads/main ]] || exit 1
+            held_raw=true
+          fi
           profiles=0
           for profile in "${HISTORICAL_DAILY_PROBE:-false}" "${HISTORICAL_DAILY_SETTLEMENT:-false}" \
-            "${HISTORICAL_DAILY_PILOT:-false}" "${HISTORICAL_DAILY_SERIAL_BRIDGE:-false}"; do
+            "${HISTORICAL_DAILY_PILOT:-false}" "${HISTORICAL_DAILY_SERIAL_BRIDGE:-false}" "$held_raw"; do
             if [ "$profile" = true ]; then profiles=$((profiles + 1)); fi
           done
           [ "$profiles" -le 1 ] || exit 1
@@ -118,6 +134,9 @@ jobs:
             fi
           fi
           s="${EXPECTED_SHA:0:7}"
+          if [[ "$held_raw" = true && "$OPERATION" = deploy ]]; then
+            [[ "$CONFIRMATION" = "DEPLOY $s CHANGES SERIAL_HELD_RAW_RECOVERY_SHA256" ]] || exit 1
+          fi
           case "$OPERATION" in
             preflight) [[ "$CONFIRMATION" =~ ^PREFLIGHT\ $s$ ]] ;;
             review_fingerprint) [[ "$CONFIRMATION" =~ ^FINGERPRINT\ $s$ ]] ;;
@@ -136,7 +155,7 @@ jobs:
         shell: bash
         run: npm ci --ignore-scripts
       - name: Verify current main for historical activation
-        if: inputs.historical_daily_settlement || inputs.historical_daily_pilot || inputs.historical_daily_serial_bridge
+        if: inputs.historical_daily_settlement || inputs.historical_daily_pilot || inputs.historical_daily_serial_bridge || inputs.serial_held_raw_recovery_sha256 != ''
         shell: bash
         run: test "$(git ls-remote origin refs/heads/main | cut -f1)" = "$GITHUB_SHA"
       - name: Release operation
@@ -153,9 +172,11 @@ jobs:
           HISTORICAL_DAILY_PILOT: ${{ inputs.historical_daily_pilot }}
           HISTORICAL_DAILY_SERIAL_BRIDGE: ${{ inputs.historical_daily_serial_bridge }}
           HISTORICAL_BRIDGE_OWNER_AND_FENCE: ${{ inputs.historical_bridge_owner_and_fence }}
+          SERIAL_HELD_RAW_RECOVERY_SHA256: ${{ inputs.serial_held_raw_recovery_sha256 }}
+          SERIAL_HELD_RAW_OWNER_AND_FENCE: ${{ inputs.serial_held_raw_owner_and_fence }}
           EXPECTED_WORKER_VERSION_SHA256: ${{ inputs.expected_worker_version_sha256 }}
           BACKUP_RUN_ID: ${{ inputs.backup_run_id }}
-          GITHUB_TOKEN: ${{ (inputs.historical_daily_settlement || inputs.historical_daily_pilot || inputs.historical_daily_serial_bridge) && inputs.operation == 'deploy' && github.token || '' }}
+          GITHUB_TOKEN: ${{ (inputs.historical_daily_settlement || inputs.historical_daily_pilot || inputs.historical_daily_serial_bridge || inputs.serial_held_raw_recovery_sha256 != '') && inputs.operation == 'deploy' && github.token || '' }}
           MALIPANG_HISTORICAL_DAILY_PROBE: ${{ (inputs.historical_daily_probe || inputs.historical_daily_settlement || inputs.historical_daily_pilot || inputs.historical_daily_serial_bridge) && secrets.MALIPANG_HISTORICAL_DAILY_PROBE || '' }}
           MALIPANG_ADMIN_TOKEN: ${{ (inputs.historical_daily_pilot || inputs.historical_daily_serial_bridge) && secrets.MALIPANG_ADMIN_TOKEN || '' }}
           MALIPANG_WORKER_URL: ${{ (inputs.historical_daily_pilot || inputs.historical_daily_serial_bridge) && vars.MALIPANG_WORKER_URL || '' }}

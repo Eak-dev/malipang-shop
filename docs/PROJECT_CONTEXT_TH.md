@@ -152,3 +152,5 @@ Canary Undo RAW ที่มี timeout มีทางกู้ positive-only �
 ตัวเขียน DAILY ตรวจ readback เมื่อท้ายกริดว่างได้ทั้งกรณีกริดเพิ่มหนึ่งหรือสองแถว โดยตรวจแถวส่วนเกินว่างทุกคอลัมน์และตรวจ digest ของกริดก่อนเขียนซ้ำก่อนยืนยัน journal; ดู [incident #296](ISSUE296_DAILY_CANARY_INCIDENT_TH.md). โค้ดไม่กู้รายการที่ค้างอยู่เองและไม่ยืนยันสถานะ Production.
 
 การอ่านตรวจผล RAW หลัง POST ตอบรับใช้ deadline อย่างน้อย 45 วินาทีโดยไม่ retry การเขียน; รายละเอียดและข้อจำกัดอยู่ใน [incident #296](ISSUE296_DAILY_CANARY_INCIDENT_TH.md).
+
+เมื่อเปิด scoped review ในโปรไฟล์คิวปกติ งานยืนยันและ Undo ของรายการที่ยกเลิกก่อน continuous cutover จะเข้ารอตรวจพร้อมกัน หากทั้งคู่ยังไม่ถือ lease ไม่มีงานเขียนหรือ index และไม่มีหลักฐาน admission การพักเกิดใน D1 ก่อนรับสิทธิ์เขียนไฟล์ คงรายการธุรกิจเป็น `CANCELLED` และเก็บเหตุ `CONTINUOUS_CANCEL_PRE_CUTOVER_REVIEW` ดู [ลำดับงาน #296](system-flow/serial-sequence.md#9-พัก-undo-ก่อนถือสิทธิ์เขียนไฟล์)

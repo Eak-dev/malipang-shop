@@ -8,6 +8,7 @@ import { processInbound } from "./router/process-event";
 import { missingRuntimeConfig } from "./shared/env";
 import { deletedExpenseOutboxAbsent,ensureSheetSyncOutbox,sheetSyncOutboxStatement,SHEET_SYNC_BUSY_RETRY_SECONDS,syncJob } from "./sheets/sync";
 import {dispatchStablePhase1,isStableWorkbookBusy,isStableWorkbookReview} from './sheets/stable-phase1-dispatch';
+import {CONTINUOUS_CANCEL_PRE_CUTOVER_HOLD_UNCERTAIN} from './sheets/continuous-pre-cutover-undo-review';
 import {withStableWorkbookClaim,STABLE_NOTICE_READ_DEFERRED} from './sheets/stable-workbook-claim';
 import {stableRecoveryGateBlocked,STABLE_RECOVERY_BLOCKED,recoveryGateConfigured,recoveryGateValid,activeStableRecoveryTarget,isRecoveryTarget,reserveArmedTargetRedelivery} from './sheets/stable-recovery-admission';
 import {stablePacingConfigured,stablePacingValid,persistedStableBusyDelay,STABLE_SHEETS_PACING_BLOCKED,STABLE_SHEETS_PACING_UNAVAILABLE} from './sheets/stable-sheet-pacing';
@@ -165,6 +166,11 @@ export default{
  const delay=outcome==='CONTINUE'?90:await operationalBusyDelay(env,job);
  invocationBudget?.consumeQueue();await env.JOB_QUEUE.send(job,{delaySeconds:delay});message.ack();return;}if(outcome==='REVIEW'||outcome==='DEFERRED'){await wakeSyncFailureAlerts(env,invocationBudget);message.ack();return;}if(outcome==='BLOCKED'){message.ack();return;}}await resolveFailedJobs(env,batch.queue,job.traceId,job);message.ack();}catch(error){if(error instanceof Error&&error.message==='CONTINUOUS_NOTICE_ACTIVATION_BLOCKED'&&job.kind==='SHEETS_SYNC'&&job.entityType==='EXPENSE'){
   try{if(await deletedExpenseOutboxAbsent(env,job)){message.ack();return;}await ensureSheetSyncOutbox(env,job);const held=await env.DB.prepare("UPDATE sync_jobs SET status='REVIEW',last_error='CONTINUOUS_NOTICE_ACTIVATION_BLOCKED',updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE entity_type='EXPENSE' AND entity_key=? AND entity_version=? AND status='PENDING' AND EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='sync_alert_incidents') AND (SELECT count(*) FROM sqlite_master WHERE type='trigger' AND tbl_name='sync_jobs' AND name IN ('sync_alert_job_insert','sync_alert_job_update','sync_alert_job_complete','sync_alert_job_delete'))=4").bind(job.entityKey,job.entityVersion).run();if(held.success!==true||!Number.isSafeInteger(held.meta?.changes))throw Error('NOTICE_ACTIVATION_HOLD_UNCERTAIN');if(held.meta.changes===1)await wakeSyncFailureAlerts(env,invocationBudget);else {const state=await env.DB.prepare("SELECT status FROM sync_jobs WHERE entity_type='EXPENSE' AND entity_key=? AND entity_version=?").bind(job.entityKey,job.entityVersion).first<{status:string}>();if(!state||state.status==='PENDING')throw Error('NOTICE_ACTIVATION_HOLD_UNCERTAIN');}message.ack();}catch{message.retry({delaySeconds:SHEET_SYNC_BUSY_RETRY_SECONDS});}return;
+ }if(error instanceof Error&&error.message===CONTINUOUS_CANCEL_PRE_CUTOVER_HOLD_UNCERTAIN&&job.kind==='SHEETS_SYNC'&&job.entityType==='EXPENSE'){
+  // Only a pre-lease D1 hold may be uncertain. Record no provider failure
+  // here, since it would disqualify the pair from the exact retry guard.
+  console.warn(CONTINUOUS_CANCEL_PRE_CUTOVER_HOLD_UNCERTAIN);
+  message.retry({delaySeconds:SHEET_SYNC_BUSY_RETRY_SECONDS});return;
  }if(error instanceof Error&&[STABLE_RECOVERY_BLOCKED,STABLE_SHEETS_PACING_UNAVAILABLE,'CONTINUOUS_DAILY_LEGACY_WRITE_BLOCKED'].includes(error.message)){
   if(job.kind==='SHEETS_SYNC'){try{await ensureSheetSyncOutbox(env,job);}catch{message.retry({delaySeconds:SHEET_SYNC_BUSY_RETRY_SECONDS});return;}}
   message.ack();return;

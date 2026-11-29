@@ -385,3 +385,29 @@ sequenceDiagram
 ```
 
 งานที่ 40 ใช้หลักฐานจากการจองเดิม คง pilot และ pin เดิมไว้ และใช้ release schema ปัจจุบัน. ผลนับล่าสุดของชุดเดิมคือจบ 39 จาก 40 และทุกงานมีการจองแล้ว. เมื่อจบการกู้ ใช้ FINISH_PILOT และคืนโปรไฟล์ปกติโดยงด RUN_SERIAL ซ้ำ. [ผลรัน](https://github.com/Eak-dev/malipang-shop/actions/runs/46258490423) · [ขั้นตอนกู้ RAW](../ISSUE296_NORMAL_QUEUE_PILOT_TH.md#กู้เฉพาะ-raw-ของงานที่พัก)
+
+## 9. พัก Undo ก่อนถือสิทธิ์เขียนไฟล์
+
+```mermaid
+sequenceDiagram
+    participant Q as Cloudflare Queue
+    participant W as Worker คิว
+    participant D as D1
+    participant S as Google Sheets
+    Q->>W: SHEETS_SYNC รุ่น 1 หรือ 2
+    W->>D: ตรวจรายการและงานทั้งสองรุ่นในคำสั่งเดียว
+    alt ยกเลิกก่อน cutover และเข้าเกณฑ์พักเฉพาะงาน
+        D-->>W: งานทั้งคู่เป็น REVIEW
+        W-->>Q: ACK หลังบันทึกสถานะ
+        Note over W,S: งดถือ workbook claim และงดขึ้นป้ายพัก
+    else ผลคำสั่ง D1 ยังไม่ชัด
+        W-->>Q: RETRY ข้อความเดิมก่อนเริ่มเขียน
+    else อยู่นอกเกณฑ์พักเฉพาะงาน
+        W->>D: ตรวจสิทธิ์และสถานะตามทางปกติ
+        opt ผ่านเงื่อนไขเขียนเดิม
+            W->>S: เขียนเฉพาะขั้นที่ผ่านเงื่อนไข
+        end
+    end
+```
+
+เส้นทางนี้ใช้เมื่อเปิด scoped review ในโปรไฟล์คิวปกติ งานยืนยันและ Undo ต้องยัง `PENDING` และไม่มี lease หรือ attempt ที่นับแล้ว รายการต้องเป็น `CANCELLED` รุ่น 2 ก่อน continuous cutover และไม่มีรุ่นอื่น ประวัติสมาชิกตอน cutover, admission, journal, intent, row index หรือ failed job เปิด งานทั้งคู่เข้ารอตรวจด้วย `CONTINUOUS_CANCEL_PRE_CUTOVER_REVIEW` ข้อความซ้ำอ่านสถานะเดิม หากคำตอบ D1 หาย คิวลองข้อความเดิมก่อนเริ่มเขียน กรณีมี workbook claim ค้างใช้ขั้นตรวจและกู้เหตุที่ได้รับอนุมัติแยก [ตัวตรวจใน D1](../../src/sheets/continuous-pre-cutover-undo-review.ts) · [การรับงานจากคิว](../../src/sheets/stable-phase1-dispatch.ts)

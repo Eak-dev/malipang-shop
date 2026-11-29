@@ -23,6 +23,9 @@ function world({secondVersion=version,response={},status=200,workerResponse}={})
  const calls=[];let deployments=0;
  const send=async (url,options)=>{
   calls.push({url:String(url),options});
+  if(String(url).includes('api.github.com')){
+   return Response.json({ref:'refs/heads/main',object:{type:'commit',sha}});
+  }
   if(String(url).includes('api.cloudflare.com')){
    const id=deployments++===0?version:secondVersion;
    return Response.json({success:true,result:{deployments:[{versions:[{version_id:id,percentage:100}]}]}});
@@ -72,6 +75,7 @@ test('operator workflow uses Production approval, shared release exclusion and a
  assert.match(workflow,/workflow_dispatch:/);
  assert.match(workflow,/group: malipang-release-control\s+cancel-in-progress: false/);
  assert.match(workflow,/if: github\.ref == 'refs\/heads\/main'[\s\S]+environment: production/);
+ assert.match(workflow,/timeout-minutes: \$\{\{ inputs\.action == 'SETTLE_HISTORICAL' && 20 \|\| 16 \}\}/);
  assert.match(workflow,/- name: Read the held DAILY incident\s+shell: bash[\s\S]+run: node scripts\/prod-historical-daily-probe\.mjs \| tee/);
  assert.match(workflow,/MALIPANG_HISTORICAL_DAILY_PROBE: \$\{\{ secrets\.MALIPANG_HISTORICAL_DAILY_PROBE \}\}/);
  assert.doesNotMatch(workflow,/inputs\.(receipt|fingerprint|preimageDigest)\b/);
@@ -94,7 +98,7 @@ test('historical settlement requires a fresh MATCHED proof and reads back once a
  for(const mode of ['lost','missing-audit','bad-probe','expired-backup']){
   const actions=[],original=world().send;
   const send=async(url,options)=>{
-   if(String(url).includes('api.cloudflare.com'))return original(url,options);
+   if(options.method==='GET')return original(url,options);
    const body=JSON.parse(options.body);actions.push(body.action);
    if(body.action==='PROBE')return world({response:mode==='bad-probe'?{preimageDigest:digest(9)}:{}}).send(url,options);
    if(body.action==='SETTLE_HISTORICAL')throw Error('private timeout');
@@ -104,8 +108,9 @@ test('historical settlement requires a fresh MATCHED proof and reads back once a
     historicalSettlementDigest:mode==='missing-audit'?null:approval});
   };
   const verifyBackup=async()=>Date.now()-(mode==='expired-backup'?3600001:0);
-  if(mode==='lost')assert.equal(await runHistoricalDailyProbe(config,send,verifyBackup),'VERIFIED');
-  else await assert.rejects(runHistoricalDailyProbe(config,send,verifyBackup),
+  const run=runHistoricalDailyProbe(config,send,verifyBackup,{sleep:async()=>{}});
+  if(mode==='lost')assert.equal(await run,'VERIFIED');
+  else await assert.rejects(run,
    mode==='bad-probe'?/PROBE_RESULT_UNVERIFIED/:mode==='expired-backup'?/HISTORICAL_BACKUP_UNVERIFIED/:/HISTORICAL_SETTLEMENT_UNKNOWN_NO_RETRY/);
   assert.deepEqual(actions,['bad-probe','expired-backup'].includes(mode)?['PROBE']:['PROBE','SETTLE_HISTORICAL','INSPECT_HISTORICAL']);
  }
@@ -129,7 +134,7 @@ test('failed historical settlement retains only bounded diagnostics after one re
  for(const {result,diagnostic,verified} of cases){
   const w=world(),actions=[];
   const send=async(url,options)=>{
-   if(String(url).includes('api.cloudflare.com'))return w.send(url,options);
+   if(options.method==='GET')return w.send(url,options);
    const {action}=JSON.parse(options.body);
    actions.push(action);
    if(action==='PROBE')return w.send(url,options);
@@ -143,7 +148,7 @@ test('failed historical settlement retains only bounded diagnostics after one re
     projectionState:verified?'VERIFIED':'IN_FLIGHT',preimageDigest:verified?digest(6):null,
     historicalReceiptDigest:verified?expectedHash:null,historicalSettlementDigest:verified?settlementDigest:null});
   };
-  const run=runHistoricalDailyProbe(config,send,async()=>Date.now());
+  const run=runHistoricalDailyProbe(config,send,async()=>Date.now(),{sleep:async()=>{}});
   if(verified)assert.equal(await run,'VERIFIED');
   else await assert.rejects(run,{message:'HISTORICAL_SETTLEMENT_UNKNOWN_NO_RETRY '+diagnostic});
   assert.deepEqual(actions,['PROBE','SETTLE_HISTORICAL','INSPECT_HISTORICAL']);
@@ -233,5 +238,50 @@ test('paired diagnostic reproduces the dispatch cadence with two read-only reque
   }[mode]});
   assert.deepEqual(sequence,mode==='probe-drift'?['VERSION','PROBE']:mode==='worker-drift'?['VERSION','PROBE','VERSION']:
    ['VERSION','PROBE','VERSION','CHECK_HISTORICAL_SETTLEMENT',...(mode==='ready'?['VERSION']:[])]);
+ }
+});
+
+test('historical SETTLE waits for the Sheets quota and revalidates main, Worker and backup before one dispatch',async()=>{
+ const action='SETTLE_HISTORICAL';
+ const config={...env,HISTORICAL_DAILY_ACTION:action,CONFIRMATION:'OWNER APPROVES HISTORICAL DAILY '+action+' '+sha.slice(0,7),
+  BACKUP_RUN_ID:'123',GITHUB_TOKEN:'fixture'};
+ const approval=createHash('sha256').update(JSON.stringify(['issue296-historical-daily-settlement-v1',receipt.incidentFingerprint,expectedHash,digest(6)])).digest('hex');
+ for(const mode of ['ok','main-drift','worker-drift','backup-expired']){
+  const calls=[];
+  const start=Date.now();
+  let now=start,sheetsReads=0,committed=false;
+  const checked=world(mode==='worker-drift'?{secondVersion:'22222222-2222-3333-4444-555555555555'}:{});
+  const send=async(url,options)=>{
+   if(String(url).includes('api.cloudflare.com')){calls.push('VERSION');return checked.send(url,options);}
+   if(String(url).includes('api.github.com')){
+    calls.push('MAIN');
+    assert.equal(String(url),'https://api.github.com/repos/Eak-dev/malipang-shop/git/ref/heads/main');
+    return Response.json({ref:'refs/heads/main',object:{type:'commit',sha:mode==='main-drift'?'f'.repeat(40):sha}});
+   }
+   const {action}=JSON.parse(options.body);calls.push(action);
+   if(action==='PROBE'){sheetsReads+=39;return checked.send(url,options);}
+   if(action==='SETTLE_HISTORICAL'){
+    sheetsReads+=39;
+    if(sheetsReads>60)return Response.json({ok:false,outcome:'HELD',servedVersion:version,
+     stage:'FINAL_LEGACY_COVERAGE',reason:'SHEETS_HTTP_429'},{status:409});
+    committed=true;
+    return checked.send(url,options);
+   }
+   assert.equal(action,'INSPECT_HISTORICAL');
+   return Response.json({ok:true,outcome:'INSPECTED',
+    servedVersion:version,fingerprint:receipt.incidentFingerprint,historicalReceiptDigest:expectedHash,
+    preimageDigest:digest(6),projectionState:committed?'VERIFIED':'IN_FLIGHT',
+    historicalSettlementDigest:committed?approval:null});
+  };
+  const sleep=async(ms)=>{
+   calls.push('WAIT');assert.equal(ms,65000);
+   now+=ms;sheetsReads=0;
+  };
+  const run=runHistoricalDailyProbe(config,send,async()=>start-(mode==='backup-expired'?3580000:0),{sleep,now:()=>now});
+  if(mode==='ok')assert.equal(await run,'VERIFIED');
+  else await assert.rejects(run,{message:{'main-drift':'PROBE_MAIN_CHANGED','worker-drift':'PROBE_WORKER_CHANGED',
+   'backup-expired':'HISTORICAL_BACKUP_UNVERIFIED'}[mode]});
+  assert.deepEqual(calls,['VERSION','PROBE','WAIT','MAIN',...(mode==='main-drift'?[]:['VERSION']),
+   ...(mode==='ok'?['SETTLE_HISTORICAL','INSPECT_HISTORICAL','VERSION']:[])]);
  }
 });

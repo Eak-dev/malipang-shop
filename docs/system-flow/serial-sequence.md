@@ -134,7 +134,9 @@ sequenceDiagram
 | --- | --- | --- |
 | คำตอบ SETTLE ปกติของ A หาย | INSPECT ต้องพบ VERIFIED พร้อม fingerprint และ preimage digest เดิม | ตรงจึงตรวจเงื่อนไขจอง B หากหลักฐานเป็น HISTORICAL ให้คง claim เดิม |
 | การตรวจ CHECK แบบครั้งเดียวหรือแบบคู่ได้ HELD หรือผลไม่ชัด | HTTP status และรหัสขั้นหรือเหตุผลที่อยู่ในรายการอนุญาต | คง claim เดิมและหยุดทบทวนหลักฐาน |
+| หลังรอ 65 วินาที `main` หรือ Worker เปลี่ยน หรือ backup หมดอายุ | SHA, Worker ที่รับทราฟฟิกทั้งหมด และหลักฐาน backup/restore | จบรันก่อนส่ง SETTLE |
 | คำตอบ SETTLE_HISTORICAL หายหลังเปิดใช้ที่อนุมัติ | INSPECT_HISTORICAL ตรวจ VERIFIED, preimage และ audit ที่ migration 0068 คุ้มครอง | คง claim เดิม งดส่ง SETTLE ซ้ำและงดจอง B |
+| `FULL_READBACK` ของ B ยืนยันไม่ได้ | รุ่น Worker ที่จอง B, หลักฐาน D1 และแถว DAILY, RAW, DETAIL | คง Worker รุ่นเดิมเพื่อกระทบยอดและหยุดก่อนส่งต่อ |
 | คำตอบ HANDOVER_ONE หาย | audit การจองแรกต้องมีรายการเดียว ตรงทั้ง jobId ของ B และ fingerprint | ติดตาม B เมื่อพบตรง เก็บสถานะไม่แน่ชัดหากยืนยันไม่ได้ |
 | B เป็น JOB_REVIEW หรือ JOB_FAILED | ตัวรันพยายามอ่าน DAILY หนึ่งครั้งและรายงานผลควบคู่กับสถานะงาน | จบรอบก่อนจอง C แม้ DAILY เพียงขั้นเดียวจะตรง |
 | B ยัง IN_PROGRESS จนหมดเวลา หรือหลักฐานก่อน/หลังอ่านต่างกัน | ตรวจ job และ epoch ของ B รวมถึงแถว DAILY ของ B | ใช้ FINISH_PILOT ตรวจงานล่าสุดแบบอ่านอย่างเดียว งานในคิวอาจยังทำต่อได้ |
@@ -261,11 +263,21 @@ sequenceDiagram
     R->>W: PROBE สดกับใบรับและ Worker ที่ตรึงไว้
     W->>S: ตรวจกริด A สูตร และค่าที่แสดง
     W-->>R: MATCHED เมื่อหลักฐานตรง
+    R->>R: รอ 65 วินาที แล้วตรวจ canonical main, Worker และอายุ backup/restore
+    break เงื่อนไขก่อนส่งเปลี่ยน
+        R-->>O: จบรันก่อนส่ง SETTLE
+    end
     R->>W: SETTLE_HISTORICAL หนึ่งครั้ง
+    W->>S: อ่านและพิสูจน์กริด A ใหม่ครบทุกขั้น
     W->>D: บันทึก VERIFIED, preimage และ audit คง claim A
     R->>W: INSPECT_HISTORICAL แม้คำตอบ SETTLE หาย
-    W-->>R: VERIFIED เมื่อหลักฐานครบ
+    W-->>R: VERIFIED พร้อม preimage และ audit ตรงใบรับ โดย claim A ยังอยู่ใน REVIEW
+    break ยืนยันผล A หรือ claim เดิมไม่ได้
+        R-->>O: หยุดก่อนเปิด pilot หรือจอง B
+    end
     O->>R: อนุมัติ pilot หนึ่งรายการบน Worker สำหรับ pilot
+    R->>W: เปิด profile pilot ด้วยสอง flag ที่อนุมัติและตรวจค่ากลับ
+    Note over R,W: ก่อนจอง B ใช้รุ่นก่อนหน้าที่บันทึกไว้ได้หากต้อง rollback
     R->>W: HANDOVER_HISTORICAL_ONE ระบุ B และใบรับ A
     W->>D: ตรวจว่าอ่านผล B บน schema 0068 ได้
     W->>S: ตรวจกริด A ใหม่
@@ -273,9 +285,18 @@ sequenceDiagram
     alt หลักฐานครบและจองได้
         W-->>R: RESERVED หรืออ่าน audit เดิมเมื่อคำตอบหาย
         R->>W: ติดตาม B ด้วย FINISH_STATUS และอ่าน DAILY เทียบ D1
+        O->>R: อนุมัติ FULL_READBACK หลัง B จบ
+        R->>W: ตรวจ B บน Worker รุ่นเดียวกับที่จอง
+        W->>D: อ่านหลักฐานการจองและงานจบก่อนและหลังอ่านชีต
+        W->>S: เทียบ DAILY, RAW และ DETAIL ของ B กับ D1
+        alt ได้ PILOT_HISTORICAL_PROJECTIONS_MATCHED
+            R-->>O: ส่งผลให้ผู้ดูแลพิจารณาเปิด serial แยก
+        else หลักฐานไม่ตรงหรือผลไม่ชัด
+            R-->>O: คง Worker รุ่นเดิมและกระทบยอดก่อนส่งต่อ
+        end
     else หลักฐานไม่ตรงหรือผลไม่ชัด
         W-->>R: หยุดและกระทบยอดก่อนส่งคำสั่งอีกครั้ง
     end
 ```
 
-การตรวจแบบอ่านอย่างเดียว การเปิดสิทธิ์ การบันทึกผลย้อนหลัง และการจอง B ใช้คำอนุมัติแยกกัน. ระหว่างตรวจ A คง REVIEW และ failed job คง OPEN. หาก `INSPECT_HISTORICAL` ยืนยันผลบันทึกไม่ได้ให้หยุดก่อนจอง B. การตรวจจบ B อาศัย journal ของ DAILY, RAW, DETAIL และ FINAL ใน D1 และการอ่าน DAILY สดจาก Sheets. การเทียบ RAW และ DETAIL จาก Sheets เป็นส่วนของการกระทบยอดก่อนอนุมัติส่งรายการถัดไป. [คู่มือ #296](../ISSUE296_EXACT_HELD_DAILY_TH.md#ตรวจความพร้อมก่อน-batch-แบบอ่านอย่างเดียว)
+การตรวจแบบอ่านอย่างเดียว การเปิดสิทธิ์ การบันทึกผลย้อนหลัง และการจอง B ใช้คำอนุมัติแยกกัน. หลังจอง B งาน A ยัง REVIEW และ failed job ยัง OPEN. ผู้ดูแลใช้ผล FULL_READBACK ตัดสินการขยายคิวหลังเทียบครบสาม projection. หากผลจองหรือผลตรวจไม่ชัด ให้คงรุ่น Worker ที่จอง B และกระทบยอดหลักฐานเดิม. [คู่มือตรวจ A](../ISSUE296_EXACT_HELD_DAILY_TH.md#การบันทึกผลย้อนหลังใน-d1) · [คู่มือส่งต่อ B](../ISSUE296_NORMAL_QUEUE_PILOT_TH.md#ส่งต่องานแรกจากหลักฐานย้อนหลัง)

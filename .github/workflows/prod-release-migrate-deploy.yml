@@ -44,12 +44,16 @@ on:
         description: "#296 open historical settlement for the pinned incident (preflight and deploy only)"
         type: boolean
         default: false
+      historical_daily_pilot:
+        description: "#296 enable the pilot after the pinned historical incident is verified (preflight and deploy only)"
+        type: boolean
+        default: false
       expected_worker_version_sha256:
-        description: "Historical settlement only: SHA-256 of the current Worker version serving 100%"
+        description: "Historical settlement or pilot: SHA-256 of the current Worker version serving 100%"
         type: string
         required: false
       backup_run_id:
-        description: "Historical settlement deploy only: successful backup/restore of this SHA within one hour"
+        description: "Historical settlement or pilot deploy: successful backup/restore of this SHA within one hour"
         type: string
         required: false
 
@@ -77,6 +81,7 @@ jobs:
           OPERATION: ${{ inputs.operation }}
           HISTORICAL_DAILY_PROBE: ${{ inputs.historical_daily_probe }}
           HISTORICAL_DAILY_SETTLEMENT: ${{ inputs.historical_daily_settlement }}
+          HISTORICAL_DAILY_PILOT: ${{ inputs.historical_daily_pilot }}
           EXPECTED_WORKER_VERSION_SHA256: ${{ inputs.expected_worker_version_sha256 }}
           BACKUP_RUN_ID: ${{ inputs.backup_run_id }}
         run: |
@@ -86,8 +91,9 @@ jobs:
           if [ "${HISTORICAL_DAILY_PROBE:-false}" = true ]; then
             [[ "$OPERATION" = preflight || "$OPERATION" = deploy ]] || exit 1
           fi
-          if [ "${HISTORICAL_DAILY_SETTLEMENT:-false}" = true ]; then
+          if [[ "${HISTORICAL_DAILY_SETTLEMENT:-false}" = true || "${HISTORICAL_DAILY_PILOT:-false}" = true ]]; then
             [[ "${HISTORICAL_DAILY_PROBE:-false}" = false && "$GITHUB_RUN_ATTEMPT" = 1 ]] || exit 1
+            [[ "${HISTORICAL_DAILY_SETTLEMENT:-false}" = false || "${HISTORICAL_DAILY_PILOT:-false}" = false ]] || exit 1
             [[ "$OPERATION" = preflight || "$OPERATION" = deploy ]] || exit 1
             [[ "$EXPECTED_WORKER_VERSION_SHA256" =~ ^[0-9a-f]{64}$ ]] || exit 1
             if [ "$OPERATION" = deploy ]; then
@@ -112,8 +118,8 @@ jobs:
       - name: Install dependencies without lifecycle scripts
         shell: bash
         run: npm ci --ignore-scripts
-      - name: Verify current main for historical settlement
-        if: inputs.historical_daily_settlement
+      - name: Verify current main for historical activation
+        if: inputs.historical_daily_settlement || inputs.historical_daily_pilot
         shell: bash
         run: test "$(git ls-remote origin refs/heads/main | cut -f1)" = "$GITHUB_SHA"
       - name: Release operation
@@ -127,8 +133,11 @@ jobs:
           CONFIRMATION: ${{ inputs.confirmation }}
           HISTORICAL_DAILY_PROBE: ${{ inputs.historical_daily_probe }}
           HISTORICAL_DAILY_SETTLEMENT: ${{ inputs.historical_daily_settlement }}
+          HISTORICAL_DAILY_PILOT: ${{ inputs.historical_daily_pilot }}
           EXPECTED_WORKER_VERSION_SHA256: ${{ inputs.expected_worker_version_sha256 }}
           BACKUP_RUN_ID: ${{ inputs.backup_run_id }}
-          GITHUB_TOKEN: ${{ inputs.historical_daily_settlement && inputs.operation == 'deploy' && github.token || '' }}
-          MALIPANG_HISTORICAL_DAILY_PROBE: ${{ (inputs.historical_daily_probe || inputs.historical_daily_settlement) && secrets.MALIPANG_HISTORICAL_DAILY_PROBE || '' }}
+          GITHUB_TOKEN: ${{ (inputs.historical_daily_settlement || inputs.historical_daily_pilot) && inputs.operation == 'deploy' && github.token || '' }}
+          MALIPANG_HISTORICAL_DAILY_PROBE: ${{ (inputs.historical_daily_probe || inputs.historical_daily_settlement || inputs.historical_daily_pilot) && secrets.MALIPANG_HISTORICAL_DAILY_PROBE || '' }}
+          MALIPANG_ADMIN_TOKEN: ${{ inputs.historical_daily_pilot && secrets.MALIPANG_ADMIN_TOKEN || '' }}
+          MALIPANG_WORKER_URL: ${{ inputs.historical_daily_pilot && vars.MALIPANG_WORKER_URL || '' }}
         run: node scripts/prod-release.mjs | tee -a "$GITHUB_STEP_SUMMARY"

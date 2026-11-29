@@ -24,9 +24,13 @@ Worker ที่รองรับ `CHECK_HISTORICAL_SETTLEMENT` ใช้ได
 
 ตัวรัน `CHECK_HISTORICAL_SETTLEMENT_PAIRED` ตรวจจังหวะ `PROBE` ต่อด้วย `CHECK` บน Worker รุ่นเดียวกันขณะปิดสิทธิ์ SETTLE. หากขั้นตรวจซ้ำล้ม ตัวรันรายงานเฉพาะรหัสขั้นและรหัสสาเหตุที่อนุญาต. [ขั้นตอนตรวจ](ISSUE296_EXACT_HELD_DAILY_TH.md#ตรวจความพร้อมก่อน-batch-แบบอ่านอย่างเดียว)
 
+หลัง PROBE สดได้ `MATCHED`, ตัวรัน `SETTLE_HISTORICAL` รอ 65 วินาที แล้วตรวจ main, Worker และอายุ backup ซ้ำก่อนส่งครั้งเดียว. Worker อ่านหลักฐานใหม่ก่อนบันทึกตามเดิม. การตรวจอ่านอย่างเดียววันที่ 29 พ.ย. 2569 พบ Sheets `429` ที่ `FINAL_LEGACY_COVERAGE`. [ผลรัน 46224188833](https://github.com/Eak-dev/malipang-shop/actions/runs/46224188833) · [ขั้นตอนบันทึก](ISSUE296_EXACT_HELD_DAILY_TH.md#ตรวจกริดและบันทึกผลหนึ่งครั้ง)
+
 การซ้อม batch ของ #296 ใช้ SQL ชุดเดียวกับ Worker บน SQLite ที่กู้จาก backup ส่วนตัวที่ระบุ ตรวจผลในธุรกรรมแล้ว rollback. `VERIFIED_ON_COPY` ยืนยันผลบนสำเนานั้น ข้อผิดพลาด HTTP 409 เดิมและการส่ง batch ผ่าน D1 ต้องอาศัยหลักฐานจากรันจริง. [ขั้นตอนซ้อมบนสำเนา](ISSUE296_EXACT_HELD_DAILY_TH.md#ซ้อม-batch-บนสำเนาแยก)
 
 [โหมดเปิด SETTLE สำหรับเหตุเดิม](ISSUE296_EXACT_HELD_DAILY_TH.md#เปิดสิทธิ์บน-worker-สำหรับเหตุเดียว) จำกัด Preflight และ Deploy ด้วย SHA, Worker ที่รับทราฟฟิกทั้งหมด, backup/restore และหลักฐาน D1. อนุญาตให้เปลี่ยนค่าที่ตั้งไว้สี่ชื่อโดยใช้ pin จาก Environment `production`. สถานะการเปิดใช้ต้องอ้างผลรันและ readback ของ Worker จริง.
+
+[โปรไฟล์ pilot หลัง SETTLE](ISSUE296_NORMAL_QUEUE_PILOT_TH.md#ส่งต่องานแรกจากหลักฐานย้อนหลัง) ตรวจผล A, claim เดิมและ ledger ก่อนเปลี่ยนเฉพาะสองค่าเปิด pilot และปิด normal expense recovery. เมื่อ B จบ `FULL_READBACK` ตรวจ DAILY, RAW และ DETAIL กับ D1 บน Worker รุ่นที่จองไว้. ต้องมีผลที่ตรงกันก่อนขยายคิวทีละรายการ.
 
 ## ภาพรวมระบบ
 

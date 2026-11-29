@@ -75,11 +75,12 @@ const storedPreimage=`SELECT preimage_digest FROM stable_expense_projection_prei
  AND source_version=? AND source_digest=? AND preimage_width=?`;
 const historicalAuditAction='ISSUE296_HISTORICAL_DAILY_SETTLED';
 const historicalAuditReason='APPROVED_HISTORICAL_DAILY_RECEIPT';
-const historicalAuditId=(e:FailedDailyIncidentEvidence)=>'issue296:historical-daily:'+JSON.stringify([e.spreadsheet_id,e.claim_token]);
+type HistoricalAuditIdentity=Pick<FailedDailyIncidentEvidence,'spreadsheet_id'|'claim_token'|'entity_id'>;
+const historicalAuditId=(e:HistoricalAuditIdentity)=>'issue296:historical-daily:'+JSON.stringify([e.spreadsheet_id,e.claim_token]);
 const historicalAuditGuard=`(SELECT count(*) FROM sqlite_master WHERE type='trigger' AND tbl_name='admin_audit' AND name IN
  ('issue296_historical_daily_audit_no_update','issue296_historical_daily_audit_no_delete','issue296_historical_daily_audit_no_replace'))=3`;
 const historicalAuditProof=`SELECT 1 FROM admin_audit WHERE id=? AND action=? AND entity_key=? AND reason=? AND before_json IS NULL AND after_json=?`;
-const historicalAuditArgs=(e:FailedDailyIncidentEvidence,receipt:string,approval:string,preimage:string)=>
+const historicalAuditArgs=(e:HistoricalAuditIdentity,receipt:string,approval:string,preimage:string)=>
  [historicalAuditId(e),historicalAuditAction,e.entity_id,historicalAuditReason,JSON.stringify([receipt,approval,preimage])];
 
 export function historicalDailySettlementDigest(fingerprint:string,receipt:string,preimage:string):Promise<string>{
@@ -138,16 +139,21 @@ export function prepareExactDailySettlementBatch(db:D1Database,e:FailedDailyInci
  return {statements:history?[update,preimage,history,assertion]:[update,preimage,assertion],audit};
 }
 
+/** Retained A audit proof remains usable after the approved handover replaces A's claim. */
+export function verifiedHistoricalDailyAudit(e:HistoricalAuditIdentity,preimageDigest:string,historical:HistoricalBatchProof){
+ return {sql:`${historicalAuditGuard} AND EXISTS(${historicalAuditProof})`,
+  args:historicalAuditArgs(e,historical.receiptDigest,historical.settlementDigest,preimageDigest)};
+}
+
 /** Atomic D1 predicate for the verified projection, immutable preimage and exact proof kind. */
 export function verifiedHeldDailyGuard(e:FailedDailyIncidentEvidence,preimageDigest:string,
  historical?:HistoricalBatchProof){
  if(e.projection_state!=='VERIFIED'||!hash.test(preimageDigest))throw Error('EXACT_HELD_DAILY_INVALID');
  const guard=exactEvidenceGuard(e);
- const auditCondition=historical?`${historicalAuditGuard} AND EXISTS(${historicalAuditProof})`:
-  'NOT EXISTS(SELECT 1 FROM admin_audit WHERE id=?)';
- const auditArgs=historical?historicalAuditArgs(e,historical.receiptDigest,historical.settlementDigest,preimageDigest):[historicalAuditId(e)];
- return {sql:`(${guard.sql} AND EXISTS(${storedPreimage} AND preimage_digest=?) AND ${auditCondition})`,
-  args:[...guard.args,e.spreadsheet_id,e.entity_id,e.sheet_id,e.sheet_name,e.source_version,e.source_digest,e.before_columns,preimageDigest,...auditArgs]};
+ const audit=historical?verifiedHistoricalDailyAudit(e,preimageDigest,historical):
+  {sql:'NOT EXISTS(SELECT 1 FROM admin_audit WHERE id=?)',args:[historicalAuditId(e)]};
+ return {sql:`(${guard.sql} AND EXISTS(${storedPreimage} AND preimage_digest=?) AND ${audit.sql})`,
+  args:[...guard.args,e.spreadsheet_id,e.entity_id,e.sheet_id,e.sheet_name,e.source_version,e.source_digest,e.before_columns,preimageDigest,...audit.args]};
 }
 
 /** D1-only settlement of a previously dispatched projection. The claim, source, failed job

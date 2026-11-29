@@ -45,12 +45,12 @@
     },
     {
       "issue": 296,
-      "title": "Diagnose final historical DAILY proof reads",
+      "title": "Pace historical settlement and gate the verified pilot",
       "mode": "MANAGED",
-      "primary_branch": "codex/issue296-final-proof-read-diagnostics",
+      "primary_branch": "codex/issue296-paced-historical-release",
       "target_branch": "main",
       "coordination_chat": "[ผู้ประสานงาน] MaliPang ทีม Dev/QA",
-      "reason": "One SETTLE after a matching probe held during final reads. Compare the same request cadence under the read-only profile and capture bounded evidence. AUTO_RELEASE limited to the #296/#348 checklist and owner conditions."
+      "reason": "Read-only reproduction verified Sheets quota pressure. Complete the paced historical settlement and exact post-settlement pilot/readback in order. AUTO_RELEASE remains limited to #296/#348."
     },
     {
       "issue": 299,
@@ -82,28 +82,58 @@
     {
       "scope": "remote",
       "source": "canonical-github",
-      "branch": "codex/issue296-final-proof-read-diagnostics",
-      "source_sha": "326a0bdcd996b529496134606e9d151f254f2631",
+      "branch": "codex/issue296-paced-historical-release",
+      "source_sha": "a34f93063d658d028fea46f3182a3c51e2a218d2",
       "issues": [
         296
       ],
       "pull_requests": [],
       "status": "ACTIVE",
-      "observed_at": "2026-11-29T03:52:08Z",
-      "reason": "Verified remote implementation commit before registry update. Target main. AUTO_RELEASE limited to #296/#348."
+      "observed_at": "2026-11-29T04:23:21Z",
+      "reason": "Implementation commit was verified on the remote before this registry change. AUTO_RELEASE for the named checklist."
+    },
+    {
+      "scope": "local",
+      "source": "issue348-sealed-advance-receipt",
+      "branch": "codex/issue296-paced-historical-release",
+      "source_sha": "a34f93063d658d028fea46f3182a3c51e2a218d2",
+      "issues": [
+        296
+      ],
+      "pull_requests": [],
+      "status": "ACTIVE",
+      "observed_at": "2026-11-29T04:23:21Z",
+      "reason": "Observed implementation commit in the coordinated worktree. Verified canonical base 29448ec01300a20b229dcc09ff0dd2f96d0a5ab9."
+    },
+    {
+      "scope": "remote",
+      "source": "canonical-github",
+      "branch": "codex/issue296-final-proof-read-diagnostics",
+      "source_sha": "1b999f7c0fb7e81b52f4137bf5e4d136deaa5855",
+      "issues": [
+        296
+      ],
+      "pull_requests": [
+        377
+      ],
+      "status": "INTEGRATED",
+      "observed_at": "2026-11-29T04:23:21Z",
+      "reason": "PR #377 squashed to 29448ec01300a20b229dcc09ff0dd2f96d0a5ab9. Exact main CI and read-only diagnostic deploy passed."
     },
     {
       "scope": "local",
       "source": "issue348-sealed-advance-receipt",
       "branch": "codex/issue296-final-proof-read-diagnostics",
-      "source_sha": "326a0bdcd996b529496134606e9d151f254f2631",
+      "source_sha": "1b999f7c0fb7e81b52f4137bf5e4d136deaa5855",
       "issues": [
         296
       ],
-      "pull_requests": [],
-      "status": "ACTIVE",
-      "observed_at": "2026-11-29T03:52:08Z",
-      "reason": "Verified implementation commit in the coordination worktree. Canonical base d17e353e0bb089aee4886a2ecb86db3171f96808."
+      "pull_requests": [
+        377
+      ],
+      "status": "INTEGRATED",
+      "observed_at": "2026-11-29T04:23:21Z",
+      "reason": "PR #377 squashed to 29448ec01300a20b229dcc09ff0dd2f96d0a5ab9. Exact main CI and read-only diagnostic deploy passed."
     },
     {
       "scope": "remote",

@@ -195,12 +195,12 @@ header{font:600 15px/1.4 -apple-system,'Thonburi',sans-serif;letter-spacing:.045
 <div class="notes">
 <div><h4>ตรวจ SETTLE แบบอ่านอย่างเดียว</h4><p><code>CHECK_HISTORICAL_SETTLEMENT_PAIRED</code> ส่ง PROBE ก่อน เมื่อ MATCHED และรุ่นเดิมจึงส่ง CHECK หนึ่งครั้ง. แบบครั้งเดียวส่ง CHECK ได้ทันที. HELD ช่วงอ่านยืนยันแสดงขั้นย่อยและเหตุผลที่อนุญาต</p></div>
 <div><h4>ซ้อม batch บนสำเนาแยก</h4><p>ดึง backup ส่วนตัวจาก R2 แล้วรัน SQL ของ Worker บน SQLite ตรวจผลและ rollback. VERIFIED_ON_COPY ยืนยันเฉพาะสำเนา</p></div></div>
-<aside class="alert"><b>ใบรับเฉพาะเหตุ #296</b> PROBE ที่ MATCHED คง DAILY ใน IN_FLIGHT. หลังเปิด Worker ผ่าน Preflight และ backup ให้ตรวจ PROBE สดก่อน SETTLE_HISTORICAL แล้วอ่าน INSPECT_HISTORICAL แม้คำตอบหาย. คง claim A จนถึงขั้นจอง B ที่อนุมัติแยก</aside>
-<footer><span>หลักฐาน &nbsp; <a href="https://github.com/Eak-dev/malipang-shop/blob/main/docs/ISSUE296_EXACT_HELD_DAILY_TH.md#ตรวจความพร้อมก่อน-batch-แบบอ่านอย่างเดียว">ขั้นตรวจแบบอ่านอย่างเดียว</a> · <a href="https://github.com/Eak-dev/malipang-shop/blob/main/docs/ISSUE296_EXACT_HELD_DAILY_TH.md#ซ้อม-batch-บนสำเนาแยก">ขั้นซ้อม batch</a> · <a href="https://github.com/Eak-dev/malipang-shop/blob/05fd3ebd3a0b04ab62e2eee85cfa8f4179315537/src/admin/exact-daily-settlement.ts">การพิสูจน์และอ่านผล DAILY</a> · <a href="https://github.com/Eak-dev/malipang-shop/blob/05fd3ebd3a0b04ab62e2eee85cfa8f4179315537/src/admin/parked-expense-handover.ts">การส่งมอบล็อก</a> · <a href="https://github.com/Eak-dev/malipang-shop/blob/05fd3ebd3a0b04ab62e2eee85cfa8f4179315537/scripts/prod-normal-queue-pilot.mjs">คำสั่งผู้ดูแล</a></span><span>5 / 8</span></footer>
+<aside class="alert"><b>SETTLE_HISTORICAL</b> หลังได้ MATCHED สด รอ 65 วินาที แล้วตรวจ main, Worker และอายุ backup ซ้ำก่อนส่งครั้งเดียว. Worker ตรวจกริดใหม่ครบทุกขั้น แล้วใช้ INSPECT_HISTORICAL ยืนยัน VERIFIED, preimage และ audit แม้คำตอบหาย. คง claim A ก่อนจอง B</aside>
+<footer><span>หลักฐาน &nbsp; <a href="https://github.com/Eak-dev/malipang-shop/blob/main/docs/ISSUE296_EXACT_HELD_DAILY_TH.md#ตรวจความพร้อมก่อน-batch-แบบอ่านอย่างเดียว">ขั้นตรวจแบบอ่านอย่างเดียว</a> · <a href="https://github.com/Eak-dev/malipang-shop/blob/main/docs/ISSUE296_EXACT_HELD_DAILY_TH.md#ซ้อม-batch-บนสำเนาแยก">ขั้นซ้อม batch</a> · <a href="https://github.com/Eak-dev/malipang-shop/blob/main/docs/ISSUE296_EXACT_HELD_DAILY_TH.md#การบันทึกผลย้อนหลังใน-d1">ขั้นบันทึกย้อนหลัง</a> · <a href="https://github.com/Eak-dev/malipang-shop/blob/05fd3ebd3a0b04ab62e2eee85cfa8f4179315537/src/admin/exact-daily-settlement.ts">การพิสูจน์และอ่านผล DAILY</a> · <a href="https://github.com/Eak-dev/malipang-shop/blob/05fd3ebd3a0b04ab62e2eee85cfa8f4179315537/src/admin/parked-expense-handover.ts">การส่งมอบล็อก</a> · <a href="https://github.com/Eak-dev/malipang-shop/blob/05fd3ebd3a0b04ab62e2eee85cfa8f4179315537/scripts/prod-normal-queue-pilot.mjs">คำสั่งผู้ดูแล</a></span><span>5 / 8</span></footer>
 </section>
 <section id="p6" class="page">
 <header><span>MaliPang Backend V5.2</span><span>22 พ.ย. 2569 &nbsp; / &nbsp; 06</span></header>
-<h1>งานทดลองจบรอบด้วยผลใด</h1><p class="lead">เมื่อใช้ใบรับย้อนหลัง ให้ตรวจกริด A ใหม่และยืนยัน audit ในธุรกรรมจอง B. จากนั้นคิวทำงานและตัวรันติดตาม B ด้วย release schema 0068</p>
+<h1>งานทดลองจบรอบด้วยผลใด</h1><p class="lead">เมื่อ A เป็น VERIFIED พร้อม preimage, audit และ claim เดิม ให้เปิด pilot ด้วยสอง flag ที่อนุมัติ. ตรวจกริด A ใหม่ก่อนจอง B หนึ่งรายการ</p>
 <svg xmlns="http://www.w3.org/2000/svg" class="state-map" width="100%" viewBox="0 0 1040 355" role="img" aria-label="หลังจองงานเดียว คิวทำงานขนานกับตัวรันที่อ่านสถานะและตรวจผลจบรอบ">
 <defs><marker id="flow6arr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M0 0L10 5L0 10Z" fill="#42677a"/></marker></defs>
 <path d="M258 112H287V45H320" fill="none" stroke="#42677a" stroke-width="1.8" marker-end="url(#flow6arr)"/>
@@ -238,7 +238,7 @@ header{font:600 15px/1.4 -apple-system,'Thonburi',sans-serif;letter-spacing:.045
 <text x="708" y="214" font-size="14.5" fill="#2c4c60">พักหรือล้มเหลว ลองอ่าน DAILY ครั้งเดียว</text>
 </g>
 <g><rect x="4" y="282" width="304" height="73" rx="8" fill="#e8f5f0" stroke="#277964" stroke-width="1.5"/>
-<text x="17" y="306" font-size="17" fill="#142b40" font-weight="bold">จบ · ยืนยันสำเร็จ 1 รายการ</text>
+<text x="17" y="306" font-size="17" fill="#142b40" font-weight="bold">จบ · งานทดลอง 1 รายการ</text>
 <text x="17" y="329" font-size="14.5" fill="#2c4c60">งานและ epoch ปิดครบ แถวตรงกับ D1</text>
 <text x="17" y="348" font-size="14.5" fill="#2c4c60">และ proof ก่อน–หลังอ่านตรงกัน</text>
 </g>
@@ -253,15 +253,15 @@ header{font:600 15px/1.4 -apple-system,'Thonburi',sans-serif;letter-spacing:.045
 <text x="726" y="348" font-size="14.5" fill="#2c4c60">หรือสถานะระหว่างตรวจเปลี่ยนไป</text>
 </g>
 <text x="502" y="123" font-size="13" font-weight="bold" fill="#365065">CONTINUE กลับเข้าคิวเดิม</text>
-<text x="186" y="273" font-size="13" font-weight="bold" fill="#365065">ครบทุกหลักฐาน</text>
+<text x="186" y="273" font-size="13" font-weight="bold" fill="#365065">งานจบและ DAILY ตรง</text>
 <text x="519" y="272" font-size="13" font-weight="bold" fill="#365065">พบสถานะพักหรือล้มเหลว</text>
 <text x="869" y="272" font-size="13" font-weight="bold" fill="#365065">ยืนยันไม่ได้</text>
 </svg>
 <div class="notes">
 <div><h4>เงื่อนไขของงานที่เลือก</h4><p>เลือกงาน CONFIRMED รุ่น 1 เดือนปัจจุบันตามเวลาไทย หลัง cutover สถานะ PENDING ที่ถึงเวลาทำและยังไม่เคยลองส่ง เรียงตามเวลาอัปเดตและรหัสรายการ</p></div>
 <div><h4>เมื่อครบเวลารอ</h4><p>ตัวรันอ่านทันทีและรอเพิ่มได้ 15 รอบ รอบละหนึ่งนาที เมื่อหมดเวลาหรือหลักฐานเปลี่ยน ให้ใช้ FINISH_PILOT อ่านงานเดิมต่อ งานในคิวยังมีสถานะของตัวเอง</p></div></div>
-<aside class="alert"><b>ขอบเขตของภาพ</b> เส้นทางนี้ต้องเปิด recovery gate และโหมดทดลองเฉพาะงาน ปิดการเลือกงานถัดไปอัตโนมัติ รวมถึงผ่าน UAT และ release gate ก่อนทดสอบจริง</aside>
-<footer><span>หลักฐาน &nbsp; <a href="https://github.com/Eak-dev/malipang-shop/blob/05fd3ebd3a0b04ab62e2eee85cfa8f4179315537/src/db/repositories.ts">ตัวกู้คิว</a> · <a href="https://github.com/Eak-dev/malipang-shop/blob/05fd3ebd3a0b04ab62e2eee85cfa8f4179315537/src/index.ts">ตัวส่งกลับเข้าคิว</a> · <a href="https://github.com/Eak-dev/malipang-shop/blob/05fd3ebd3a0b04ab62e2eee85cfa8f4179315537/tests/insert-daily-writer.test.mjs">ทดสอบคิว</a> · <a href="https://github.com/Eak-dev/malipang-shop/blob/05fd3ebd3a0b04ab62e2eee85cfa8f4179315537/src/admin/normal-pilot-readback.ts">อ่านแถวเทียบ D1</a></span><span>6 / 8</span></footer>
+<aside class="alert"><b>ก่อนขยายคิว</b> ใช้ <code>FULL_READBACK</code> บน Worker รุ่นที่จอง B ตรวจ DAILY, RAW และ DETAIL เทียบ D1. ต้องได้ <code>PILOT_HISTORICAL_PROJECTIONS_MATCHED</code>. ก่อนจองย้อนรุ่นได้ หลังจองให้คงรุ่นเดิมเพื่อกระทบยอด</aside>
+<footer><span>หลักฐาน &nbsp; <a href="https://github.com/Eak-dev/malipang-shop/blob/05fd3ebd3a0b04ab62e2eee85cfa8f4179315537/src/db/repositories.ts">ตัวกู้คิว</a> · <a href="https://github.com/Eak-dev/malipang-shop/blob/05fd3ebd3a0b04ab62e2eee85cfa8f4179315537/src/index.ts">ตัวส่งกลับเข้าคิว</a> · <a href="https://github.com/Eak-dev/malipang-shop/blob/05fd3ebd3a0b04ab62e2eee85cfa8f4179315537/tests/insert-daily-writer.test.mjs">ทดสอบคิว</a> · <a href="https://github.com/Eak-dev/malipang-shop/blob/05fd3ebd3a0b04ab62e2eee85cfa8f4179315537/src/admin/normal-pilot-readback.ts">อ่านแถวเทียบ D1</a> · <a href="https://github.com/Eak-dev/malipang-shop/blob/main/docs/ISSUE296_NORMAL_QUEUE_PILOT_TH.md#ส่งต่องานแรกจากหลักฐานย้อนหลัง">คู่มือส่งต่อ B</a></span><span>6 / 8</span></footer>
 </section>
 <section id="p7" class="page">
 <header><span>MaliPang Backend V5.2</span><span>22 พ.ย. 2569 &nbsp; / &nbsp; 07</span></header>

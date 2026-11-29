@@ -50,6 +50,10 @@ Worker ตรวจข้อมูล D1 แถวในชีตและป้
 
 Worker ตรวจว่ามองเห็นผลของงานบน release schema ได้ก่อนจอง อ่านกริด A ตามใบรับใหม่ และตรวจหลักฐานย้อนหลังซ้ำใน D1 batch เดียวกับการจอง B. เมื่อหลักฐานขัดกัน claim ของ A ยังอยู่. หลังจอง A คง REVIEW และ failed job ยังคง OPEN. หากคำตอบหาย ให้อ่าน audit การจองที่ตรงกับ Worker, งาน และหลักฐานเดิม แล้วติดตาม B ด้วย `FINISH_PILOT` โดยไม่ส่ง handover ซ้ำ. ขั้นนี้ติดตาม DAILY, RAW, DETAIL และ FINAL จาก D1 และเทียบ DAILY กลับจาก Sheets. ก่อนอนุมัติขยายคิว ให้เทียบ RAW และ DETAIL ที่เกี่ยวข้องใน Sheets ตามเกณฑ์ #296.
 
+1. หลังยืนยันผลของ A ให้เลือก `historical_daily_pilot=true` ใน `prod-release-migrate-deploy.yml` สำหรับ Preflight และ Deploy. ระบุ SHA เต็มของ `main` และ hash ของ Worker profile SETTLE ที่กำลังรับทราฟฟิกทั้งหมด. ตัวรันใช้ `INSPECT_HISTORICAL` ยืนยันหลักฐานย้อนหลังและตรวจ claim เดิม, ledger `0068` และการไม่มีงานเขียนอื่นที่กำลังทำงาน. Deploy ใช้ backup/restore ที่ผ่านบน SHA เดียวกันและอายุไม่เกินหนึ่งชั่วโมง.
+2. ยืนยัน `DEPLOY <sha7> CHANGES CONTINUOUS_NORMAL_EXPENSE_RECOVERY_ENABLED,CONTINUOUS_NORMAL_QUEUE_PILOT_ENABLED`. อ่านค่า Worker รุ่นที่ deploy กลับให้ตรงกับที่อนุมัติ โดยเปิด pilot และปิด normal expense recovery. หากต้อง rollback ก่อนจอง B ให้ยืนยันว่า claim และ epoch ของ B ยังไม่ถูกจอง. หลังจอง B ให้ใช้ Worker รุ่นที่จองงานเพื่อตรวจผลและกระทบยอด.
+3. หลัง `HANDOVER_HISTORICAL_ONE` และ B จบ ให้รัน `FULL_READBACK` บน Worker เดิมด้วย SHA และ hash เดิม, `OWNER APPROVES FULL_READBACK <sha7>` และการพักเขียนกับเฝ้าดู. Worker ผูกงานจาก audit การจองกับใบรับของ A แล้วอ่าน DAILY, RAW, DETAIL และรายงานเทียบ D1. ใช้ผล `PILOT_HISTORICAL_PROJECTIONS_MATCHED` ของรันนี้ก่อนส่ง `RUN_SERIAL`. หากตรวจไม่ผ่านให้คงสถานะเพื่อกระทบยอดก่อนจองงานถัดไป.
+
 Fingerprint ของ A ผูกกับ revision ต้นทางของ D1 หากมีธุรกรรมเปลี่ยน revision ระหว่างออกใบรับ, SETTLE และจอง B ให้หยุดตรวจหลักฐานและขออนุมัติสำหรับหลักฐานใหม่ ผล `MATCHED` เดิมใช้ข้าม revision ไม่ได้.
 
 `FINISH_STATUS` และ `FINISH_PROGRESS` สำหรับงานนอกรอบใช้ release schema `0068`. การตรวจในรอบต้องผูก `roundId` กับสมาชิกในรอบและยังใช้ schema ทดลองของ #348 ตามเดิม. การใช้ผลจบรอบเพื่อสืบทอดสิทธิ์เขียนยังใช้ guard ของรอบ.

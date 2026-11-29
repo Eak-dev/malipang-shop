@@ -45,12 +45,12 @@
     },
     {
       "issue": 296,
-      "title": "Pin historical probe release to the serving Worker after rollback",
+      "title": "Rehearse the historical settlement batch on an isolated backup",
       "mode": "MANAGED",
-      "primary_branch": "codex/issue296-live-probe-config-after-rollback",
+      "primary_branch": "codex/issue296-isolated-settlement-rehearsal",
       "target_branch": "main",
       "coordination_chat": "[ผู้ประสานงาน] MaliPang ทีม Dev/QA",
-      "reason": "After rollback, Preflight read stale settings from the inactive upload. The follow-up pins the historical probe release to the serving Worker. AUTO_RELEASE is limited to the #296/#348 checklist and owner conditions."
+      "reason": "The read-only CHECK passed before the write boundary. This follow-up rehearses the exact batch only on a restored copy. AUTO_RELEASE is limited to the #296/#348 checklist and owner conditions."
     },
     {
       "issue": 299,
@@ -82,13 +82,35 @@
     {
       "scope": "remote",
       "source": "canonical-github",
-      "branch": "codex/issue296-live-probe-config-after-rollback",
-      "source_sha": "43b36a7f0858d96139e6434450d6f45b65863bbe",
+      "branch": "codex/issue296-isolated-settlement-rehearsal",
+      "source_sha": "5e880ba533d6de625738267ea36b1e9456a4de47",
       "issues": [296],
       "pull_requests": [],
       "status": "ACTIVE",
-      "observed_at": "2026-11-29T02:51:03Z",
+      "observed_at": "2026-11-29T03:17:06Z",
       "reason": "Implementation commit observed on the remote before this registry change. Target main. AUTO_RELEASE limited to #296/#348."
+    },
+    {
+      "scope": "local",
+      "source": "issue348-sealed-advance-receipt",
+      "branch": "codex/issue296-isolated-settlement-rehearsal",
+      "source_sha": "5e880ba533d6de625738267ea36b1e9456a4de47",
+      "issues": [296],
+      "pull_requests": [],
+      "status": "ACTIVE",
+      "observed_at": "2026-11-29T03:17:06Z",
+      "reason": "Verified implementation commit in the coordination worktree. Canonical base ec839778034e1f1ba2760bd96c2d9d344b34e2fe."
+    },
+    {
+      "scope": "remote",
+      "source": "canonical-github",
+      "branch": "codex/issue296-live-probe-config-after-rollback",
+      "source_sha": "cc33f0685573fd4732b2d896d58927a1bd9a3549",
+      "issues": [296],
+      "pull_requests": [375],
+      "status": "INTEGRATED",
+      "observed_at": "2026-11-29T03:17:06Z",
+      "reason": "Remote head matches the head of PR #375, merged to ec839778034e1f1ba2760bd96c2d9d344b34e2fe. Preserve the ref pending lifecycle audit."
     },
     {
       "scope": "local",

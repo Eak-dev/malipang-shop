@@ -20,6 +20,8 @@ const {verifyReviewedDailyProjection}=require('../dist/sheets/continuous-daily-p
 const realStableNoticeStyle=notice.stableNoticeStyleFingerprint;
 const {cancelAtomicDailyCandidateUnderClaim}=require('../dist/sheets/atomic-daily-cancellation-candidate.js');
 const {dispatchStablePhase1}=require('../dist/sheets/stable-phase1-dispatch.js');
+const {holdPreCutoverUndoPair}=require('../dist/sheets/continuous-pre-cutover-undo-review.js');
+const queueWorker=require('../dist/index.js').default;
 const {rawCarrierHeaders,detailCarrierHeaders,ledgerCarrierFormulas,ledgerCarrierMarker,decodeLedgerCarrier,ledgerCarrierDisplay}=require('../dist/sheets/atomic-expense-ledger-template.js');
 
 // Test-only stub: lifecycle tests simulate an already admitted readiness gate.
@@ -31,7 +33,7 @@ const simulatedReadiness=require('../dist/sheets/continuous-notice-readiness.js'
 simulatedReadiness.noticeReadinessFingerprint=async()=> 'f'.repeat(64);
 simulatedReadiness.noticeReadinessReady=async()=>true;
 simulatedReadiness.noticeReadinessSql='(? IS NOT NULL AND ? IS NOT NULL AND ? IS NOT NULL AND ? IS NOT NULL)';
-async function fixture(preCutover=false,createAdmission=true,claim='claim',includeItem=false,dailySheet='draft',postingDate='2026-11-15'){
+async function fixture(preCutover=false,createAdmission=true,claim='claim',includeItem=false,dailySheet='draft',postingDate='2026-11-15',includePreCutoverUndo=false){
  const [year,month,day]=postingDate.split('-').map(Number);
  const h=expenseSqlite(),names=['getSheetGridInfo','getSpreadsheetSheetProperties','getSheetCellNumberFormats','batchGetSheetFormulaValues','batchGetSheetEffectiveSerialValues','batchUpdateSpreadsheetWithReply'],saved=Object.fromEntries(names.map(k=>[k,client[k]])),originalRoute=route.continuousDailyTarget,originalOwned=claimApi.stableWorkbookClaimOwned,originalCoverage=coverage.readLegacyDailyCoverage,prepare=h.DB.prepare,batch=h.DB.batch;
  h.DB.prepare=function(sql){const stmt=prepare.call(this,sql),run=stmt.run,all=stmt.all;stmt.run=async function(){return{...await run.call(this),success:true};};stmt.all=async function(){return{...await all.call(this),success:true};};return stmt;};h.DB.batch=async function(stmts){return(await batch.call(this,stmts)).map(x=>({...x,success:true}));};
@@ -45,6 +47,13 @@ async function fixture(preCutover=false,createAdmission=true,claim='claim',inclu
   h.sqlite.exec("INSERT INTO sync_jobs(job_id,entity_type,entity_key,entity_version,trace_id,status,attempt_count,updated_at,lease_until,lease_token) VALUES('job','EXPENSE','exp_test',1,'fixture','PROCESSING',1,'now','2099-01-01T00:00:00.000Z','lease')");
  };
  if(preCutover){createSource();h.sqlite.exec("UPDATE sync_jobs SET status='PENDING',lease_token=NULL,lease_until=NULL WHERE job_id='job'");}
+ if(includePreCutoverUndo)h.sqlite.exec(`
+   INSERT INTO expense_events(expense_id,message_id,line_user_id,description,amount_satang,payment_key,source_wallet,category,transaction_date,status,created_at,updated_at,version)
+   VALUES('exp_old_cancel','old-message','fixture-user','old-cancel',123,'transfer','SHOP_BANK','ingredients','2020-01-01','CANCELLED','2020-01-01T00:00:00.000Z','2020-01-01T00:00:01.000Z',2);
+   INSERT INTO sync_jobs(job_id,entity_type,entity_key,entity_version,trace_id,status,attempt_count,last_error,updated_at)
+   VALUES('old-confirm','EXPENSE','exp_old_cancel',1,'old-confirm-trace','PENDING',0,'STABLE_SHEETS_PACING_BLOCKED','now'),
+         ('old-undo','EXPENSE','exp_old_cancel',2,'old-undo-trace','PENDING',0,NULL,'now');
+ `);
  const revision=h.sqlite.prepare('SELECT revision FROM stable_source_revision WHERE singleton=1').get().revision;
  await h.DB.batch(continuousDailyCutoverStatements(h.env,{book:'book',legacySheetId:1,legacySheetName:'รายวัน',continuousSheetId:2,continuousSheetName:dailySheet,rawSheetId:3,rawSheetName:'raw_new',detailSheetId:4,detailSheetName:'detail_new',claim,revision,mustBeCancelledOrAbsentExpenseIds:['exp_absent1','exp_absent2']}));
  if(!preCutover)createSource();else h.sqlite.exec("UPDATE sync_jobs SET status='PROCESSING',lease_token='lease',lease_until='2099-01-01T00:00:00.000Z' WHERE job_id='job'");
@@ -695,6 +704,143 @@ test('Undo racing before any projection closes v1 in its exact epoch then v2 wit
  h.sqlite.exec("UPDATE stable_recovery_operations SET state='VERIFIED',verified_at='now' WHERE operation_token='claim-token-123'; UPDATE stable_recovery_epochs SET state='COMPLETE' WHERE epoch_id='epoch-v1'; UPDATE stable_workbook_claims SET operation_token='claim-token-456'; INSERT INTO stable_recovery_epochs(epoch_id,spreadsheet_id,state,target_type,target_key,target_version,created_at,updated_at) VALUES('epoch-v2','book','ARMED','EXPENSE','exp_test',2,'now','now'); INSERT INTO stable_recovery_operations(operation_token,epoch_id,state,admitted_at) VALUES('claim-token-456','epoch-v2','ADMITTED','now'); UPDATE sync_jobs SET status='PROCESSING',lease_token='lease-undo',lease_until='2099-01-01T00:00:00.000Z' WHERE job_id='cancel'");
  claimApi.withStableWorkbookClaim=async(_env,fn)=>fn('claim-token-456');const undo={kind:'SHEETS_SYNC',entityType:'EXPENSE',entityKey:'exp_test',entityVersion:2,traceId:'cancel'};assert.equal(await runStableExpenseCancellationJob(h.env,undo,'lease-undo'),'COMPLETED');assert.equal(h.sqlite.prepare("SELECT status FROM sync_jobs WHERE job_id='cancel'").get().status,'COMPLETED');assert.equal(h.writes(),0);
  }finally{claimApi.withStableWorkbookClaim=original;h.close()}});
+for(const firstVersion of [1,2])test(`pre-cutover Undo pair holds before the workbook notice when v${firstVersion} arrives first`,async()=>{
+ const h=await fixture(false,true,'claim',false,'draft','2026-11-15',true);
+ const begin=notice.beginStableNotice,end=notice.endStableNotice;
+ let pauseCalls=0;
+ try{
+  Object.assign(h.env,{STABLE_RECOVERY_GATE_ENABLED:'false',STABLE_SHEETS_PACING_ENABLED:'true'});
+  h.sqlite.exec("DELETE FROM stable_workbook_claims");
+  notice.beginStableNotice=async(_env,token,_budget,before)=>{
+   await before();
+   pauseCalls++;
+   h.sqlite.prepare("UPDATE stable_workbook_claims SET notice_stamp='fixture-stamp',notice_identity='fixture-identity' WHERE operation_token=?").run(token);
+  };
+  notice.endStableNotice=async()=>{};
+  const id='exp_old_cancel';
+  const message=version=>({kind:'SHEETS_SYNC',entityType:'EXPENSE',entityKey:id,entityVersion:version,traceId:version===1?'old-confirm-trace':'old-undo-trace'});
+  const inspect=()=>h.sqlite.prepare("SELECT entity_version version,status,attempt_count attempts,last_error reason,lease_token lease,lease_until lease_until,updated_at FROM sync_jobs WHERE entity_key=? ORDER BY entity_version").all(id).map(row=>({...row}));
+  const first=message(firstVersion);
+  if(firstVersion===2)first.traceId='stale-queue-trace';
+  assert.equal(await dispatchStablePhase1(h.env,first,1),'REVIEW');
+  assert.equal(pauseCalls,0);
+  assert.equal(h.writes(),0);
+  assert.equal(h.sqlite.prepare("SELECT count(*) n FROM stable_workbook_claims").get().n,0);
+  const held=inspect();
+  assert.deepEqual(held.map(({updated_at,...row})=>row),[1,2].map(version=>({version,status:'REVIEW',attempts:0,reason:'CONTINUOUS_CANCEL_PRE_CUTOVER_REVIEW',lease:null,lease_until:null})));
+  assert.deepEqual(await Promise.all([dispatchStablePhase1(h.env,message(1),2),dispatchStablePhase1(h.env,message(2),2)]),['REVIEW','REVIEW']);
+  assert.deepEqual(inspect(),held);
+  assert.equal(pauseCalls,0);
+  assert.equal(h.sqlite.prepare("SELECT count(*) n FROM stable_workbook_claims").get().n,0);
+  assert.deepEqual({...h.sqlite.prepare("SELECT status,version FROM expense_events WHERE expense_id=?").get(id)},{status:'CANCELLED',version:2});
+ }finally{
+  notice.beginStableNotice=begin;
+  notice.endStableNotice=end;
+  h.close();
+ }
+});
+
+test('pre-cutover Undo pair hold declines an existing lease, journal, row index, extra version, or disabled flag',async()=>{
+ const cases=[
+  "UPDATE sync_jobs SET lease_token='other-lease',lease_until='2099-01-01T00:00:00.000Z' WHERE job_id='old-confirm'",
+  "INSERT INTO stable_projection_writes(spreadsheet_id,entity_type,entity_id,projection,sheet_id,sheet_name,source_version,source_digest,operation_token,state,updated_at) VALUES('book','EXPENSE','exp_old_cancel','DAILY',2,'draft',1,'"+'a'.repeat(64)+"','other-token','IN_FLIGHT','now')",
+  "INSERT INTO sheet_row_index(sheet_name,entity_key,row_number) VALUES('รายวัน','exp_old_cancel',4)",
+  "INSERT INTO sync_jobs(job_id,entity_type,entity_key,entity_version,trace_id,status,updated_at) VALUES('extra-job','EXPENSE','exp_old_cancel',3,'trace-extra','PENDING','now')",
+  null,
+ ];
+ for(const sql of cases){
+  const h=await fixture(false,true,'claim',false,'draft','2026-11-15',true);
+  try{
+   if(sql)h.sqlite.exec(sql);
+   else h.env.STABLE_SCOPED_REVIEW_ENABLED='false';
+   const job={kind:'SHEETS_SYNC',entityType:'EXPENSE',entityKey:'exp_old_cancel',entityVersion:2,traceId:'old-undo-trace'};
+   assert.equal(await holdPreCutoverUndoPair(h.env,job),false);
+   assert.equal(h.sqlite.prepare("SELECT count(*) n FROM sync_jobs WHERE entity_key=? AND entity_version IN (1,2) AND status='PENDING'").get(job.entityKey).n,2);
+  }finally{h.close();}
+ }
+});
+
+test('pre-cutover Undo pair hold respects membership at cutover even with an earlier application timestamp',async()=>{
+ const h=await fixture(true,false);
+ try{
+  h.sqlite.exec(`
+    UPDATE expense_events SET status='CANCELLED',version=2,created_at='2020-01-01T00:00:00.000Z',updated_at='2020-01-01T00:00:01.000Z' WHERE expense_id='exp_test';
+    UPDATE sync_jobs SET status='PENDING',attempt_count=0,lease_token=NULL,lease_until=NULL WHERE job_id='job';
+    INSERT INTO sync_jobs(job_id,entity_type,entity_key,entity_version,trace_id,status,updated_at)
+    VALUES('undo','EXPENSE','exp_test',2,'undo-trace','PENDING','now');
+  `);
+  assert.equal(h.sqlite.prepare("SELECT count(*) n FROM continuous_daily_pre_cutover_expenses WHERE expense_id='exp_test'").get().n,1);
+  assert.equal(await holdPreCutoverUndoPair(h.env,{...h.job,entityVersion:2,traceId:'undo-trace'}),false);
+  assert.equal(h.sqlite.prepare("SELECT count(*) n FROM sync_jobs WHERE entity_key='exp_test' AND status='PENDING'").get().n,2);
+ }finally{h.close();}
+});
+
+for(const failAfterCommit of [false,true])test(`pre-cutover Undo queue retries D1 response failure ${failAfterCommit?'after':'before'} commit without recording a failed job`,async()=>{
+ const h=await fixture(false,true,'claim',false,'draft','2026-11-15',true);
+ const begin=notice.beginStableNotice,prepare=h.DB.prepare;
+ let injected=false,pauseCalls=0,acks=0,retries=0;
+ try{
+  Object.assign(h.env,{STABLE_RECOVERY_GATE_ENABLED:'false',STABLE_SHEETS_PACING_ENABLED:'true'});
+  h.sqlite.exec("DELETE FROM stable_workbook_claims");
+  notice.beginStableNotice=async()=>{pauseCalls++;throw Error('UNEXPECTED_NOTICE_WRITE');};
+  h.DB.prepare=function(sql){
+   const statement=prepare.call(this,sql);
+   if(!sql.startsWith('WITH pair AS MATERIALIZED'))return statement;
+   const all=statement.all;
+   statement.all=async function(){
+    if(injected)return all.call(this);
+    injected=true;
+    if(failAfterCommit)await all.call(this);
+    throw Error('synthetic D1 response failure');
+   };
+   return statement;
+  };
+  const job={kind:'SHEETS_SYNC',entityType:'EXPENSE',entityKey:'exp_old_cancel',entityVersion:2,traceId:'old-undo-trace'};
+  const deliver=attempts=>queueWorker.queue({queue:'malipang-jobs',messages:[{body:job,attempts,ack(){acks++;},retry(){retries++;}}]},h.env,{});
+  await deliver(1);
+  assert.equal(injected,true);
+  assert.equal(retries,1);
+  assert.equal(acks,0);
+  assert.equal(h.sqlite.prepare('SELECT count(*) n FROM failed_jobs').get().n,0);
+  await deliver(2);
+  assert.equal(acks,1);
+  assert.equal(retries,1);
+  assert.equal(h.sqlite.prepare('SELECT count(*) n FROM failed_jobs').get().n,0);
+  assert.equal(h.sqlite.prepare("SELECT count(*) n FROM sync_jobs WHERE entity_key=? AND status='REVIEW' AND last_error='CONTINUOUS_CANCEL_PRE_CUTOVER_REVIEW'").get(job.entityKey).n,2);
+  assert.equal(h.sqlite.prepare("SELECT count(*) n FROM stable_workbook_claims").get().n,0);
+  assert.equal(pauseCalls,0);
+ }finally{h.DB.prepare=prepare;notice.beginStableNotice=begin;h.close();}
+});
+
+test('normal post-cutover Undo still closes both untouched jobs',async()=>{
+ const h=await fixture(),begin=notice.beginStableNotice,end=notice.endStableNotice;
+ let pauseCalls=0,readyCalls=0;
+ try{
+  Object.assign(h.env,{STABLE_RECOVERY_GATE_ENABLED:'false',STABLE_SHEETS_PACING_ENABLED:'true'});
+  h.sqlite.exec(`
+    UPDATE expense_events SET status='CANCELLED',version=2,created_at='2020-01-01T00:00:00.000Z',updated_at='2020-01-01T00:00:01.000Z' WHERE expense_id='exp_test';
+    UPDATE sync_jobs SET status='PENDING',attempt_count=0,lease_token=NULL,lease_until=NULL WHERE job_id='job';
+    INSERT INTO sync_jobs(job_id,entity_type,entity_key,entity_version,trace_id,status,updated_at)
+    VALUES('undo','EXPENSE','exp_test',2,'undo-trace','PENDING','now');
+    DELETE FROM stable_workbook_claims;
+  `);
+  assert.equal(h.sqlite.prepare("SELECT count(*) n FROM continuous_daily_post_cutover_expenses WHERE expense_id='exp_test'").get().n,1);
+  notice.beginStableNotice=async(_env,_token,_budget,before)=>{await before();pauseCalls++;};
+  notice.endStableNotice=async()=>{readyCalls++;};
+  const undo={...h.job,entityVersion:2,traceId:'undo-trace'};
+  assert.equal(await dispatchStablePhase1(h.env,undo,1),'PROCESSED');
+  assert.equal(pauseCalls,1);
+  assert.equal(readyCalls,1);
+  assert.equal(h.writes(),0);
+  assert.equal(h.sqlite.prepare("SELECT count(*) n FROM stable_workbook_claims").get().n,0);
+  assert.equal(h.sqlite.prepare("SELECT count(*) n FROM sync_jobs WHERE entity_key='exp_test' AND status='COMPLETED' AND last_error='STABLE_CANCELLED_BEFORE_DISPATCH'").get().n,2);
+ }finally{
+  notice.beginStableNotice=begin;
+  notice.endStableNotice=end;
+  h.close();
+ }
+});
+
 test('Undo racing an in-flight projection keeps the original exact epoch on hold',async()=>{const h=await fixture(),original=claimApi.withStableWorkbookClaim;try{
  h.sqlite.exec("UPDATE expense_events SET status='CANCELLED',version=2,updated_at='2026-11-15T00:00:00.000Z' WHERE expense_id='exp_test'; INSERT INTO sync_jobs(job_id,entity_type,entity_key,entity_version,trace_id,status,updated_at) VALUES('cancel','EXPENSE','exp_test',2,'cancel','PENDING','now'); UPDATE stable_workbook_claims SET operation_token='claim-token-123'; INSERT INTO stable_recovery_epochs(epoch_id,spreadsheet_id,state,target_type,target_key,target_version,created_at,updated_at) VALUES('epoch-v1','book','ARMED','EXPENSE','exp_test',1,'now','now'); INSERT INTO stable_recovery_operations(operation_token,epoch_id,state,admitted_at) VALUES('claim-token-123','epoch-v1','ADMITTED','now')");
  h.sqlite.prepare("INSERT INTO stable_projection_writes(spreadsheet_id,entity_type,entity_id,projection,sheet_id,sheet_name,source_version,source_digest,operation_token,state,updated_at) VALUES('book','EXPENSE','exp_test','DAILY',2,'draft',1,?,'previous-token','IN_FLIGHT','now')").run('a'.repeat(64));

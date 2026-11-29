@@ -14,6 +14,7 @@ import {runStableExpenseCancellationJob} from './stable-expense-cancellation-job
 import {recordCanaryDuplicateDelivery} from './canary-duplicate-receipt';
 import {normalNoticeHandoffReady} from './continuous-normal-notice-handoff';
 import {assertContinuousNoticeActivation} from './continuous-notice-activation';
+import {holdPreCutoverUndoPair} from './continuous-pre-cutover-undo-review';
 
 /** BLOCKED: the workbook claim awaits operator review. The durable outbox row
  * is kept unchanged and scheduled recovery re-sends it after the review. */
@@ -60,6 +61,7 @@ export async function dispatchStablePhase1(env:Env,job:SheetsSyncJob,attempt=1,i
   }
  }
  if(job.entityType!=='EXPENSE'&&job.entityType!=='PERSONAL_USE'){try{return await withStableWorkbookClaim(env,()=>syncJob(env,job,attempt),job);}catch(error){if(error instanceof Error&&error.message===STABLE_NONFINANCIAL_COMPLETION_UNCERTAIN)return 'REVIEW';if(error instanceof Error&&[STABLE_TERMINAL_HOLD,STABLE_NONFINANCIAL_JOB_CLOSED].includes(error.message))return 'BLOCKED';throw error;}}
+ if(dailyTarget&&await holdPreCutoverUndoPair(env,job))return 'REVIEW';
  // An unattempted Undo whose original confirmation already needs review
  // cannot prove an unwritten predecessor. Hold this exact job before taking
  // a workbook claim or writing the notice, so it cannot fence unrelated work.

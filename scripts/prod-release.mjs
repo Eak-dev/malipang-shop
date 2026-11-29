@@ -20,13 +20,34 @@ import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {pathToFileURL} from 'node:url';
 import {localMigrations,pendingMigrations,sha256Hex} from './prod-ops-snapshot.mjs';
-import {HISTORICAL_DAILY_PIN,parseProbeEvidence} from './prod-historical-daily-probe.mjs';
+import {HISTORICAL_BACKUP_MAX_AGE_MS,HISTORICAL_DAILY_PIN,historicalBackupFresh,parseProbeEvidence,settlementDigest} from './prod-historical-daily-probe.mjs';
+import {requireVerifiedBackup} from './prod-monthly-report.mjs';
+import {verifyVersion} from './issue248-version-proof.mjs';
 
 export const DB='malipang-v5-2',WORKER='malipang-backend-v5-2',BUCKET='malipang-private-backups',RECORD_PREFIX='release-versions/';
 const MIGRATION=/^\d{4}_[a-z0-9_]{1,80}\.sql$/;
 const VERSION_ID=/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const VAR_NAME=/^[A-Z][A-Z0-9_]{0,63}$/;
 const RUN_ID=/^[1-9][0-9]{0,19}$/;
+const SETTLEMENT_PIN='EXACT_DAILY_HISTORICAL_SETTLEMENT_SHA256';
+const settlementFlags={EXACT_DAILY_SETTLEMENT_ENABLED:'true',MONTHLY_REPORT_OPERATOR_ENABLED:'false',STABLE_RECOVERY_GATE_ENABLED:'true'};
+const settlementChanges=[SETTLEMENT_PIN,...Object.keys(settlementFlags)].sort().join(',');
+const competingOperators=['CONTINUOUS_NORMAL_EXPENSE_RECOVERY_ENABLED','CONTINUOUS_NORMAL_QUEUE_PILOT_ENABLED',
+  'CONTINUOUS_REVIEW_CLOSE_ENABLED','CONTINUOUS_REVOKE_REVIEW_CLOSE_ENABLED','CONTINUOUS_NOTICE_DISPATCH_ENABLED',
+  'CONTINUOUS_PUBLICATION_ENABLED','CONTINUOUS_NORMAL_NOTICE_HANDOFF_ENABLED','CONTINUOUS_CANARY_OPERATOR_ENABLED',
+  'CANARY_UNWRITTEN_RECOVERY_ENABLED','CONTINUOUS_CUTOVER_OPERATOR_ENABLED','CONTINUOUS_CUTOVER_PREWRITE_REVIEW_ENABLED',
+  'CONTINUOUS_VIEWS_INCIDENT_RECOVERY_ENABLED'];
+const settlementStateSql=`SELECT
+  (SELECT count(*) FROM sqlite_master WHERE type='trigger' AND tbl_name='admin_audit' AND name IN
+    ('issue296_historical_daily_audit_no_update','issue296_historical_daily_audit_no_delete','issue296_historical_daily_audit_no_replace')) AS guards,
+  (SELECT count(*) FROM stable_projection_writes p JOIN stable_workbook_claims c ON c.spreadsheet_id=p.spreadsheet_id
+    AND c.operation_token=p.operation_token WHERE c.state='REVIEW' AND c.phase='OPERATION'
+    AND c.review_reason='INSERT_DAILY_SNAPSHOT_UNVERIFIED' AND p.entity_type='EXPENSE' AND p.projection='DAILY' AND p.state='IN_FLIGHT') AS held_daily,
+  (SELECT count(*) FROM stable_workbook_claims) AS claims,
+  (SELECT count(*) FROM stable_recovery_epochs WHERE state IN ('ARMED','REVIEW')) AS epochs,
+  ((SELECT count(*) FROM sync_jobs WHERE status='PROCESSING') + (SELECT count(*) FROM staff_config_sync_outbox WHERE status='PROCESSING')) AS processing,
+  (SELECT count(*) FROM monthly_report_intents WHERE state IN ('IN_FLIGHT','RECEIPT_IN_FLIGHT','REVIEW')) AS owner_ops,
+  (SELECT count(*) FROM admin_audit WHERE action IN ('ISSUE296_HISTORICAL_DAILY_SETTLED','ISSUE296_PAUSED_NOTICE_HANDOVER')) AS audits`;
 
 /** A refusal with a fixed code; nothing from the input or tools is echoed. */
 export class ReleaseStop extends Error{constructor(code){super(code);this.name='ReleaseStop';}}
@@ -34,6 +55,28 @@ const stop=code=>{throw new ReleaseStop(code);};
 const short=sha=>{if(!/^[0-9a-f]{40}$/.test(sha??''))stop('EXPECTED_SHA_INVALID');return sha.slice(0,7);};
 function verifyProbeLedger(applied,local){
   if(applied.length!==local.length||applied.some((name,i)=>name!==local[i]))stop('HISTORICAL_PROBE_LEDGER_MISMATCH');
+}
+
+function verifySettlementLedger(applied,local){
+  if(local.at(-1)!=='0068_issue296_historical_daily_audit.sql'||applied.length!==local.length||
+     applied.some((name,i)=>name!==local[i]))stop('HISTORICAL_SETTLEMENT_LEDGER_MISMATCH');
+}
+
+function verifySettlementState(run){
+  let result;
+  try{result=JSON.parse(run(['d1','execute',DB,'--remote','--json','--command',settlementStateSql]));}catch{stop('HISTORICAL_SETTLEMENT_STATE_UNVERIFIED');}
+  const rows=result?.[0]?.results,row=rows?.[0];
+  if(result?.[0]?.success!==true||rows?.length!==1||row?.guards!==3||row.held_daily!==1||row.claims!==1||
+     row.epochs!==0||row.processing!==0||row.owner_ops!==0||row.audits!==0)stop('HISTORICAL_SETTLEMENT_STATE_UNVERIFIED');
+}
+
+function verifySettlementBindings(live,vars,changes){
+  if(changes.join(',')!==settlementChanges||live.has(SETTLEMENT_PIN)||
+     competingOperators.some(name=>vars[name]!==undefined&&vars[name]!=='false'))stop('HISTORICAL_SETTLEMENT_CONFIG_DRIFT');
+}
+
+function verifySettlementWorker(version,expected){
+  if(sha256Hex(version)!==expected)stop('HISTORICAL_SETTLEMENT_WORKER_CHANGED');
 }
 
 export function readLedger(run){
@@ -77,10 +120,11 @@ export function varChanges(live,configVars){
   return [...names].filter(k=>live.get(k)!==configVars[k]).sort();
 }
 
-export async function liveVars(api){
-  let body;try{body=await api(`/workers/scripts/${WORKER}/settings`);}catch{stop('LIVE_SETTINGS_UNREADABLE');}
-  const bindings=body?.result?.bindings;
-  if(body?.success!==true||!Array.isArray(bindings))stop('LIVE_SETTINGS_UNREADABLE');
+export async function liveVars(api,version){
+  const path=`/workers/scripts/${WORKER}/${version?`versions/${version}`:'settings'}`;
+  let body;try{body=await api(path);}catch{stop('LIVE_SETTINGS_UNREADABLE');}
+  const bindings=version?body?.result?.resources?.bindings:body?.result?.bindings;
+  if(body?.success!==true||!Array.isArray(bindings)||(version&&body.result.id!==version))stop('LIVE_SETTINGS_UNREADABLE');
   const vars=new Map();
   for(const b of bindings)if(b?.type==='plain_text'){if(typeof b.name!=='string'||typeof b.text!=='string')stop('LIVE_SETTINGS_UNREADABLE');vars.set(b.name,b.text);}
   return vars;
@@ -114,7 +158,7 @@ export function getRecord(run,runId){
  * a dry-run deploy and one probe object in private R2. Run it first so a
  * missing permission is found before the migration, not between migration and
  * deploy. */
-export async function preflight({run,api,sha,confirmation,local,config,runId,say,probeOnly=false}){
+export async function preflight({run,api,sha,confirmation,local,config,runId,say,probeOnly=false,settlement}){
   const s=short(sha);
   if(confirmation!==`PREFLIGHT ${s}`)stop('CONFIRMATION_MISMATCH');
   if(config?.name!==WORKER)stop('CONFIG_WORKER_NAME_MISMATCH');
@@ -126,10 +170,17 @@ export async function preflight({run,api,sha,confirmation,local,config,runId,say
     pending.length===1&&pending[0]==='0068_issue296_historical_daily_audit.sql'&&local.at(-1)===pending[0]&&
     applied.length===local.length-1&&applied.every((name,i)=>name===local[i]);
   if(probeOnly&&!auditPending)verifyProbeLedger(applied,local);
+  if(settlement)verifySettlementLedger(applied,local);
   if(pending.length)say(`- expected_migrate_confirmation: MIGRATE ${s} FROM ${(applied.at(-1)??'0000').slice(0,4)} TO ${local.at(-1).slice(0,4)}`);
   const live=liveVersion(run);say('- worker_status: SINGLE_VERSION_100');say(`- live_version_sha256: ${sha256Hex(live)}`);
-  const changes=varChanges(await liveVars(api),config.vars);say(`- config_changes: ${changes.join(',')||'NONE'}`);
+  const vars=await liveVars(api,settlement?live:undefined),changes=varChanges(vars,config.vars);say(`- config_changes: ${changes.join(',')||'NONE'}`);
   if(probeOnly&&(auditPending?changes.length!==0:changes.some(name=>name!==HISTORICAL_DAILY_PIN)))stop('HISTORICAL_PROBE_CONFIG_DRIFT');
+  if(settlement){
+    verifySettlementWorker(live,settlement.workerHash);
+    verifySettlementBindings(vars,config.vars,changes);
+    verifySettlementState(run);
+    say('- historical_settlement_state: MATCH');
+  }
   try{run(['deploy','--dry-run']);}catch{stop('DRY_RUN_FAILED');}
   say('- dry_run: PASS');
   putRecord(run,`preflight-${runId}`,{probe:true,sha});
@@ -178,7 +229,7 @@ export function migrate({run,sha,confirmation,local,say}){
   say(`- ledger_head_after: ${after.at(-1)}`);say('- migrate: PASS');return 0;
 }
 
-export async function deploy({run,api,sleep,sha,confirmation,local,config,runId,attempt,say,probeOnly=false}){
+export async function deploy({run,api,sleep,sha,confirmation,local,config,runId,attempt,say,probeOnly=false,settlement}){
   const s=short(sha);
   // A rerun would record the first attempt's new version as the rollback target.
   if(attempt!=='1')stop('RERUN_NOT_ALLOWED_DISPATCH_A_NEW_RUN');
@@ -186,21 +237,51 @@ export async function deploy({run,api,sleep,sha,confirmation,local,config,runId,
   if(config?.name!==WORKER)stop('CONFIG_WORKER_NAME_MISMATCH');
   const applied=readLedger(run),pending=pendingMigrations(applied,local);
   if(probeOnly)verifyProbeLedger(applied,local);
+  if(settlement)verifySettlementLedger(applied,local);
   if(pending.length){say(`- pending_migrations: ${pending.join(' ')}`);stop('PENDING_MIGRATIONS');}
-  const prior=liveVersion(run),changes=varChanges(await liveVars(api),config.vars);
+  const prior=liveVersion(run),vars=await liveVars(api,settlement?prior:undefined),changes=varChanges(vars,config.vars);
   say(`- config_changes: ${changes.join(',')||'NONE'}`);
   if(probeOnly&&changes.some(name=>name!==HISTORICAL_DAILY_PIN))stop('HISTORICAL_PROBE_CONFIG_DRIFT');
+  if(settlement){
+    verifySettlementWorker(prior,settlement.workerHash);
+    verifySettlementBindings(vars,config.vars,changes);
+    verifySettlementState(run);
+  }
   const want=`DEPLOY ${s} CHANGES ${changes.join(',')||'NONE'}`;
   if(confirmation!==want){say(`- expected_confirmation: ${want}`);stop('CONFIRMATION_MISMATCH');}
   try{run(['deploy','--dry-run']);}catch{stop('DRY_RUN_FAILED');}
+  let backupCreatedAt;
+  if(settlement){
+    backupCreatedAt=await settlement.backup();
+    if(!historicalBackupFresh(backupCreatedAt))stop('HISTORICAL_SETTLEMENT_BACKUP_UNVERIFIED');
+    verifySettlementWorker(liveVersion(run),settlement.workerHash);
+    verifySettlementState(run);
+  }
   putRecord(run,runId,{sha,prior,deployed:null});
   say('- rollback_record: STORED');
-  let ackLost=false;try{run(['deploy']);}catch{ackLost=true;}
+  if(settlement){
+    verifySettlementWorker(liveVersion(run),settlement.workerHash);
+    if(!historicalBackupFresh(backupCreatedAt))stop('HISTORICAL_SETTLEMENT_BACKUP_UNVERIFIED');
+  }
+  let ackLost=false,deployLog;
+  try{deployLog=run(['deploy']);}catch(error){ackLost=true;deployLog=error?.stdout;}
   const after=await settle(run,sleep,v=>v!==prior);
   if(after===null){say('- deploy: UNKNOWN — status unreadable after 3 reads; do not dispatch another deploy, compare the snapshot hash with live_version_sha256 from preflight');return 1;}
   if(after===prior){say(ackLost?'- deploy: FAIL (live version unchanged after 3 reads)':'- deploy: UNKNOWN (command returned but live version unchanged after 3 reads; do not dispatch another deploy)');return 1;}
+  if(settlement){
+    let proven;
+    try{proven=verifyVersion(deployLog,await api(`/workers/scripts/${WORKER}/deployments`),prior);}catch{/* A changed active version alone is insufficient. */}
+    if(proven!==after)stop('HISTORICAL_SETTLEMENT_DEPLOY_IDENTITY_UNVERIFIED');
+  }
   try{putRecord(run,runId,{sha,prior,deployed:after});say('- rollback_record_update: STORED');}
-  catch{say('- rollback_record_update: FAIL — the prior version is stored, but rollback_worker will refuse this run until the record names the deployed version');}
+  catch{
+    say('- rollback_record_update: FAIL — the prior version is stored, but rollback_worker will refuse this run until the record names the deployed version');
+    if(settlement)return 1;
+  }
+  if(settlement){
+    if(varChanges(await liveVars(api,after),config.vars).length!==0||liveVersion(run)!==after)stop('HISTORICAL_SETTLEMENT_READBACK_UNVERIFIED');
+    say('- historical_settlement_bindings: MATCH');
+  }
   if(ackLost)say('- deploy_ack: LOST (live version changed)');
   say(`- deployed_version_sha256: ${sha256Hex(after)}`);say('- deploy: PASS');return 0;
 }
@@ -226,22 +307,35 @@ async function cloudflare(path){
   return res.json();
 }
 
-export async function runOperation(op,{run=wrangler,api=cloudflare,sleep=ms=>new Promise(r=>setTimeout(r,ms)),env=process.env,local=localMigrations(),config,say=line=>process.stdout.write(line+'\n')}={}){
+export async function runOperation(op,{run=wrangler,api=cloudflare,verifyBackup=requireVerifiedBackup,sleep=ms=>new Promise(r=>setTimeout(r,ms)),env=process.env,local=localMigrations(),config,say=line=>process.stdout.write(line+'\n')}={}){
   say(`## Production release: ${['preflight','review_fingerprint','migrate','deploy','rollback_worker'].includes(op)?op:'unknown'}`);
   const base={run,sleep,sha:env.EXPECTED_SHA,confirmation:env.CONFIRMATION,say};
   try{
     const cfg=()=>config??JSON.parse(readFileSync(new URL('../wrangler.jsonc',import.meta.url),'utf8'));
     const probeOnly=env.HISTORICAL_DAILY_PROBE==='true';
+    const activate=env.HISTORICAL_DAILY_SETTLEMENT==='true';
+    if(activate&&(probeOnly||!['preflight','deploy'].includes(op)||env.GITHUB_RUN_ATTEMPT!=='1'||
+       !/^[0-9a-f]{64}$/.test(env.EXPECTED_WORKER_VERSION_SHA256??'')))stop('HISTORICAL_SETTLEMENT_MODE_INVALID');
     if(probeOnly&&op!=='preflight'&&op!=='deploy')stop('HISTORICAL_PROBE_OPERATION_INVALID');
     if(op==='preflight'||op==='deploy'){
-      let effective=cfg(),releaseRun=run;
-      if(probeOnly){
+      let effective=cfg(),releaseRun=run,settlement;
+      if(probeOnly||activate){
         const evidence=parseProbeEvidence(env.MALIPANG_HISTORICAL_DAILY_PROBE);
         if(!evidence)stop('HISTORICAL_PROBE_EVIDENCE_INVALID');
-        effective={...effective,vars:{...effective.vars,[HISTORICAL_DAILY_PIN]:evidence.pin}};
-        releaseRun=(args,options)=>run(args[0]==='deploy'?[...args,'--var',`${HISTORICAL_DAILY_PIN}:${evidence.pin}`]:args,options);
+        const overrides={[HISTORICAL_DAILY_PIN]:evidence.pin};
+        if(activate){
+          Object.assign(overrides,settlementFlags,{[SETTLEMENT_PIN]:settlementDigest(evidence)});
+          const backup=async()=>{
+            if(!RUN_ID.test(env.BACKUP_RUN_ID??'')||!env.GITHUB_TOKEN)stop('HISTORICAL_SETTLEMENT_BACKUP_UNVERIFIED');
+            try{return await verifyBackup(env,fetch,HISTORICAL_BACKUP_MAX_AGE_MS);}catch{stop('HISTORICAL_SETTLEMENT_BACKUP_UNVERIFIED');}
+          };
+          settlement={workerHash:env.EXPECTED_WORKER_VERSION_SHA256,backup};
+        }
+        effective={...effective,vars:{...effective.vars,...overrides}};
+        const flags=Object.entries(overrides).flatMap(([key,value])=>['--var',`${key}:${value}`]);
+        releaseRun=(args,options)=>run(args[0]==='deploy'?[...args,...flags]:args,options);
       }
-      const release={...base,run:releaseRun,api,local,config:effective,runId:env.GITHUB_RUN_ID,probeOnly};
+      const release={...base,run:releaseRun,api,local,config:effective,runId:env.GITHUB_RUN_ID,probeOnly,settlement};
       if(op==='preflight')return await preflight(release);
       return await deploy({...release,attempt:env.GITHUB_RUN_ATTEMPT});
     }

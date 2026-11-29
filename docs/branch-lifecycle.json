@@ -45,12 +45,13 @@
     },
     {
       "issue": 296,
-      "title": "Historical DAILY settlement and first expense pilot",
-      "mode": "MANAGED",
-      "primary_branch": "codex/issue296-historical-pilot-handover",
+      "title": "Gated Worker activation for historical DAILY settlement",
+      "mode": "MIGRATION_PENDING",
+      "primary_branch": null,
+      "proposed_branch": "codex/issue296-historical-settlement-release",
       "target_branch": "main",
       "coordination_chat": "[ผู้ประสานงาน] MaliPang ทีม Dev/QA",
-      "reason": "PR #370 shipped the dormant audit guards. The new branch prepares the historical settlement workflow and first pilot on release schema 0068 under DEV_OWNED. Production preflight and rehearsal have separate scoped approval."
+      "reason": "PR #371 shipped the operator workflow to main. This follow-up prepares the Worker activation workflow for the exact historical incident. Repository delivery is DEV_OWNED; Production activation and settlement are separately scoped to #296."
     },
     {
       "issue": 299,
@@ -80,15 +81,26 @@
   ],
   "branches": [
     {
-      "scope": "remote",
-      "source": "canonical-github",
-      "branch": "codex/issue296-historical-pilot-handover",
-      "source_sha": "233d98ce65f047fbaf645d3d99493132545ab341",
+      "scope": "local",
+      "source": "issue296-historical-settlement-release",
+      "branch": "codex/issue296-historical-settlement-release",
+      "source_sha": "704e709634e8e670e79c1858de4f5ce03f337cda",
       "issues": [296],
       "pull_requests": [],
       "status": "ACTIVE",
-      "observed_at": "2026-11-28T20:17:22Z",
-      "reason": "Implementation commit verified on the remote before registering the branch. Target main and authority DEV_OWNED."
+      "observed_at": "2026-11-29T00:21:35Z",
+      "reason": "Observed branch creation from synchronized canonical main. Target main."
+    },
+    {
+      "scope": "remote",
+      "source": "canonical-github",
+      "branch": "codex/issue296-historical-pilot-handover",
+      "source_sha": "4e6999ae500d5ef242509bfaae2fd1abe440ce81",
+      "issues": [296],
+      "pull_requests": [371],
+      "status": "INTEGRATED",
+      "observed_at": "2026-11-29T00:25:32Z",
+      "reason": "Verified remote head and merged tree of PR #371 at 704e709. Preserve the ref pending lifecycle audit."
     },
     {
       "scope": "local",

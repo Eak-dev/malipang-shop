@@ -5,7 +5,7 @@ import assert from 'node:assert/strict';
 import {readFileSync,writeFileSync} from 'node:fs';
 import {runOperation,varChanges,fingerprintOf,ReleaseStop,DB,WORKER,BUCKET} from '../scripts/prod-release.mjs';
 import {sha256Hex} from '../scripts/prod-ops-snapshot.mjs';
-import {HISTORICAL_DAILY_PIN,parseProbeEvidence} from '../scripts/prod-historical-daily-probe.mjs';
+import {HISTORICAL_DAILY_PIN,parseProbeEvidence,settlementDigest} from '../scripts/prod-historical-daily-probe.mjs';
 
 const SHA='fdb3cc24e9e440a4bdcaa6842aed5984f56f96c6',S=SHA.slice(0,7);
 const V0='d0000000-0000-4000-8000-000000000000',V1='e1111111-1111-4111-8111-111111111111',V2='f2222222-2222-4222-8222-222222222222';
@@ -13,25 +13,34 @@ const LOCAL=['0001_init.sql','0023_stable_recovery_admission.sql','0024_next.sql
 const CONFIG={name:WORKER,vars:{APP_ENV:'production',FLAG_A_ENABLED:'false'}};
 
 /** A fake wrangler + Cloudflare API with Production-like state. */
-function world({local=LOCAL,claims=[],ledger=LOCAL.slice(0,2),live=V0,liveVars={APP_ENV:'production',FLAG_A_ENABLED:'false'},fail={}}={}){
+function world({local=LOCAL,claims=[],ledger=LOCAL.slice(0,2),live=V0,liveVars={APP_ENV:'production',FLAG_A_ENABLED:'false'},
+  historicalState={guards:3,held_daily:1,claims:1,epochs:0,processing:0,owner_ops:0,audits:0},fail={}}={}){
   const calls=[],r2=new Map(),w={ledger:[...ledger],live,calls,r2,lines:[],sleeps:[],statusFailures:fail.statusFailures??0,deployed:false};
   w.run=(args,opts)=>{
     calls.push(args.join(' '));
     const [a,b]=args;
+    if(a==='d1'&&b==='execute'&&args.at(-1).includes('AS guards'))return JSON.stringify([{success:true,results:[historicalState]}]);
     if(a==='d1'&&b==='execute'&&args.at(-1).includes('stable_workbook_claims')){if(fail.claim)throw Error('x');return JSON.stringify([{success:true,results:claims}]);}
     if(a==='d1'&&b==='execute'){if(fail.ledger)throw Error('x');return JSON.stringify([{success:true,results:w.ledger.map(migration=>({migration}))}]);}
     if(a==='d1'&&b==='migrations'){assert.equal(opts?.input,'y\n');const pending=local.filter(n=>!w.ledger.includes(n));for(const n of pending.slice(0,fail.applyAfter??pending.length))w.ledger.push(n);if(fail.apply)throw Error('x');return 'private wrangler output '+V1;}
     if(a==='deployments'){if(fail.status)throw Error('x');if(w.deployed&&w.statusFailures>0){w.statusFailures--;throw Error('x');}return JSON.stringify({versions:fail.split?[{version_id:w.live,percentage:90},{version_id:V2,percentage:10}]:[{version_id:w.live,percentage:100}]});}
     if(a==='deploy'&&b==='--dry-run'){if(fail.dryRun)throw Error('x');return '';}
-    if(a==='deploy'){w.deployed=true;if(!fail.deployNoChange)w.live=V1;if(fail.deploy)throw Error('x');return 'https://private.example '+V1;}
+    if(a==='deploy'){w.deployed=true;if(!fail.deployNoChange)w.live=fail.unrelatedDeploy?V2:V1;if(!fail.bindingReadback)for(const [i,arg] of args.entries())if(arg==='--var'){const [name,value]=args[i+1].split(':');liveVars[name]=value;}if(fail.deploy)throw Error('x');return fail.missingVersion?'https://private.example':`https://private.example\nCurrent Version ID: ${V1}\n`;}
     if(a==='rollback'){w.deployed=true;if(!fail.rollbackNoChange)w.live=args[1];if(fail.rollback)throw Error('x');return '';}
     if(a==='r2'){const key=args[3],file=args.find(x=>x.startsWith('--file=')).slice(7);
       if(args[2]==='put'){if(fail.r2Put)throw Error('x');r2.set(key,readFileSync(file,'utf8'));return '';}
       if(args[2]==='get'){if(!r2.has(key))throw Error('missing');writeFileSync(file,r2.get(key));return '';}}
     throw Error('unexpected call '+args.join(' '));
   };
-  w.api=async path=>{assert.equal(path,`/workers/scripts/${WORKER}/settings`);if(fail.api)return{success:false};return{success:true,result:{bindings:[...Object.entries(liveVars).map(([name,text])=>({type:'plain_text',name,text})),{type:'secret_text',name:'GOOGLE_PRIVATE_KEY_BASE64'}]}};};
-  w.go=(op,confirmation,extra={})=>runOperation(op,{run:w.run,api:w.api,sleep:async ms=>{w.sleeps.push(ms);},local,config:extra.config??CONFIG,env:{EXPECTED_SHA:SHA,CONFIRMATION:confirmation,GITHUB_RUN_ID:'44300000001',GITHUB_RUN_ATTEMPT:extra.attempt??'1',...extra.env},say:l=>w.lines.push(l)});
+  w.api=async path=>{
+    if(fail.api)return{success:false};
+    const base=`/workers/scripts/${WORKER}`,bindings=[...Object.entries(liveVars).map(([name,text])=>({type:'plain_text',name,text})),{type:'secret_text',name:'GOOGLE_PRIVATE_KEY_BASE64'}];
+    if(path===`${base}/deployments`)return {success:true,result:{deployments:[{versions:[{version_id:w.live,percentage:100}]}]}};
+    if(path===`${base}/versions/${w.live}`)return {success:true,result:{id:w.live,resources:{bindings}}};
+    assert.equal(path,`${base}/settings`);
+    return{success:true,result:{bindings}};
+  };
+  w.go=(op,confirmation,extra={})=>runOperation(op,{run:w.run,api:w.api,sleep:async ms=>{w.sleeps.push(ms);},local,config:extra.config??CONFIG,verifyBackup:extra.verifyBackup,env:{EXPECTED_SHA:SHA,CONFIRMATION:confirmation,GITHUB_RUN_ID:'44300000001',GITHUB_RUN_ATTEMPT:extra.attempt??'1',...extra.env},say:l=>w.lines.push(l)});
   w.text=()=>w.lines.join('\n');
   w.writes=()=>calls.filter(c=>/^(d1 migrations|deploy$|rollback|r2 object put)/.test(c));
   return w;
@@ -41,6 +50,70 @@ const dw=(o={})=>world({ledger:LOCAL,...o});
 const historicalEvidence=JSON.stringify({receipt:{incidentFingerprint:'1'.repeat(64),archiveIdentityDigest:'2'.repeat(64),
  archiveGridDigest:'3'.repeat(64),approvedDeltaDigest:'4'.repeat(64),liveGridDigest:'5'.repeat(64)},preimageDigest:'6'.repeat(64)});
 const historicalOpts={env:{HISTORICAL_DAILY_PROBE:'true',MALIPANG_HISTORICAL_DAILY_PROBE:historicalEvidence}};
+
+const settleLedger=[...LOCAL.slice(0,-1),'0068_issue296_historical_daily_audit.sql'];
+const settleConfig={...CONFIG,vars:{...CONFIG.vars,STABLE_RECOVERY_GATE_ENABLED:'false',MONTHLY_REPORT_OPERATOR_ENABLED:'true'}};
+const settlePin='EXACT_DAILY_HISTORICAL_SETTLEMENT_SHA256';
+const settleChanges=[settlePin,'EXACT_DAILY_SETTLEMENT_ENABLED','MONTHLY_REPORT_OPERATOR_ENABLED','STABLE_RECOVERY_GATE_ENABLED'].join(',');
+const settleOptions={config:settleConfig,verifyBackup:async()=>Date.now(),env:{HISTORICAL_DAILY_SETTLEMENT:'true',
+ MALIPANG_HISTORICAL_DAILY_PROBE:historicalEvidence,EXPECTED_WORKER_VERSION_SHA256:sha256Hex(V0),BACKUP_RUN_ID:'1234',GITHUB_TOKEN:'fixture'}};
+const settlementWorld=(extra={})=>world({local:settleLedger,ledger:settleLedger,
+ liveVars:{...settleConfig.vars,[HISTORICAL_DAILY_PIN]:parseProbeEvidence(historicalEvidence).pin},...extra});
+
+test('historical settlement profile derives both pins privately and changes exactly four bindings',async()=>{
+ const w=settlementWorld(),evidence=parseProbeEvidence(historicalEvidence),write=settlementDigest(evidence);
+ assert.equal(await w.go('preflight',`PREFLIGHT ${S}`,settleOptions),0,w.text());
+ assert.match(w.text(),new RegExp(`config_changes: ${settleChanges}`));
+ assert.equal(w.calls.filter(c=>c.startsWith('deploy --dry-run')).length,1);
+ assert.equal(await w.go('deploy',`DEPLOY ${S} CHANGES ${settleChanges}`,settleOptions),0,w.text());
+ const deploy=w.calls.find(c=>c.startsWith('deploy --var'));
+ assert.ok(deploy.includes(`--var ${HISTORICAL_DAILY_PIN}:${evidence.pin}`));
+ assert.ok(deploy.includes(`--var ${settlePin}:${write}`));
+ assert.ok(deploy.includes('--var MONTHLY_REPORT_OPERATOR_ENABLED:false'));
+ assert.match(w.text(),/historical_settlement_bindings: MATCH/);
+ for(const secret of [evidence.pin,write,evidence.preimageDigest,V0,V1])assert.ok(!w.text().includes(secret));
+});
+
+test('historical settlement refuses version drift, schema drift, missing guards, changed hold, and stale backup',async()=>{
+ const confirm=`DEPLOY ${S} CHANGES ${settleChanges}`;
+ const pin=parseProbeEvidence(historicalEvidence).pin;
+ for(const [overrides,options,reason] of [
+  [{live:V2},settleOptions,'HISTORICAL_SETTLEMENT_WORKER_CHANGED'],
+  [{ledger:settleLedger.slice(0,-1)},settleOptions,'HISTORICAL_SETTLEMENT_LEDGER_MISMATCH'],
+  [{historicalState:{guards:2,held_daily:1,audits:0}},settleOptions,'HISTORICAL_SETTLEMENT_STATE_UNVERIFIED'],
+  [{historicalState:{guards:3,held_daily:0,audits:0}},settleOptions,'HISTORICAL_SETTLEMENT_STATE_UNVERIFIED'],
+  [{liveVars:{...settleConfig.vars,[HISTORICAL_DAILY_PIN]:'f'.repeat(64)}},settleOptions,'HISTORICAL_SETTLEMENT_CONFIG_DRIFT'],
+  [{liveVars:{...settleConfig.vars,[HISTORICAL_DAILY_PIN]:pin,FLAG_A_ENABLED:'true'}},settleOptions,'HISTORICAL_SETTLEMENT_CONFIG_DRIFT'],
+  [{liveVars:{...settleConfig.vars,[HISTORICAL_DAILY_PIN]:pin,CONTINUOUS_NORMAL_QUEUE_PILOT_ENABLED:'true'}},
+   {...settleOptions,config:{...settleConfig,vars:{...settleConfig.vars,CONTINUOUS_NORMAL_QUEUE_PILOT_ENABLED:'true'}}},
+   'HISTORICAL_SETTLEMENT_CONFIG_DRIFT'],
+  [{}, {...settleOptions,verifyBackup:async()=>Date.now()-3600001},'HISTORICAL_SETTLEMENT_BACKUP_UNVERIFIED'],
+  [{}, {...settleOptions,env:{...settleOptions.env,HISTORICAL_DAILY_PROBE:'true'}},'HISTORICAL_SETTLEMENT_MODE_INVALID'],
+ ]){
+  const w=settlementWorld(overrides);
+  assert.equal(await w.go('deploy',confirm,options),1,w.text());
+  assert.match(w.text(),new RegExp(`stop: ${reason}`));
+  assert.equal(w.calls.filter(c=>c.startsWith('deploy --var')).length,0);
+  assert.equal(w.writes().length,0);
+ }
+ const after=settlementWorld({fail:{bindingReadback:true}});
+ assert.equal(await after.go('deploy',confirm,settleOptions),1,after.text());
+ assert.match(after.text(),/HISTORICAL_SETTLEMENT_READBACK_UNVERIFIED/);
+ assert.equal(after.calls.filter(c=>c.startsWith('deploy --var')).length,1);
+ assert.equal(JSON.parse([...after.r2.values()][0]).deployed,V1);
+});
+
+test('historical settlement cannot record an unrelated or unproven deployment as its rollback target',async()=>{
+ for(const fail of [{unrelatedDeploy:true},{missingVersion:true},{deploy:true}]){
+  const w=settlementWorld({fail});
+  assert.equal(await w.go('deploy',`DEPLOY ${S} CHANGES ${settleChanges}`,settleOptions),1,w.text());
+  assert.match(w.text(),/HISTORICAL_SETTLEMENT_DEPLOY_IDENTITY_UNVERIFIED/);
+  assert.equal(w.calls.filter(c=>c.startsWith('deploy --var')).length,1);
+  assert.equal(JSON.parse([...w.r2.values()][0]).deployed,null);
+  assert.equal(await w.go('rollback_worker',`ROLLBACK ${S} BEFORE RUN 44300000001`),1,w.text());
+  assert.equal(w.calls.filter(c=>c.startsWith('rollback ')).length,0);
+ }
+});
 
 test('historical probe release compares and passes only the privately derived pin to Wrangler',async()=>{
  const w=dw(),pin=parseProbeEvidence(historicalEvidence).pin,flag=`--var ${HISTORICAL_DAILY_PIN}:${pin}`;
@@ -319,20 +392,30 @@ test('release workflow is manual-only, main-only, gated, pinned and scopes the t
   assert.doesNotMatch(wf,/npx wrangler|wrangler (d1|deploy|rollback|r2|versions|secret)/);
   assert.match(wf,/\[ "\$EXPECTED_SHA" = "\$GITHUB_SHA" \]/);
   const inputs=[...on.matchAll(/^ {6}([a-z_0-9]+):$/gm)].map(m=>m[1]);
-  assert.deepEqual(inputs,['operation','expected_sha','confirmation','historical_daily_probe']);
+  assert.deepEqual(inputs,['operation','expected_sha','confirmation','historical_daily_probe',
+   'historical_daily_settlement','expected_worker_version_sha256','backup_run_id']);
+  assert.match(wf,/permissions:\n {2}contents: read\n {2}actions: read/);
+  assert.match(wf,/name: Verify current main for historical settlement[\s\S]+git ls-remote origin refs\/heads\/main/);
+  assert.match(wf,/MALIPANG_HISTORICAL_DAILY_PROBE: \$\{\{ \(inputs\.historical_daily_probe \|\| inputs\.historical_daily_settlement\) && secrets\.MALIPANG_HISTORICAL_DAILY_PROBE \|\| '' \}\}/);
 });
 
-test('the workflow input check pins the confirmation and restricts probe mode to preflight or deploy',()=>{
+test('the workflow pins confirmation, modes, version hash and backup inputs',()=>{
   const wf=readFileSync(new URL('../.github/workflows/prod-release-migrate-deploy.yml',import.meta.url),'utf8');
   const script=wf.slice(wf.indexOf('set -euo pipefail'),wf.indexOf('      - uses: actions/checkout')).split('\n').map(l=>l.replace(/^ {10}/,'')).join('\n');
-  const check=(operation,confirmation,sha=SHA,mode='false')=>{
+  const check=(operation,confirmation,sha=SHA,mode='false',extra={})=>{
     const r=JSON.parse(JSON.stringify(process.env));
-    return import('node:child_process').then(({spawnSync})=>spawnSync('bash',['-c',script],{env:{...r,EXPECTED_SHA:sha,GITHUB_SHA:SHA,OPERATION:operation,CONFIRMATION:confirmation,HISTORICAL_DAILY_PROBE:mode}}).status);
+    return import('node:child_process').then(({spawnSync})=>spawnSync('bash',['-c',script],{env:{...r,EXPECTED_SHA:sha,GITHUB_SHA:SHA,OPERATION:operation,CONFIRMATION:confirmation,HISTORICAL_DAILY_PROBE:mode,HISTORICAL_DAILY_SETTLEMENT:'false',...extra}}).status);
   };
+  const release={HISTORICAL_DAILY_SETTLEMENT:'true',GITHUB_RUN_ATTEMPT:'1',EXPECTED_WORKER_VERSION_SHA256:sha256Hex(V0)};
   return Promise.all([
     check('migrate',`MIGRATE ${S} FROM 0023 TO 0061`).then(s=>assert.equal(s,0)),
     check('preflight',`PREFLIGHT ${S}`).then(s=>assert.equal(s,0)),
     check('preflight',`PREFLIGHT ${S}`,SHA,'true').then(s=>assert.equal(s,0)),
+    check('preflight',`PREFLIGHT ${S}`,SHA,'false',release).then(s=>assert.equal(s,0)),
+    check('preflight',`PREFLIGHT ${S}`,SHA,'true',release).then(s=>assert.notEqual(s,0)),
+    check('preflight',`PREFLIGHT ${S}`,SHA,'false',{...release,GITHUB_RUN_ATTEMPT:'2'}).then(s=>assert.notEqual(s,0)),
+    check('deploy',`DEPLOY ${S} CHANGES ${settleChanges}`,SHA,'false',{...release,BACKUP_RUN_ID:''}).then(s=>assert.notEqual(s,0)),
+    check('deploy',`DEPLOY ${S} CHANGES ${settleChanges}`,SHA,'false',{...release,BACKUP_RUN_ID:'1234'}).then(s=>assert.equal(s,0)),
     check('migrate',`MIGRATE ${S} FROM 0023 TO 0061`,SHA,'true').then(s=>assert.notEqual(s,0)),
     check('review_fingerprint',`FINGERPRINT ${S}`).then(s=>assert.equal(s,0)),
     check('preflight',`PREFLIGHT ${S} x`).then(s=>assert.notEqual(s,0)),

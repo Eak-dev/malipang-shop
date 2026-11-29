@@ -1224,6 +1224,18 @@ for(const mode of ['received','lost','audit-rejected'])test(`historical DAILY se
    h.formula()[0][0]='drift before read-only check';
    assert.equal((await call(check)).stage,'POSTIMAGE');
    h.formula()[0][0]='synthetic approved header edit';
+   const originalGridRead=client.getSheetGridInfo;
+   let gridReads=0;
+   client.getSheetGridInfo=async(...args)=>{
+    if(args[1]===h.env.CONTINUOUS_DAILY_SHEET&&++gridReads===4){
+     throw new client.SheetsHttpError(429,'synthetic private upstream response');
+    }
+    return originalGridRead(...args);
+   };
+   try{
+    assert.deepEqual(await call(check),{ok:false,outcome:'HELD',stage:'FINAL_DAILY_GRID',
+     reason:'SHEETS_HTTP_429',servedVersion:version});
+   }finally{client.getSheetGridInfo=originalGridRead;}
    // Seed a conflicting immutable key with a different width in this disposable fixture.
    const preimageSource='stable_expense_preimage_verified_source';
    const preimageRetention='stable_expense_preimage_no_delete';

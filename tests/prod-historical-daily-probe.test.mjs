@@ -43,6 +43,7 @@ test('operator reports only HTTP status and an allowlisted HELD stage',async()=>
  const cases=[
   {status:409,response:{ok:false,outcome:'HELD',stage:'NOTICE',payload:'private'},diagnostic:' HTTP_409 STAGE_NOTICE'},
   {status:409,response:{ok:false,outcome:'HELD',stage:'NOTICE\nprivate'},diagnostic:' HTTP_409'},
+  {status:409,response:{ok:false,outcome:'HELD',servedVersion:'other',stage:'FINAL_DAILY_GRID',reason:'SHEETS_HTTP_429'},diagnostic:' HTTP_409'},
   {status:409,response:{stage:'CONFIG'},diagnostic:' HTTP_409'},
   {status:503,response:{ok:false,outcome:'HELD',stage:'NOTICE'},diagnostic:' HTTP_503'},
   {workerResponse:new Response('private',{status:409}),diagnostic:' HTTP_409'},
@@ -58,7 +59,7 @@ test('operator reports only HTTP status and an allowlisted HELD stage',async()=>
 test('workflow CLI logs the bounded diagnostic on stderr and exits unsuccessfully',()=>{
  const fake=`globalThis.fetch=async url=>String(url).includes('api.cloudflare.com')
   ?Response.json({success:true,result:{deployments:[{versions:[{version_id:${JSON.stringify(version)},percentage:100}]}]}})
-  :Response.json({ok:false,outcome:'HELD',stage:'POSTIMAGE',payload:'private-payload-marker',fingerprint:'private-fingerprint-marker'},{status:409});`;
+  :Response.json({ok:false,outcome:'HELD',servedVersion:${JSON.stringify(version)},stage:'POSTIMAGE',payload:'private-payload-marker',fingerprint:'private-fingerprint-marker'},{status:409});`;
  const script=fileURLToPath(new URL('../scripts/prod-historical-daily-probe.mjs',import.meta.url));
  const result=spawnSync(process.execPath,['--import','data:text/javascript,'+encodeURIComponent(fake),script],{env,encoding:'utf8'});
  assert.equal(result.status,1);
@@ -117,6 +118,8 @@ test('failed historical settlement retains only bounded diagnostics after one re
  const approval='HISTORICAL_SETTLEMENT_APPROVAL',privateValue='private-response-marker';
  const cases=[
   {result:{ok:false,outcome:'HELD',stage:approval,payload:privateValue},diagnostic:'SETTLE_HTTP_409 SETTLE_OUTCOME_HELD SETTLE_STAGE_'+approval+' INSPECT_HTTP_200'},
+  {result:{ok:false,outcome:'HELD',stage:'FINAL_DAILY_GRID',reason:'SHEETS_HTTP_429'},diagnostic:'SETTLE_HTTP_409 SETTLE_OUTCOME_HELD SETTLE_STAGE_FINAL_DAILY_GRID SETTLE_REASON_SHEETS_HTTP_429 INSPECT_HTTP_200'},
+  {result:{ok:false,outcome:'HELD',stage:'FINAL_DAILY_GRID',reason:'SHEETS_HTTP_429',servedVersion:'other'},diagnostic:'SETTLE_HTTP_409 INSPECT_HTTP_200'},
   {result:{ok:false,outcome:'UNCERTAIN',stage:'SETTLEMENT',payload:privateValue},diagnostic:'SETTLE_HTTP_409 SETTLE_OUTCOME_UNCERTAIN SETTLE_STAGE_SETTLEMENT INSPECT_HTTP_200'},
   {result:{ok:false,outcome:'HELD',stage:'NOTICE\n'+privateValue},diagnostic:'SETTLE_HTTP_409 SETTLE_OUTCOME_HELD INSPECT_HTTP_200'},
   {result:{ok:false,outcome:privateValue,stage:'NOTICE'},diagnostic:'SETTLE_HTTP_409 INSPECT_HTTP_200'},
@@ -132,7 +135,7 @@ test('failed historical settlement retains only bounded diagnostics after one re
    if(action==='PROBE')return w.send(url,options);
    if(action==='SETTLE_HISTORICAL'){
     if(!result)throw Error(privateValue);
-    return Response.json(result,{status:409});
+    return Response.json({servedVersion:version,...result},{status:409});
    }
    const settlementDigest=createHash('sha256').update(JSON.stringify(
     ['issue296-historical-daily-settlement-v1',receipt.incidentFingerprint,expectedHash,digest(6)])).digest('hex');
@@ -202,4 +205,33 @@ test('operator rejects wrong authority or Worker before dispatch, and never retr
  const drift=world({secondVersion:'22222222-2222-3333-4444-555555555555'});
  await assert.rejects(runHistoricalDailyProbe(env,drift.send),/PROBE_WORKER_CHANGED/);
  assert.equal(drift.calls.length,3);
+});
+
+test('paired diagnostic reproduces the dispatch cadence with two read-only requests and bounded evidence',async()=>{
+ const action='CHECK_HISTORICAL_SETTLEMENT_PAIRED';
+ const config={...env,HISTORICAL_DAILY_ACTION:action,
+  CONFIRMATION:'OWNER APPROVES HISTORICAL DAILY '+action+' '+sha.slice(0,7)};
+ for(const mode of ['ready','limited','untrusted','probe-drift','worker-drift']){
+  const w=world(mode==='worker-drift'?{secondVersion:'22222222-2222-3333-4444-555555555555'}:{});
+  const sequence=[];
+  const send=async(url,options)=>{
+   if(options.method==='GET'){sequence.push('VERSION');return w.send(url,options);}
+   const body=JSON.parse(options.body);sequence.push(body.action);
+   if(body.action==='PROBE')return world({response:mode==='probe-drift'?{preimageDigest:digest(9)}:{}}).send(url,options);
+   assert.equal(body.action,'CHECK_HISTORICAL_SETTLEMENT');
+   assert.equal(body.preimageDigest,digest(6));
+   if(mode==='ready')return world({response:{outcome:'READY_BEFORE_BATCH'}}).send(url,options);
+   return Response.json({ok:false,outcome:'HELD',stage:'FINAL_DAILY_GRID',servedVersion:version,
+    reason:mode==='limited'?'SHEETS_HTTP_429':'SHEETS_HTTP_429\nprivate-marker',payload:'private-marker'},{status:409});
+  };
+  const run=runHistoricalDailyProbe(config,send,()=>assert.fail('paired read must never use the write gate'));
+  if(mode==='ready')assert.equal(await run,'READY_BEFORE_BATCH_PAIRED');
+  else await assert.rejects(run,{message:{
+   limited:'CHECK_RESULT_UNVERIFIED HTTP_409 STAGE_FINAL_DAILY_GRID REASON_SHEETS_HTTP_429',
+   untrusted:'CHECK_RESULT_UNVERIFIED HTTP_409 STAGE_FINAL_DAILY_GRID',
+   'probe-drift':'PROBE_RESULT_UNVERIFIED HTTP_200','worker-drift':'PROBE_WORKER_CHANGED',
+  }[mode]});
+  assert.deepEqual(sequence,mode==='probe-drift'?['VERSION','PROBE']:mode==='worker-drift'?['VERSION','PROBE','VERSION']:
+   ['VERSION','PROBE','VERSION','CHECK_HISTORICAL_SETTLEMENT',...(mode==='ready'?['VERSION']:[])]);
+ }
 });

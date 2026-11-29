@@ -45,12 +45,12 @@
     },
     {
       "issue": 296,
-      "title": "Rehearse the historical settlement batch on an isolated backup",
+      "title": "Diagnose final historical DAILY proof reads",
       "mode": "MANAGED",
-      "primary_branch": "codex/issue296-isolated-settlement-rehearsal",
+      "primary_branch": "codex/issue296-final-proof-read-diagnostics",
       "target_branch": "main",
       "coordination_chat": "[ผู้ประสานงาน] MaliPang ทีม Dev/QA",
-      "reason": "The read-only CHECK passed before the write boundary. This follow-up rehearses the exact batch only on a restored copy. AUTO_RELEASE is limited to the #296/#348 checklist and owner conditions."
+      "reason": "One SETTLE after a matching probe held during final reads. Compare the same request cadence under the read-only profile and capture bounded evidence. AUTO_RELEASE limited to the #296/#348 checklist and owner conditions."
     },
     {
       "issue": 299,
@@ -82,24 +82,58 @@
     {
       "scope": "remote",
       "source": "canonical-github",
-      "branch": "codex/issue296-isolated-settlement-rehearsal",
-      "source_sha": "5e880ba533d6de625738267ea36b1e9456a4de47",
-      "issues": [296],
+      "branch": "codex/issue296-final-proof-read-diagnostics",
+      "source_sha": "326a0bdcd996b529496134606e9d151f254f2631",
+      "issues": [
+        296
+      ],
       "pull_requests": [],
       "status": "ACTIVE",
-      "observed_at": "2026-11-29T03:17:06Z",
-      "reason": "Implementation commit observed on the remote before this registry change. Target main. AUTO_RELEASE limited to #296/#348."
+      "observed_at": "2026-11-29T03:52:08Z",
+      "reason": "Verified remote implementation commit before registry update. Target main. AUTO_RELEASE limited to #296/#348."
+    },
+    {
+      "scope": "local",
+      "source": "issue348-sealed-advance-receipt",
+      "branch": "codex/issue296-final-proof-read-diagnostics",
+      "source_sha": "326a0bdcd996b529496134606e9d151f254f2631",
+      "issues": [
+        296
+      ],
+      "pull_requests": [],
+      "status": "ACTIVE",
+      "observed_at": "2026-11-29T03:52:08Z",
+      "reason": "Verified implementation commit in the coordination worktree. Canonical base d17e353e0bb089aee4886a2ecb86db3171f96808."
+    },
+    {
+      "scope": "remote",
+      "source": "canonical-github",
+      "branch": "codex/issue296-isolated-settlement-rehearsal",
+      "source_sha": "b719a7c93ecf949fd70939077971058bd29e98d7",
+      "issues": [
+        296
+      ],
+      "pull_requests": [
+        376
+      ],
+      "status": "INTEGRATED",
+      "observed_at": "2026-11-29T03:52:08Z",
+      "reason": "PR #376 squashed to d17e353e0bb089aee4886a2ecb86db3171f96808. Exact merged main CI and isolated replay passed."
     },
     {
       "scope": "local",
       "source": "issue348-sealed-advance-receipt",
       "branch": "codex/issue296-isolated-settlement-rehearsal",
-      "source_sha": "5e880ba533d6de625738267ea36b1e9456a4de47",
-      "issues": [296],
-      "pull_requests": [],
-      "status": "ACTIVE",
-      "observed_at": "2026-11-29T03:17:06Z",
-      "reason": "Verified implementation commit in the coordination worktree. Canonical base ec839778034e1f1ba2760bd96c2d9d344b34e2fe."
+      "source_sha": "b719a7c93ecf949fd70939077971058bd29e98d7",
+      "issues": [
+        296
+      ],
+      "pull_requests": [
+        376
+      ],
+      "status": "INTEGRATED",
+      "observed_at": "2026-11-29T03:52:08Z",
+      "reason": "PR #376 squashed to d17e353e0bb089aee4886a2ecb86db3171f96808. Exact merged main CI and isolated replay passed."
     },
     {
       "scope": "remote",

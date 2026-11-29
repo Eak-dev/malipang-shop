@@ -3,9 +3,9 @@ on:
   workflow_dispatch:
     inputs:
       action:
-        description: Probe evidence, check settlement without writing, settle once, or inspect a recorded settlement
+        description: Probe, check once or after a matching probe, settle once, or inspect a recorded settlement
         type: choice
-        options: [PROBE, CHECK_HISTORICAL_SETTLEMENT, SETTLE_HISTORICAL, INSPECT_HISTORICAL]
+        options: [PROBE, CHECK_HISTORICAL_SETTLEMENT, CHECK_HISTORICAL_SETTLEMENT_PAIRED, SETTLE_HISTORICAL, INSPECT_HISTORICAL]
         default: PROBE
       backup_run_id:
         description: Successful private backup and restore run on this SHA within one hour (required for SETTLE_HISTORICAL)

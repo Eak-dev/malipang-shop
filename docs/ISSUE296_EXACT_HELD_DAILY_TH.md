@@ -32,6 +32,8 @@ Preflight และ Deploy โหมด `historical_daily_probe=true` เที�
 2. Worker ตรวจกริดและ source ตามหลักฐานย้อนหลัง เทียบ preimage และตรวจด้วย `SELECT` ว่า claim กับสถานะของเหตุเดิมยังตรงเงื่อนไขก่อนบันทึก ไม่มี preimage หรือ historical audit ที่บันทึกไว้แล้ว และมี audit guards ครบ. ขั้นตรวจจบก่อน batch ที่บันทึก SETTLE และไม่มีการเขียน Sheets.
 3. เมื่อหลักฐานทั้งหมดตรงและ Worker ยังเป็นรุ่นเดียวกัน summary แสดง `HISTORICAL_DAILY_CHECK: READY_BEFORE_BATCH`, `WORKER_VERSION_MATCH` และ `EVIDENCE_MATCH`. เมื่อได้ HTTP 409 `HELD` ตัวรันแสดง `CHECK_RESULT_UNVERIFIED HTTP_409` และ `STAGE_<รหัส>` เมื่อรหัสอยู่ในรายการที่อนุญาต เก็บเฉพาะสถานะและรหัสขั้นเพื่อทบทวนโดยคง hold เดิมและไม่ส่งซ้ำอัตโนมัติ.
 
+หากต้องตรวจจังหวะสองคำขอติดกัน ให้ใช้ `CHECK_HISTORICAL_SETTLEMENT_PAIRED` และระบุชื่อคำสั่งนี้ในช่องยืนยัน. ตัวรันส่ง `PROBE` หนึ่งครั้งและรอ `MATCHED` พร้อมหลักฐานตรงกัน ยืนยัน Worker รุ่นเดิม แล้วส่ง `CHECK_HISTORICAL_SETTLEMENT` หนึ่งครั้ง. ใช้ค่าปิดสิทธิ์ SETTLE และขอบเขตพักเขียนเดียวกัน. เมื่อผ่านจะแสดง `HISTORICAL_DAILY_PAIRED_CHECK: MATCHED; READY_BEFORE_BATCH`. กรณีหยุดในขั้นตรวจซ้ำ ตัวรันอาจแสดงรหัสขั้นย่อยและสาเหตุจากรายการที่อนุญาต เช่น `STAGE_FINAL_DAILY_GRID REASON_SHEETS_HTTP_429`. เก็บเฉพาะรหัสและ run ID.
+
 `READY_BEFORE_BATCH` ยืนยันเฉพาะหลักฐานที่อ่านและเงื่อนไขก่อนส่ง batch ที่บันทึกผล ณ เวลาตรวจ. การเปิดสิทธิ์เขียน การอนุมัติ `SETTLE_HISTORICAL` และการตรวจผลหลังเขียนอยู่ในขั้นที่ได้รับอนุมัติแยก. สาเหตุของ HTTP 409 ครั้งเดิมยังต้องพิสูจน์จากหลักฐานของรันนั้น.
 
 ## ซ้อม batch บนสำเนาแยก

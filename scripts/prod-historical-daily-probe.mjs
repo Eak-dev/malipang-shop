@@ -24,10 +24,11 @@ export const settlementDigest=({receipt,pin,preimageDigest})=>
  hash(JSON.stringify(['issue296-historical-daily-settlement-v1',receipt.incidentFingerprint,pin,preimageDigest]));
 
 class UnverifiedProbeResult extends Error{
- constructor(status,result){
+ constructor(status,result,checkOnly=false){
   const http=Number.isInteger(status)&&status>=100&&status<=599?` HTTP_${status}`:'';
-  const held=status===409&&result?.ok===false&&result.outcome==='HELD'&&heldStages.has(result.stage);
-  super('PROBE_RESULT_UNVERIFIED'+http+(held?` STAGE_${result.stage}`:''));
+  const stages=checkOnly?settlementStages:heldStages;
+  const held=status===409&&result?.ok===false&&result.outcome==='HELD'&&stages.has(result.stage);
+  super((checkOnly?'CHECK_RESULT_UNVERIFIED':'PROBE_RESULT_UNVERIFIED')+http+(held?` STAGE_${result.stage}`:''));
  }
 }
 
@@ -62,7 +63,7 @@ export async function runHistoricalDailyProbe(env=process.env,send=fetch,verifyB
  const sha=env.EXPECTED_SHA??'';
  const action=env.HISTORICAL_DAILY_ACTION??'PROBE';
  if(!/^[a-f0-9]{40}$/.test(sha)||sha!==env.GITHUB_SHA||env.GITHUB_REF!=='refs/heads/main'||
-  !['PROBE','SETTLE_HISTORICAL','INSPECT_HISTORICAL'].includes(action)||env.GITHUB_RUN_ATTEMPT!=='1'||
+  !['PROBE','CHECK_HISTORICAL_SETTLEMENT','SETTLE_HISTORICAL','INSPECT_HISTORICAL'].includes(action)||env.GITHUB_RUN_ATTEMPT!=='1'||
   env.CONFIRMATION!==`OWNER APPROVES HISTORICAL DAILY ${action} ${sha.slice(0,7)}`||
   (action!=='INSPECT_HISTORICAL'&&(env.EXTERNAL_WRITERS_FENCED!=='true'||env.OWNER_SUPERVISING!=='true'))||
   !validHash(env.EXPECTED_WORKER_VERSION_SHA256))fail('PROBE_INPUT_INVALID');
@@ -107,6 +108,15 @@ export async function runHistoricalDailyProbe(env=process.env,send=fetch,verifyB
   return {status,result,ok:ok&&result?.ok===true&&result.servedVersion===worker&&
    result.fingerprint===fingerprint&&result.historicalReceiptDigest===pin&&result.preimageDigest===preimageDigest};
  };
+ if(action==='CHECK_HISTORICAL_SETTLEMENT'){
+  const check=await request({action,historicalReceipt:receipt,preimageDigest,externalWritersFenced:true,ownerSupervising:true});
+  if(!check.ok||check.result.outcome!=='READY_BEFORE_BATCH'){
+   const servedResult=check.result?.servedVersion===worker?check.result:undefined;
+   throw new UnverifiedProbeResult(check.status,servedResult,true);
+  }
+  await before();
+  return 'READY_BEFORE_BATCH';
+ }
  let settleResponse;
  if(action!=='INSPECT_HISTORICAL'){
   const proof=await request({action:'PROBE',historicalReceipt:receipt});
@@ -127,8 +137,12 @@ export async function runHistoricalDailyProbe(env=process.env,send=fetch,verifyB
 if(import.meta.url===pathToFileURL(process.argv[1]??'').href){
  try{
   const outcome=await runHistoricalDailyProbe();
-  console.log(outcome==='MATCHED'?'HISTORICAL_DAILY_PROBE: MATCHED; WORKER_VERSION_MATCH; EVIDENCE_MATCH':
-   'HISTORICAL_DAILY_SETTLEMENT: VERIFIED; WORKER_VERSION_MATCH; AUDIT_MATCH');
+  const summary={
+   MATCHED:'HISTORICAL_DAILY_PROBE: MATCHED; WORKER_VERSION_MATCH; EVIDENCE_MATCH',
+   READY_BEFORE_BATCH:'HISTORICAL_DAILY_CHECK: READY_BEFORE_BATCH; WORKER_VERSION_MATCH; EVIDENCE_MATCH',
+   VERIFIED:'HISTORICAL_DAILY_SETTLEMENT: VERIFIED; WORKER_VERSION_MATCH; AUDIT_MATCH',
+  };
+  console.log(summary[outcome]);
  }
  catch(error){
   const allowed=error instanceof UnverifiedProbeResult||error instanceof UnverifiedSettlementResult||

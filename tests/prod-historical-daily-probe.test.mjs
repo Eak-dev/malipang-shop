@@ -162,6 +162,32 @@ test('standalone historical inspection reports a missing response without a SETT
  assert.deepEqual(actions,['INSPECT_HISTORICAL']);
 });
 
+test('historical settlement check makes one read-only request and verifies its evidence',async()=>{
+ const action='CHECK_HISTORICAL_SETTLEMENT';
+ const config={...env,HISTORICAL_DAILY_ACTION:action,
+  CONFIRMATION:'OWNER APPROVES HISTORICAL DAILY '+action+' '+sha.slice(0,7)};
+ const noBackup=async()=>assert.fail('read-only check must not consume a backup gate');
+ const checked=world({response:{outcome:'READY_BEFORE_BATCH'}});
+ assert.equal(await runHistoricalDailyProbe(config,checked.send,noBackup),'READY_BEFORE_BATCH');
+ assert.deepEqual(checked.calls.map(call=>call.options.method),['GET','POST','GET']);
+ assert.deepEqual(JSON.parse(checked.calls[1].options.body),{
+  action,fingerprint:receipt.incidentFingerprint,historicalReceipt:receipt,preimageDigest:digest(6),
+  externalWritersFenced:true,ownerSupervising:true,
+ });
+ const held=world({status:409,response:{ok:false,outcome:'HELD',stage:'HISTORICAL_AUDIT_GUARD',payload:'private-marker'}});
+ await assert.rejects(runHistoricalDailyProbe(config,held.send,noBackup),{
+  message:'CHECK_RESULT_UNVERIFIED HTTP_409 STAGE_HISTORICAL_AUDIT_GUARD',
+ });
+ assert.deepEqual(held.calls.map(call=>call.options.method),['GET','POST']);
+ const stale=world({status:409,response:{ok:false,servedVersion:'different',outcome:'HELD',stage:'SETTLEMENT'}});
+ await assert.rejects(runHistoricalDailyProbe(config,stale.send,noBackup),{message:'CHECK_RESULT_UNVERIFIED HTTP_409'});
+ const mismatch=world({response:{outcome:'READY_BEFORE_BATCH',preimageDigest:digest(9)}});
+ await assert.rejects(runHistoricalDailyProbe(config,mismatch.send,noBackup),{message:'CHECK_RESULT_UNVERIFIED HTTP_200'});
+ const unfenced=world();
+ await assert.rejects(runHistoricalDailyProbe({...config,EXTERNAL_WRITERS_FENCED:'false'},unfenced.send,noBackup),{message:'PROBE_INPUT_INVALID'});
+ assert.equal(unfenced.calls.length,0);
+});
+
 test('operator rejects wrong authority or Worker before dispatch, and never retries a mismatched proof',async()=>{
  for(const bad of [{GITHUB_SHA:'b'.repeat(40)},{OWNER_SUPERVISING:'false'},{GITHUB_RUN_ATTEMPT:'2'}]){
   const w=world();await assert.rejects(runHistoricalDailyProbe({...env,...bad},w.send),/PROBE_INPUT_INVALID/);

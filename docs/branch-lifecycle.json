@@ -45,12 +45,12 @@
     },
     {
       "issue": 296,
-      "title": "Pace historical settlement and gate the verified pilot",
+      "title": "Resume a completed historical pilot across canonical job identities",
       "mode": "MANAGED",
-      "primary_branch": "codex/issue296-paced-historical-release",
+      "primary_branch": "codex/issue296-resume-serial-job-identities",
       "target_branch": "main",
       "coordination_chat": "[ผู้ประสานงาน] MaliPang ทีม Dev/QA",
-      "reason": "Read-only reproduction verified Sheets quota pressure. Complete the paced historical settlement and exact post-settlement pilot/readback in order. AUTO_RELEASE remains limited to #296/#348."
+      "reason": "The protected non-round runner stopped before reserving any successor. Preserve the completed B and canonical job IDs. AUTO_RELEASE limited to #296/#348 checklist."
     },
     {
       "issue": 299,
@@ -82,28 +82,58 @@
     {
       "scope": "remote",
       "source": "canonical-github",
-      "branch": "codex/issue296-paced-historical-release",
-      "source_sha": "a34f93063d658d028fea46f3182a3c51e2a218d2",
+      "branch": "codex/issue296-resume-serial-job-identities",
+      "source_sha": "a6f2e9e3ed87241ccc13a5f3ad8733d41a5bab70",
       "issues": [
         296
       ],
       "pull_requests": [],
       "status": "ACTIVE",
-      "observed_at": "2026-11-29T04:23:21Z",
-      "reason": "Implementation commit was verified on the remote before this registry change. AUTO_RELEASE for the named checklist."
+      "observed_at": "2026-11-29T05:22:14Z",
+      "reason": "Verified exact remote implementation commit before registry update. AUTO_RELEASE scoped to #296/#348 checklist."
+    },
+    {
+      "scope": "local",
+      "source": "issue348-sealed-advance-receipt",
+      "branch": "codex/issue296-resume-serial-job-identities",
+      "source_sha": "a6f2e9e3ed87241ccc13a5f3ad8733d41a5bab70",
+      "issues": [
+        296
+      ],
+      "pull_requests": [],
+      "status": "ACTIVE",
+      "observed_at": "2026-11-29T05:22:14Z",
+      "reason": "Observed exact local implementation commit after verified canonical 87e456fd078d9cd067a716f0b5a334a4614250f8."
+    },
+    {
+      "scope": "remote",
+      "source": "canonical-github",
+      "branch": "codex/issue296-paced-historical-release",
+      "source_sha": "ebb8d22faf83de3da2d99d9f5273a18b7a9078ed",
+      "issues": [
+        296
+      ],
+      "pull_requests": [
+        378
+      ],
+      "status": "INTEGRATED",
+      "observed_at": "2026-11-29T05:22:14Z",
+      "reason": "PR #378 merged to 87e456fd078d9cd067a716f0b5a334a4614250f8. Exact release CI, A settlement and B production readback passed."
     },
     {
       "scope": "local",
       "source": "issue348-sealed-advance-receipt",
       "branch": "codex/issue296-paced-historical-release",
-      "source_sha": "a34f93063d658d028fea46f3182a3c51e2a218d2",
+      "source_sha": "ebb8d22faf83de3da2d99d9f5273a18b7a9078ed",
       "issues": [
         296
       ],
-      "pull_requests": [],
-      "status": "ACTIVE",
-      "observed_at": "2026-11-29T04:23:21Z",
-      "reason": "Observed implementation commit in the coordinated worktree. Verified canonical base 29448ec01300a20b229dcc09ff0dd2f96d0a5ab9."
+      "pull_requests": [
+        378
+      ],
+      "status": "INTEGRATED",
+      "observed_at": "2026-11-29T05:22:14Z",
+      "reason": "PR #378 merged to 87e456fd078d9cd067a716f0b5a334a4614250f8. Exact release CI, A settlement and B production readback passed."
     },
     {
       "scope": "remote",

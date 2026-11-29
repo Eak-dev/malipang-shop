@@ -3,8 +3,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {readFileSync,writeFileSync} from 'node:fs';
-import {runOperation,varChanges,fingerprintOf,ReleaseStop,DB,WORKER,BUCKET} from '../scripts/prod-release.mjs';
-import {sha256Hex} from '../scripts/prod-ops-snapshot.mjs';
+import {DatabaseSync} from 'node:sqlite';
+import {runOperation,varChanges,fingerprintOf,heldRawStateSql,ReleaseStop,DB,WORKER,BUCKET} from '../scripts/prod-release.mjs';
+import {localMigrations,sha256Hex} from '../scripts/prod-ops-snapshot.mjs';
 import {HISTORICAL_DAILY_PIN,parseProbeEvidence,settlementDigest} from '../scripts/prod-historical-daily-probe.mjs';
 
 const SHA='fdb3cc24e9e440a4bdcaa6842aed5984f56f96c6',S=SHA.slice(0,7);
@@ -16,11 +17,12 @@ const CONFIG={name:WORKER,vars:{APP_ENV:'production',FLAG_A_ENABLED:'false'}};
 function world({local=LOCAL,claims=[],ledger=LOCAL.slice(0,2),live=V0,liveVars={APP_ENV:'production',FLAG_A_ENABLED:'false'},settingsVars=liveVars,
   historicalState={guards:3,held_daily:1,claims:1,epochs:0,processing:0,owner_ops:0,audits:0},
   pilotState={guards:3,held_daily:1,claims:1,epochs:0,processing:0,owner_ops:0,audits:1,handoffs:0},
-  pilotRows,bridgeRows,inspectReply={},bridgeReply={},extraBindings=[],fail={}}={}){
+  pilotRows,bridgeRows,heldRawRows,inspectReply={},bridgeReply={},extraBindings=[],fail={}}={}){
   const calls=[],r2=new Map(),w={ledger:[...ledger],live,calls,r2,lines:[],sleeps:[],statusFailures:fail.statusFailures??0,deployed:false};
   w.run=(args,opts)=>{
     calls.push(args.join(' '));
     const [a,b]=args;
+    if(a==='d1'&&b==='execute'&&args.at(-1).includes('held_raw_lineage'))return JSON.stringify([{success:true,results:heldRawRows??[heldRawEvidence]}]);
     if(a==='d1'&&b==='execute'&&args.at(-1).includes('AS bridge_root'))return JSON.stringify([{success:true,results:bridgeRows??[eligibleBridgeState]}]);
     if(a==='d1'&&b==='execute'&&args.at(-1).includes('AS handoffs'))return JSON.stringify([{success:true,results:pilotRows??[pilotState]}]);
     if(a==='d1'&&b==='execute'&&args.at(-1).includes('AS guards'))return JSON.stringify([{success:true,results:[historicalState]}]);
@@ -185,6 +187,124 @@ test('historical serial bridge rechecks idle state after the provider proof',asy
   assert.equal(w.deployed,false);
   assert.deepEqual(w.inspectCalls,['FULL_READBACK']);
  }
+});
+
+const heldRawBinding='SERIAL_HELD_RAW_RECOVERY_SHA256';
+const heldRawConfirmation=`DEPLOY ${S} CHANGES ${heldRawBinding}`;
+const heldRawEvidence={job_id:'sync_'+V1,fingerprint:'a'.repeat(64),worker_version:V0,epoch_id:'normal_pilot296_'+V1,
+ operation_token:V2,notice_stamp:'2026-11-29 18:12:00',notice_identity:'[123,"name1","name2"]'};
+const heldRawPin=sha256Hex(JSON.stringify(['MP296_SERIAL_HELD_RAW_V1',...Object.values(heldRawEvidence)]));
+const heldRawOpts={...pilotOptions,env:{...pilotOptions.env,HISTORICAL_DAILY_PILOT:'false',
+ SERIAL_HELD_RAW_RECOVERY_SHA256:heldRawPin,SERIAL_HELD_RAW_OWNER_AND_FENCE:'true',MALIPANG_HISTORICAL_DAILY_PROBE:''}};
+const heldRawLive=()=>({...bridgeBaseVars(),[bridgeBinding]:V2});
+const heldRawWorld=(extra={})=>settlementWorld({liveVars:heldRawLive(),...extra});
+
+test('held RAW release derives only its pin from the exact private row and preserves the serving pilot bindings',async()=>{
+ const w=heldRawWorld();
+ assert.equal(await w.go('preflight',`PREFLIGHT ${S}`,heldRawOpts),0,w.text());
+ assert.equal(await w.go('deploy',heldRawConfirmation,heldRawOpts),0,w.text());
+ const deploy=w.calls.find(c=>c.startsWith('deploy --var'));
+ const evidence=parseProbeEvidence(historicalEvidence);
+ assert.ok(deploy.includes(`--var ${heldRawBinding}:${heldRawPin}`));
+ assert.ok(deploy.includes(`--var ${bridgeBinding}:${V2}`));
+ assert.ok(deploy.includes(`--var ${HISTORICAL_DAILY_PIN}:${evidence.pin}`));
+ assert.ok(deploy.includes(`--var ${settlePin}:${settlementDigest(evidence)}`));
+ assert.deepEqual(w.inspectCalls,[]);
+ assert.match(w.text(),new RegExp(`config_changes: ${heldRawBinding}\n`));
+ assert.deepEqual(JSON.parse(w.r2.get(`${BUCKET}/release-versions/44300000001.json`)),{sha:SHA,prior:V0,deployed:V1});
+ for(const value of [heldRawPin,evidence.pin,settlementDigest(evidence),...Object.values(heldRawEvidence)])
+  assert.ok(!w.text().includes(value),value);
+});
+
+test('held RAW release refuses a changed incident, flags, prior Worker, ledger, approval or backup',async()=>{
+ for(const [world,opts,reason] of [
+  [{heldRawRows:[]},heldRawOpts,'STATE_UNVERIFIED'],
+  [{heldRawRows:[heldRawEvidence,heldRawEvidence]},heldRawOpts,'STATE_UNVERIFIED'],
+  [{heldRawRows:[{...heldRawEvidence,worker_version:V2}]},heldRawOpts,'STATE_UNVERIFIED'],
+  [{heldRawRows:[{...heldRawEvidence,notice_stamp:'2026-11-29 18:12:01'}]},heldRawOpts,'STATE_UNVERIFIED'],
+  [{heldRawRows:[{...heldRawEvidence,notice_identity:'private bad identity'}]},heldRawOpts,'STATE_UNVERIFIED'],
+  [{live:V2},heldRawOpts,'WORKER_CHANGED'],
+  [{ledger:settleLedger.slice(0,-1)},heldRawOpts,'LEDGER_MISMATCH'],
+  [{liveVars:{...heldRawLive(),CONTINUOUS_NORMAL_EXPENSE_RECOVERY_ENABLED:'true'}},heldRawOpts,'CONFIG_DRIFT'],
+  [{liveVars:{...heldRawLive(),[bridgeBinding]:V0}},heldRawOpts,'CONFIG_DRIFT'],
+  [{extraBindings:[{name:heldRawBinding,type:'secret_text'}]},heldRawOpts,'CONFIG_DRIFT'],
+  [{liveVars:{...heldRawLive(),[heldRawBinding]:heldRawPin}},heldRawOpts,'CONFIG_DRIFT'],
+  [{},{...heldRawOpts,verifyBackup:async()=>Date.now()-3600001},'BACKUP_UNVERIFIED'],
+  [{},{...heldRawOpts,env:{...heldRawOpts.env,SERIAL_HELD_RAW_RECOVERY_SHA256:'BAD'}},'MODE_INVALID'],
+  [{},{...heldRawOpts,env:{...heldRawOpts.env,SERIAL_HELD_RAW_OWNER_AND_FENCE:'false'}},'MODE_INVALID'],
+  [{},{...heldRawOpts,env:{...heldRawOpts.env,GITHUB_REF:'refs/heads/legacy'}},'MODE_INVALID'],
+ ]){
+  const w=heldRawWorld(world);
+  assert.equal(await w.go('deploy',heldRawConfirmation,opts),1,w.text());
+  assert.match(w.text(),new RegExp(`SERIAL_HELD_RAW_RECOVERY_${reason}`));
+  assert.equal(w.deployed,false);
+  assert.doesNotMatch(w.text(),/private bad identity/);
+ }
+ const w=heldRawWorld();
+ assert.equal(await w.go('migrate',`MIGRATE ${S} FROM 0067 TO 0068`,heldRawOpts),1);
+ assert.deepEqual(w.calls,[]);
+});
+
+test('held RAW eligibility SQL selects the exact unbranched release-schema tip and rejects a competing RAW intent',()=>{
+ const db=new DatabaseSync(':memory:');
+ try{
+  for(const file of localMigrations())db.exec(readFileSync(new URL('../migrations/'+file,import.meta.url),'utf8'));
+  const select=db.prepare(heldRawStateSql(V0,V2));
+  assert.deepEqual(select.all(),[]);
+  // Seed an already admitted historical job; the ordinary admission trigger
+  // accepts only untouched jobs when the initial canary and cutover exist.
+  db.exec('DROP TRIGGER continuous_normal_recovery_insert');
+  const book='fixture-book',expense='exp_fixture',stamp='2026-11-29T11:10:00.000Z',digest='b'.repeat(64);
+  const dailyOp='daily-operation-fixture',marker='INSERT_'+'1'.repeat(32),rootJob=V0,rootToken='root-token-fixture';
+  const held=heldRawEvidence;
+  const insertAudit=db.prepare('INSERT INTO admin_audit(id,action,entity_key,reason,before_json,after_json,created_at) VALUES(?,?,?,?,?,?,?)');
+  const rootScope={book,oldToken:rootToken};
+  insertAudit.run('issue296:parked:'+rootToken,'ISSUE296_PAUSED_NOTICE_HANDOVER',rootJob,held.fingerprint,
+   JSON.stringify(rootScope),JSON.stringify({version:V2}),stamp);
+  insertAudit.run('issue296:serial:'+rootJob,'ISSUE296_SERIAL_EXPENSE_HANDOVER',held.job_id,held.fingerprint,
+   JSON.stringify({...rootScope,predecessorJobId:rootJob}),JSON.stringify({version:held.worker_version,epoch:held.epoch_id}),stamp);
+  db.prepare(`INSERT INTO expense_events(expense_id,message_id,line_user_id,description,amount_satang,payment_key,
+   source_wallet,category,transaction_date,status,version,created_at) VALUES(?,'fixture-message','fixture-user','fixture',100,
+   'CASH','SHOP_CASH','fixture','2026-11-29','CONFIRMED',1,?)`).run(expense,stamp);
+  db.prepare(`INSERT INTO sync_jobs(job_id,entity_type,entity_key,entity_version,trace_id,status,attempt_count,last_error,updated_at)
+   VALUES(?,'EXPENSE',?,1,'fixture-trace','REVIEW',2,'STABLE_SYNC_REVIEW',?)`).run(held.job_id,expense,stamp);
+  db.prepare(`INSERT INTO stable_recovery_epochs VALUES(?,?,'ARMED','EXPENSE',?,1,?,?)`).run(held.epoch_id,book,expense,stamp,stamp);
+  db.prepare(`INSERT INTO continuous_normal_recovery_admissions VALUES(?,?,?,1,?)`).run(held.epoch_id,book,expense,stamp);
+  db.prepare(`INSERT INTO stable_recovery_operations VALUES(?,?,'VERIFIED',?,?),(?,?,'ADMITTED',?,NULL)`)
+   .run(dailyOp,held.epoch_id,stamp,stamp,held.operation_token,held.epoch_id,stamp);
+  db.prepare(`INSERT INTO stable_workbook_claims(spreadsheet_id,operation_token,state,notice_stamp,notice_identity,
+   created_at,updated_at,phase,review_reason) VALUES(?,?,'REVIEW',?,?,?,?,'BEGIN_NOTICE','STABLE_NOTICE_UNVERIFIED')`)
+   .run(book,held.operation_token,held.notice_stamp,held.notice_identity,stamp,stamp);
+  const journal=db.prepare("INSERT INTO stable_projection_writes VALUES(?,'EXPENSE',?,?,31,'fixture',1,?,?,'IN_FLIGHT',?)");
+  journal.run(book,expense,'DAILY',digest,dailyOp,stamp);
+  db.prepare('INSERT INTO atomic_daily_marker_reservations VALUES(?,31,?,?,1,?,?)').run(book,marker,expense,dailyOp,stamp);
+  db.prepare(`INSERT INTO continuous_daily_write_evidence VALUES(?,?,31,'fixture',1,?,?,?,5,5,29,?,?,?)`)
+   .run(book,expense,digest,dailyOp,marker,digest,digest,stamp);
+  db.prepare("UPDATE stable_projection_writes SET state='VERIFIED' WHERE operation_token=?").run(dailyOp);
+  db.prepare(`INSERT INTO stable_expense_projection_preimages VALUES(?,'EXPENSE',?,'DAILY',31,'fixture',1,?,29,?,?)`)
+   .run(book,expense,digest,digest,stamp);
+  assert.deepEqual(select.all().map(row=>({...row})),[held]);
+  journal.run(book,expense,'EXPENSE_RAW',digest,held.operation_token,stamp);
+  assert.deepEqual(select.all(),[]);
+ }finally{db.close();}
+});
+
+test('held RAW release stops on incident drift at dispatch and does not arm rollback for an unrelated version',async()=>{
+ const changing=heldRawWorld(),run=changing.run,record=`${BUCKET}/release-versions/44300000001.json`;
+ changing.run=(args,options)=>{
+  if(changing.r2.has(record)&&args.at(-1).includes('held_raw_lineage'))
+   return JSON.stringify([{success:true,results:[{...heldRawEvidence,operation_token:V1}]}]);
+  return run(args,options);
+ };
+ assert.equal(await changing.go('deploy',heldRawConfirmation,heldRawOpts),1,changing.text());
+ assert.match(changing.text(),/SERIAL_HELD_RAW_RECOVERY_STATE_UNVERIFIED/);
+ assert.equal(changing.deployed,false);
+ assert.equal(JSON.parse(changing.r2.get(record)).deployed,null);
+
+ const unrelated=heldRawWorld({fail:{unrelatedDeploy:true}});
+ assert.equal(await unrelated.go('deploy',heldRawConfirmation,heldRawOpts),1,unrelated.text());
+ assert.match(unrelated.text(),/SERIAL_HELD_RAW_RECOVERY_DEPLOY_IDENTITY_UNVERIFIED/);
+ assert.equal(JSON.parse(unrelated.r2.get(record)).deployed,null);
 });
 
 test('historical pilot accepts only the exact settled held source and two pilot flag changes',async()=>{
@@ -624,9 +744,10 @@ test('release workflow is manual-only, main-only, gated, pinned and scopes the t
   const inputs=[...on.matchAll(/^ {6}([a-z_0-9]+):$/gm)].map(m=>m[1]);
   assert.deepEqual(inputs,['operation','expected_sha','confirmation','historical_daily_probe',
    'historical_daily_settlement','historical_daily_pilot','historical_daily_serial_bridge',
-   'historical_bridge_owner_and_fence','expected_worker_version_sha256','backup_run_id']);
+   'historical_bridge_owner_and_fence','serial_held_raw_recovery_sha256','serial_held_raw_owner_and_fence',
+   'expected_worker_version_sha256','backup_run_id']);
   assert.match(wf,/permissions:\n {2}contents: read\n {2}actions: read/);
-  assert.match(wf,/name: Verify current main for historical activation\n\s+if: inputs\.historical_daily_settlement \|\| inputs\.historical_daily_pilot \|\| inputs\.historical_daily_serial_bridge[\s\S]+git ls-remote origin refs\/heads\/main/);
+  assert.match(wf,/name: Verify current main for historical activation\n\s+if: inputs\.historical_daily_settlement \|\| inputs\.historical_daily_pilot \|\| inputs\.historical_daily_serial_bridge \|\| inputs\.serial_held_raw_recovery_sha256 != ''[\s\S]+git ls-remote origin refs\/heads\/main/);
   assert.match(wf,/MALIPANG_HISTORICAL_DAILY_PROBE: \$\{\{ \(inputs\.historical_daily_probe \|\| inputs\.historical_daily_settlement \|\| inputs\.historical_daily_pilot \|\| inputs\.historical_daily_serial_bridge\) && secrets\.MALIPANG_HISTORICAL_DAILY_PROBE \|\| '' \}\}/);
   assert.match(wf,/MALIPANG_ADMIN_TOKEN: \$\{\{ \(inputs\.historical_daily_pilot \|\| inputs\.historical_daily_serial_bridge\) && secrets\.MALIPANG_ADMIN_TOKEN \|\| '' \}\}/);
 });
@@ -642,7 +763,18 @@ test('the workflow pins confirmation, modes, version hash and backup inputs',()=
   const pilot={...release,HISTORICAL_DAILY_SETTLEMENT:'false',HISTORICAL_DAILY_PILOT:'true'};
   const bridge={...release,HISTORICAL_DAILY_SETTLEMENT:'false',HISTORICAL_DAILY_SERIAL_BRIDGE:'true',
    HISTORICAL_BRIDGE_OWNER_AND_FENCE:'true'};
+  const heldRaw={...release,HISTORICAL_DAILY_SETTLEMENT:'false',
+   SERIAL_HELD_RAW_RECOVERY_SHA256:heldRawPin,SERIAL_HELD_RAW_OWNER_AND_FENCE:'true'};
   return Promise.all([
+    check('preflight',`PREFLIGHT ${S}`,SHA,'false',heldRaw).then(s=>assert.equal(s,0)),
+    check('preflight',`PREFLIGHT ${S}`,SHA,'false',{...heldRaw,SERIAL_HELD_RAW_RECOVERY_SHA256:''}).then(s=>assert.notEqual(s,0)),
+    check('preflight',`PREFLIGHT ${S}`,SHA,'false',{...heldRaw,SERIAL_HELD_RAW_OWNER_AND_FENCE:'false'}).then(s=>assert.notEqual(s,0)),
+    check('preflight',`PREFLIGHT ${S}`,SHA,'false',{...heldRaw,HISTORICAL_DAILY_SERIAL_BRIDGE:'true'}).then(s=>assert.notEqual(s,0)),
+    check('preflight',`PREFLIGHT ${S}`,SHA,'false',{...heldRaw,GITHUB_REF:'refs/heads/legacy'}).then(s=>assert.notEqual(s,0)),
+    check('deploy',heldRawConfirmation,SHA,'false',heldRaw).then(s=>assert.notEqual(s,0)),
+    check('deploy',heldRawConfirmation,SHA,'false',{...heldRaw,BACKUP_RUN_ID:'1234'}).then(s=>assert.equal(s,0)),
+    check('deploy',`DEPLOY ${S} CHANGES NONE`,SHA,'false',{...heldRaw,BACKUP_RUN_ID:'1234'}).then(s=>assert.notEqual(s,0)),
+    check('rollback_worker',`ROLLBACK ${S} BEFORE RUN 44300000001`,SHA,'false',heldRaw).then(s=>assert.notEqual(s,0)),
     check('migrate',`MIGRATE ${S} FROM 0023 TO 0061`).then(s=>assert.equal(s,0)),
     check('preflight',`PREFLIGHT ${S}`).then(s=>assert.equal(s,0)),
     check('preflight',`PREFLIGHT ${S}`,SHA,'true').then(s=>assert.equal(s,0)),

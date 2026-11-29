@@ -144,6 +144,7 @@ sequenceDiagram
 | B ยัง IN_PROGRESS จนหมดเวลา หรือหลักฐานก่อน/หลังอ่านต่างกัน | ตรวจ job และ epoch ของ B รวมถึงแถว DAILY ของ B | ใช้ FINISH_PILOT ตรวจงานล่าสุดแบบอ่านอย่างเดียว งานในคิวอาจยังทำต่อได้ |
 | คำตอบ ADVANCE_ONE หาย | ปลายสายการจองต้องเป็น C และระบุ B, proof และ fingerprint เดิม | คู่ตรงจึงติดตาม C ถ้าขาดหรือต่างให้หยุดและรักษาหลักฐาน |
 | รับช่วง B ข้ามรุ่นไม่ได้ หรือไม่ทราบผลจองลูก | เทียบ pin รุ่นเดิม, audit A, หลักฐาน B และ audit การจองลูกที่ตรึง Worker รุ่นใหม่ | หยุดก่อนส่งซ้ำ. ย้อนไปรุ่น pilot เดิมได้เฉพาะเมื่อพิสูจน์ว่ายังไม่ได้จองลูก |
+| งานเดียวพักที่ `BEGIN_NOTICE` หลัง DAILY ผ่าน หรือคำตอบ RESUME RAW หาย | เทียบป้ายกับ stamp และ identity เดิม, RAW intent/journal และผล `INSPECT` ของงานที่ตรึงไว้ | ใช้ทางกู้เฉพาะ RAW เมื่อเข้าเกณฑ์. เมื่อคำตอบหายให้อ่าน INSPECT และงดส่ง RESUME ซ้ำ |
 | กลับเข้ารอบเดิมแล้วพบ OPEN | RECOVER_ROUND ตรวจรุ่น Worker แล้วส่ง READ ครั้งเดียวได้ระหว่างตรวจการกันผู้เขียน อ่าน audit กับ snapshot, epoch และหลักฐานส่งต่อของสมาชิก | พบ B → C ให้ติดตาม C และตรวจ claim/journal เดิม หากเห็นแค่ B หรือหลักฐานขาดให้พักและคงความไม่แน่ชัด |
 | คำตอบปิดรอบหายแล้วพบ CLOSED | RECOVER_ROUND อ่านผลและ receipt ที่บันทึกในรอบเดิม | ใช้ผลย้อนหลังเพื่อตรวจรายการ โดยส่ง READ ครั้งเดียวและไม่ปิดซ้ำ |
 | FINISH_STATUS เป็น NOT_STARTED หรือ UNVERIFIED | ตรวจ audit, jobId, fingerprint, รุ่น Worker และ epoch ของงานที่เลือก | จบรอบพร้อมเหตุผล ตรวจงานเดิมก่อนส่งต่อ |
@@ -337,3 +338,49 @@ sequenceDiagram
 ```
 
 การรับช่วงนี้ใช้การจองเดิมของ B และคงรหัสงานเดิมของลูกทั้งรูปแบบ UUID และ `sync_<uuid>`. รูปแบบกับกติกาของ round-mode ทดลองใช้ตามเดิม. [ขั้นตอน RUN_SERIAL](../ISSUE296_NORMAL_QUEUE_PILOT_TH.md#run_serial)
+
+## 8. กู้เฉพาะ RAW ของงานที่พัก
+
+```mermaid
+sequenceDiagram
+    actor O as ผู้ดูแล
+    participant R as GitHub Actions
+    participant W as Worker ชั่วคราว
+    participant D as D1
+    participant S as Google Sheets
+    participant P as Worker รุ่น bridge เดิม
+    O->>R: อนุมัติกู้งานเดียวและยืนยันการกันผู้เขียน
+    R->>D: ตรวจงาน REVIEW ที่ตรึงไว้และว่า RAW ยังไม่มี intent หรือ journal
+    R->>R: ตรวจ Preflight, SHA, CI, รุ่น bridge และ backup/restore
+    R->>W: Deploy เปลี่ยนเฉพาะ pin สำหรับกู้ RAW
+    R->>W: PROBE สด
+    W->>S: ตรวจ DAILY และหลักฐานบัญชีเต็มชุด แล้วเทียบป้ายกับ stamp และ identity
+    W->>D: ตรวจ claim, epoch และสิทธิ์เดิม
+    W-->>R: MATCHED
+    R->>R: รอ 65 วินาที แล้วตรวจ main, Worker และอายุ backup ซ้ำ
+    break หลักฐานขาดหรือเปลี่ยน
+        R-->>O: คง REVIEW และหยุดก่อน RESUME
+    end
+    R->>W: RESUME ครั้งเดียว
+    W->>S: อ่าน carrier และ preimage สูตร DAILY แบบจำกัดขอบเขต แล้วตรวจป้ายพักสด
+    break DAILY หรือป้ายพักเปลี่ยน
+        W-->>R: คง REVIEW ก่อน CAS
+    end
+    W->>D: CAS ด้วย token, epoch และ operation ADMITTED เดิม
+    W->>S: ส่ง RAW ผ่านกลไก journal และ guard เดิม โดยคง DAILY กับป้ายพักเดิม
+    R->>W: INSPECT แม้คำตอบ RESUME หาย
+    opt ADVANCED ยังไม่จบงาน
+        W->>S: คิวเดิมตรวจ projection และบัญชีเต็มชุดที่ FINAL
+        W->>D: ปิด FINAL ของงานเดิม
+        R->>W: อ่าน INSPECT ต่อในกรอบเวลาเดิม
+    end
+    break ผลไม่ชัด
+        R-->>O: เก็บหลักฐานและงดส่ง RESUME ซ้ำ
+    end
+    W-->>R: RESOLVED
+    R->>D: ตรวจว่า audit การจองเดิมยังตรง
+    R->>P: Rollback ไป Worker รุ่น bridge เดิม
+    R->>P: FINISH_PILOT ของงานเดิมก่อนอนุมัติ RUN_SERIAL ต่อ
+```
+
+งานนี้ใช้หลักฐานจากการจองเดิม คง pilot และ pin เดิมไว้ และใช้ release schema ปัจจุบัน. ผลตรวจ Production และคำสั่งอยู่ใน [ขั้นตอนกู้ RAW](../ISSUE296_NORMAL_QUEUE_PILOT_TH.md#กู้เฉพาะ-raw-ของงานที่พัก).

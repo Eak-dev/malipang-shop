@@ -30,8 +30,10 @@ const MIGRATION=/^\d{4}_[a-z0-9_]{1,80}\.sql$/;
 const VERSION_ID=/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const VAR_NAME=/^[A-Z][A-Z0-9_]{0,63}$/;
 const RUN_ID=/^[1-9][0-9]{0,19}$/;
+const DIGEST=/^[0-9a-f]{64}$/;
 const SETTLEMENT_PIN='EXACT_DAILY_HISTORICAL_SETTLEMENT_SHA256';
 const BRIDGE_PIN='HISTORICAL_SERIAL_ROOT_WORKER_VERSION';
+const HELD_RAW_PIN='SERIAL_HELD_RAW_RECOVERY_SHA256';
 const settlementFlags={EXACT_DAILY_SETTLEMENT_ENABLED:'true',MONTHLY_REPORT_OPERATOR_ENABLED:'false',STABLE_RECOVERY_GATE_ENABLED:'true'};
 const settlementChanges=[SETTLEMENT_PIN,...Object.keys(settlementFlags)].sort().join(',');
 const PILOT_FLAG='CONTINUOUS_NORMAL_QUEUE_PILOT_ENABLED';
@@ -74,6 +76,80 @@ const bridgeStateSql=`${heldDailyStateSql('VERIFIED')},
     OR EXISTS(SELECT 1 FROM stable_expense_cancellation_writes WHERE state<>'VERIFIED')
     OR EXISTS(SELECT 1 FROM continuous_publication_intents WHERE state='IN_FLIGHT')
     OR EXISTS(SELECT 1 FROM continuous_notice_dispatches WHERE state IN ('PENDING','RUNNING'))) AS bridge_writes`;
+// Only provider-verified, syntactically validated Worker IDs are interpolated.
+// The seven fields leave Wrangler only through the subprocess pipe.
+export function heldRawStateSql(prior,root){
+ if(!VERSION_ID.test(prior??'')||!VERSION_ID.test(root??'')||prior===root)
+   stop('SERIAL_HELD_RAW_RECOVERY_CONFIG_DRIFT');
+ return `WITH RECURSIVE held_raw_lineage(id,job_id,fingerprint,book,old_token) AS (
+ SELECT id,entity_key,reason,json_extract(before_json,'$.book'),json_extract(before_json,'$.oldToken')
+ FROM admin_audit WHERE action='ISSUE296_PAUSED_NOTICE_HANDOVER' AND json_type(after_json,'$.roundId') IS NULL
+  AND json_extract(after_json,'$.version')='${root}' AND id='issue296:parked:'||json_extract(before_json,'$.oldToken')
+ UNION ALL
+ SELECT a.id,a.entity_key,a.reason,h.book,h.old_token
+ FROM held_raw_lineage h JOIN admin_audit a ON a.id='issue296:serial:'||h.job_id
+  AND a.action='ISSUE296_SERIAL_EXPENSE_HANDOVER' AND a.reason=h.fingerprint
+  AND json_extract(a.before_json,'$.predecessorJobId')=h.job_id
+  AND json_extract(a.before_json,'$.book')=h.book AND json_extract(a.before_json,'$.oldToken')=h.old_token
+  AND json_type(a.after_json,'$.roundId') IS NULL AND json_extract(a.after_json,'$.version')='${prior}'
+ LIMIT 1001
+)
+ SELECT j.job_id,a.reason AS fingerprint,json_extract(a.after_json,'$.version') AS worker_version,
+  ep.epoch_id,c.operation_token,c.notice_stamp,c.notice_identity
+ FROM held_raw_lineage h JOIN admin_audit a ON a.id=h.id AND a.action='ISSUE296_SERIAL_EXPENSE_HANDOVER'
+ JOIN stable_recovery_epochs ep ON ep.epoch_id=json_extract(a.after_json,'$.epoch') AND ep.spreadsheet_id=h.book
+  AND ep.state='ARMED' AND ep.target_type='EXPENSE' AND ep.target_version=1
+ JOIN sync_jobs j ON j.job_id=h.job_id AND j.entity_type=ep.target_type AND j.entity_key=ep.target_key
+  AND j.entity_version=ep.target_version AND j.status='REVIEW' AND j.last_error='STABLE_SYNC_REVIEW'
+  AND j.lease_token IS NULL AND j.lease_until IS NULL AND j.next_attempt_at IS NULL
+ JOIN expense_events e ON e.expense_id=j.entity_key AND e.version=j.entity_version AND e.status='CONFIRMED'
+ JOIN continuous_normal_recovery_admissions n ON n.epoch_id=ep.epoch_id AND n.spreadsheet_id=ep.spreadsheet_id
+  AND n.expense_id=j.entity_key AND n.source_version=j.entity_version
+ JOIN stable_workbook_claims c ON c.spreadsheet_id=ep.spreadsheet_id AND c.state='REVIEW' AND c.phase='BEGIN_NOTICE'
+  AND c.review_reason='STABLE_NOTICE_UNVERIFIED' AND c.notice_stamp IS NOT NULL AND c.notice_identity IS NOT NULL
+ JOIN stable_recovery_operations op ON op.operation_token=c.operation_token AND op.epoch_id=ep.epoch_id AND op.state='ADMITTED'
+ JOIN stable_projection_writes p ON p.spreadsheet_id=c.spreadsheet_id AND p.entity_type=j.entity_type
+  AND p.entity_id=j.entity_key AND p.source_version=j.entity_version AND p.projection='DAILY' AND p.state='VERIFIED'
+ JOIN stable_recovery_operations done ON done.epoch_id=ep.epoch_id AND done.operation_token=p.operation_token
+  AND done.operation_token<>op.operation_token AND done.state='VERIFIED' AND done.verified_at<=op.admitted_at
+ JOIN stable_expense_projection_preimages i ON i.spreadsheet_id=p.spreadsheet_id AND i.entity_type=p.entity_type
+  AND i.entity_id=p.entity_id AND i.projection=p.projection AND i.source_version=p.source_version
+  AND i.source_digest=p.source_digest AND i.sheet_id=p.sheet_id AND i.sheet_name=p.sheet_name
+ JOIN continuous_daily_write_evidence d ON d.spreadsheet_id=p.spreadsheet_id AND d.entity_id=p.entity_id
+  AND d.source_version=p.source_version AND d.source_digest=p.source_digest
+  AND d.operation_token=p.operation_token AND d.sheet_id=p.sheet_id AND d.sheet_name=p.sheet_name
+ JOIN atomic_daily_marker_reservations m ON m.spreadsheet_id=d.spreadsheet_id AND m.sheet_id=d.sheet_id
+  AND m.operation_token=d.operation_token AND m.entity_id=d.entity_id AND m.source_version=d.source_version AND m.marker=d.marker
+ WHERE a.action='ISSUE296_SERIAL_EXPENSE_HANDOVER'
+  AND (SELECT count(*) FROM admin_audit WHERE action='ISSUE296_PAUSED_NOTICE_HANDOVER')=1
+  AND (SELECT count(*) FROM held_raw_lineage)=(SELECT count(*) FROM admin_audit
+                                           WHERE action IN ('ISSUE296_PAUSED_NOTICE_HANDOVER','ISSUE296_SERIAL_EXPENSE_HANDOVER'))
+  AND (SELECT count(DISTINCT job_id) FROM held_raw_lineage)=(SELECT count(*) FROM held_raw_lineage)
+  AND (SELECT count(*) FROM held_raw_lineage)<1001
+  AND NOT EXISTS(SELECT 1 FROM admin_audit child WHERE child.action='ISSUE296_SERIAL_EXPENSE_HANDOVER'
+                  AND json_extract(child.before_json,'$.predecessorJobId')=j.job_id)
+  AND (SELECT count(*) FROM stable_workbook_claims)=1
+  AND (SELECT count(*) FROM stable_recovery_epochs WHERE state IN ('ARMED','REVIEW'))=1
+  AND (SELECT count(*) FROM stable_recovery_operations WHERE state='ADMITTED')=1
+  AND NOT EXISTS(SELECT 1 FROM sync_jobs other WHERE other.status='PROCESSING'
+                  OR (other.entity_type='EXPENSE' AND other.entity_key=j.entity_key AND other.entity_version<>j.entity_version))
+  AND NOT EXISTS(SELECT 1 FROM staff_config_sync_outbox WHERE status='PROCESSING')
+  AND NOT EXISTS(SELECT 1 FROM failed_jobs f WHERE f.queue_name='malipang-jobs' AND f.status='OPEN'
+                  AND f.job_key='EXPENSE:'||j.entity_key||':1')
+  AND NOT EXISTS(SELECT 1 FROM stable_projection_writes x WHERE x.state<>'VERIFIED' OR x.operation_token=c.operation_token
+                  OR (x.spreadsheet_id=c.spreadsheet_id AND x.entity_type='EXPENSE'
+                      AND (x.entity_id=j.entity_key OR substr(x.entity_id,1,length(j.entity_key)+1)=j.entity_key||'|')
+                      AND NOT(x.entity_id=j.entity_key AND x.projection='DAILY')))
+  AND NOT EXISTS(SELECT 1 FROM stable_expense_cancellation_writes x WHERE x.state<>'VERIFIED' OR x.operation_token=c.operation_token
+                  OR (x.spreadsheet_id=c.spreadsheet_id AND (x.entity_id=j.entity_key OR substr(x.entity_id,1,length(j.entity_key)+1)=j.entity_key||'|')))
+  AND NOT EXISTS(SELECT 1 FROM continuous_ledger_write_evidence x WHERE x.operation_token=c.operation_token
+                  OR (x.spreadsheet_id=c.spreadsheet_id AND (x.entity_id=j.entity_key OR substr(x.entity_id,1,length(j.entity_key)+1)=j.entity_key||'|')))
+  AND NOT EXISTS(SELECT 1 FROM atomic_daily_marker_reservations x WHERE x.operation_token=c.operation_token)
+  AND NOT EXISTS(SELECT 1 FROM monthly_report_intents WHERE state IN ('IN_FLIGHT','RECEIPT_IN_FLIGHT','REVIEW'))
+  AND NOT EXISTS(SELECT 1 FROM continuous_publication_intents x WHERE x.state IN ('IN_FLIGHT','REVIEW') OR x.claim_token=c.operation_token)
+  AND NOT EXISTS(SELECT 1 FROM continuous_notice_dispatches x WHERE x.state IN ('PENDING','RUNNING') OR x.operation_token=c.operation_token)
+ LIMIT 2`;
+}
 
 /** A refusal with a fixed code; nothing from the input or tools is echoed. */
 export class ReleaseStop extends Error{constructor(code){super(code);this.name='ReleaseStop';}}
@@ -83,8 +159,25 @@ function verifyProbeLedger(applied,local){
   if(applied.length!==local.length||applied.some((name,i)=>name!==local[i]))stop('HISTORICAL_PROBE_LEDGER_MISMATCH');
 }
 
-const activationError=(activation,suffix)=>`HISTORICAL_${activation.mode.toUpperCase()}_${suffix}`;
+const activationError=(activation,suffix)=>`${activation.mode==='serial_held_raw_recovery'?'':'HISTORICAL_'}${activation.mode.toUpperCase()}_${suffix}`;
 const isBridge=activation=>activation?.mode==='serial_bridge';
+const isHeldRaw=activation=>activation?.mode==='serial_held_raw_recovery';
+
+function verifyHeldRawState(run,activation){
+  const invalid=activationError(activation,'STATE_UNVERIFIED'),{prior,root}=activation.heldRawScope;
+  let result;
+  try{result=JSON.parse(run(['d1','execute',DB,'--remote','--json','--command',heldRawStateSql(prior,root)]));}catch{stop(invalid);}
+  const rows=result?.[0]?.results,r=rows?.[0];
+  if(!Array.isArray(result)||result.length!==1||result[0]?.success!==true||!Array.isArray(rows)||rows.length!==1||
+     !r||Object.keys(r).length!==7||typeof r.job_id!=='string'||!VERSION_ID.test(r.job_id.replace(/^sync_/,''))||
+     !DIGEST.test(r.fingerprint??'')||r.worker_version!==prior||
+     typeof r.epoch_id!=='string'||!r.epoch_id.startsWith('normal_pilot296_')||!VERSION_ID.test(r.epoch_id.slice(16))||
+     !VERSION_ID.test(r.operation_token??'')||!/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/.test(r.notice_stamp??'')||
+     typeof r.notice_identity!=='string'||r.notice_identity.length<1||r.notice_identity.length>1024)stop(invalid);
+  const proof=sha256Hex(JSON.stringify(['MP296_SERIAL_HELD_RAW_V1',r.job_id,r.fingerprint,r.worker_version,r.epoch_id,
+   r.operation_token,r.notice_stamp,r.notice_identity]));
+  if(proof!==activation.heldRawPin)stop(invalid);
+}
 
 function verifyActivationLedger(applied,local,activation){
   if(local.at(-1)!=='0068_issue296_historical_daily_audit.sql'||applied.length!==local.length||
@@ -92,6 +185,7 @@ function verifyActivationLedger(applied,local,activation){
 }
 
 async function verifyActivationState(run,activation,readBridgeProof=true){
+  if(isHeldRaw(activation)){verifyHeldRawState(run,activation);return;}
   const {mode,inspect}=activation;
   const pilot=mode==='pilot',bridge=isBridge(activation);
   const invalid=activationError(activation,'STATE_UNVERIFIED');
@@ -113,6 +207,10 @@ async function verifyActivationState(run,activation,readBridgeProof=true){
 }
 
 function verifyActivationBindings(live,vars,changes,activation){
+  if(isHeldRaw(activation)){
+    if(changes.join(',')!==HELD_RAW_PIN)stop(activationError(activation,'CONFIG_DRIFT'));
+    return;
+  }
   const pilot=activation.mode==='pilot',bridge=isBridge(activation);
   const off=value=>value===undefined||value==='false';
   const competing=competingOperators.some(name=>{
@@ -136,6 +234,26 @@ function withBridgeBinding(run,config,prior,activation){
   return {
     config:{...config,vars:{...config.vars,[BRIDGE_PIN]:prior}},
     run:(args,options)=>run(args[0]==='deploy'?[...args,'--var',`${BRIDGE_PIN}:${prior}`]:args,options),
+  };
+}
+
+function withHeldRawBinding(run,config,live,prior,activation){
+  const invalid=activationError(activation,'CONFIG_DRIFT');
+  const root=live.get(BRIDGE_PIN),receipt=live.get(HISTORICAL_DAILY_PIN),settlement=live.get(SETTLEMENT_PIN);
+  if(Object.hasOwn(config.vars??{},HELD_RAW_PIN)||!VERSION_ID.test(root??'')||root===prior||
+     !DIGEST.test(receipt??'')||!DIGEST.test(settlement??''))stop(invalid);
+  const profile={...settlementFlags,...pilotFlags,[BRIDGE_PIN]:root,[HISTORICAL_DAILY_PIN]:receipt,[SETTLEMENT_PIN]:settlement};
+  if(varChanges(live,{...config.vars,...profile}).length!==0||
+     [...competingOperators.filter(name=>name!==PILOT_FLAG),...pilotCompetingOperators]
+       .some(name=>live.has(name)&&live.get(name)!=='false')||
+     ['SHEETS_SYNC_ENABLED','STABLE_PHASE1_ENABLED','STABLE_SHEETS_PACING_ENABLED','STABLE_CANCELLATION_PREIMAGE_ENABLED',
+       'CONTINUOUS_DAILY_ENABLED'].some(name=>live.get(name)!=='true')||live.get('CONTINUOUS_DAILY_SHEET')!=='รายวันต่อเนื่อง_แบบร่าง')stop(invalid);
+  activation.heldRawScope={prior,root};
+  const overrides={...profile,[HELD_RAW_PIN]:activation.heldRawPin};
+  const flags=Object.entries(overrides).flatMap(([key,value])=>['--var',`${key}:${value}`]);
+  return {
+    config:{...config,vars:{...config.vars,...overrides}},
+    run:(args,options)=>run(args[0]==='deploy'?[...args,...flags]:args,options),
   };
 }
 
@@ -180,12 +298,13 @@ export function varChanges(live,configVars){
   return [...names].filter(k=>live.get(k)!==configVars[k]).sort();
 }
 
-export async function liveVars(api,version,bridgePrior=false){
+export async function liveVars(api,version,activation){
   const path=`/workers/scripts/${WORKER}/${version?`versions/${version}`:'settings'}`;
   let body;try{body=await api(path);}catch{stop('LIVE_SETTINGS_UNREADABLE');}
   const bindings=version?body?.result?.resources?.bindings:body?.result?.bindings;
   if(body?.success!==true||!Array.isArray(bindings)||(version&&body.result.id!==version))stop('LIVE_SETTINGS_UNREADABLE');
-  if(bridgePrior&&bindings.some(binding=>binding?.name===BRIDGE_PIN))stop('HISTORICAL_SERIAL_BRIDGE_CONFIG_DRIFT');
+  const forbidden=isBridge(activation)?BRIDGE_PIN:isHeldRaw(activation)?HELD_RAW_PIN:null;
+  if(forbidden&&bindings.some(binding=>binding?.name===forbidden))stop(activationError(activation,'CONFIG_DRIFT'));
   const vars=new Map();
   for(const b of bindings)if(b?.type==='plain_text'){if(typeof b.name!=='string'||typeof b.text!=='string')stop('LIVE_SETTINGS_UNREADABLE');vars.set(b.name,b.text);}
   return vars;
@@ -235,14 +354,19 @@ export async function preflight({run,api,sha,confirmation,local,config,runId,say
   if(pending.length)say(`- expected_migrate_confirmation: MIGRATE ${s} FROM ${(applied.at(-1)??'0000').slice(0,4)} TO ${local.at(-1).slice(0,4)}`);
   const live=liveVersion(run);say('- worker_status: SINGLE_VERSION_100');say(`- live_version_sha256: ${sha256Hex(live)}`);
   if(isBridge(activation))({run,config}=withBridgeBinding(run,config,live,activation));
-  const vars=await liveVars(api,probeOnly||activation?live:undefined,isBridge(activation)),changes=varChanges(vars,config.vars);say(`- config_changes: ${changes.join(',')||'NONE'}`);
+  const vars=await liveVars(api,probeOnly||activation?live:undefined,activation);
+  if(isHeldRaw(activation)){
+    verifyActivationWorker(live,activation);
+    ({run,config}=withHeldRawBinding(run,config,vars,live,activation));
+  }
+  const changes=varChanges(vars,config.vars);say(`- config_changes: ${changes.join(',')||'NONE'}`);
   if(probeOnly&&(auditPending?changes.length!==0:changes.some(name=>name!==HISTORICAL_DAILY_PIN)))stop('HISTORICAL_PROBE_CONFIG_DRIFT');
   if(activation){
     verifyActivationWorker(live,activation);
     verifyActivationBindings(vars,config.vars,changes,activation);
     await verifyActivationState(run,activation);
     if(isBridge(activation))await verifyActivationState(run,activation,false);
-    say(`- historical_${activation.mode}_state: MATCH`);
+    say(`- ${isHeldRaw(activation)?'':'historical_'}${activation.mode}_state: MATCH`);
   }
   try{run(['deploy','--dry-run']);}catch{stop('DRY_RUN_FAILED');}
   if(probeOnly&&liveVersion(run)!==live)stop('HISTORICAL_PROBE_WORKER_CHANGED');
@@ -307,7 +431,12 @@ export async function deploy({run,api,sleep,sha,confirmation,local,config,runId,
   const prior=liveVersion(run);
   const bridge=isBridge(activation);
   if(bridge)({run,config}=withBridgeBinding(run,config,prior,activation));
-  const vars=await liveVars(api,probeOnly||activation?prior:undefined,bridge),changes=varChanges(vars,config.vars);
+  const vars=await liveVars(api,probeOnly||activation?prior:undefined,activation);
+  if(isHeldRaw(activation)){
+    verifyActivationWorker(prior,activation);
+    ({run,config}=withHeldRawBinding(run,config,vars,prior,activation));
+  }
+  const changes=varChanges(vars,config.vars);
   say(`- config_changes: ${changes.join(',')||'NONE'}`);
   if(probeOnly&&changes.some(name=>name!==HISTORICAL_DAILY_PIN))stop('HISTORICAL_PROBE_CONFIG_DRIFT');
   if(activation){
@@ -334,6 +463,7 @@ export async function deploy({run,api,sleep,sha,confirmation,local,config,runId,
     verifyActivationWorker(liveVersion(run),activation);
     if(!historicalBackupFresh(backupCreatedAt))stop(activationError(activation,'BACKUP_UNVERIFIED'));
     if(bridge)say('- historical_serial_bridge_state: MATCH');
+    if(isHeldRaw(activation))say('- serial_held_raw_recovery_state: MATCH');
   }
   let ackLost=false,deployLog;
   try{deployLog=run(['deploy']);}catch(error){ackLost=true;deployLog=error?.stdout;}
@@ -353,7 +483,7 @@ export async function deploy({run,api,sleep,sha,confirmation,local,config,runId,
   if(probeOnly||activation){
     if(varChanges(await liveVars(api,after),config.vars).length!==0||liveVersion(run)!==after)
       stop(activation?activationError(activation,'READBACK_UNVERIFIED'):'HISTORICAL_PROBE_READBACK_UNVERIFIED');
-    say(`- historical_${activation?.mode??'probe'}_bindings: MATCH`);
+    say(`- ${isHeldRaw(activation)?'':'historical_'}${activation?.mode??'probe'}_bindings: MATCH`);
   }
   if(ackLost)say('- deploy_ack: LOST (live version changed)');
   say(`- deployed_version_sha256: ${sha256Hex(after)}`);say('- deploy: PASS');return 0;
@@ -389,28 +519,33 @@ export async function runOperation(op,{run=wrangler,api=cloudflare,send=fetch,ve
     const settle=env.HISTORICAL_DAILY_SETTLEMENT==='true';
     const pilot=env.HISTORICAL_DAILY_PILOT==='true';
     const bridge=env.HISTORICAL_DAILY_SERIAL_BRIDGE==='true';
-    const mode=bridge?'serial_bridge':pilot?'pilot':settle?'settlement':null;
+    const heldRawPin=env.SERIAL_HELD_RAW_RECOVERY_SHA256??'';
+    const heldRaw=heldRawPin!==''||env.SERIAL_HELD_RAW_OWNER_AND_FENCE==='true';
+    const mode=heldRaw?'serial_held_raw_recovery':bridge?'serial_bridge':pilot?'pilot':settle?'settlement':null;
     const invalidBridge=bridge&&(env.HISTORICAL_BRIDGE_OWNER_AND_FENCE!=='true'||env.GITHUB_REF!=='refs/heads/main'||
       env.EXPECTED_SHA!==env.GITHUB_SHA);
-    if(mode&&([probeOnly,settle,pilot,bridge].filter(Boolean).length!==1||!['preflight','deploy'].includes(op)||
-       env.GITHUB_RUN_ATTEMPT!=='1'||!/^[0-9a-f]{64}$/.test(env.EXPECTED_WORKER_VERSION_SHA256??'')||
-       invalidBridge))stop(activationError({mode},'MODE_INVALID'));
+    const invalidHeldRaw=heldRaw&&(!DIGEST.test(heldRawPin)||env.SERIAL_HELD_RAW_OWNER_AND_FENCE!=='true'||
+      env.GITHUB_REF!=='refs/heads/main'||env.EXPECTED_SHA!==env.GITHUB_SHA);
+    if(mode&&([probeOnly,settle,pilot,bridge,heldRaw].filter(Boolean).length!==1||!['preflight','deploy'].includes(op)||
+       env.GITHUB_RUN_ATTEMPT!=='1'||!DIGEST.test(env.EXPECTED_WORKER_VERSION_SHA256??'')||
+       invalidBridge||invalidHeldRaw))stop(activationError({mode},'MODE_INVALID'));
     if(probeOnly&&op!=='preflight'&&op!=='deploy')stop('HISTORICAL_PROBE_OPERATION_INVALID');
     if(op==='preflight'||op==='deploy'){
-      let effective=cfg(),releaseRun=run,activation;
-      if(probeOnly||mode){
+      let effective=cfg(),releaseRun=run;
+      const backup=async()=>{
+        const invalid=activationError({mode},'BACKUP_UNVERIFIED');
+        if(!RUN_ID.test(env.BACKUP_RUN_ID??'')||!env.GITHUB_TOKEN)stop(invalid);
+        try{return await verifyBackup(env,send,HISTORICAL_BACKUP_MAX_AGE_MS);}catch{stop(invalid);}
+      };
+      const activation=mode?{mode,workerHash:env.EXPECTED_WORKER_VERSION_SHA256,backup}:undefined;
+      if(heldRaw)activation.heldRawPin=heldRawPin;
+      if(probeOnly||mode&&!heldRaw){
         const evidence=parseProbeEvidence(env.MALIPANG_HISTORICAL_DAILY_PROBE);
         if(!evidence)stop('HISTORICAL_PROBE_EVIDENCE_INVALID');
         const overrides={[HISTORICAL_DAILY_PIN]:evidence.pin};
         if(mode){
           Object.assign(overrides,settlementFlags,{[SETTLEMENT_PIN]:settlementDigest(evidence)});
           if(pilot||bridge)Object.assign(overrides,pilotFlags);
-          const backup=async()=>{
-            const invalid=activationError({mode},'BACKUP_UNVERIFIED');
-            if(!RUN_ID.test(env.BACKUP_RUN_ID??'')||!env.GITHUB_TOKEN)stop(invalid);
-            try{return await verifyBackup(env,send,HISTORICAL_BACKUP_MAX_AGE_MS);}catch{stop(invalid);}
-          };
-          activation={mode,workerHash:env.EXPECTED_WORKER_VERSION_SHA256,backup};
           if(pilot){
             activation.inspect=()=>runHistoricalDailyProbe({...env,HISTORICAL_DAILY_ACTION:'INSPECT_HISTORICAL',
               CONFIRMATION:`OWNER APPROVES HISTORICAL DAILY INSPECT_HISTORICAL ${short(env.EXPECTED_SHA)}`},send);

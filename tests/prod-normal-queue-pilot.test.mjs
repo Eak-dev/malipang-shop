@@ -355,6 +355,46 @@ test('historical serial continuation preserves the completed root and exact gene
   }
 });
 
+test('historical serial candidate scope is exact, chronologically filtered and hashed in existing SQL order',async t=>{
+  const prior='11111111-1111-4111-8111-111111111111',generated='sync_'+nextId;
+  const historicalReceipt={incidentFingerprint:fingerprint,archiveIdentityDigest:'1'.repeat(64),archiveGridDigest:'2'.repeat(64),
+    approvedDeltaDigest:'3'.repeat(64),liveGridDigest:'4'.repeat(64)};
+  const raw=JSON.stringify({receipt:historicalReceipt,preimageDigest}),cutoff='2026-11-29T04:16:12.345Z';
+  const hash=ids=>createHash('sha256').update(JSON.stringify(ids)).digest('hex');
+  const input={...serialEnv,PILOT_HISTORICAL_SERIAL_ROOT_VERSION_SHA256:createHash('sha256').update(prior).digest('hex'),
+    PILOT_CONFIRMATION:'OWNER APPROVES HISTORICAL SERIAL BRIDGE '+sha.slice(0,7),MALIPANG_HISTORICAL_DAILY_PROBE:raw,
+    PILOT_HISTORICAL_SERIAL_CANDIDATE_CUTOFF_UTC:cutoff,PILOT_HISTORICAL_SERIAL_CANDIDATE_SHA256:hash([nextId,generated])};
+  for(const [changes,expected] of [
+    [{},null],
+    [{PILOT_HISTORICAL_SERIAL_CANDIDATE_SHA256:hash([generated,nextId])},'PILOT_SERIAL_CANDIDATE_SCOPE_CHANGED'],
+    [{PILOT_HISTORICAL_SERIAL_CANDIDATE_SHA256:hash([nextId,generated,laterId])},'PILOT_SERIAL_CANDIDATE_SCOPE_CHANGED'],
+    [{PILOT_HISTORICAL_SERIAL_CANDIDATE_SHA256:''},'PILOT_INPUT_INVALID'],
+    [{PILOT_HISTORICAL_SERIAL_CANDIDATE_CUTOFF_UTC:''},'PILOT_INPUT_INVALID'],
+    [{PILOT_HISTORICAL_SERIAL_CANDIDATE_CUTOFF_UTC:'2026-11-29T04:16:12Z'},'PILOT_INPUT_INVALID'],
+    [{PILOT_HISTORICAL_SERIAL_CANDIDATE_CUTOFF_UTC:'2026-02-30T04:16:12.345Z'},'PILOT_INPUT_INVALID'],
+    [{PILOT_HISTORICAL_SERIAL_ROOT_VERSION_SHA256:''},'PILOT_INPUT_INVALID'],
+    [{PILOT_PHASE:'FINISH_PILOT'},'PILOT_INPUT_INVALID'],
+    [{PILOT_ROUND_MODE:'true'},'PILOT_INPUT_INVALID'],
+  ]){
+    const p=serialHarness(t,{selected:[generated,jobId,laterId,nextId],chain:[jobId]});
+    const timed=p.db.prepare('UPDATE sync_jobs SET updated_at=? WHERE job_id=?');
+    timed.run(cutoff,generated);
+    timed.run(cutoff,nextId);
+    timed.run(cutoff,jobId);
+    timed.run('2026-11-29 04:16:12.346',laterId); // Lexically smaller but chronologically newer.
+    p.db.prepare("UPDATE admin_audit SET before_json=json_set(before_json,'$.historicalSettlementDigest',?),after_json=json_set(after_json,'$.version',?) WHERE entity_key=?")
+      .run(settlementDigest(parseProbeEvidence(raw)),prior,jobId);
+    const run=runNormalPilot({...input,...changes},p.request);
+    if(expected){
+      await assert.rejects(run,{message:expected});
+      assert.deepEqual(p.actions,[]);
+    }else{
+      assert.deepEqual(await run,{outcome:'PILOT_SERIAL_FINISHED',verified:3,remaining:0});
+      assert.deepEqual(p.actions.filter(x=>x.action==='ADVANCE_ONE').map(x=>x.nextJobId),[nextId,generated]);
+    }
+  }
+});
+
 test('round recovery reads the durable close without issuing a new write',async()=>{
  const roundId='aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee',base=provider(),actions=[];
  const phase={...env,...gates,PILOT_PHASE:'RECOVER_ROUND',PILOT_ROUND_ID:roundId};

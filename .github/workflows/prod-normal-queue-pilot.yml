@@ -23,6 +23,14 @@ on:
         description: "Historical serial continuation only: SHA-256 of the reviewed Worker that completed the root pilot"
         type: string
         required: false
+      historical_serial_candidate_cutoff_utc:
+        description: "Optional historical RUN_SERIAL cohort cutoff in UTC with milliseconds; requires the candidate SHA-256"
+        type: string
+        required: false
+      historical_serial_candidate_sha256:
+        description: "SHA-256 of the ordered unreserved candidate IDs; requires the historical RUN_SERIAL cutoff"
+        type: string
+        required: false
       backup_run_id:
         description: Fresh successful private backup and restore run ID after 2026-11-21 10:07:19 UTC
         type: string
@@ -84,6 +92,8 @@ jobs:
           PILOT_PHASE: ${{ inputs.phase }}
           PILOT_CONFIRMATION: ${{ inputs.confirmation }}
           PILOT_HISTORICAL_SERIAL_ROOT_VERSION_SHA256: ${{ inputs.historical_serial_root_version_sha256 }}
+          PILOT_HISTORICAL_SERIAL_CANDIDATE_CUTOFF_UTC: ${{ inputs.historical_serial_candidate_cutoff_utc }}
+          PILOT_HISTORICAL_SERIAL_CANDIDATE_SHA256: ${{ inputs.historical_serial_candidate_sha256 }}
           PILOT_ROUND_ID: ${{ inputs.round_id }}
           PILOT_ROUND_MODE: ${{ inputs.round_mode }}
           PILOT_CLOSE_VERIFIED: ${{ inputs.close_verified }}

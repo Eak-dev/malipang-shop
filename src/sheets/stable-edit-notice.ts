@@ -6,6 +6,7 @@ import {batchWriteValues,batchWriteContinuousNoticeValues,parseRetryAfterSeconds
 import {readSheetsBody} from './bounded-response';
 import {fetchWithTimeout} from '../shared/async';
 import {numberEnv} from '../shared/env';
+import {stableFaultReason} from './stable-fault';
 
 const names=['MLP_DAILY_STATUS','MLP_DAILY_STATUS_TIME'] as const;
 type Range={namedRangeId:string;sheetId:number;row:number;column:number};
@@ -93,7 +94,17 @@ export async function beginStableNotice(env:Env,token:string,wait:(ms:number)=>P
  const before=seen.before,after=await snapshot(env,budget);if(!before||!stable()||!unchanged(before,after)||text(after.cells[0])!=='พักแก้ไฟล์'||text(after.cells[1])!==time)throw Error('STABLE_NOTICE_UNVERIFIED');
  const saved=await env.DB.prepare("UPDATE stable_workbook_claims SET notice_stamp=?,notice_identity=?,updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE spreadsheet_id=? AND operation_token=? AND state='HELD' AND notice_stamp IS NULL AND notice_identity IS NULL").bind(time,identity(after),env.GOOGLE_SPREADSHEET_ID,token).run();if(saved.success!==true||Number(saved.meta?.changes)!==1)throw Error('STABLE_NOTICE_UNCERTAIN');
  await wait(15000);
- if(!stable()||!(await claim(env,token))||!await stableNoticePaused(env,time,identity(after),budget)||!stable())throw Error('STABLE_NOTICE_UNVERIFIED');
+ if(!stable()||!(await claim(env,token))||!stable())throw Error('STABLE_NOTICE_UNVERIFIED');
+ let paused=false;
+ try{paused=await stableNoticePaused(env,time,identity(after),budget,undefined,true);}
+ catch(error){
+  console.error('stable-notice-quiet-check',{result:stableFaultReason(error)});
+  throw Error('STABLE_NOTICE_UNVERIFIED');
+ }
+ if(!paused||!stable()){
+  console.error('stable-notice-quiet-check',{result:paused?'SCOPE_CHANGED':'PAUSE_MISMATCH'});
+  throw Error('STABLE_NOTICE_UNVERIFIED');
+ }
 }
 export async function endStableNotice(env:Env,token:string,boundedMutation=false,beforeReady?:()=>Promise<void>,expectedStyle?:string,capturePostimage=false):Promise<{postimageDigest:string;observedAt:string}|void>{
  const db=env.DB,initial=scope(env),stable=()=>env.DB===db&&scope(env)===initial,current=await claim(env,token);if(!current?.notice_stamp||!current.notice_identity||!stable())throw Error('STABLE_NOTICE_UNVERIFIED');

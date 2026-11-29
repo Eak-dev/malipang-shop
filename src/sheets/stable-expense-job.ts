@@ -140,7 +140,8 @@ async function finishSupersededBeforeDispatch(env:Env,job:SheetsSyncJob,lease:st
 
 /** Phase-one candidate. The daily preflight happens first so a full month can
  * be held without writing RAW or details. Called by the stable phase-one dispatcher. */
-export async function runStableExpenseJob(env:Env,job:SheetsSyncJob,lease:string,invocationBudget?:ReviewRequestBudget):Promise<'COMPLETED'|'CONTINUE'|'CAPACITY_REVIEW'|'JOB_REVIEW'>{
+export async function runStableExpenseJob(env:Env,job:SheetsSyncJob,lease:string,invocationBudget?:ReviewRequestBudget,
+ heldRaw?:{token:string;sourceDigest:string;noticeStyle:string}):Promise<'COMPLETED'|'CONTINUE'|'CAPACITY_REVIEW'|'JOB_REVIEW'>{
  // This gate must run before acquiring the workbook claim, which itself
  // changes D1 and the owner notice. A mislabeled test binding must not touch
  // Production even when the experimental route is accidentally enabled.
@@ -152,6 +153,7 @@ export async function runStableExpenseJob(env:Env,job:SheetsSyncJob,lease:string
   if(targetScope!==scope())throw Error('CONTINUOUS_DAILY_SCOPE_CHANGED');
   const db=env.DB,book=env.GOOGLE_SPREADSHEET_ID,source=await readStableExpenseSource(env,job,lease,claim);
   if(targetScope!==scope())throw Error('CONTINUOUS_DAILY_SCOPE_CHANGED');
+  if(heldRaw&&source?.digest!==heldRaw.sourceDigest)throw Error('SERIAL_HELD_RAW_SOURCE_CHANGED');
   if(!source){
    if(target&&await finishSupersededConfirmedJob(env,job,lease,claim))return 'COMPLETED';
    if(target&&await finishSupersededBeforeDispatch(env,job,lease,claim))return 'COMPLETED';
@@ -192,6 +194,8 @@ export async function runStableExpenseJob(env:Env,job:SheetsSyncJob,lease:string
   const journals=recorded.results,expected=[{id:job.entityKey,projection:'DAILY'},{id:job.entityKey,projection:'EXPENSE_RAW'},...projections.details.map(item=>({id:`${job.entityKey}|${item.itemId}`,projection:'DETAIL'}))];
   if(journals.some(j=>j.state!=='VERIFIED'||j.source_version!==job.entityVersion||j.source_digest!==source.digest||!expected.some(e=>e.id===j.entity_id&&e.projection===j.projection)))throw Error('STABLE_EXPENSE_JOURNAL_CONFLICT');
   const missing=expected.find(e=>!journals.some(j=>j.entity_id===e.id&&j.projection===e.projection));
+  if(heldRaw&&(missing?.projection!=='EXPENSE_RAW'||journals.length!==1||projections.details.length!==0||
+    dailyChoice?.status!=='CONTINUOUS'||publicationTarget))throw Error('SERIAL_HELD_RAW_STAGE_CHANGED');
   if(publication&&missing&&publication.expected.state!=='STAGED')throw Error('PUBLICATION_MARKER_UNVERIFIED');
   try{
    if(missing?.projection==='DAILY'){
@@ -297,5 +301,5 @@ export async function runStableExpenseJob(env:Env,job:SheetsSyncJob,lease:string
   const cancelled=await executeUnwrittenExpenseCancellation(env,{job,lease,claim,sourceRevision:source.revision,sourceDigest:source.digest,description:String(source.expense.description??''),amountSatang:Number(source.expense.amount_satang),reason:'SHEETS_READ',errorCode},invocationBudget);
   if(!cancelled||targetScope!==scope())throw Error('SYNC_UNTOUCHED_NOTICE_CANCEL_UNCERTAIN');
   return{value:'COMPLETED' as const};
- }:undefined,invocationBudget,{job,lease});
+ }:undefined,invocationBudget,{job,lease},heldRaw);
 }

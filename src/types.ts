@@ -58,6 +58,8 @@ export interface Env {
   /** Separate approval pin for an exact historical DAILY settlement. */
   EXACT_DAILY_HISTORICAL_SETTLEMENT_SHA256?: string;
   HISTORICAL_SERIAL_ROOT_WORKER_VERSION?: string;
+  /** Temporary pin for one release-schema serial job held before its RAW stage. */
+  SERIAL_HELD_RAW_RECOVERY_SHA256?: string;
   /** Temporary, default-off one-item monthly report operator. */
   MONTHLY_REPORT_OPERATOR_ENABLED?: string;
   CONTINUOUS_NORMAL_QUEUE_PILOT_ENABLED?: string;

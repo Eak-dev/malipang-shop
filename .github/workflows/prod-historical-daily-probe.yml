@@ -41,7 +41,7 @@ jobs:
   probe:
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
-    timeout-minutes: 16
+    timeout-minutes: ${{ inputs.action == 'SETTLE_HISTORICAL' && 20 || 16 }}
     environment: production
     steps:
       - name: Pin the reviewed main SHA

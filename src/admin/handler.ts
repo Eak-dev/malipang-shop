@@ -1,4 +1,5 @@
 import {verifyNormalPilotRow} from './normal-pilot-readback';
+import {parseHistoricalPilotReadback,verifyHistoricalPilotReadback} from './historical-pilot-readback';
 import {closeUnverifiedSerialRound,findOpenSerialRounds,findRecentSerialRounds,observeSerialRound,openSerialRound,readRoundReservations,readSerialRound,serialSelectionGuard} from './serial-round-store';
 import {parseParkedPilot,operateParkedPilot} from './parked-expense-handover';
 import { recoverPendingSheetJobs } from "../db/repositories";
@@ -233,6 +234,12 @@ export async function handleAdmin(request:Request,env:Env,_ctx:ExecutionContext)
     if(request.method==='POST'&&url.pathname==='/admin/stable-sync/normal-pilot-readback'&&env.CONTINUOUS_NORMAL_QUEUE_PILOT_ENABLED==='true'){
       const headers={'cache-control':'no-store'};
       const body=await request.json().catch(()=>null);
+      if(body?.action==='FULL_READBACK'){
+        const input=parseHistoricalPilotReadback(body);
+        if(!input)return Response.json({ok:false},{status:400,headers});
+        const result=await verifyHistoricalPilotReadback(env,input,served!);
+        return Response.json({...result,servedVersion:served},{status:result.ok?200:409,headers});
+      }
       if(!body||!['READBACK','READ_HISTORICAL'].includes(body.action))return Response.json({ok:false},{status:400,headers});
       const historical=body.action==='READ_HISTORICAL';
       let identity;

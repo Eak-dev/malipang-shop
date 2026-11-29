@@ -989,13 +989,20 @@ test('failed-hold read-only proof selects exactly one pinned row and rejects all
  assert.equal(h.writes(),1);
  }finally{h.close();}}});
 async function failedDailyProbeFixture(dailySheet,pilotJobId){
- const h=await fixture(false,true,'claim-token-recovery',false,dailySheet);
+ const pilotDate=pilotJobId?new Date(Date.now()+7*3600000).toISOString().slice(0,10):undefined;
+ const h=await fixture(false,true,'claim-token-recovery',false,dailySheet,pilotDate);
  try{
   h.setMode('timeout');await assert.rejects(h.run(),/synthetic lost response/);
   if(pilotJobId){
    seedPilotCutoverPrerequisites(h.sqlite);
-   h.sqlite.exec("INSERT INTO expense_events(expense_id,message_id,line_user_id,description,amount_satang,payment_key,source_wallet,category,transaction_date,status,created_at,version) VALUES('exp_historical_b','msg_b','local','B',120,'transfer','SHOP_BANK','ingredients',date('now','+7 hours'),'CONFIRMED','now',1)");
-   h.sqlite.prepare("INSERT INTO sync_jobs(job_id,entity_type,entity_key,entity_version,trace_id,status,updated_at) VALUES(?,'EXPENSE','exp_historical_b',1,'trace-b','PENDING','now')").run(pilotJobId);
+   h.sqlite.prepare("INSERT INTO expense_events(expense_id,message_id,line_user_id,description,amount_satang,payment_key,source_wallet,category,transaction_date,status,created_at,version) VALUES('exp_pilot','msg_b','local','pilot',120,'transfer','SHOP_BANK','ingredients',?,'CONFIRMED','now',1)").run(pilotDate);
+   h.sqlite.prepare("INSERT INTO sync_jobs(job_id,entity_type,entity_key,entity_version,trace_id,status,updated_at) VALUES(?,'EXPENSE','exp_pilot',1,'trace-b','PENDING','now')").run(pilotJobId);
+   h.sqlite.exec(`INSERT INTO expense_documents(document_id,message_id,line_user_id,document_type,status,created_at,expense_id)
+      VALUES('doc_b','doc-msg-b','local','RECEIPT','CONFIRMED','now','exp_pilot');
+    INSERT INTO expense_document_items(item_id,document_id,expense_id,description,line_total_satang,created_at,updated_at)
+      VALUES('item_b','doc_b','exp_pilot','item',120,'now','now');
+    INSERT INTO expense_document_links(link_id,expense_id,document_id,relation_type,match_method,created_at)
+      VALUES('link_b','exp_pilot','doc_b','PRIMARY_PURCHASE_DOCUMENT','EXACT_IDENTIFIER','now')`);
   }
   h.sqlite.prepare("UPDATE stable_workbook_claims SET state='REVIEW',phase='OPERATION',review_reason='INSERT_DAILY_SNAPSHOT_UNVERIFIED',notice_stamp='stamp',notice_identity='identity',updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE operation_token=?").run(h.claim);
   h.sqlite.exec("UPDATE sync_jobs SET status='REVIEW',lease_token=NULL,lease_until=NULL,last_error='STABLE_SYNC_REVIEW',updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE job_id='job'");
@@ -1146,6 +1153,7 @@ async function miniflareDailyFixture(sqlite){
 for(const mode of ['received','lost','audit-rejected'])test(`historical DAILY settlement on Miniflare ${mode} preserves the original hold`,async()=>{
  const jobId='10000000-1111-2222-3333-444444444444';
  const h=await failedDailyProbeFixture('รายวันต่อเนื่อง_แบบร่าง',mode==='received'?jobId:undefined),oldStyle=notice.stableNoticeStyleFingerprint;
+ const writeModel=client.batchUpdateSpreadsheetWithReply;
  const {handleAdmin}=require('../dist/admin/handler.js');
  const {verifiedHeldDailyGuard}=require('../dist/admin/exact-daily-settlement.js');
  let local;
@@ -1333,11 +1341,23 @@ for(const mode of ['received','lost','audit-rejected'])test(`historical DAILY se
     try{assert.equal((await pilot(handover)).outcome,'UNCERTAIN');}finally{h.env.DB.batch=batch;}
     assert.equal((await pilot({action:'INSPECT_HANDOVER',jobId,fingerprint})).outcome,'RESERVED');
     assert.equal((await pilot(status)).outcome,'IN_PROGRESS');
+    const readFull=async(body,headers={})=>{
+     const response=await handleAdmin(new Request('https://example.test/admin/stable-sync/normal-pilot-readback',{
+      method:'POST',headers:{authorization:'Bearer '+token,'x-malipang-expected-worker-version':h.env.CF_VERSION_METADATA.id,...headers},
+      body:JSON.stringify(body),
+     }),h.env,{});
+     return [response.status,response.status===401?null:await response.json()];
+    };
+    const full={action:'FULL_READBACK',historicalReceipt:receipt,preimageDigest,externalWritersFenced:true,ownerSupervising:true};
+    assert.deepEqual(await readFull(full),[409,{ok:false,outcome:'UNVERIFIED',stage:'INCIDENT',servedVersion:h.env.CF_VERSION_METADATA.id}]);
     assert.equal((await pilot(handover)).outcome,'HELD');
     assert.equal((await db.prepare("SELECT count(*) n FROM admin_audit WHERE action='ISSUE296_PAUSED_NOTICE_HANDOVER'").first()).n,1);
     assert.equal((await db.prepare("SELECT status FROM sync_jobs WHERE job_id='job'").first()).status,'REVIEW');
     assert.equal((await db.prepare("SELECT status FROM failed_jobs WHERE id='failed'").first()).status,'OPEN');
     assert.equal(h.writes(),1);
+    await completeHistoricalPilotFixture(h,db,jobId,writeModel);
+    assert.equal((await pilot(status)).outcome,'JOB_COMPLETE');
+    await assertHistoricalPilotReadback(h,db,readFull,full,fingerprint);
     return;
    }
    await db.prepare('DROP TRIGGER issue296_historical_daily_audit_no_delete').run();
@@ -1346,6 +1366,84 @@ for(const mode of ['received','lost','audit-rejected'])test(`historical DAILY se
   assert.equal(batches,1);assert.equal(h.writes(),1);
  }finally{notice.stableNoticeStyleFingerprint=oldStyle;if(local)await local.close();h.close();}
 });
+
+async function completeHistoricalPilotFixture(h,db,jobId,writeModel){
+ const worker=require('../dist/index.js').default;
+ const originalBegin=notice.beginStableNotice,originalEnd=notice.endStableNotice;
+ const now=Date.now,model=client.batchUpdateSpreadsheetWithReply;
+ h.setMode('second-pilot');
+ h.env.JOB_QUEUE={async send(){}};
+ client.batchUpdateSpreadsheetWithReply=writeModel;
+ notice.beginStableNotice=async(env,claim,_bounded,preflight)=>{
+  await preflight();
+  await env.DB.prepare("UPDATE stable_workbook_claims SET notice_stamp='next',notice_identity='identity' WHERE state='HELD' AND operation_token=?").bind(claim).run();
+ };
+ notice.endStableNotice=async(_env,_claim,_bounded,preflight)=>{if(preflight)await preflight();};
+ try{
+  for(let step=0;step<4;step++){
+   Date.now=()=>now()+step*90000;
+   await worker.queue({queue:'malipang-jobs',messages:[{
+    body:{kind:'SHEETS_SYNC',entityType:'EXPENSE',entityKey:'exp_pilot',entityVersion:1,traceId:'trace-b'},attempts:1,
+    ack(){},retry(){assert.fail('unexpected continuation retry');},
+   }]},h.env,{});
+   const state=await db.prepare('SELECT status,last_error FROM sync_jobs WHERE job_id=?').bind(jobId).first();
+   assert.equal(state.status,step===3?'COMPLETED':'PENDING',JSON.stringify(state));
+  }
+ }finally{
+  Date.now=now;client.batchUpdateSpreadsheetWithReply=model;notice.beginStableNotice=originalBegin;
+  notice.endStableNotice=originalEnd;
+ }
+}
+
+async function assertHistoricalPilotReadback(h,db,call,body,fingerprint){
+ const version=h.env.CF_VERSION_METADATA.id,writes=h.writes();
+ const expected=[200,{ok:true,outcome:'MATCHED_ALL',servedVersion:version}];
+ const held=stage=>[409,{ok:false,outcome:'UNVERIFIED',stage,servedVersion:version}];
+ const binding=h.env.DB,oldPrepare=binding.prepare,rows=[];
+ binding.prepare=function(sql){rows.push(sql);return oldPrepare.call(this,sql);};
+ try{assert.deepEqual(await call(body),expected);}finally{binding.prepare=oldPrepare;}
+ assert.ok(rows.length>0&&rows.every(q=>/^\s*(SELECT|WITH)\b/.test(q)));
+ assert.equal(h.writes(),writes);
+ for(const [key,value] of [['externalWritersFenced',false],['ownerSupervising',false],['jobId','00000000-0000-0000-0000-000000000000']]){
+  assert.deepEqual(await call({...body,[key]:value}),[400,{ok:false}]);
+ }
+ assert.deepEqual(await call(body,{authorization:'Bearer wrong'}),[401,null]);
+ const wrongVersion='eeeeeeee-eeee-eeee-eeee-eeeeeeeeeeee';
+ assert.equal((await call(body,{'x-malipang-expected-worker-version':wrongVersion}))[0],409);
+ h.env.CF_VERSION_METADATA={id:wrongVersion};
+ try{assert.deepEqual(await call(body),[409,{ok:false,outcome:'UNVERIFIED',stage:'INCIDENT',servedVersion:wrongVersion}]);}
+ finally{h.env.CF_VERSION_METADATA={id:version};}
+ assert.deepEqual(await call({...body,historicalReceipt:{...body.historicalReceipt,incidentFingerprint:'f'.repeat(64)}}),held('CONFIG'));
+ h.env.CONTINUOUS_REVIEW_CLOSE_ENABLED='true';
+ try{assert.deepEqual(await call(body),held('CONFIG'));}finally{delete h.env.CONTINUOUS_REVIEW_CLOSE_ENABLED;}
+ const original=await db.prepare("SELECT description FROM expense_events WHERE expense_id='exp_pilot'").first();
+ await db.prepare("UPDATE expense_events SET description='wrong' WHERE expense_id='exp_pilot'").run();
+ try{assert.deepEqual(await call(body),held('SOURCE'));}
+ finally{await db.prepare("UPDATE expense_events SET description=? WHERE expense_id='exp_pilot'").bind(original.description).run();}
+ const daily=h.effective().find(r=>r[23]==='MALIPANG_EXPENSE:exp_pilot');
+ for(const [row,col,bad] of [[daily,7,-10],[daily,20,-10],[h.rawEffective()[1],3,-10],
+   [h.detailEffective()[1],11,-10],[h.detailFormula()[1],0,'=1'],[h.detailEffective()[1],0,''],[h.rawEffective()[2],0,'exp_pilot']]){
+  const prev=row[col];row[col]=bad;
+  try{assert.deepEqual(await call(body),held('READBACK'));}finally{row[col]=prev;}
+ }
+ const oldGet=client.getSheetGridInfo;
+ client.getSheetGridInfo=async(...args)=>{const grid=await oldGet(...args);return args[1]==='raw_new'?{...grid,sheetId:999}:grid;};
+ try{assert.deepEqual(await call(body),held('READBACK'));}finally{client.getSheetGridInfo=oldGet;}
+ const oldEffective=client.batchGetSheetEffectiveSerialValues;
+ let changed=false;
+ client.batchGetSheetEffectiveSerialValues=async(...args)=>{
+  if(!changed){changed=true;await db.prepare("UPDATE expense_events SET description=description WHERE expense_id='exp_pilot'").run();}
+  return oldEffective(...args);
+ };
+ try{assert.deepEqual(await call(body),held('READBACK'));assert.equal(changed,true);}
+ finally{client.batchGetSheetEffectiveSerialValues=oldEffective;}
+ const root=await db.prepare("SELECT id,before_json FROM admin_audit WHERE reason=? AND action='ISSUE296_PAUSED_NOTICE_HANDOVER'").bind(fingerprint).first();
+ await db.prepare("UPDATE admin_audit SET before_json=json_remove(before_json,'$.historicalSettlementDigest') WHERE id=?").bind(root.id).run();
+ try{assert.deepEqual(await call(body),held('INCIDENT'));}
+ finally{await db.prepare('UPDATE admin_audit SET before_json=? WHERE id=?').bind(root.before_json,root.id).run();}
+ assert.deepEqual(await call(body),expected);
+ assert.equal(h.writes(),writes);
+}
 
 async function verifySerialWorkerChain({h,db,finish,completed,successorId,waitingId,version,tick,roundId,single,two,drift}){
  const {handleAdmin}=require('../dist/admin/handler.js');

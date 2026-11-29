@@ -86,6 +86,41 @@ test('historical handover admits precisely one job only after matching the appro
   assert.equal(ok.calls[3].jobId,jobId);
 });
 
+test('full historical readback calls the pinned Worker once without D1 API access or a write',async()=>{
+  const historicalReceipt={incidentFingerprint:fingerprint,archiveIdentityDigest:'d'.repeat(64),archiveGridDigest:'e'.repeat(64),
+    approvedDeltaDigest:'f'.repeat(64),liveGridDigest:'0'.repeat(64)};
+  const config={...env,PILOT_PHASE:'FULL_READBACK',OWNER_SUPERVISING:'true',EXTERNAL_WRITERS_FENCED:'true',
+    PILOT_CONFIRMATION:'OWNER APPROVES FULL_READBACK '+sha.slice(0,7),
+    MALIPANG_HISTORICAL_DAILY_PROBE:JSON.stringify({receipt:historicalReceipt,preimageDigest})};
+  const calls=[];let live=version,after=version,outcome='MATCHED_ALL';
+  const send=async(input,init)=>{
+    if(String(input).includes('/deployments?')){
+      calls.push('deployment');
+      return Response.json({success:true,result:{deployments:[{versions:[{version_id:live,percentage:100}]}]}});
+    }
+    assert.equal(String(input),env.MALIPANG_WORKER_URL+'/admin/stable-sync/normal-pilot-readback');
+    assert.equal(init.headers['x-malipang-expected-worker-version'],version);
+    const body=JSON.parse(init.body);calls.push(body);
+    live=after;
+    return Response.json({ok:outcome==='MATCHED_ALL',outcome,servedVersion:version, private:'do not print'},{status:outcome==='MATCHED_ALL'?200:409});
+  };
+  const expected={action:'FULL_READBACK',historicalReceipt,preimageDigest,externalWritersFenced:true,ownerSupervising:true};
+  assert.equal(await runNormalPilot(config,send),'PILOT_HISTORICAL_PROJECTIONS_MATCHED');
+  assert.deepEqual(calls,['deployment',expected,'deployment']);
+  calls.length=0;
+  for(const change of [{OWNER_SUPERVISING:'false'},{EXTERNAL_WRITERS_FENCED:'false'},{PILOT_CONFIRMATION:''},
+    {PILOT_ROUND_ID:jobId},{MALIPANG_HISTORICAL_DAILY_PROBE:'{}'}]){
+    await assert.rejects(runNormalPilot({...config,...change},send),/^Error: PILOT_[A-Z_]+$/);
+    assert.deepEqual(calls,[]);
+  }
+  after='aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee';
+  await assert.rejects(runNormalPilot(config,send),{message:'PILOT_WORKER_CHANGED'});
+  assert.deepEqual(calls,['deployment',expected,'deployment']);
+  calls.length=0;live=version;outcome='UNVERIFIED';
+  await assert.rejects(runNormalPilot(config,send),{message:'PILOT_RESULT_UNVERIFIED_NO_RETRY'});
+  assert.deepEqual(calls,['deployment',expected]);
+});
+
 test('probe and final readback only succeed against their pinned exact receipts',async()=>{
   const p=provider();
   assert.equal(await runNormalPilot(env,p.request),'PILOT_ORIGINAL_MATCHED');

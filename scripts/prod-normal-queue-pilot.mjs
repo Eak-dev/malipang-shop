@@ -5,7 +5,7 @@ import {pathToFileURL} from 'node:url';
 import {requireVerifiedBackup} from './prod-monthly-report.mjs';
 import {HISTORICAL_BACKUP_MAX_AGE_MS,historicalBackupFresh,parseProbeEvidence,settlementDigest} from './prod-historical-daily-probe.mjs';
 
-const phases=['PROBE','SETTLE','HANDOVER_ONE','HANDOVER_HISTORICAL_ONE','INSPECT_HANDOVER','READBACK','READ_HISTORICAL','FINISH_PILOT','RUN_SERIAL','RECOVER_ROUND','DISCOVER_ROUND','READ_ROUND','HOLD_RESERVED','CLOSE_MOCK_ROUND'];
+const phases=['PROBE','SETTLE','HANDOVER_ONE','HANDOVER_HISTORICAL_ONE','INSPECT_HANDOVER','READBACK','FULL_READBACK','READ_HISTORICAL','FINISH_PILOT','RUN_SERIAL','RECOVER_ROUND','DISCOVER_ROUND','READ_ROUND','HOLD_RESERVED','CLOSE_MOCK_ROUND'];
 const uuid=/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
 const digest=/^[a-f0-9]{64}$/;
 const recordedTime=value=>typeof value==='string'&&/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{3})?Z$/.test(value)&&Number.isFinite(Date.parse(value));
@@ -19,6 +19,9 @@ export function pilotInputs(env){
   if(['RECOVER_ROUND','READ_ROUND','HOLD_RESERVED','CLOSE_MOCK_ROUND'].includes(phase)&&!uuid.test(env.PILOT_ROUND_ID||''))stop('PILOT_INPUT_INVALID');
   if(phase==='HANDOVER_HISTORICAL_ONE'&&(env.PILOT_ROUND_ID||env.PILOT_ROUND_MODE==='true'||env.PILOT_CLOSE_VERIFIED==='true'||
     env.PILOT_CONFIRMATION!==`OWNER APPROVES HANDOVER_HISTORICAL_ONE ${env.EXPECTED_SHA.slice(0,7)}`))stop('PILOT_INPUT_INVALID');
+  if(phase==='FULL_READBACK'&&(env.PILOT_ROUND_ID||env.PILOT_ROUND_MODE==='true'||env.PILOT_CLOSE_VERIFIED==='true'||
+    env.PILOT_CONFIRMATION!==`OWNER APPROVES FULL_READBACK ${env.EXPECTED_SHA.slice(0,7)}`||
+    env.OWNER_SUPERVISING!=='true'||env.EXTERNAL_WRITERS_FENCED!=='true'))stop('PILOT_INPUT_INVALID');
   if(!env.CLOUDFLARE_ACCOUNT_ID||!env.CLOUDFLARE_API_TOKEN||!env.MALIPANG_ADMIN_TOKEN)stop('PILOT_AUTH_UNAVAILABLE');
   if(mutating(phase)&&(!/^[1-9][0-9]{0,19}$/.test(env.BACKUP_RUN_ID||'')||!env.GITHUB_TOKEN||
     env.OWNER_SUPERVISING!=='true'||env.EXTERNAL_WRITERS_FENCED!=='true'))stop('PILOT_PREFLIGHT_MISSING');
@@ -80,6 +83,8 @@ function orderedChain(audits,version,historical=false){
 
 export async function runNormalPilot(env,fetchImpl=fetch,sleep=delay,mockCoordinator,identityStore){
   const {phase,base}=pilotInputs(env);
+  const fullReadback=phase==='FULL_READBACK'?parseProbeEvidence(env.MALIPANG_HISTORICAL_DAILY_PROBE):null;
+  if(phase==='FULL_READBACK'&&!fullReadback)stop('PILOT_HISTORICAL_SETTLEMENT_UNVERIFIED');
   const localMockRun=phase==='RUN_SERIAL'&&env.PILOT_LOCAL_MOCK==='true',localScopeBound=localMockRun||phase==='CLOSE_MOCK_ROUND'||phase==='RUN_SERIAL'&&env.PILOT_ROUND_MODE==='true';
   const localScope=()=>JSON.stringify([env.PILOT_PHASE,env.PILOT_ROUND_ID,env.PILOT_LOCAL_MOCK,env.PILOT_LOCAL_IDENTITY,env.PILOT_ROUND_MODE,env.MALIPANG_WORKER_URL,env.GITHUB_REF,env.GITHUB_RUN_ATTEMPT,env.GITHUB_SHA,env.EXPECTED_SHA,env.EXPECTED_WORKER_VERSION_SHA256,env.BACKUP_RUN_ID,env.GITHUB_TOKEN,env.OWNER_SUPERVISING,env.EXTERNAL_WRITERS_FENCED,env.CLOUDFLARE_ACCOUNT_ID,env.CLOUDFLARE_API_TOKEN,env.MALIPANG_ADMIN_TOKEN]);
   const initialLocalScope=localScope(),assertLocalScope=()=>{if(localScopeBound&&localScope()!==initialLocalScope)stop('PILOT_MOCK_SCOPE_CHANGED');};
@@ -132,6 +137,12 @@ export async function runNormalPilot(env,fetchImpl=fetch,sleep=delay,mockCoordin
   const incident=(body,success)=>request('exact-daily-settlement',body,[success]);
   const takeover=(body,success)=>request('normal-expense-pilot',body,success);
   const readback=identity=>request('normal-pilot-readback',{action:'READBACK',...identity},['MATCHED']);
+  if(fullReadback){
+    await request('normal-pilot-readback',{action:'FULL_READBACK',historicalReceipt:fullReadback.receipt,
+      preimageDigest:fullReadback.preimageDigest,externalWritersFenced:true,ownerSupervising:true},['MATCHED_ALL']);
+    await liveVersion();
+    return 'PILOT_HISTORICAL_PROJECTIONS_MATCHED';
+  }
   if(phase==='HOLD_RESERVED'){
     const roundId=env.PILOT_ROUND_ID,round=await request('serial-round-recovery',{action:'READ',roundId},['OPEN']);
     if(!digest.test(round.fingerprint||'')||!Array.isArray(round.members)||!round.members.length||!uuid.test(round.members[0]))stop('PILOT_ROUND_UNVERIFIED');
@@ -575,6 +586,9 @@ export async function runNormalPilot(env,fetchImpl=fetch,sleep=delay,mockCoordin
 }
 
 export function describeResult(phase,label){
+  if(phase==='FULL_READBACK')return label==='PILOT_HISTORICAL_PROJECTIONS_MATCHED'?
+    'ตรวจ DAILY, RAW และ DETAIL ของงานทดลองใน Sheets ตรงกับหลักฐาน D1 ณ เวลาตรวจ':
+    'ยังยืนยัน DAILY, RAW และ DETAIL ของงานทดลองไม่ได้ ให้ตรวจหลักฐานก่อนขยายคิว';
   if(label==='PILOT_HOLD_RECONCILIATION_REQUIRED')return 'พักรายการใน REVIEW และคง claim ไว้ ต้องกระทบยอดต่อ ยังไม่ได้ยืนยัน provider หยุดและยังไม่มีสิทธิ์จองรายการถัดไป';
   if(phase==='HOLD_RESERVED')return 'ผลพักยังไม่ชัด อ่านรอบเดิมและตรวจหลักฐานก่อนดำเนินการต่อ ห้ามส่งคำขอพักซ้ำหรือจองรายการถัดไปจากผลนี้';
   if(label==='PILOT_ROUND_RECORDED_READ_ONLY')return 'อ่านผลที่บันทึกไว้ ณ เวลาตรวจเท่านั้น ไม่ได้ตรวจหลักฐานซ้ำหรือยืนยันสถานะชีตปัจจุบัน และไม่ได้ให้สิทธิ์จองต่อ';

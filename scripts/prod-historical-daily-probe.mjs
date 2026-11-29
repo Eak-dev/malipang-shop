@@ -1,5 +1,6 @@
 import {createHash} from 'node:crypto';
 import {pathToFileURL} from 'node:url';
+import {setTimeout as wait} from 'node:timers/promises';
 import {requireVerifiedBackup} from './prod-monthly-report.mjs';
 
 export const HISTORICAL_DAILY_PIN='EXACT_DAILY_HISTORICAL_RECEIPT_SHA256';
@@ -22,6 +23,7 @@ const validHash=value=>typeof value==='string'&&hex64.test(value);
 const fail=code=>{throw Error(code)};
 const finalReadReason=result=>finalStages.has(result.stage)&&readFailureReasons.has(result.reason)?result.reason:'';
 export const HISTORICAL_BACKUP_MAX_AGE_MS=60*60*1000;
+const SHEETS_QUOTA_COOLDOWN_MS=65000;
 export function historicalBackupFresh(createdAt,now=Date.now()){
  return Number.isFinite(createdAt)&&now>=createdAt&&now-createdAt<=HISTORICAL_BACKUP_MAX_AGE_MS;
 }
@@ -68,7 +70,7 @@ export function parseProbeEvidence(raw){
  return {receipt,preimageDigest,pin};
 }
 
-export async function runHistoricalDailyProbe(env=process.env,send=fetch,verifyBackup=requireVerifiedBackup){
+export async function runHistoricalDailyProbe(env=process.env,send=fetch,verifyBackup=requireVerifiedBackup,{sleep=wait,now=Date.now}={}){
  const sha=env.EXPECTED_SHA??'';
  const action=env.HISTORICAL_DAILY_ACTION??'PROBE';
  const pairedCheck=action==='CHECK_HISTORICAL_SETTLEMENT_PAIRED';
@@ -137,9 +139,22 @@ export async function runHistoricalDailyProbe(env=process.env,send=fetch,verifyB
  if(action!=='INSPECT_HISTORICAL'){
   const proof=await request({action:'PROBE',historicalReceipt:receipt});
   if(!proof.ok||proof.result.outcome!=='MATCHED')throw new UnverifiedProbeResult(proof.status,proof.diagnostic);
+  if(action==='SETTLE_HISTORICAL'){
+   // Each historical proof can consume 39 Sheets reads. Let the previous
+   // quota window expire outside the Worker before its independent proof.
+   await sleep(SHEETS_QUOTA_COOLDOWN_MS);
+   let main;
+   try{
+    const response=await send('https://api.github.com/repos/Eak-dev/malipang-shop/git/ref/heads/main',{
+     method:'GET',headers:{authorization:'Bearer '+env.GITHUB_TOKEN,accept:'application/vnd.github+json'},
+     redirect:'error',signal:AbortSignal.timeout(30000)});
+    if(response.ok)main=await response.json();
+   }catch{/* A missing main readback cannot authorize a write. */}
+   if(main?.ref!=='refs/heads/main'||main.object?.type!=='commit'||main.object.sha!==sha)fail('PROBE_MAIN_CHANGED');
+  }
   await before();
   if(action==='PROBE')return 'MATCHED';
-  if(!historicalBackupFresh(backupCreatedAt))fail('HISTORICAL_BACKUP_UNVERIFIED');
+  if(!historicalBackupFresh(backupCreatedAt,now()))fail('HISTORICAL_BACKUP_UNVERIFIED');
   settleResponse=await request({action:'SETTLE_HISTORICAL',historicalReceipt:receipt,preimageDigest,
    externalWritersFenced:true,ownerSupervising:true});
  }

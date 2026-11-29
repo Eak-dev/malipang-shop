@@ -14,11 +14,14 @@ const CONFIG={name:WORKER,vars:{APP_ENV:'production',FLAG_A_ENABLED:'false'}};
 
 /** A fake wrangler + Cloudflare API with Production-like state. */
 function world({local=LOCAL,claims=[],ledger=LOCAL.slice(0,2),live=V0,liveVars={APP_ENV:'production',FLAG_A_ENABLED:'false'},settingsVars=liveVars,
-  historicalState={guards:3,held_daily:1,claims:1,epochs:0,processing:0,owner_ops:0,audits:0},fail={}}={}){
+  historicalState={guards:3,held_daily:1,claims:1,epochs:0,processing:0,owner_ops:0,audits:0},
+  pilotState={guards:3,held_daily:1,claims:1,epochs:0,processing:0,owner_ops:0,audits:1,handoffs:0},
+  pilotRows,inspectReply={},fail={}}={}){
   const calls=[],r2=new Map(),w={ledger:[...ledger],live,calls,r2,lines:[],sleeps:[],statusFailures:fail.statusFailures??0,deployed:false};
   w.run=(args,opts)=>{
     calls.push(args.join(' '));
     const [a,b]=args;
+    if(a==='d1'&&b==='execute'&&args.at(-1).includes('AS handoffs'))return JSON.stringify([{success:true,results:pilotRows??[pilotState]}]);
     if(a==='d1'&&b==='execute'&&args.at(-1).includes('AS guards'))return JSON.stringify([{success:true,results:[historicalState]}]);
     if(a==='d1'&&b==='execute'&&args.at(-1).includes('stable_workbook_claims')){if(fail.claim)throw Error('x');return JSON.stringify([{success:true,results:claims}]);}
     if(a==='d1'&&b==='execute'){if(fail.ledger)throw Error('x');return JSON.stringify([{success:true,results:w.ledger.map(migration=>({migration}))}]);}
@@ -37,11 +40,30 @@ function world({local=LOCAL,claims=[],ledger=LOCAL.slice(0,2),live=V0,liveVars={
     const base=`/workers/scripts/${WORKER}`;
     const bindings=vars=>[...Object.entries(vars).map(([name,text])=>({type:'plain_text',name,text})),{type:'secret_text',name:'GOOGLE_PRIVATE_KEY_BASE64'}];
     if(path===`${base}/deployments`)return {success:true,result:{deployments:[{versions:[{version_id:w.live,percentage:100}]}]}};
-    if(path===`${base}/versions/${w.live}`)return {success:true,result:{id:w.live,resources:{bindings:bindings(liveVars)}}};
+    if(path===`${base}/versions/${w.live}`)return {success:true,result:{id:fail.immutableId??w.live,resources:{bindings:bindings(liveVars)}}};
     assert.equal(path,`${base}/settings`);
     return{success:true,result:{bindings:bindings(settingsVars)}};
   };
-  w.go=(op,confirmation,extra={})=>runOperation(op,{run:w.run,api:w.api,sleep:async ms=>{w.sleeps.push(ms);},local,config:extra.config??CONFIG,verifyBackup:extra.verifyBackup,env:{EXPECTED_SHA:SHA,CONFIRMATION:confirmation,GITHUB_RUN_ID:'44300000001',GITHUB_RUN_ATTEMPT:extra.attempt??'1',...extra.env},say:l=>w.lines.push(l)});
+  w.inspectCalls=[];
+  w.send=async (url,options)=>{
+    const path=new URL(url).pathname;
+    if(path.endsWith('/deployments')){
+      assert.equal(options.method,'GET');
+      return Response.json(await w.api(`/workers/scripts/${WORKER}/deployments`));
+    }
+    const evidence=parseProbeEvidence(historicalEvidence);
+    assert.equal(path,'/admin/stable-sync/exact-daily-settlement');
+    assert.equal(options.method,'POST');
+    assert.equal(options.headers['x-malipang-expected-worker-version'],w.live);
+    assert.equal(options.headers.authorization,'Bearer admin-test-only');
+    const request=JSON.parse(options.body);
+    assert.deepEqual(request,{fingerprint:evidence.receipt.incidentFingerprint,action:'INSPECT_HISTORICAL'});
+    w.inspectCalls.push(request.action);
+    return Response.json({ok:true,outcome:'INSPECTED',servedVersion:w.live,projectionState:'VERIFIED',
+     fingerprint:evidence.receipt.incidentFingerprint,historicalReceiptDigest:evidence.pin,
+     preimageDigest:evidence.preimageDigest,historicalSettlementDigest:settlementDigest(evidence),...inspectReply});
+  };
+  w.go=(op,confirmation,extra={})=>runOperation(op,{run:w.run,api:w.api,send:w.send,sleep:async ms=>{w.sleeps.push(ms);},local,config:extra.config??CONFIG,verifyBackup:extra.verifyBackup,env:{EXPECTED_SHA:SHA,CONFIRMATION:confirmation,GITHUB_RUN_ID:'44300000001',GITHUB_RUN_ATTEMPT:extra.attempt??'1',...extra.env},say:l=>w.lines.push(l)});
   w.text=()=>w.lines.join('\n');
   w.writes=()=>calls.filter(c=>/^(d1 migrations|deploy$|rollback|r2 object put)/.test(c));
   return w;
@@ -60,6 +82,95 @@ const settleOptions={config:settleConfig,verifyBackup:async()=>Date.now(),env:{H
  MALIPANG_HISTORICAL_DAILY_PROBE:historicalEvidence,EXPECTED_WORKER_VERSION_SHA256:sha256Hex(V0),BACKUP_RUN_ID:'1234',GITHUB_TOKEN:'fixture'}};
 const settlementWorld=(extra={})=>world({local:settleLedger,ledger:settleLedger,
  liveVars:{...settleConfig.vars,[HISTORICAL_DAILY_PIN]:parseProbeEvidence(historicalEvidence).pin},...extra});
+
+const pilotChanges='CONTINUOUS_NORMAL_EXPENSE_RECOVERY_ENABLED,CONTINUOUS_NORMAL_QUEUE_PILOT_ENABLED';
+const pilotConfirmation=`DEPLOY ${S} CHANGES ${pilotChanges}`;
+const pilotConfig={...settleConfig,vars:{...settleConfig.vars,SHEETS_SYNC_ENABLED:'true',STABLE_PHASE1_ENABLED:'true',
+ STABLE_SHEETS_PACING_ENABLED:'true',STABLE_CANCELLATION_PREIMAGE_ENABLED:'true',CONTINUOUS_DAILY_ENABLED:'true',
+ CONTINUOUS_DAILY_SHEET:'รายวันต่อเนื่อง_แบบร่าง'}};
+const pilotOptions={...settleOptions,config:pilotConfig,env:{...settleOptions.env,HISTORICAL_DAILY_SETTLEMENT:'false',HISTORICAL_DAILY_PILOT:'true',
+ GITHUB_SHA:SHA,GITHUB_REF:'refs/heads/main',CLOUDFLARE_ACCOUNT_ID:'fixture',CLOUDFLARE_API_TOKEN:'fixture',
+ MALIPANG_WORKER_URL:'https://worker.example.test',MALIPANG_ADMIN_TOKEN:'admin-test-only'}};
+const pilotBaseVars=()=>{const e=parseProbeEvidence(historicalEvidence);return {...pilotConfig.vars,[HISTORICAL_DAILY_PIN]:e.pin,
+ [settlePin]:settlementDigest(e),EXACT_DAILY_SETTLEMENT_ENABLED:'true',STABLE_RECOVERY_GATE_ENABLED:'true',
+ MONTHLY_REPORT_OPERATOR_ENABLED:'false'};};
+const pilotWorld=(extra={})=>settlementWorld({liveVars:pilotBaseVars(),...extra});
+const eligiblePilotState={guards:3,held_daily:1,claims:1,epochs:0,processing:0,owner_ops:0,audits:1,handoffs:0};
+
+test('historical pilot accepts only the exact settled held source and two pilot flag changes',async()=>{
+ const w=pilotWorld(),evidence=parseProbeEvidence(historicalEvidence);
+ assert.equal(await w.go('preflight',`PREFLIGHT ${S}`,pilotOptions),0,w.text());
+ assert.equal(w.inspectCalls.length,1);
+ assert.equal(await w.go('deploy',pilotConfirmation,pilotOptions),0,w.text());
+ assert.ok(w.inspectCalls.length>=3,'rechecks exact historical evidence before deploy');
+ assert.match(w.text(),new RegExp(`config_changes: ${pilotChanges}`));
+ assert.match(w.text(),/historical_pilot_bindings: MATCH/);
+ const deploy=w.calls.find(c=>c.startsWith('deploy --var'));
+ assert.ok(deploy.includes('--var CONTINUOUS_NORMAL_EXPENSE_RECOVERY_ENABLED:false'));
+ assert.ok(deploy.includes('--var CONTINUOUS_NORMAL_QUEUE_PILOT_ENABLED:true'));
+ assert.ok(deploy.includes(`--var ${HISTORICAL_DAILY_PIN}:${evidence.pin}`));
+ assert.ok(deploy.includes(`--var ${settlePin}:${settlementDigest(evidence)}`));
+ assert.deepEqual(JSON.parse(w.r2.get(`${BUCKET}/release-versions/44300000001.json`)),{sha:SHA,prior:V0,deployed:V1});
+ for(const privateValue of [evidence.pin,settlementDigest(evidence),evidence.preimageDigest,
+  evidence.receipt.incidentFingerprint,'admin-test-only',V0,V1])assert.ok(!w.text().includes(privateValue));
+});
+
+test('historical pilot stops before writes on drift, missing audit/hold, malformed counts or backup',async()=>{
+ const invalidState=Object.entries({guards:2,held_daily:0,claims:2,epochs:1,processing:1,owner_ops:1,audits:0,handoffs:1})
+  .map(([key,value])=>[{pilotState:{...eligiblePilotState,[key]:value}},pilotOptions,'STATE_UNVERIFIED']);
+ const invalidProof=Object.entries({ok:false,outcome:'HELD',servedVersion:V2,projectionState:'IN_FLIGHT',
+  fingerprint:'f'.repeat(64),historicalReceiptDigest:'f'.repeat(64),
+  preimageDigest:'f'.repeat(64),historicalSettlementDigest:'f'.repeat(64)})
+  .map(([key,value])=>[{inspectReply:{[key]:value,privateRow:'opaque-payload-test'}},pilotOptions,'EVIDENCE_UNVERIFIED']);
+ for(const [overrides,opts,code] of [
+  ...invalidState,...invalidProof,
+  [{pilotState:{...eligiblePilotState,audits:'1'}},pilotOptions,'STATE_UNVERIFIED'],
+  [{pilotRows:[eligiblePilotState,eligiblePilotState]},pilotOptions,'STATE_UNVERIFIED'],
+  [{live:V2},pilotOptions,'WORKER_CHANGED'],
+  [{ledger:settleLedger.slice(0,-1)},pilotOptions,'LEDGER_MISMATCH'],
+  [{liveVars:{...pilotBaseVars(),[HISTORICAL_DAILY_PIN]:'f'.repeat(64)}},pilotOptions,'CONFIG_DRIFT'],
+  [{liveVars:{...pilotBaseVars(),[settlePin]:'f'.repeat(64)}},pilotOptions,'CONFIG_DRIFT'],
+  [{liveVars:{...pilotBaseVars(),CONTINUOUS_NORMAL_EXPENSE_RECOVERY_ENABLED:'true'}},pilotOptions,'CONFIG_DRIFT'],
+  [{liveVars:{...pilotBaseVars(),CONTINUOUS_NORMAL_QUEUE_PILOT_ENABLED:'true'}},pilotOptions,'CONFIG_DRIFT'],
+  [{liveVars:{...pilotBaseVars(),FLAG_A_ENABLED:'true'}},pilotOptions,'CONFIG_DRIFT'],
+  ...['SERIAL_ATTESTED_HANDOFF_ENABLED','CONTINUOUS_REVOKE_REVIEW_RUNNER_ENABLED','EXPENSE_PROVIDER_DIAGNOSTIC_ENABLED']
+   .map(name=>[{liveVars:{...pilotBaseVars(),[name]:'true'}},
+    {...pilotOptions,config:{...pilotConfig,vars:{...pilotConfig.vars,[name]:'true'}}},'CONFIG_DRIFT']),
+  [{}, {...pilotOptions,verifyBackup:async()=>Date.now()-3600001},'BACKUP_UNVERIFIED'],
+  [{}, {...pilotOptions,env:{...pilotOptions.env,BACKUP_RUN_ID:''}},'BACKUP_UNVERIFIED'],
+  [{}, {...pilotOptions,env:{...pilotOptions.env,HISTORICAL_DAILY_SETTLEMENT:'true'}},'MODE_INVALID'],
+ ]){
+  const w=pilotWorld(overrides);
+  assert.equal(await w.go('deploy',pilotConfirmation,opts),1,w.text());
+  assert.match(w.text(),new RegExp(`stop: HISTORICAL_PILOT_${code}`));
+  assert.equal(w.calls.filter(c=>c.startsWith('deploy --var')).length,0);
+  assert.deepEqual(w.writes(),[]);
+  assert.doesNotMatch(w.text(),/opaque-payload-test/);
+ }
+});
+
+test('historical pilot stops on authorization drift before the deployment and on unproven versions after it',async()=>{
+ const changing=pilotWorld(),send=changing.send;
+ changing.send=async (...args)=>{
+  if(new URL(args[0]).pathname.endsWith('/exact-daily-settlement')&&changing.inspectCalls.length===1){
+   return Response.json({ok:false,outcome:'HELD',private:'opaque-payload-test'},{status:409});
+  }
+  return send(...args);
+ };
+ assert.equal(await changing.go('deploy',pilotConfirmation,pilotOptions),1,changing.text());
+ assert.match(changing.text(),/HISTORICAL_PILOT_EVIDENCE_UNVERIFIED/);
+ assert.equal(changing.calls.filter(c=>c.startsWith('deploy --var')).length,0);
+ assert.doesNotMatch(changing.text(),/opaque-payload-test/);
+ const mismatched=pilotWorld({fail:{immutableId:V2}});
+ assert.equal(await mismatched.go('deploy',pilotConfirmation,pilotOptions),1,mismatched.text());
+ assert.match(mismatched.text(),/LIVE_SETTINGS_UNREADABLE/);
+ assert.deepEqual(mismatched.writes(),[]);
+
+ const unrelated=pilotWorld({fail:{unrelatedDeploy:true}});
+ assert.equal(await unrelated.go('deploy',pilotConfirmation,pilotOptions),1,unrelated.text());
+ assert.match(unrelated.text(),/HISTORICAL_PILOT_DEPLOY_IDENTITY_UNVERIFIED/);
+ assert.deepEqual(JSON.parse(unrelated.r2.get(`${BUCKET}/release-versions/44300000001.json`)),{sha:SHA,prior:V0,deployed:null});
+});
 
 test('historical settlement profile derives both pins privately and changes exactly four bindings',async()=>{
  const w=settlementWorld(),evidence=parseProbeEvidence(historicalEvidence),write=settlementDigest(evidence);
@@ -414,6 +525,7 @@ test('release workflow is manual-only, main-only, gated, pinned and scopes the t
   for(const step of steps){
     const usesToken=/CLOUDFLARE_API_TOKEN/.test(step),runsScript=/node scripts\/prod-release\.mjs/.test(step);
     assert.equal(usesToken,runsScript,step.split('\n')[0]);
+    if(/MALIPANG_ADMIN_TOKEN/.test(step))assert.ok(runsScript);
     if(/run: .*\|/.test(step))assert.match(step,/shell: bash/);
   }
   // No wrangler call outside the script, so every write goes through its checks.
@@ -421,10 +533,11 @@ test('release workflow is manual-only, main-only, gated, pinned and scopes the t
   assert.match(wf,/\[ "\$EXPECTED_SHA" = "\$GITHUB_SHA" \]/);
   const inputs=[...on.matchAll(/^ {6}([a-z_0-9]+):$/gm)].map(m=>m[1]);
   assert.deepEqual(inputs,['operation','expected_sha','confirmation','historical_daily_probe',
-   'historical_daily_settlement','expected_worker_version_sha256','backup_run_id']);
+   'historical_daily_settlement','historical_daily_pilot','expected_worker_version_sha256','backup_run_id']);
   assert.match(wf,/permissions:\n {2}contents: read\n {2}actions: read/);
-  assert.match(wf,/name: Verify current main for historical settlement[\s\S]+git ls-remote origin refs\/heads\/main/);
-  assert.match(wf,/MALIPANG_HISTORICAL_DAILY_PROBE: \$\{\{ \(inputs\.historical_daily_probe \|\| inputs\.historical_daily_settlement\) && secrets\.MALIPANG_HISTORICAL_DAILY_PROBE \|\| '' \}\}/);
+  assert.match(wf,/name: Verify current main for historical activation\n\s+if: inputs\.historical_daily_settlement \|\| inputs\.historical_daily_pilot[\s\S]+git ls-remote origin refs\/heads\/main/);
+  assert.match(wf,/MALIPANG_HISTORICAL_DAILY_PROBE: \$\{\{ \(inputs\.historical_daily_probe \|\| inputs\.historical_daily_settlement \|\| inputs\.historical_daily_pilot\) && secrets\.MALIPANG_HISTORICAL_DAILY_PROBE \|\| '' \}\}/);
+  assert.match(wf,/MALIPANG_ADMIN_TOKEN: \$\{\{ inputs\.historical_daily_pilot && secrets\.MALIPANG_ADMIN_TOKEN \|\| '' \}\}/);
 });
 
 test('the workflow pins confirmation, modes, version hash and backup inputs',()=>{
@@ -432,9 +545,10 @@ test('the workflow pins confirmation, modes, version hash and backup inputs',()=
   const script=wf.slice(wf.indexOf('set -euo pipefail'),wf.indexOf('      - uses: actions/checkout')).split('\n').map(l=>l.replace(/^ {10}/,'')).join('\n');
   const check=(operation,confirmation,sha=SHA,mode='false',extra={})=>{
     const r=JSON.parse(JSON.stringify(process.env));
-    return import('node:child_process').then(({spawnSync})=>spawnSync('bash',['-c',script],{env:{...r,EXPECTED_SHA:sha,GITHUB_SHA:SHA,OPERATION:operation,CONFIRMATION:confirmation,HISTORICAL_DAILY_PROBE:mode,HISTORICAL_DAILY_SETTLEMENT:'false',...extra}}).status);
+    return import('node:child_process').then(({spawnSync})=>spawnSync('bash',['-c',script],{env:{...r,EXPECTED_SHA:sha,GITHUB_SHA:SHA,OPERATION:operation,CONFIRMATION:confirmation,HISTORICAL_DAILY_PROBE:mode,HISTORICAL_DAILY_SETTLEMENT:'false',HISTORICAL_DAILY_PILOT:'false',...extra}}).status);
   };
   const release={HISTORICAL_DAILY_SETTLEMENT:'true',GITHUB_RUN_ATTEMPT:'1',EXPECTED_WORKER_VERSION_SHA256:sha256Hex(V0)};
+  const pilot={...release,HISTORICAL_DAILY_SETTLEMENT:'false',HISTORICAL_DAILY_PILOT:'true'};
   return Promise.all([
     check('migrate',`MIGRATE ${S} FROM 0023 TO 0061`).then(s=>assert.equal(s,0)),
     check('preflight',`PREFLIGHT ${S}`).then(s=>assert.equal(s,0)),
@@ -444,6 +558,12 @@ test('the workflow pins confirmation, modes, version hash and backup inputs',()=
     check('preflight',`PREFLIGHT ${S}`,SHA,'false',{...release,GITHUB_RUN_ATTEMPT:'2'}).then(s=>assert.notEqual(s,0)),
     check('deploy',`DEPLOY ${S} CHANGES ${settleChanges}`,SHA,'false',{...release,BACKUP_RUN_ID:''}).then(s=>assert.notEqual(s,0)),
     check('deploy',`DEPLOY ${S} CHANGES ${settleChanges}`,SHA,'false',{...release,BACKUP_RUN_ID:'1234'}).then(s=>assert.equal(s,0)),
+    check('preflight',`PREFLIGHT ${S}`,SHA,'false',pilot).then(s=>assert.equal(s,0)),
+    check('preflight',`PREFLIGHT ${S}`,SHA,'true',pilot).then(s=>assert.notEqual(s,0)),
+    check('preflight',`PREFLIGHT ${S}`,SHA,'false',{...pilot,HISTORICAL_DAILY_SETTLEMENT:'true'}).then(s=>assert.notEqual(s,0)),
+    check('migrate',`MIGRATE ${S} FROM 0023 TO 0061`,SHA,'false',pilot).then(s=>assert.notEqual(s,0)),
+    check('deploy',pilotConfirmation,SHA,'false',{...pilot,BACKUP_RUN_ID:''}).then(s=>assert.notEqual(s,0)),
+    check('deploy',pilotConfirmation,SHA,'false',{...pilot,BACKUP_RUN_ID:'1234'}).then(s=>assert.equal(s,0)),
     check('migrate',`MIGRATE ${S} FROM 0023 TO 0061`,SHA,'true').then(s=>assert.notEqual(s,0)),
     check('review_fingerprint',`FINGERPRINT ${S}`).then(s=>assert.equal(s,0)),
     check('preflight',`PREFLIGHT ${S} x`).then(s=>assert.notEqual(s,0)),

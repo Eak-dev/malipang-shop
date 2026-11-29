@@ -20,7 +20,7 @@
 
 Workflow #296 รองรับ `PROBE` → `SETTLE_HISTORICAL` → `INSPECT_HISTORICAL` และ [การจองงานแรกจากหลักฐานย้อนหลัง](ISSUE296_NORMAL_QUEUE_PILOT_TH.md#ส่งต่องานแรกจากหลักฐานย้อนหลัง) ภายใต้คำอนุมัติและ profile แยกกัน. การติดตามงานนอก sealed round ใช้ release schema `0068` และอ่าน audit เดิมเมื่อคำตอบหาย. หาก INSPECT ยืนยันผล SETTLE ไม่ได้ ตัวรันบันทึกเฉพาะสถานะ HTTP, ผล และรหัสขั้นที่อนุญาตตาม [คู่มือ #296](ISSUE296_EXACT_HELD_DAILY_TH.md#ตรวจกริดและบันทึกผลหนึ่งครั้ง). เกณฑ์การเปิด pilot และการกระทบยอดจริงยังอ้างหลักฐาน Production ของแต่ละรอบ.
 
-Worker ที่รองรับ `CHECK_HISTORICAL_SETTLEMENT` ใช้ได้ทั้ง `PROBE` และคำสั่งตรวจใหม่นี้บน profile เดิมที่ปิดสิทธิ์ SETTLE และมีเพียง pin อ่าน. ขั้นตรวจจบที่ `READY_BEFORE_BATCH` หรือ `HELD` โดยไม่ส่ง batch ที่บันทึก D1 และไม่เขียน Sheets. ผลตรวจสดต้องอ้างรันที่อนุมัติแยกใน Environment `production`. [ขั้นตอนตรวจ](ISSUE296_EXACT_HELD_DAILY_TH.md#ตรวจความพร้อมก่อน-batch-แบบอ่านอย่างเดียว)
+Worker ที่รองรับ `CHECK_HISTORICAL_SETTLEMENT` ใช้ได้ทั้ง `PROBE` และคำสั่งตรวจใหม่นี้บน profile เดิมที่ปิดสิทธิ์ SETTLE และมีเพียง pin อ่าน. ขั้นตรวจจบที่ `READY_BEFORE_BATCH` หรือ `HELD` โดยไม่ส่ง batch ที่บันทึก D1 และไม่เขียน Sheets. Preflight และ Deploy ของ profile นี้เทียบค่ากับ Worker รุ่นที่รับทราฟฟิก 100% แม้เพิ่ง rollback. ผลตรวจสดต้องอ้างรันที่อนุมัติใน Environment `production`. [ขั้นตอนตรวจ](ISSUE296_EXACT_HELD_DAILY_TH.md#ตรวจความพร้อมก่อน-batch-แบบอ่านอย่างเดียว)
 
 [โหมดเปิด SETTLE สำหรับเหตุเดิม](ISSUE296_EXACT_HELD_DAILY_TH.md#เปิดสิทธิ์บน-worker-สำหรับเหตุเดียว) จำกัด Preflight และ Deploy ด้วย SHA, Worker ที่รับทราฟฟิกทั้งหมด, backup/restore และหลักฐาน D1. อนุญาตให้เปลี่ยนค่าที่ตั้งไว้สี่ชื่อโดยใช้ pin จาก Environment `production`. สถานะการเปิดใช้ต้องอ้างผลรันและ readback ของ Worker จริง.
 

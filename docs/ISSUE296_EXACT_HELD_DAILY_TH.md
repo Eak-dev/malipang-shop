@@ -24,6 +24,8 @@
 
 ## ตรวจความพร้อมก่อน batch แบบอ่านอย่างเดียว
 
+Preflight และ Deploy โหมด `historical_daily_probe=true` เทียบค่ากับ Worker รุ่นที่รับทราฟฟิก 100%. หลัง rollback ค่าจากรุ่นที่เผยแพร่ล่าสุดอาจยังเป็นของรอบก่อนหน้า. หากรุ่นที่รับทราฟฟิกเปลี่ยนระหว่างตรวจ ให้เริ่ม preflight ใหม่. หลัง deploy ให้ยืนยันรุ่นที่ Wrangler รายงานตรงกับ Cloudflare และตรวจค่าจากรุ่นนั้นก่อนเดินต่อ.
+
 ใช้ `CHECK_HISTORICAL_SETTLEMENT` กับเหตุเดิม #296 บน Worker ที่รองรับคำสั่งนี้ โดยปิด `EXACT_DAILY_SETTLEMENT_ENABLED`, ไม่มี `EXACT_DAILY_HISTORICAL_SETTLEMENT_SHA256` และมี pin อ่านตรงใบรับ. ใช้ admin authorization และ Worker version header เดิม. ค่าที่ตั้งจริงและผลตรวจ Production ต้องอ้างรันที่ได้รับอนุมัติ.
 
 1. เลือก `CHECK_HISTORICAL_SETTLEMENT` ใน [`prod-historical-daily-probe.yml`](../.github/workflows/prod-historical-daily-probe.yml) บน `main` ผ่านการอนุมัติใน Environment `production`. ระบุ `expected_sha` แบบเต็ม, `expected_worker_version_sha256` ของรุ่นที่รับทราฟฟิก 100% และ `OWNER APPROVES HISTORICAL DAILY CHECK_HISTORICAL_SETTLEMENT <sha7>`. ยืนยันการกันผู้เขียนภายนอกและเจ้าของเฝ้าดูขณะรันด้วย `external_writers_fenced=true` และ `owner_supervising=true`. เว้น `backup_run_id`. ตัวรันใช้ใบรับและ preimage ที่คาดไว้จาก secret เดิม และส่งคำขอตรวจครั้งเดียว.

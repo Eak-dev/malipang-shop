@@ -85,8 +85,7 @@
       "branch": "codex/issue296-paced-historical-release",
       "source_sha": "a34f93063d658d028fea46f3182a3c51e2a218d2",
       "issues": [
-        296,
-        348
+        296
       ],
       "pull_requests": [],
       "status": "ACTIVE",
@@ -99,8 +98,7 @@
       "branch": "codex/issue296-paced-historical-release",
       "source_sha": "a34f93063d658d028fea46f3182a3c51e2a218d2",
       "issues": [
-        296,
-        348
+        296
       ],
       "pull_requests": [],
       "status": "ACTIVE",

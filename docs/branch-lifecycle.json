@@ -45,12 +45,12 @@
     },
     {
       "issue": 296,
-      "title": "Finish exact scoped sync recovery after a notice read HTTP 429",
+      "title": "Keep the normal queue moving when a pre-cutover Undo needs review",
       "mode": "MANAGED",
-      "primary_branch": "codex/issue296-recover-unrecorded-pause-readback",
+      "primary_branch": "codex/fix-issue296-precutover-undo-hold",
       "target_branch": "main",
       "coordination_chat": "[ผู้ประสานงาน] MaliPang ทีม Dev/QA",
-      "reason": "The final reserved job is held prior to RAW after a Sheets notice read throttle. Scoped #296/#348 AUTO_RELEASE preserves the earlier reconciled work and final target identity."
+      "reason": "Scoped #296 AUTO_RELEASE. This branch prevents a new workbook hold from this Undo pair; existing claim recovery is separately verified."
     },
     {
       "issue": 299,
@@ -82,28 +82,58 @@
     {
       "scope": "remote",
       "source": "canonical-github",
-      "branch": "codex/issue296-recover-unrecorded-pause-readback",
-      "source_sha": "e5be0642f49ac58c56fda3a1a2beea21f19c0925",
+      "branch": "codex/fix-issue296-precutover-undo-hold",
+      "source_sha": "7ce1bb5432bd4f9a22fac3ca2255d1e790cca654",
       "issues": [
         296
       ],
       "pull_requests": [],
       "status": "ACTIVE",
-      "observed_at": "2026-11-29T13:33:13Z",
-      "reason": "Observed exact implementation from 5886cd0 with scoped #296/#348 AUTO_RELEASE."
+      "observed_at": "2026-11-29T21:13:40Z",
+      "reason": "Observed the pre-cutover Undo dispatch fix from canonical main ad25c53895052b11736dde3abf3963fa3bba5227; claim recovery is separately gated."
+    },
+    {
+      "scope": "local",
+      "source": "issue348-sealed-advance-receipt",
+      "branch": "codex/fix-issue296-precutover-undo-hold",
+      "source_sha": "7ce1bb5432bd4f9a22fac3ca2255d1e790cca654",
+      "issues": [
+        296
+      ],
+      "pull_requests": [],
+      "status": "ACTIVE",
+      "observed_at": "2026-11-29T21:13:40Z",
+      "reason": "Observed the pre-cutover Undo dispatch fix from canonical main ad25c53895052b11736dde3abf3963fa3bba5227; claim recovery is separately gated."
+    },
+    {
+      "scope": "remote",
+      "source": "canonical-github",
+      "branch": "codex/issue296-recover-unrecorded-pause-readback",
+      "source_sha": "5763afc2fcceab1e734836d0879c1ac7ce02433c",
+      "issues": [
+        296
+      ],
+      "pull_requests": [
+        381
+      ],
+      "status": "INTEGRATED",
+      "observed_at": "2026-11-29T21:13:40Z",
+      "reason": "Observed PR #381 merged to ad25c53895052b11736dde3abf3963fa3bba5227 and preserved this exact branch source."
     },
     {
       "scope": "local",
       "source": "issue348-sealed-advance-receipt",
       "branch": "codex/issue296-recover-unrecorded-pause-readback",
-      "source_sha": "e5be0642f49ac58c56fda3a1a2beea21f19c0925",
+      "source_sha": "5763afc2fcceab1e734836d0879c1ac7ce02433c",
       "issues": [
         296
       ],
-      "pull_requests": [],
-      "status": "ACTIVE",
-      "observed_at": "2026-11-29T13:33:13Z",
-      "reason": "Observed exact implementation from 5886cd0 with scoped #296/#348 AUTO_RELEASE."
+      "pull_requests": [
+        381
+      ],
+      "status": "INTEGRATED",
+      "observed_at": "2026-11-29T21:13:40Z",
+      "reason": "Observed PR #381 merged to ad25c53895052b11736dde3abf3963fa3bba5227 and preserved this exact branch source."
     },
     {
       "scope": "remote",

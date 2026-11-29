@@ -110,6 +110,58 @@ test('historical settlement requires a fresh MATCHED proof and reads back once a
  }
 });
 
+test('failed historical settlement retains only bounded diagnostics after one readback',async()=>{
+ const config={...env,HISTORICAL_DAILY_ACTION:'SETTLE_HISTORICAL',
+  CONFIRMATION:'OWNER APPROVES HISTORICAL DAILY SETTLE_HISTORICAL '+sha.slice(0,7),
+  BACKUP_RUN_ID:'123',GITHUB_TOKEN:'fixture'};
+ const approval='HISTORICAL_SETTLEMENT_APPROVAL',privateValue='private-response-marker';
+ const cases=[
+  {result:{ok:false,outcome:'HELD',stage:approval,payload:privateValue},diagnostic:'SETTLE_HTTP_409 SETTLE_OUTCOME_HELD SETTLE_STAGE_'+approval+' INSPECT_HTTP_200'},
+  {result:{ok:false,outcome:'UNCERTAIN',stage:'SETTLEMENT',payload:privateValue},diagnostic:'SETTLE_HTTP_409 SETTLE_OUTCOME_UNCERTAIN SETTLE_STAGE_SETTLEMENT INSPECT_HTTP_200'},
+  {result:{ok:false,outcome:'HELD',stage:'NOTICE\n'+privateValue},diagnostic:'SETTLE_HTTP_409 SETTLE_OUTCOME_HELD INSPECT_HTTP_200'},
+  {result:{ok:false,outcome:privateValue,stage:'NOTICE'},diagnostic:'SETTLE_HTTP_409 INSPECT_HTTP_200'},
+  {diagnostic:'SETTLE_NO_RESPONSE INSPECT_HTTP_200'},
+  {result:{ok:false,outcome:'UNCERTAIN',stage:'READBACK'},verified:true},
+ ];
+ for(const {result,diagnostic,verified} of cases){
+  const w=world(),actions=[];
+  const send=async(url,options)=>{
+   if(String(url).includes('api.cloudflare.com'))return w.send(url,options);
+   const {action}=JSON.parse(options.body);
+   actions.push(action);
+   if(action==='PROBE')return w.send(url,options);
+   if(action==='SETTLE_HISTORICAL'){
+    if(!result)throw Error(privateValue);
+    return Response.json(result,{status:409});
+   }
+   const settlementDigest=createHash('sha256').update(JSON.stringify(
+    ['issue296-historical-daily-settlement-v1',receipt.incidentFingerprint,expectedHash,digest(6)])).digest('hex');
+   return Response.json({ok:true,outcome:'INSPECTED',servedVersion:version,fingerprint:receipt.incidentFingerprint,
+    projectionState:verified?'VERIFIED':'IN_FLIGHT',preimageDigest:verified?digest(6):null,
+    historicalReceiptDigest:verified?expectedHash:null,historicalSettlementDigest:verified?settlementDigest:null});
+  };
+  const run=runHistoricalDailyProbe(config,send,async()=>Date.now());
+  if(verified)assert.equal(await run,'VERIFIED');
+  else await assert.rejects(run,{message:'HISTORICAL_SETTLEMENT_UNKNOWN_NO_RETRY '+diagnostic});
+  assert.deepEqual(actions,['PROBE','SETTLE_HISTORICAL','INSPECT_HISTORICAL']);
+ }
+});
+
+test('standalone historical inspection reports a missing response without a SETTLE diagnostic',async()=>{
+ const config={...env,HISTORICAL_DAILY_ACTION:'INSPECT_HISTORICAL',
+  CONFIRMATION:'OWNER APPROVES HISTORICAL DAILY INSPECT_HISTORICAL '+sha.slice(0,7)};
+ const w=world(),actions=[];
+ const send=async(url,options)=>{
+  if(String(url).includes('api.cloudflare.com'))return w.send(url,options);
+  actions.push(JSON.parse(options.body).action);
+  throw Error('private-timeout-marker');
+ };
+ await assert.rejects(runHistoricalDailyProbe(config,send),{
+  message:'HISTORICAL_SETTLEMENT_UNKNOWN_NO_RETRY INSPECT_NO_RESPONSE',
+ });
+ assert.deepEqual(actions,['INSPECT_HISTORICAL']);
+});
+
 test('operator rejects wrong authority or Worker before dispatch, and never retries a mismatched proof',async()=>{
  for(const bad of [{GITHUB_SHA:'b'.repeat(40)},{OWNER_SUPERVISING:'false'},{GITHUB_RUN_ATTEMPT:'2'}]){
   const w=world();await assert.rejects(runHistoricalDailyProbe({...env,...bad},w.send),/PROBE_INPUT_INVALID/);

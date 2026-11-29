@@ -18,7 +18,7 @@
 
 ทางตรวจ [DAILY เดิมของ #296](ISSUE296_EXACT_HELD_DAILY_TH.md#probe-แบบอ่านอย่างเดียวด้วยสำเนาหลังเหตุ) ผูกหลักฐานสำเนาหลังเหตุกับกริดหลักและรุ่น Worker. เมื่อปิด operator และมีเพียง pin อ่านจะใช้ PROBE. ทางบันทึกผลย้อนหลังต้องมี pin แยกและ trigger จาก release migration `0068_issue296_historical_daily_audit.sql` จึงบันทึก DAILY, preimage และ audit ใน D1 พร้อมกันโดยคง claim เดิม. ผลตรวจสดต้องอ้างรันจาก Environment production.
 
-Workflow #296 รองรับ `PROBE` → `SETTLE_HISTORICAL` → `INSPECT_HISTORICAL` และ [การจองงานแรกจากหลักฐานย้อนหลัง](ISSUE296_NORMAL_QUEUE_PILOT_TH.md#ส่งต่องานแรกจากหลักฐานย้อนหลัง) ภายใต้คำอนุมัติและ profile แยกกัน. การติดตามงานนอก sealed round ใช้ release schema `0068` และอ่าน audit เดิมเมื่อคำตอบหาย. เกณฑ์การเปิด pilot และการกระทบยอดจริงยังอ้างหลักฐาน Production ของแต่ละรอบ.
+Workflow #296 รองรับ `PROBE` → `SETTLE_HISTORICAL` → `INSPECT_HISTORICAL` และ [การจองงานแรกจากหลักฐานย้อนหลัง](ISSUE296_NORMAL_QUEUE_PILOT_TH.md#ส่งต่องานแรกจากหลักฐานย้อนหลัง) ภายใต้คำอนุมัติและ profile แยกกัน. การติดตามงานนอก sealed round ใช้ release schema `0068` และอ่าน audit เดิมเมื่อคำตอบหาย. หาก INSPECT ยืนยันผล SETTLE ไม่ได้ ตัวรันบันทึกเฉพาะสถานะ HTTP, ผล และรหัสขั้นที่อนุญาตตาม [คู่มือ #296](ISSUE296_EXACT_HELD_DAILY_TH.md#ตรวจกริดและบันทึกผลหนึ่งครั้ง). เกณฑ์การเปิด pilot และการกระทบยอดจริงยังอ้างหลักฐาน Production ของแต่ละรอบ.
 
 [โหมดเปิด SETTLE สำหรับเหตุเดิม](ISSUE296_EXACT_HELD_DAILY_TH.md#เปิดสิทธิ์บน-worker-สำหรับเหตุเดียว) จำกัด Preflight และ Deploy ด้วย SHA, Worker ที่รับทราฟฟิกทั้งหมด, backup/restore และหลักฐาน D1. อนุญาตให้เปลี่ยนค่าที่ตั้งไว้สี่ชื่อโดยใช้ pin จาก Environment `production`. สถานะการเปิดใช้ต้องอ้างผลรันและ readback ของ Worker จริง.
 

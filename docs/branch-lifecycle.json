@@ -45,12 +45,12 @@
     },
     {
       "issue": 296,
-      "title": "Gated Worker activation for historical DAILY settlement",
+      "title": "Bounded operator diagnostics for historical DAILY settlement",
       "mode": "MANAGED",
-      "primary_branch": "codex/issue296-historical-settlement-release",
+      "primary_branch": "codex/issue296-historical-settle-diagnostics",
       "target_branch": "main",
       "coordination_chat": "[ผู้ประสานงาน] MaliPang ทีม Dev/QA",
-      "reason": "PR #371 shipped the operator workflow to main. This follow-up prepares the Worker activation workflow for the exact historical incident. Repository delivery is DEV_OWNED; Production activation and settlement are separately scoped to #296."
+      "reason": "The historical Production run failed after PROBE matched. This DEV_OWNED follow-up records bounded operator diagnostics. Production runs and merge have separate approval."
     },
     {
       "issue": 299,
@@ -82,13 +82,35 @@
     {
       "scope": "remote",
       "source": "canonical-github",
-      "branch": "codex/issue296-historical-settlement-release",
-      "source_sha": "7e964ab865f1abe54eeba331686b1b4810f7701a",
+      "branch": "codex/issue296-historical-settle-diagnostics",
+      "source_sha": "fcedac63d269541352764378ca7d5b322ec8283c",
       "issues": [296],
       "pull_requests": [],
       "status": "ACTIVE",
-      "observed_at": "2026-11-29T00:29:19Z",
-      "reason": "Implementation commit verified on the remote before registering the branch. Target main and authority DEV_OWNED."
+      "observed_at": "2026-11-29T01:54:00Z",
+      "reason": "Implementation commit observed on the remote before this registry change. Target main and authority DEV_OWNED."
+    },
+    {
+      "scope": "local",
+      "source": "issue348-sealed-advance-receipt",
+      "branch": "codex/issue296-historical-settle-diagnostics",
+      "source_sha": "fcedac63d269541352764378ca7d5b322ec8283c",
+      "issues": [296],
+      "pull_requests": [],
+      "status": "ACTIVE",
+      "observed_at": "2026-11-29T01:54:00Z",
+      "reason": "Verified implementation commit in the coordination worktree. Canonical base 22ae329571ff7baa956444cf6bca276623e1e379."
+    },
+    {
+      "scope": "remote",
+      "source": "canonical-github",
+      "branch": "codex/issue296-historical-settlement-release",
+      "source_sha": "a20175b677d0fdeed875ad3094338c3489f3610c",
+      "issues": [296],
+      "pull_requests": [372],
+      "status": "INTEGRATED",
+      "observed_at": "2026-11-29T01:54:00Z",
+      "reason": "Remote head matches the head of PR #372, merged to 22ae329571ff7baa956444cf6bca276623e1e379. Preserve the ref pending lifecycle audit."
     },
     {
       "scope": "local",

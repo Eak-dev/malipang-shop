@@ -10,6 +10,9 @@ const heldStages=new Set([
  'CONFIG','HISTORICAL_RECEIPT','INCIDENT','SOURCE','NOTICE','GRID','SNAPSHOT','LEGACY',
  'FORMAT','POSTIMAGE','ACCOUNTING','CARRIER','REPORT','FINAL_READS','PREIMAGE',
 ]);
+const settlementStages=new Set([
+ ...heldStages,'HISTORICAL_SETTLEMENT_APPROVAL','HISTORICAL_AUDIT_GUARD','SETTLEMENT','READBACK',
+]);
 const hash=value=>createHash('sha256').update(value).digest('hex');
 const validHash=value=>typeof value==='string'&&hex64.test(value);
 const fail=code=>{throw Error(code)};
@@ -25,6 +28,23 @@ class UnverifiedProbeResult extends Error{
   const http=Number.isInteger(status)&&status>=100&&status<=599?` HTTP_${status}`:'';
   const held=status===409&&result?.ok===false&&result.outcome==='HELD'&&heldStages.has(result.stage);
   super('PROBE_RESULT_UNVERIFIED'+http+(held?` STAGE_${result.stage}`:''));
+ }
+}
+
+class UnverifiedSettlementResult extends Error{
+ constructor(settle,inspect){
+  const http=status=>Number.isInteger(status)&&status>=100&&status<=599?`HTTP_${status}`:'NO_RESPONSE';
+  const details=[];
+  if(settle){
+   const {status,result}=settle;
+   details.push('SETTLE_'+http(status));
+   if(status===409&&result?.ok===false&&(result.outcome==='HELD'||result.outcome==='UNCERTAIN')){
+    details.push('SETTLE_OUTCOME_'+result.outcome);
+    if(settlementStages.has(result.stage))details.push('SETTLE_STAGE_'+result.stage);
+   }
+  }
+  details.push('INSPECT_'+http(inspect.status));
+  super('HISTORICAL_SETTLEMENT_UNKNOWN_NO_RETRY '+details.join(' '));
  }
 }
 
@@ -87,18 +107,19 @@ export async function runHistoricalDailyProbe(env=process.env,send=fetch,verifyB
   return {status,result,ok:ok&&result?.ok===true&&result.servedVersion===worker&&
    result.fingerprint===fingerprint&&result.historicalReceiptDigest===pin&&result.preimageDigest===preimageDigest};
  };
+ let settleResponse;
  if(action!=='INSPECT_HISTORICAL'){
   const proof=await request({action:'PROBE',historicalReceipt:receipt});
   if(!proof.ok||proof.result.outcome!=='MATCHED')throw new UnverifiedProbeResult(proof.status,proof.result);
   await before();
   if(action==='PROBE')return 'MATCHED';
   if(!historicalBackupFresh(backupCreatedAt))fail('HISTORICAL_BACKUP_UNVERIFIED');
-  await request({action:'SETTLE_HISTORICAL',historicalReceipt:receipt,preimageDigest,
+  settleResponse=await request({action:'SETTLE_HISTORICAL',historicalReceipt:receipt,preimageDigest,
    externalWritersFenced:true,ownerSupervising:true});
  }
  const readback=await request({action:'INSPECT_HISTORICAL'});
  if(!readback.ok||readback.result.outcome!=='INSPECTED'||readback.result.projectionState!=='VERIFIED'||
-  readback.result.historicalSettlementDigest!==settlementDigest(evidence))fail('HISTORICAL_SETTLEMENT_UNKNOWN_NO_RETRY');
+  readback.result.historicalSettlementDigest!==settlementDigest(evidence))throw new UnverifiedSettlementResult(settleResponse,readback);
  await before();
  return 'VERIFIED';
 }
@@ -110,7 +131,8 @@ if(import.meta.url===pathToFileURL(process.argv[1]??'').href){
    'HISTORICAL_DAILY_SETTLEMENT: VERIFIED; WORKER_VERSION_MATCH; AUDIT_MATCH');
  }
  catch(error){
-  const allowed=error instanceof UnverifiedProbeResult||/^(PROBE_[A-Z_]+|HISTORICAL_BACKUP_UNVERIFIED|HISTORICAL_SETTLEMENT_UNKNOWN_NO_RETRY)$/.test(error?.message??'');
+  const allowed=error instanceof UnverifiedProbeResult||error instanceof UnverifiedSettlementResult||
+   /^(PROBE_[A-Z_]+|HISTORICAL_BACKUP_UNVERIFIED)$/.test(error?.message??'');
   console.error(allowed?error.message:'PROBE_FAILED');
   process.exitCode=1;
  }

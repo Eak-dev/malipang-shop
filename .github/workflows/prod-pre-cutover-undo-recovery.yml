@@ -1,0 +1,87 @@
+name: 'MaliPang #296 pre-cutover Undo claim recovery'
+on:
+  workflow_dispatch:
+    inputs:
+      action:
+        description: Inspect, send the notice once, or commit after positive readback
+        type: choice
+        options: [PROBE, WRITE_NOTICE, INSPECT, COMMIT]
+        required: true
+      expected_sha:
+        description: Exact reviewed main SHA
+        type: string
+        required: true
+      expected_worker_version_sha256:
+        description: SHA-256 of the temporary recovery Worker receiving 100% of traffic
+        type: string
+        required: true
+      fingerprint:
+        description: SHA-256 of the exact claim and Undo pair
+        type: string
+        required: true
+      backup_run_id:
+        description: Verified private backup and restore on this SHA within one hour for writes
+        type: string
+        required: false
+      confirmation:
+        description: 'OWNER APPROVES PRE-CUTOVER UNDO <action> <sha7>'
+        type: string
+        required: true
+      external_writers_fenced:
+        description: Owner confirms the external and manual writer fence for this action
+        type: boolean
+        default: false
+      owner_supervising:
+        description: Owner confirms they are supervising this action
+        type: boolean
+        default: false
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: malipang-release-control
+  cancel-in-progress: false
+jobs:
+  recover:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    environment: production
+    steps:
+      - name: Pin the reviewed main SHA
+        shell: bash
+        env:
+          EXPECTED_SHA: ${{ inputs.expected_sha }}
+        run: |
+          [[ "$EXPECTED_SHA" =~ ^[0-9a-f]{40}$ ]]
+          test "$EXPECTED_SHA" = "$GITHUB_SHA"
+          test "$GITHUB_RUN_ATTEMPT" = 1
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ inputs.expected_sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 22
+      - name: Check the recovery runner
+        run: node --test tests/prod-exact-undo-recovery.test.mjs
+      - name: Verify current main
+        shell: bash
+        run: test "$(git ls-remote origin refs/heads/main | cut -f1)" = "$GITHUB_SHA"
+      - name: Run one action on the exact retained Undo claim
+        shell: bash
+        env:
+          EXACT_UNDO_RECOVERY_ACTION: ${{ inputs.action }}
+          EXPECTED_SHA: ${{ inputs.expected_sha }}
+          EXPECTED_WORKER_VERSION_SHA256: ${{ inputs.expected_worker_version_sha256 }}
+          PRE_CUTOVER_UNDO_RECOVERY_SHA256: ${{ inputs.fingerprint }}
+          BACKUP_RUN_ID: ${{ inputs.backup_run_id }}
+          CONFIRMATION: ${{ inputs.confirmation }}
+          EXTERNAL_WRITERS_FENCED: ${{ inputs.external_writers_fenced }}
+          OWNER_SUPERVISING: ${{ inputs.owner_supervising }}
+          GITHUB_TOKEN: ${{ github.token }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          MALIPANG_ADMIN_TOKEN: ${{ secrets.MALIPANG_ADMIN_TOKEN }}
+          MALIPANG_WORKER_URL: ${{ vars.MALIPANG_WORKER_URL }}
+        run: node scripts/prod-exact-undo-recovery.mjs | tee -a "$GITHUB_STEP_SUMMARY"

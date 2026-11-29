@@ -411,3 +411,33 @@ sequenceDiagram
 ```
 
 เส้นทางนี้ใช้เมื่อเปิด scoped review ในโปรไฟล์คิวปกติ งานยืนยันและ Undo ต้องยัง `PENDING` และไม่มี lease หรือ attempt ที่นับแล้ว รายการต้องเป็น `CANCELLED` รุ่น 2 ก่อน continuous cutover และไม่มีรุ่นอื่น ประวัติสมาชิกตอน cutover, admission, journal, intent, row index หรือ failed job เปิด งานทั้งคู่เข้ารอตรวจด้วย `CONTINUOUS_CANCEL_PRE_CUTOVER_REVIEW` ข้อความซ้ำอ่านสถานะเดิม หากคำตอบ D1 หาย คิวลองข้อความเดิมก่อนเริ่มเขียน กรณีมี workbook claim ค้างใช้ขั้นตรวจและกู้เหตุที่ได้รับอนุมัติแยก [ตัวตรวจใน D1](../../src/sheets/continuous-pre-cutover-undo-review.ts) · [การรับงานจากคิว](../../src/sheets/stable-phase1-dispatch.ts)
+
+## 10. กู้ claim ของ Undo ก่อน continuous cutover
+
+```mermaid
+sequenceDiagram
+    participant R as ผู้ดำเนินการ
+    participant W as Worker โปรไฟล์กู้
+    participant D as D1
+    participant S as Google Sheets
+    R->>W: PROBE ตรวจ SHA, Worker และ fingerprint
+    W->>D: ตรวจ claim เดิมและ audit Undo รุ่น 1 เป็น 2
+    W->>S: อ่านช่วงที่ระบุ แถวเก่า สูตร และป้ายพัก
+    W-->>R: READY เมื่อหลักฐานครบ
+    R->>W: WRITE_NOTICE หลังรอรอบโควตา
+    W->>D: จองการส่งป้ายหนึ่งครั้งสำหรับ claim เดิม
+    W->>S: เปลี่ยนเฉพาะ B1 และ C1 พร้อมตราเฉพาะรอบ
+    R->>W: INSPECT อ่านกลับแม้คำตอบหาย
+    W->>S: ตรวจป้ายพร้อม ตรา และรูปแบบเดิม
+    alt หลักฐานตรงทั้งหมด
+        W-->>R: NOTICE_MATCHED
+        R->>W: COMMIT ตรวจหลักฐานใหม่
+        W->>D: บันทึก audit พักรุ่น 1 และปิด claim ใน batch เดียว
+        R->>W: INSPECT ยืนยัน D1 และป้ายอีกครั้ง
+        W-->>R: COMPLETE ก่อนคืนโปรไฟล์คิวปกติ
+    else ผลขาดหรือขัดกัน
+        W-->>R: หยุดและเก็บหลักฐานสำหรับกระทบยอด
+    end
+```
+
+กรณี `NOTICE_UNKNOWN` หรือ `COMMIT_UNKNOWN` ให้ตรวจด้วย `INSPECT` และอ่าน D1 ของรายการเดิม รักษาโปรไฟล์กู้จนยืนยันสถานะได้. การกู้แตะเฉพาะบันทึกปฏิบัติการ งานรุ่น 1 และป้ายในชีต ทั้งสองงานยังอยู่ในรายการรอตรวจ. รายละเอียด Preflight, backup, เฝ้าดู และการคืนโปรไฟล์อยู่ใน [runbook #296](../ISSUE296_NORMAL_QUEUE_PILOT_TH.md#กู้-claim-ของ-undo-ก่อน-continuous-cutover-หนึ่งรายการ).

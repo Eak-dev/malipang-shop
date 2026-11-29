@@ -38,7 +38,7 @@ export async function retryIdempotentRead(read:()=>Promise<Response>,allowInClai
 type BeforeSheetsMutationDispatch=()=>void|Promise<void>;
 /** Explicit opt-in for continuous expense operations. Other callers retain the
  * pre-existing read behavior, including their own retry and body handling. */
-export type ContinuousSheetsReadPolicy={readonly kind:'continuous-expense';readonly budget?:ReviewRequestBudget;readonly oauthLease?:GoogleOAuthLease;readonly postWriteRead?:true};
+export type ContinuousSheetsReadPolicy={readonly kind:'continuous-expense';readonly budget?:ReviewRequestBudget;readonly oauthLease?:GoogleOAuthLease;readonly postWriteRead?:true;readonly exactRanges?:true};
 export const continuousSheetsReadPolicy:ContinuousSheetsReadPolicy=Object.freeze({kind:'continuous-expense'});
 export type MonthlyGridReadOperation='GRID_METADATA_INITIAL'|'GRID_FULL_INITIAL'|'GRID_VALUES_FORMULA'|'GRID_VALUES_EFFECTIVE'|'GRID_FULL_REPEAT'|'GRID_METADATA_FINAL';
 /** Only PREVIEW uses this wrapper. The original error is never serialized. */
@@ -86,17 +86,42 @@ export async function batchUpdateSpreadsheetWithReply(env:Env,requests:unknown[]
   try{return await response.json();}catch(error){throw new SheetsMutationOutcomeUnknownError(error);}
 }
 export async function getSheetValues(env:Env,range:string,readPolicy?:ContinuousSheetsReadPolicy):Promise<unknown[][]>{const encoded=encodeURIComponent(range),data=await sheetsFetch(env,`/values/${encoded}?valueRenderOption=UNFORMATTED_VALUE&dateTimeRenderOption=FORMATTED_STRING`,{method:"GET"},false,undefined,false,readPolicy).then(r=>r.json()) as{values?:unknown[][]};return data.values||[];}
+type BatchSheetValues={spreadsheetId?:string;valueRanges?:Array<{range?:string;majorDimension?:string;values?:unknown[][]}>};
+function normalizeSheetRange(value:unknown):string|null{
+ if(typeof value!=='string')return null;
+ const boundary=value.lastIndexOf('!');
+ const title=value.slice(0,boundary),cells=value.slice(boundary+1);
+ if(boundary<1||!/^[A-Z]+[1-9]\d*:[A-Z]+[1-9]\d*$/.test(cells)&&!/^[A-Z]+[1-9]\d*$/.test(cells))return null;
+ const normalized=title.startsWith("'")&&title.endsWith("'")?title.slice(1,-1).replaceAll("''","'"):title;
+ return JSON.stringify([normalized,cells.includes(':')?cells:`${cells}:${cells}`]);
+}
+export function exactBatchSheetValues(book:string|undefined,ranges:string[],response:BatchSheetValues):unknown[][][]{
+ const entries=response?.valueRanges;
+ if(!book||response?.spreadsheetId!==book||!Array.isArray(entries)||entries.length!==ranges.length)throw Error('SHEETS_VALUES_IDENTITY_UNVERIFIED');
+ return ranges.map((range,index)=>{
+  const entry=entries[index],requested=normalizeSheetRange(range);
+  if(!requested||normalizeSheetRange(entry?.range)!==requested||entry?.majorDimension!=='ROWS'||
+     (entry.values!==undefined&&(!Array.isArray(entry.values)||entry.values.some(row=>!Array.isArray(row)))))throw Error('SHEETS_VALUES_IDENTITY_UNVERIFIED');
+  return entry.values??[];
+ });
+}
 export async function batchGetSheetValues(env:Env,ranges:string[],readPolicy?:ContinuousSheetsReadPolicy):Promise<unknown[][][]>{
   if(!ranges.length)return[];const query=new URLSearchParams({valueRenderOption:"UNFORMATTED_VALUE",dateTimeRenderOption:"FORMATTED_STRING"});for(const range of ranges)query.append("ranges",range);
   const data=await sheetsFetch(env,`/values:batchGet?${query.toString()}`,{method:"GET"},false,undefined,false,readPolicy).then(r=>r.json()) as{valueRanges?:Array<{values?:unknown[][]}>};return(data.valueRanges||[]).map(item=>item.values||[]);
 }
 export async function batchGetSheetEffectiveSerialValues(env:Env,ranges:string[],readPolicy?:ContinuousSheetsReadPolicy):Promise<unknown[][][]>{
   if(!ranges.length)return[];const query=new URLSearchParams({valueRenderOption:'UNFORMATTED_VALUE',dateTimeRenderOption:'SERIAL_NUMBER'});for(const range of ranges)query.append('ranges',range);
-  const data=await sheetsFetch(env,`/values:batchGet?${query.toString()}`,{method:'GET'},false,undefined,false,readPolicy).then(r=>r.json()) as {valueRanges?:Array<{values?:unknown[][]}>};return(data.valueRanges||[]).map(item=>item.values||[]);
+  const book=env.GOOGLE_SPREADSHEET_ID;
+  if(readPolicy?.exactRanges)query.set('majorDimension','ROWS');
+  const data=await sheetsFetch(env,`/values:batchGet?${query.toString()}`,{method:'GET'},false,undefined,false,readPolicy).then(r=>r.json()) as BatchSheetValues;
+  return readPolicy?.exactRanges?exactBatchSheetValues(book,ranges,data):(data.valueRanges||[]).map(item=>item.values||[]);
 }
 export async function batchGetSheetFormulaValues(env:Env,ranges:string[],readPolicy?:ContinuousSheetsReadPolicy):Promise<unknown[][][]>{
   if(!ranges.length)return[];const query=new URLSearchParams({valueRenderOption:"FORMULA",dateTimeRenderOption:"FORMATTED_STRING"});for(const range of ranges)query.append("ranges",range);
-  const data=await sheetsFetch(env,`/values:batchGet?${query.toString()}`,{method:"GET"},false,undefined,false,readPolicy).then(r=>r.json()) as{valueRanges?:Array<{values?:unknown[][]}>};return(data.valueRanges||[]).map(item=>item.values||[]);
+  const book=env.GOOGLE_SPREADSHEET_ID;
+  if(readPolicy?.exactRanges)query.set('majorDimension','ROWS');
+  const data=await sheetsFetch(env,`/values:batchGet?${query.toString()}`,{method:"GET"},false,undefined,false,readPolicy).then(r=>r.json()) as BatchSheetValues;
+  return readPolicy?.exactRanges?exactBatchSheetValues(book,ranges,data):(data.valueRanges||[]).map(item=>item.values||[]);
 }
 export async function getSpreadsheetMetadata(env:Env):Promise<{spreadsheetId:string;title:string;timeZone:string}>{const data=await sheetsFetch(env,"?fields=spreadsheetId,properties(title,timeZone)",{method:"GET"}).then(r=>r.json()) as{spreadsheetId:string;properties?:{title?:string;timeZone?:string}};return{spreadsheetId:data.spreadsheetId,title:String(data.properties?.title||""),timeZone:String(data.properties?.timeZone||"")};}
 export async function getSheetId(env:Env,title:string):Promise<number>{

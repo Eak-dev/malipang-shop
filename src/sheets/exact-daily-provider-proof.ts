@@ -57,13 +57,21 @@ export async function proveDailyProviderPostimage(env:Env,job:SheetsSyncJob,oper
  mark('CARRIER');if(!await verifyDailyCarrierEvidence(env,target.sheet,row.sheet_id,grid.columnCount,snapshot.formula,{entityId:job.entityKey,operationToken,payload}))return null;
  mark('FORMAT');if(formats.length!==17||!formats.slice(0,15).every(f=>f?.type==='NUMBER'&&f.pattern==='#,##0.00')||formats[16]?.type!=='DATE'||formats[16]?.pattern!=='dd/MM/yyyy')return null;
  mark('REPORT');if(await readContinuousReportHealth(env,undefined,undefined,policy)!=='OK')return null;
- mark('FINAL_READS');const latest=await readSource();
+ mark(historical?'FINAL_SOURCE':'FINAL_READS');const latest=await readSource();
  if(!latest||latest.revision!==source.revision||latest.digest!==source.digest||latest.fingerprint!==source.fingerprint||historical&&!sameScope())return null;
- if(JSON.stringify(await take())!==JSON.stringify(snapshot)||
-  JSON.stringify(await readLegacyDailyCoverage(env,payment.postingYear,payment.postingMonth,target.sheet,policy))!==JSON.stringify(legacy)||
-  JSON.stringify(await readVerifiedLegacyDailyIds(env,legacyIdRange,legacy.grid.rowCount,job.entityKey,policy))!==JSON.stringify(legacyIds))return null;
- if((repeatFormatAndReports||historical)&&(JSON.stringify(await getSheetCellNumberFormats(env,target.sheet,row.sheet_id,row.target_row,policy))!==JSON.stringify(formats)||
-  await readContinuousReportHealth(env,undefined,undefined,policy)!=='OK'))return null;
+ if(historical)mark('FINAL_DAILY_GRID');
+ if(JSON.stringify(await take())!==JSON.stringify(snapshot))return null;
+ if(historical)mark('FINAL_LEGACY_COVERAGE');
+ if(JSON.stringify(await readLegacyDailyCoverage(env,payment.postingYear,payment.postingMonth,target.sheet,policy))!==JSON.stringify(legacy))return null;
+ if(historical)mark('FINAL_LEGACY_IDS');
+ if(JSON.stringify(await readVerifiedLegacyDailyIds(env,legacyIdRange,legacy.grid.rowCount,job.entityKey,policy))!==JSON.stringify(legacyIds))return null;
+ if(repeatFormatAndReports||historical){
+  if(historical)mark('FINAL_FORMAT');
+  if(JSON.stringify(await getSheetCellNumberFormats(env,target.sheet,row.sheet_id,row.target_row,policy))!==JSON.stringify(formats))return null;
+  if(historical)mark('FINAL_REPORT');
+  if(await readContinuousReportHealth(env,undefined,undefined,policy)!=='OK')return null;
+ }
+ if(historical)mark('FINAL_NOTICE');
  if(!await verifyNotice()||!sameScope())return null;
  return {snapshot};
 }

@@ -2,7 +2,9 @@ import type {Env, SheetsSyncJob} from '../types';
 import {assertContinuousDailyActivated} from '../sheets/continuous-daily-route';
 import {proveDailyProviderPostimage} from '../sheets/exact-daily-provider-proof';
 import {historicalDailyReceiptDigest,parseHistoricalDailyReceipt,type HistoricalDailyReceipt} from '../sheets/exact-daily-historical-receipt';
-import {ReviewRequestBudget} from '../sheets/review-request-budget';
+import {SheetsHttpError,SheetsReadNetworkError} from '../sheets/client';
+import {ReviewRequestBudget,ReviewRequestBudgetError} from '../sheets/review-request-budget';
+import {OperationTimeoutError} from '../shared/async';
 import {stableNoticeStyleFingerprint} from '../sheets/stable-edit-notice';
 import {stableExpensePreimageStatement} from '../sheets/stable-expense-preimage';
 import {readObservedDailyIncidentSource} from '../sheets/stable-expense-source';
@@ -160,7 +162,8 @@ export async function operateExactDailySettlement(env:IncidentEnv,operation:Oper
  const scope=()=>dailyIncidentScope(env);
  const initial=scope(),stable=()=>env.DB===db&&scope()===initial;
  let stage='CONFIG',dispatched=false;
- const held=()=>({ok:false,outcome:dispatched?'UNCERTAIN' as const:'HELD' as const,stage});
+ const historicalFinalRead=()=>probeOnly&&stage.startsWith('FINAL_');
+ const held=(reason?:string)=>({ok:false,outcome:dispatched?'UNCERTAIN' as const:'HELD' as const,stage,...(reason?{reason}:{})});
  if(!expectedVersion || env.CF_VERSION_METADATA?.id!==expectedVersion || !book ||
     (!probeOnly&&env.EXACT_DAILY_SETTLEMENT_ENABLED!=='true') || env.STABLE_PHASE1_ENABLED!=='true' ||
     (checkOnly&&(!probeOnly||!off(env.EXACT_DAILY_SETTLEMENT_ENABLED)||settlementPin!==undefined)) ||
@@ -222,7 +225,7 @@ export async function operateExactDailySettlement(env:IncidentEnv,operation:Oper
   if(!style||!stable())return held();
   const proof=await proveDailyProviderPostimage(env,job,e.claim_token,{...e,operation_token:e.claim_token},source,target,policy,
    stable,readSource,async()=>await notice()===style,true,next=>{stage=next},true,historical?{fingerprint,receipt:historical}:undefined);
-  if(!proof||!stable())return held();
+  if(!proof||!stable())return held(historicalFinalRead()?'PROOF_UNVERIFIED':undefined);
   stage='PREIMAGE';
   const row=proof.snapshot.formula[e.target_row-1];
   if(!row||row.length>e.before_columns)return held();
@@ -262,5 +265,12 @@ export async function operateExactDailySettlement(env:IncidentEnv,operation:Oper
      after.projection_state!=='VERIFIED'||receipt?.preimage_digest!==preimageDigest||!recorded||!stable())return held();
   return {ok:true,outcome:'SETTLED' as const,fingerprint,preimageDigest,
    ...(audit?{historicalReceiptDigest:receiptPin,historicalSettlementDigest:settlementPin}:{})};
- }catch{return held();}
+ }catch(error){
+  if(!historicalFinalRead())return held();
+  if(error instanceof SheetsHttpError)return held(error.status===429?'SHEETS_HTTP_429':'SHEETS_HTTP_OTHER');
+  if(error instanceof SheetsReadNetworkError)return held('SHEETS_NETWORK');
+  if(error instanceof OperationTimeoutError)return held('READ_TIMEOUT');
+  if(error instanceof ReviewRequestBudgetError&&error.code==='EXHAUSTED')return held('READ_BUDGET');
+  return held('READ_ERROR');
+ }
 }

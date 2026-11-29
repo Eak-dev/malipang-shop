@@ -133,7 +133,7 @@ sequenceDiagram
 | สิ่งที่เห็น | หลักฐานที่ต้องเทียบ | การทำงานต่อ |
 | --- | --- | --- |
 | คำตอบ SETTLE ปกติของ A หาย | INSPECT ต้องพบ VERIFIED พร้อม fingerprint และ preimage digest เดิม | ตรงจึงตรวจเงื่อนไขจอง B หากหลักฐานเป็น HISTORICAL ให้คง claim เดิม |
-| การตรวจ CHECK_HISTORICAL_SETTLEMENT ได้ HELD หรือผลไม่ชัด | HTTP status และรหัสขั้นที่อยู่ในรายการอนุญาต | คง claim เดิมและหยุดทบทวนหลักฐาน |
+| การตรวจ CHECK แบบครั้งเดียวหรือแบบคู่ได้ HELD หรือผลไม่ชัด | HTTP status และรหัสขั้นหรือเหตุผลที่อยู่ในรายการอนุญาต | คง claim เดิมและหยุดทบทวนหลักฐาน |
 | คำตอบ SETTLE_HISTORICAL หายหลังเปิดใช้ที่อนุมัติ | INSPECT_HISTORICAL ตรวจ VERIFIED, preimage และ audit ที่ migration 0068 คุ้มครอง | คง claim เดิม งดส่ง SETTLE ซ้ำและงดจอง B |
 | คำตอบ HANDOVER_ONE หาย | audit การจองแรกต้องมีรายการเดียว ตรงทั้ง jobId ของ B และ fingerprint | ติดตาม B เมื่อพบตรง เก็บสถานะไม่แน่ชัดหากยืนยันไม่ได้ |
 | B เป็น JOB_REVIEW หรือ JOB_FAILED | ตัวรันพยายามอ่าน DAILY หนึ่งครั้งและรายงานผลควบคู่กับสถานะงาน | จบรอบก่อนจอง C แม้ DAILY เพียงขั้นเดียวจะตรง |
@@ -237,11 +237,20 @@ sequenceDiagram
     participant D as D1
     participant S as Google Sheets
     opt รันตรวจแบบอ่านอย่างเดียวขณะปิดสิทธิ์ SETTLE
-        O->>R: อนุมัติ CHECK_HISTORICAL_SETTLEMENT และยืนยันพักเขียนกับเฝ้าดู
-        R->>W: ตรวจเหตุเดียวด้วยใบรับ preimage และรุ่น Worker ที่ตรึงไว้
+        O->>R: อนุมัติ CHECK แบบครั้งเดียวหรือแบบคู่ พร้อมยืนยันพักเขียนและเฝ้าดู
+        opt CHECK_HISTORICAL_SETTLEMENT_PAIRED
+            R->>W: ส่ง PROBE พร้อม admin authorization ใบรับ และรุ่น Worker ที่ตรึงไว้
+            W->>S: อ่านกริดและหลักฐานต้นทาง
+            W-->>R: MATCHED เมื่อหลักฐานตรง
+            R->>R: ยืนยันใบรับ preimage และ Worker รุ่นเดิมที่รับทราฟฟิกทั้งหมด
+            break ผล PROBE ไม่ใช่ MATCHED หลักฐานไม่ตรง หรือ Worker เปลี่ยน
+                R-->>O: จบรันก่อนส่ง CHECK
+            end
+        end
+        R->>W: ส่ง CHECK_HISTORICAL_SETTLEMENT หนึ่งครั้งด้วยหลักฐานเดิม
         W->>S: อ่านกริดและหลักฐานต้นทาง
         W->>D: SELECT ตรวจ held claim, preimage และ audit guards
-        W-->>R: READY_BEFORE_BATCH หรือ HELD พร้อมรหัสขั้นที่อนุญาต
+        W-->>R: READY_BEFORE_BATCH หรือ HELD พร้อมขั้นย่อยและเหตุผลที่อนุญาตเมื่ออ่านยืนยันช่วงท้ายไม่ได้
         Note over R,D: จบรันตรวจโดยไม่เขียน D1 หรือ Sheets
     end
     O->>R: อนุมัติเปิด Worker สำหรับ SETTLE ของ A

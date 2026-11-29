@@ -29,6 +29,8 @@
 
 หน้า 5 และ sequence 7 แสดง `CHECK_HISTORICAL_SETTLEMENT` สำหรับการอ่านก่อนเปิดสิทธิ์บันทึก ตรวจกริดและเงื่อนไข D1 แล้วจบที่ `READY_BEFORE_BATCH` หรือ `HELD` โดยไม่เขียน D1 หรือ Sheets. [ขั้นตอนตรวจ](../ISSUE296_EXACT_HELD_DAILY_TH.md#ตรวจความพร้อมก่อน-batch-แบบอ่านอย่างเดียว)
 
+`CHECK_HISTORICAL_SETTLEMENT_PAIRED` ใน workflow ส่ง `PROBE` ก่อน เมื่อได้ `MATCHED` ตรงใบรับและรุ่น Worker ที่ตรึงไว้จึงตรวจรุ่นซ้ำและส่งคำสั่ง `CHECK_HISTORICAL_SETTLEMENT` หนึ่งครั้งทันที. ทั้งสองโหมดใช้เมื่อปิด SETTLE. หากการอ่านยืนยันช่วงท้ายจบที่ `HELD` ตัวรันรายงานเฉพาะขั้นย่อยและเหตุผลที่อยู่ในรายการอนุญาต.
+
 หน้า 5 และ sequence 7 แสดงการซ้อม SQL ของ Worker บน SQLite ที่ restore จาก R2 ส่วนตัว. ตัวรันตรวจผลแล้ว rollback และลบสำเนาชั่วคราว. ผล `VERIFIED_ON_COPY` ใช้อ้างเฉพาะ snapshot ที่ตรวจ. เส้นทางงานจริงในภาพรวม SVG คงเดิม. [ขั้นตอนซ้อม batch](../ISSUE296_EXACT_HELD_DAILY_TH.md#ซ้อม-batch-บนสำเนาแยก)
 
 การเปิด Worker ก่อน SETTLE ใช้โหมด `historical_daily_settlement` ซึ่งตรวจ SHA, Worker รุ่นเดิม, backup, ledger, claim และค่าที่เปลี่ยนได้ก่อน deploy. ขั้นเปิดนี้ไม่ส่งคำสั่งให้ D1 บันทึกผลย้อนหลัง. [ขั้นเปิด Worker](../ISSUE296_EXACT_HELD_DAILY_TH.md#เปิดสิทธิ์บน-worker-สำหรับเหตุเดียว)

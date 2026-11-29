@@ -22,6 +22,8 @@ Workflow #296 รองรับ `PROBE` → `SETTLE_HISTORICAL` → `INSPECT_HI
 
 Worker ที่รองรับ `CHECK_HISTORICAL_SETTLEMENT` ใช้ได้ทั้ง `PROBE` และคำสั่งตรวจใหม่นี้บน profile เดิมที่ปิดสิทธิ์ SETTLE และมีเพียง pin อ่าน. ขั้นตรวจจบที่ `READY_BEFORE_BATCH` หรือ `HELD` โดยไม่ส่ง batch ที่บันทึก D1 และไม่เขียน Sheets. Preflight และ Deploy ของ profile นี้เทียบค่ากับ Worker รุ่นที่รับทราฟฟิก 100% แม้เพิ่ง rollback. ผลตรวจสดต้องอ้างรันที่อนุมัติใน Environment `production`. [ขั้นตอนตรวจ](ISSUE296_EXACT_HELD_DAILY_TH.md#ตรวจความพร้อมก่อน-batch-แบบอ่านอย่างเดียว)
 
+ตัวรัน `CHECK_HISTORICAL_SETTLEMENT_PAIRED` ตรวจจังหวะ `PROBE` ต่อด้วย `CHECK` บน Worker รุ่นเดียวกันขณะปิดสิทธิ์ SETTLE. หากขั้นตรวจซ้ำล้ม ตัวรันรายงานเฉพาะรหัสขั้นและรหัสสาเหตุที่อนุญาต. [ขั้นตอนตรวจ](ISSUE296_EXACT_HELD_DAILY_TH.md#ตรวจความพร้อมก่อน-batch-แบบอ่านอย่างเดียว)
+
 การซ้อม batch ของ #296 ใช้ SQL ชุดเดียวกับ Worker บน SQLite ที่กู้จาก backup ส่วนตัวที่ระบุ ตรวจผลในธุรกรรมแล้ว rollback. `VERIFIED_ON_COPY` ยืนยันผลบนสำเนานั้น ข้อผิดพลาด HTTP 409 เดิมและการส่ง batch ผ่าน D1 ต้องอาศัยหลักฐานจากรันจริง. [ขั้นตอนซ้อมบนสำเนา](ISSUE296_EXACT_HELD_DAILY_TH.md#ซ้อม-batch-บนสำเนาแยก)
 
 [โหมดเปิด SETTLE สำหรับเหตุเดิม](ISSUE296_EXACT_HELD_DAILY_TH.md#เปิดสิทธิ์บน-worker-สำหรับเหตุเดียว) จำกัด Preflight และ Deploy ด้วย SHA, Worker ที่รับทราฟฟิกทั้งหมด, backup/restore และหลักฐาน D1. อนุญาตให้เปลี่ยนค่าที่ตั้งไว้สี่ชื่อโดยใช้ pin จาก Environment `production`. สถานะการเปิดใช้ต้องอ้างผลรันและ readback ของ Worker จริง.

@@ -2,6 +2,7 @@ import {verifyNormalPilotRow} from './normal-pilot-readback';
 import {parseHistoricalPilotReadback,verifyHistoricalPilotReadback,verifyHistoricalRootDailyReadback} from './historical-pilot-readback';
 import {isPilotJobId} from './serial-pilot-identity';
 import {operateSerialHeldRawRecovery,parseSerialHeldRawRecovery,serialHeldRawPath} from './serial-held-raw-recovery';
+import {exactUndoRecoveryPath,operateExactUndoRecovery,parseExactUndoRecovery} from './exact-pre-cutover-undo-operation';
 import {closeUnverifiedSerialRound,findOpenSerialRounds,findRecentSerialRounds,observeSerialRound,openSerialRound,readRoundReservations,readSerialRound,serialSelectionGuard} from './serial-round-store';
 import {parseParkedPilot,operateParkedPilot} from './parked-expense-handover';
 import { recoverPendingSheetJobs } from "../db/repositories";
@@ -56,7 +57,7 @@ export async function handleAdmin(request:Request,env:Env,_ctx:ExecutionContext)
   // Prevent an old or mixed deployment from executing a cutover/canary step.
   // The authenticated caller pins the Worker version obtained independently
   // from Cloudflare; an absent/malformed metadata binding fails closed.
-  const guardedMutation=request.method==='POST'&&['/admin/stable-sync/continuous-cutover','/admin/stable-sync/continuous-canary','/admin/stable-sync/provider-canary','/admin/stable-sync/canary-unwritten-recovery','/admin/stable-sync/canary-daily-incident','/admin/stable-sync/canary-raw-incident','/admin/stable-sync/canary-completed-incident','/admin/stable-sync/canary-raw-undo-incident','/admin/stable-sync/monthly-report','/admin/stable-sync/normal-expense-pilot','/admin/stable-sync/exact-daily-settlement','/admin/stable-sync/normal-pilot-readback','/admin/stable-sync/serial-round-recovery',serialHeldRawPath].includes(url.pathname);
+  const guardedMutation=request.method==='POST'&&['/admin/stable-sync/continuous-cutover','/admin/stable-sync/continuous-canary','/admin/stable-sync/provider-canary','/admin/stable-sync/canary-unwritten-recovery','/admin/stable-sync/canary-daily-incident','/admin/stable-sync/canary-raw-incident','/admin/stable-sync/canary-completed-incident','/admin/stable-sync/canary-raw-undo-incident','/admin/stable-sync/monthly-report','/admin/stable-sync/normal-expense-pilot','/admin/stable-sync/exact-daily-settlement','/admin/stable-sync/normal-pilot-readback','/admin/stable-sync/serial-round-recovery',serialHeldRawPath,exactUndoRecoveryPath].includes(url.pathname);
   const versionPattern=/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
   const served=typeof env.CF_VERSION_METADATA?.id==='string'&&versionPattern.test(env.CF_VERSION_METADATA.id)?env.CF_VERSION_METADATA.id:null;
   if(guardedMutation){
@@ -259,6 +260,13 @@ export async function handleAdmin(request:Request,env:Env,_ctx:ExecutionContext)
           (!!identity&&!historical&&await verifyHistoricalRootDailyReadback(env,identity,served!));
       }catch{/* Unavailable evidence keeps the pilot held. */}
       return Response.json({ok:matched,outcome:matched?(historical?'MATCHED_READ_ONLY':'MATCHED'):'UNVERIFIED',servedVersion:served},{status:matched?200:409,headers});
+    }
+    if(request.method==='POST'&&url.pathname===exactUndoRecoveryPath){
+      const headers={'cache-control':'no-store'};
+      const input=parseExactUndoRecovery(await request.json().catch(()=>null));
+      if(!input||!served)return Response.json({ok:false,outcome:'HELD',servedVersion:served},{status:400,headers});
+      const outcome=await operateExactUndoRecovery(env,input,served);
+      return Response.json({ok:outcome!=='HELD',outcome,servedVersion:served},{status:outcome==='HELD'?409:200,headers});
     }
     if(request.method==='POST'&&url.pathname===serialHeldRawPath){
       const headers={'cache-control':'no-store'};

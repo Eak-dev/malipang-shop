@@ -18,6 +18,7 @@ import {execFileSync} from 'node:child_process';
 import {mkdtempSync,readFileSync,writeFileSync,rmSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
+import {createRequire} from 'node:module';
 import {pathToFileURL} from 'node:url';
 import {localMigrations,pendingMigrations,sha256Hex} from './prod-ops-snapshot.mjs';
 import {HISTORICAL_BACKUP_MAX_AGE_MS,HISTORICAL_DAILY_PIN,historicalBackupFresh,parseProbeEvidence,runHistoricalDailyProbe,settlementDigest} from './prod-historical-daily-probe.mjs';
@@ -34,6 +35,10 @@ const DIGEST=/^[0-9a-f]{64}$/;
 const SETTLEMENT_PIN='EXACT_DAILY_HISTORICAL_SETTLEMENT_SHA256';
 const BRIDGE_PIN='HISTORICAL_SERIAL_ROOT_WORKER_VERSION';
 const HELD_RAW_PIN='SERIAL_HELD_RAW_RECOVERY_SHA256';
+const UNDO_PIN='PRE_CUTOVER_UNDO_RECOVERY_SHA256';
+const undoProfileFlags={MONTHLY_REPORT_OPERATOR_ENABLED:'false',STABLE_RECOVERY_GATE_ENABLED:'true'};
+const undoChanges=[UNDO_PIN,...Object.keys(undoProfileFlags)].sort().join(',');
+const require=createRequire(import.meta.url);
 const settlementFlags={EXACT_DAILY_SETTLEMENT_ENABLED:'true',MONTHLY_REPORT_OPERATOR_ENABLED:'false',STABLE_RECOVERY_GATE_ENABLED:'true'};
 const settlementChanges=[SETTLEMENT_PIN,...Object.keys(settlementFlags)].sort().join(',');
 const PILOT_FLAG='CONTINUOUS_NORMAL_QUEUE_PILOT_ENABLED';
@@ -166,9 +171,10 @@ function verifyProbeLedger(applied,local){
   if(applied.length!==local.length||applied.some((name,i)=>name!==local[i]))stop('HISTORICAL_PROBE_LEDGER_MISMATCH');
 }
 
-const activationError=(activation,suffix)=>`${activation.mode==='serial_held_raw_recovery'?'':'HISTORICAL_'}${activation.mode.toUpperCase()}_${suffix}`;
+const activationError=(activation,suffix)=>`${isHeldRaw(activation)||isUndoRecovery(activation)?'':'HISTORICAL_'}${activation.mode.toUpperCase()}_${suffix}`;
 const isBridge=activation=>activation?.mode==='serial_bridge';
 const isHeldRaw=activation=>activation?.mode==='serial_held_raw_recovery';
+const isUndoRecovery=activation=>activation?.mode==='pre_cutover_undo_recovery';
 const canonicalTime=value=>typeof value==='string'&&
   /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/.test(value)&&
   Number.isFinite(Date.parse(value))&&new Date(value).toISOString()===value;
@@ -212,6 +218,7 @@ function verifyActivationLedger(applied,local,activation){
 
 async function verifyActivationState(run,activation,readBridgeProof=true){
   if(isHeldRaw(activation)){verifyHeldRawState(run,activation);return;}
+  if(isUndoRecovery(activation)){await verifyUndoRecoveryState(run,activation);return;}
   const {mode,inspect}=activation;
   const pilot=mode==='pilot',bridge=isBridge(activation);
   const invalid=activationError(activation,'STATE_UNVERIFIED');
@@ -235,6 +242,10 @@ async function verifyActivationState(run,activation,readBridgeProof=true){
 function verifyActivationBindings(live,vars,changes,activation){
   if(isHeldRaw(activation)){
     if(changes.join(',')!==HELD_RAW_PIN)stop(activationError(activation,'CONFIG_DRIFT'));
+    return;
+  }
+  if(isUndoRecovery(activation)){
+    if(changes.join(',')!==undoChanges)stop(activationError(activation,'CONFIG_DRIFT'));
     return;
   }
   const pilot=activation.mode==='pilot',bridge=isBridge(activation);
@@ -279,6 +290,37 @@ function withHeldRawBinding(run,config,live,prior,activation){
   const flags=Object.entries(overrides).flatMap(([key,value])=>['--var',`${key}:${value}`]);
   return {
     config:{...config,vars:{...config.vars,...overrides}},
+    run:(args,options)=>run(args[0]==='deploy'?[...args,...flags]:args,options),
+  };
+}
+
+async function verifyUndoRecoveryState(run,activation){
+  const invalid=activationError(activation,'STATE_UNVERIFIED');
+  try{
+    // Built from this exact checkout before production credentials are exposed.
+    const {exactUndoClaimSql,exactUndoClaimFingerprint}=require('../dist/admin/exact-pre-cutover-undo-claim.js');
+    if((exactUndoClaimSql.match(/\?/g)||[]).length!==1||!exactUndoClaimSql.includes('c.spreadsheet_id=?'))stop(invalid);
+    const sql=exactUndoClaimSql.replace('c.spreadsheet_id=?',
+      'c.spreadsheet_id=(SELECT spreadsheet_id FROM stable_workbook_claims LIMIT 1)')+' LIMIT 2';
+    const result=JSON.parse(run(['d1','execute',DB,'--remote','--json','--command',sql]));
+    const rows=result?.[0]?.results;
+    if(!Array.isArray(result)||result.length!==1||result[0]?.success!==true||!Array.isArray(rows)||rows.length!==1||
+       await exactUndoClaimFingerprint(rows[0])!==activation.undoPin)stop(invalid);
+  }catch{stop(invalid);}
+}
+
+function withUndoRecoveryBinding(run,config,live,activation){
+  const vars=config.vars??{},invalid=activationError(activation,'CONFIG_DRIFT');
+  if(Object.hasOwn(vars,UNDO_PIN)||varChanges(live,vars).length!==0||vars.STABLE_RECOVERY_GATE_ENABLED!=='false'||
+     vars.MONTHLY_REPORT_OPERATOR_ENABLED!=='true'||
+     [...competingOperators,...pilotCompetingOperators,SETTLEMENT_PIN,BRIDGE_PIN,HELD_RAW_PIN,HISTORICAL_DAILY_PIN]
+        .some(name=>live.has(name)&&live.get(name)!=='false')||
+     ['SHEETS_SYNC_ENABLED','STABLE_PHASE1_ENABLED','STABLE_SCOPED_REVIEW_ENABLED','STABLE_SHEETS_PACING_ENABLED',
+      'STABLE_CANCELLATION_PREIMAGE_ENABLED','CONTINUOUS_DAILY_ENABLED'].some(name=>vars[name]!=='true'))stop(invalid);
+  const overrides={...undoProfileFlags,[UNDO_PIN]:activation.undoPin};
+  const flags=Object.entries(overrides).flatMap(([key,value])=>['--var',`${key}:${value}`]);
+  return {
+    config:{...config,vars:{...vars,...overrides}},
     run:(args,options)=>run(args[0]==='deploy'?[...args,...flags]:args,options),
   };
 }
@@ -329,7 +371,7 @@ export async function liveVars(api,version,activation){
   let body;try{body=await api(path);}catch{stop('LIVE_SETTINGS_UNREADABLE');}
   const bindings=version?body?.result?.resources?.bindings:body?.result?.bindings;
   if(body?.success!==true||!Array.isArray(bindings)||(version&&body.result.id!==version))stop('LIVE_SETTINGS_UNREADABLE');
-  const forbidden=isBridge(activation)?BRIDGE_PIN:isHeldRaw(activation)?HELD_RAW_PIN:null;
+  const forbidden=isBridge(activation)?BRIDGE_PIN:isHeldRaw(activation)?HELD_RAW_PIN:isUndoRecovery(activation)?UNDO_PIN:null;
   if(forbidden&&bindings.some(binding=>binding?.name===forbidden))stop(activationError(activation,'CONFIG_DRIFT'));
   const vars=new Map();
   for(const b of bindings)if(b?.type==='plain_text'){if(typeof b.name!=='string'||typeof b.text!=='string')stop('LIVE_SETTINGS_UNREADABLE');vars.set(b.name,b.text);}
@@ -384,6 +426,10 @@ export async function preflight({run,api,sha,confirmation,local,config,runId,say
   if(isHeldRaw(activation)){
     verifyActivationWorker(live,activation);
     ({run,config}=withHeldRawBinding(run,config,vars,live,activation));
+  }
+  if(isUndoRecovery(activation)){
+    verifyActivationWorker(live,activation);
+    ({run,config}=withUndoRecoveryBinding(run,config,vars,activation));
   }
   const changes=varChanges(vars,config.vars);say(`- config_changes: ${changes.join(',')||'NONE'}`);
   if(probeOnly&&(auditPending?changes.length!==0:changes.some(name=>name!==HISTORICAL_DAILY_PIN)))stop('HISTORICAL_PROBE_CONFIG_DRIFT');
@@ -462,6 +508,10 @@ export async function deploy({run,api,sleep,sha,confirmation,local,config,runId,
     verifyActivationWorker(prior,activation);
     ({run,config}=withHeldRawBinding(run,config,vars,prior,activation));
   }
+  if(isUndoRecovery(activation)){
+    verifyActivationWorker(prior,activation);
+    ({run,config}=withUndoRecoveryBinding(run,config,vars,activation));
+  }
   const changes=varChanges(vars,config.vars);
   say(`- config_changes: ${changes.join(',')||'NONE'}`);
   if(probeOnly&&changes.some(name=>name!==HISTORICAL_DAILY_PIN))stop('HISTORICAL_PROBE_CONFIG_DRIFT');
@@ -490,6 +540,7 @@ export async function deploy({run,api,sleep,sha,confirmation,local,config,runId,
     if(!historicalBackupFresh(backupCreatedAt))stop(activationError(activation,'BACKUP_UNVERIFIED'));
     if(bridge)say('- historical_serial_bridge_state: MATCH');
     if(isHeldRaw(activation))say('- serial_held_raw_recovery_state: MATCH');
+    if(isUndoRecovery(activation))await activation.verifyMain();
   }
   let ackLost=false,deployLog;
   try{deployLog=run(['deploy']);}catch(error){ackLost=true;deployLog=error?.stdout;}
@@ -547,14 +598,18 @@ export async function runOperation(op,{run=wrangler,api=cloudflare,send=fetch,ve
     const bridge=env.HISTORICAL_DAILY_SERIAL_BRIDGE==='true';
     const heldRawPin=env.SERIAL_HELD_RAW_RECOVERY_SHA256??'';
     const heldRaw=heldRawPin!==''||env.SERIAL_HELD_RAW_OWNER_AND_FENCE==='true';
-    const mode=heldRaw?'serial_held_raw_recovery':bridge?'serial_bridge':pilot?'pilot':settle?'settlement':null;
+    const undoPin=env.PRE_CUTOVER_UNDO_RECOVERY_SHA256??'';
+    const undo=undoPin!==''||env.PRE_CUTOVER_UNDO_OWNER_AND_FENCE==='true';
+    const mode=undo?'pre_cutover_undo_recovery':heldRaw?'serial_held_raw_recovery':bridge?'serial_bridge':pilot?'pilot':settle?'settlement':null;
     const invalidBridge=bridge&&(env.HISTORICAL_BRIDGE_OWNER_AND_FENCE!=='true'||env.GITHUB_REF!=='refs/heads/main'||
       env.EXPECTED_SHA!==env.GITHUB_SHA);
     const invalidHeldRaw=heldRaw&&(!DIGEST.test(heldRawPin)||env.SERIAL_HELD_RAW_OWNER_AND_FENCE!=='true'||
       env.GITHUB_REF!=='refs/heads/main'||env.EXPECTED_SHA!==env.GITHUB_SHA);
-    if(mode&&([probeOnly,settle,pilot,bridge,heldRaw].filter(Boolean).length!==1||!['preflight','deploy'].includes(op)||
+    const invalidUndo=undo&&(!DIGEST.test(undoPin)||env.PRE_CUTOVER_UNDO_OWNER_AND_FENCE!=='true'||
+      env.GITHUB_REF!=='refs/heads/main'||env.EXPECTED_SHA!==env.GITHUB_SHA);
+    if(mode&&([probeOnly,settle,pilot,bridge,heldRaw,undo].filter(Boolean).length!==1||!['preflight','deploy'].includes(op)||
        env.GITHUB_RUN_ATTEMPT!=='1'||!DIGEST.test(env.EXPECTED_WORKER_VERSION_SHA256??'')||
-       invalidBridge||invalidHeldRaw))stop(activationError({mode},'MODE_INVALID'));
+       invalidBridge||invalidHeldRaw||invalidUndo))stop(activationError({mode},'MODE_INVALID'));
     if(probeOnly&&op!=='preflight'&&op!=='deploy')stop('HISTORICAL_PROBE_OPERATION_INVALID');
     if(op==='preflight'||op==='deploy'){
       let effective=cfg(),releaseRun=run;
@@ -565,7 +620,21 @@ export async function runOperation(op,{run=wrangler,api=cloudflare,send=fetch,ve
       };
       const activation=mode?{mode,workerHash:env.EXPECTED_WORKER_VERSION_SHA256,backup}:undefined;
       if(heldRaw)activation.heldRawPin=heldRawPin;
-      if(probeOnly||mode&&!heldRaw){
+      if(undo){
+        activation.undoPin=undoPin;
+        activation.verifyMain=async()=>{
+          const url='https://api.github.com/repos/Eak-dev/malipang-shop/git/ref/heads/main';
+          let ref;
+          try{
+            const response=await send(url,{headers:{authorization:`Bearer ${env.GITHUB_TOKEN}`,accept:'application/json'},
+              redirect:'error',signal:AbortSignal.timeout(15000)});
+            if(response.ok)ref=await response.json();
+          }catch{/* An unavailable ref does not authorize deployment. */}
+          if(ref?.ref!=='refs/heads/main'||ref.object?.type!=='commit'||ref.object.sha!==env.EXPECTED_SHA)
+            stop(activationError(activation,'MAIN_CHANGED'));
+        };
+      }
+      if(probeOnly||mode&&!heldRaw&&!undo){
         const evidence=parseProbeEvidence(env.MALIPANG_HISTORICAL_DAILY_PROBE);
         if(!evidence)stop('HISTORICAL_PROBE_EVIDENCE_INVALID');
         const overrides={[HISTORICAL_DAILY_PIN]:evidence.pin};

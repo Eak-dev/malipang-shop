@@ -78,7 +78,7 @@ function world({local=LOCAL,claims=[],ledger=LOCAL.slice(0,2),live=V0,liveVars={
      fingerprint:evidence.receipt.incidentFingerprint,historicalReceiptDigest:evidence.pin,
      preimageDigest:evidence.preimageDigest,historicalSettlementDigest:settlementDigest(evidence),...inspectReply});
   };
-  w.go=(op,confirmation,extra={})=>runOperation(op,{run:w.run,api:w.api,send:w.send,sleep:async ms=>{w.sleeps.push(ms);},local,config:extra.config??CONFIG,verifyBackup:extra.verifyBackup,env:{EXPECTED_SHA:SHA,CONFIRMATION:confirmation,GITHUB_RUN_ID:'44300000001',GITHUB_RUN_ATTEMPT:extra.attempt??'1',...extra.env},say:l=>w.lines.push(l)});
+  w.go=(op,confirmation,extra={})=>runOperation(op,{run:w.run,api:w.api,send:extra.send??w.send,sleep:async ms=>{w.sleeps.push(ms);},local,config:extra.config??CONFIG,verifyBackup:extra.verifyBackup,env:{EXPECTED_SHA:SHA,CONFIRMATION:confirmation,GITHUB_RUN_ID:'44300000001',GITHUB_RUN_ATTEMPT:extra.attempt??'1',...extra.env},say:l=>w.lines.push(l)});
   w.text=()=>w.lines.join('\n');
   w.writes=()=>calls.filter(c=>/^(d1 migrations|deploy$|rollback|r2 object put)/.test(c));
   return w;
@@ -201,6 +201,58 @@ const heldRawOpts={...pilotOptions,env:{...pilotOptions.env,HISTORICAL_DAILY_PIL
  SERIAL_HELD_RAW_RECOVERY_SHA256:heldRawPin,SERIAL_HELD_RAW_OWNER_AND_FENCE:'true',MALIPANG_HISTORICAL_DAILY_PROBE:''}};
 const heldRawLive=()=>({...bridgeBaseVars(),[bridgeBinding]:V2});
 const heldRawWorld=(extra={})=>settlementWorld({liveVars:heldRawLive(),...extra});
+const undoBinding='PRE_CUTOVER_UNDO_RECOVERY_SHA256';
+const undoChanges=['MONTHLY_REPORT_OPERATOR_ENABLED',undoBinding,'STABLE_RECOVERY_GATE_ENABLED'].join(',');
+const undoConfig={...pilotConfig,vars:{...pilotConfig.vars,STABLE_SCOPED_REVIEW_ENABLED:'true'}};
+const undoEvidence={
+ spreadsheet_id:'fixture-book',claim_token:'fixture-undo-pause',claim_created_at:'2020-03-01T00:00:00.000Z',claim_updated_at:'2020-03-01T00:00:01.000Z',
+ notice_stamp:'2020-03-01 07:00:00',notice_identity:'fixture-notice',confirm_job:'job-one',confirm_trace:'trace-one',confirm_updated_at:'2020-02-28T00:00:00.000Z',
+ undo_job:'job-two',undo_trace:'trace-two',undo_updated_at:'2020-03-01T00:00:01.400Z',expense_id:'exp_fixture',source_date:'2020-01-01',source_payment:'transfer',
+ source_created_at:'2020-01-01T00:00:00.000Z',source_updated_at:'2020-01-01T00:00:01.000Z',cutover_at:'2020-02-01T00:00:00.000Z',
+};
+const undoPin=sha256Hex(JSON.stringify(['issue296-pre-cutover-undo-v1',...Object.values(undoEvidence)]));
+const undoOptions={config:undoConfig,verifyBackup:async()=>Date.now(),
+ send:async()=>({ok:true,json:async()=>({ref:'refs/heads/main',object:{type:'commit',sha:SHA}})}),env:{
+ GITHUB_SHA:SHA,GITHUB_REF:'refs/heads/main',GITHUB_TOKEN:'fixture',EXPECTED_WORKER_VERSION_SHA256:sha256Hex(V0),BACKUP_RUN_ID:'1234',
+ PRE_CUTOVER_UNDO_RECOVERY_SHA256:undoPin,PRE_CUTOVER_UNDO_OWNER_AND_FENCE:'true',
+}};
+const undoWorld=(rows=[undoEvidence],extra={})=>{
+ const w=settlementWorld({liveVars:{...undoConfig.vars},...extra}),run=w.run;
+ w.run=(args,options)=>args[0]==='d1'&&args[1]==='execute'&&args.at(-1).includes(' AS confirm_job')?
+  JSON.stringify([{success:true,results:rows.map(row=>({...row,source_revision:1}))}]):run(args,options);
+ return w;
+};
+
+test('pre-cutover Undo deploy enables only the exact historical recovery scope and retains private rollback',async()=>{
+ const w=undoWorld();
+ assert.equal(await w.go('preflight',`PREFLIGHT ${S}`,undoOptions),0,w.text());
+ assert.equal(await w.go('deploy',`DEPLOY ${S} CHANGES ${undoChanges}`,undoOptions),0,w.text());
+ const deploy=w.calls.find(value=>value.startsWith('deploy --var'));
+ assert.ok(deploy.includes(`--var ${undoBinding}:${undoPin}`));
+ assert.ok(deploy.includes('--var STABLE_RECOVERY_GATE_ENABLED:true'));
+ assert.ok(deploy.includes('--var MONTHLY_REPORT_OPERATOR_ENABLED:false'));
+ assert.equal((deploy.match(/--var/g)||[]).length,3);
+ assert.ok(!w.text().includes(undoPin)&&!w.text().includes(undoEvidence.claim_token));
+ assert.deepEqual(JSON.parse(w.r2.get(`${BUCKET}/release-versions/44300000001.json`)),{sha:SHA,prior:V0,deployed:V1});
+});
+
+test('pre-cutover Undo deploy refuses ambiguous or changed evidence, approval, bindings and backup',async()=>{
+ for(const [w,options,code] of [
+  [undoWorld([]),undoOptions,'STATE_UNVERIFIED'],
+  [undoWorld([undoEvidence,undoEvidence]),undoOptions,'STATE_UNVERIFIED'],
+  [undoWorld([{...undoEvidence,undo_job:'different'}]),undoOptions,'STATE_UNVERIFIED'],
+  [undoWorld(),{...undoOptions,env:{...undoOptions.env,PRE_CUTOVER_UNDO_OWNER_AND_FENCE:'false'}},'MODE_INVALID'],
+  [undoWorld([undoEvidence],{liveVars:{...undoConfig.vars,[undoBinding]:undoPin}}),undoOptions,'CONFIG_DRIFT'],
+  [undoWorld(),{...undoOptions,verifyBackup:async()=>0},'BACKUP_UNVERIFIED'],
+  [undoWorld(),{...undoOptions,send:async()=>({ok:true,json:async()=>({ref:'refs/heads/main',object:{type:'commit',sha:'f'.repeat(40)}})})},'MAIN_CHANGED'],
+ ]){
+  assert.equal(await w.go('deploy',`DEPLOY ${S} CHANGES ${undoChanges}`,options),1,w.text());
+  assert.match(w.text(),new RegExp(code));
+  assert.equal(w.deployed,false);
+  assert.doesNotMatch(w.text(),new RegExp(undoPin));
+ }
+});
+
 const heldRaw429Evidence={...heldRawEvidence,notice_stamp:null,notice_identity:null,
  claim_created_at:'2026-11-29T11:10:00.000Z',admitted_at:'2026-11-29T11:10:01.174Z'};
 function heldRaw429Options(r){
@@ -812,6 +864,7 @@ test('release workflow is manual-only, main-only, gated, pinned and scopes the t
   assert.deepEqual(inputs,['operation','expected_sha','confirmation','historical_daily_probe',
    'historical_daily_settlement','historical_daily_pilot','historical_daily_serial_bridge',
    'historical_bridge_owner_and_fence','serial_held_raw_recovery_sha256','serial_held_raw_owner_and_fence',
+   'pre_cutover_undo_recovery_sha256','pre_cutover_undo_owner_and_fence',
    'expected_worker_version_sha256','backup_run_id']);
   assert.match(wf,/permissions:\n {2}contents: read\n {2}actions: read/);
   assert.match(wf,/name: Verify current main for historical activation\n\s+if: inputs\.historical_daily_settlement \|\| inputs\.historical_daily_pilot \|\| inputs\.historical_daily_serial_bridge \|\| inputs\.serial_held_raw_recovery_sha256 != ''[\s\S]+git ls-remote origin refs\/heads\/main/);

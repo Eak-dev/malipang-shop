@@ -45,12 +45,12 @@
     },
     {
       "issue": 296,
-      "title": "Keep the normal queue moving when a pre-cutover Undo needs review",
+      "title": "Recover the exact existing workbook claim for the pre-cutover Undo",
       "mode": "MANAGED",
-      "primary_branch": "codex/fix-issue296-precutover-undo-hold",
+      "primary_branch": "codex/fix-issue296-exact-undo-claim-recovery",
       "target_branch": "main",
       "coordination_chat": "[ผู้ประสานงาน] MaliPang ทีม Dev/QA",
-      "reason": "Scoped #296 AUTO_RELEASE. This branch prevents a new workbook hold from this Undo pair; existing claim recovery is separately verified."
+      "reason": "Scoped #296 AUTO_RELEASE. PR #382 merged containment, and PR #383 is the single primary for the separately verified recovery of the retained claim."
     },
     {
       "issue": 299,
@@ -82,28 +82,62 @@
     {
       "scope": "remote",
       "source": "canonical-github",
-      "branch": "codex/fix-issue296-precutover-undo-hold",
-      "source_sha": "7ce1bb5432bd4f9a22fac3ca2255d1e790cca654",
+      "branch": "codex/fix-issue296-exact-undo-claim-recovery",
+      "source_sha": "f75c9debf390eeb1754d28a86606df10bb72cedf",
       "issues": [
         296
       ],
-      "pull_requests": [],
+      "pull_requests": [
+        383
+      ],
       "status": "ACTIVE",
-      "observed_at": "2026-11-29T21:13:40Z",
-      "reason": "Observed the pre-cutover Undo dispatch fix from canonical main ad25c53895052b11736dde3abf3963fa3bba5227; claim recovery is separately gated."
+      "observed_at": "2026-11-29T21:49:49Z",
+      "reason": "Observed PR #383 for the retained Undo claim from canonical main e3fe230510c654f77d7183dc9d36843cf5c265f3; for this SHA release still needs CI, UAT gates and a current owner fence."
+    },
+    {
+      "scope": "local",
+      "source": "issue348-sealed-advance-receipt",
+      "branch": "codex/fix-issue296-exact-undo-claim-recovery",
+      "source_sha": "f75c9debf390eeb1754d28a86606df10bb72cedf",
+      "issues": [
+        296
+      ],
+      "pull_requests": [
+        383
+      ],
+      "status": "ACTIVE",
+      "observed_at": "2026-11-29T21:49:49Z",
+      "reason": "Observed PR #383 for the retained Undo claim from canonical main e3fe230510c654f77d7183dc9d36843cf5c265f3; for this SHA release still needs CI, UAT gates and a current owner fence."
+    },
+    {
+      "scope": "remote",
+      "source": "canonical-github",
+      "branch": "codex/fix-issue296-precutover-undo-hold",
+      "source_sha": "1e879d7225a63b56f6c3786e46c0de44ae06eaf9",
+      "issues": [
+        296
+      ],
+      "pull_requests": [
+        382
+      ],
+      "status": "INTEGRATED",
+      "observed_at": "2026-11-29T21:49:49Z",
+      "reason": "Observed PR #382 merged to e3fe230510c654f77d7183dc9d36843cf5c265f3 and preserved this exact branch source."
     },
     {
       "scope": "local",
       "source": "issue348-sealed-advance-receipt",
       "branch": "codex/fix-issue296-precutover-undo-hold",
-      "source_sha": "7ce1bb5432bd4f9a22fac3ca2255d1e790cca654",
+      "source_sha": "1e879d7225a63b56f6c3786e46c0de44ae06eaf9",
       "issues": [
         296
       ],
-      "pull_requests": [],
-      "status": "ACTIVE",
-      "observed_at": "2026-11-29T21:13:40Z",
-      "reason": "Observed the pre-cutover Undo dispatch fix from canonical main ad25c53895052b11736dde3abf3963fa3bba5227; claim recovery is separately gated."
+      "pull_requests": [
+        382
+      ],
+      "status": "INTEGRATED",
+      "observed_at": "2026-11-29T21:49:49Z",
+      "reason": "Observed PR #382 merged to e3fe230510c654f77d7183dc9d36843cf5c265f3 and preserved this exact branch source."
     },
     {
       "scope": "remote",

@@ -46,9 +46,8 @@
     {
       "issue": 296,
       "title": "Gated Worker activation for historical DAILY settlement",
-      "mode": "MIGRATION_PENDING",
-      "primary_branch": null,
-      "proposed_branch": "codex/issue296-historical-settlement-release",
+      "mode": "MANAGED",
+      "primary_branch": "codex/issue296-historical-settlement-release",
       "target_branch": "main",
       "coordination_chat": "[ผู้ประสานงาน] MaliPang ทีม Dev/QA",
       "reason": "PR #371 shipped the operator workflow to main. This follow-up prepares the Worker activation workflow for the exact historical incident. Repository delivery is DEV_OWNED; Production activation and settlement are separately scoped to #296."
@@ -80,6 +79,17 @@
     }
   ],
   "branches": [
+    {
+      "scope": "remote",
+      "source": "canonical-github",
+      "branch": "codex/issue296-historical-settlement-release",
+      "source_sha": "7e964ab865f1abe54eeba331686b1b4810f7701a",
+      "issues": [296],
+      "pull_requests": [],
+      "status": "ACTIVE",
+      "observed_at": "2026-11-29T00:29:19Z",
+      "reason": "Implementation commit verified on the remote before registering the branch. Target main and authority DEV_OWNED."
+    },
     {
       "scope": "local",
       "source": "issue296-historical-settlement-release",

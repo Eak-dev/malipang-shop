@@ -1,0 +1,72 @@
+name: "MaliPang #296 isolated historical batch rehearsal"
+on:
+  workflow_dispatch:
+    inputs:
+      expected_sha:
+        description: Exact reviewed main commit SHA for the rehearsal code
+        required: true
+        type: string
+      backup_sha:
+        description: Exact commit SHA of the previously verified private backup
+        required: true
+        type: string
+      backup_run_id:
+        description: Run ID of the first successful backup/restore attempt storing the private copy
+        required: true
+        type: string
+      confirmation:
+        description: "REHEARSE HISTORICAL COPY <sha7>"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: malipang-historical-copy-rehearsal
+  cancel-in-progress: false
+
+jobs:
+  rehearsal:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    environment: production
+    steps:
+      - name: Pin the reviewed main SHA
+        shell: bash
+        env:
+          EXPECTED_SHA: ${{ inputs.expected_sha }}
+          BACKUP_SHA: ${{ inputs.backup_sha }}
+          BACKUP_RUN_ID: ${{ inputs.backup_run_id }}
+          CONFIRMATION: ${{ inputs.confirmation }}
+        run: |
+          [[ "$EXPECTED_SHA" =~ ^[a-f0-9]{40}$ && "$BACKUP_SHA" =~ ^[a-f0-9]{40}$ ]]
+          [[ "$BACKUP_RUN_ID" =~ ^[1-9][0-9]{0,19}$ ]]
+          [[ "$GITHUB_SHA" = "$EXPECTED_SHA" && "$GITHUB_RUN_ATTEMPT" = 1 ]]
+          [[ "$CONFIRMATION" = "REHEARSE HISTORICAL COPY ${EXPECTED_SHA:0:7}" ]]
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ inputs.expected_sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: 22
+      - name: Build the Worker statement helpers
+        run: |
+          npm ci --ignore-scripts
+          npm run build:test
+          test "$(git ls-remote origin refs/heads/main | cut -f1)" = "$GITHUB_SHA"
+      - name: Rehearse the batch on the restored copy
+        shell: bash
+        env:
+          EXPECTED_SHA: ${{ inputs.expected_sha }}
+          BACKUP_SHA: ${{ inputs.backup_sha }}
+          BACKUP_RUN_ID: ${{ inputs.backup_run_id }}
+          CONFIRMATION: ${{ inputs.confirmation }}
+          GITHUB_TOKEN: ${{ github.token }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          MALIPANG_HISTORICAL_DAILY_PROBE: ${{ secrets.MALIPANG_HISTORICAL_DAILY_PROBE }}
+        run: node --disable-warning=ExperimentalWarning scripts/issue296-historical-batch-rehearsal.mjs | tee -a "$GITHUB_STEP_SUMMARY"

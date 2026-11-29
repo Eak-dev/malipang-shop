@@ -29,6 +29,8 @@
 
 หน้า 5 และ sequence 7 แสดง `CHECK_HISTORICAL_SETTLEMENT` สำหรับการอ่านก่อนเปิดสิทธิ์บันทึก ตรวจกริดและเงื่อนไข D1 แล้วจบที่ `READY_BEFORE_BATCH` หรือ `HELD` โดยไม่เขียน D1 หรือ Sheets. [ขั้นตอนตรวจ](../ISSUE296_EXACT_HELD_DAILY_TH.md#ตรวจความพร้อมก่อน-batch-แบบอ่านอย่างเดียว)
 
+หน้า 5 และ sequence 7 แสดงการซ้อม SQL ของ Worker บน SQLite ที่ restore จาก R2 ส่วนตัว. ตัวรันตรวจผลแล้ว rollback และลบสำเนาชั่วคราว. ผล `VERIFIED_ON_COPY` ใช้อ้างเฉพาะ snapshot ที่ตรวจ. เส้นทางงานจริงในภาพรวม SVG คงเดิม. [ขั้นตอนซ้อม batch](../ISSUE296_EXACT_HELD_DAILY_TH.md#ซ้อม-batch-บนสำเนาแยก)
+
 การเปิด Worker ก่อน SETTLE ใช้โหมด `historical_daily_settlement` ซึ่งตรวจ SHA, Worker รุ่นเดิม, backup, ledger, claim และค่าที่เปลี่ยนได้ก่อน deploy. ขั้นเปิดนี้ไม่ส่งคำสั่งให้ D1 บันทึกผลย้อนหลัง. [ขั้นเปิด Worker](../ISSUE296_EXACT_HELD_DAILY_TH.md#เปิดสิทธิ์บน-worker-สำหรับเหตุเดียว)
 
 round-mode ทดลองต้องมี identity store เฉพาะเครื่องบันทึก roundId ก่อน SETTLE/OPEN; marker เดิมหรืออ่านไม่ชัดให้หยุด ไม่สร้างรอบใหม่แม้ LIST_OPEN ว่าง. เมื่อ restart พบ OPEN ให้ RECONCILE; ถ้ารอบ CLOSED ใช้ READ_ROUND อ่านผลเดิม. CLI/workflow ปกติไม่มี store และ fail closed.

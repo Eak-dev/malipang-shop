@@ -206,6 +206,29 @@ PARKED หมายถึง B ถูกพักและมี mock handoff �
 
 ## 7. กู้ DAILY ย้อนหลังแล้วจอง B หนึ่งรายการ
 
+### ซ้อม batch บนสำเนาแยก
+
+```mermaid
+sequenceDiagram
+    actor O as ผู้ดูแล
+    participant R as GitHub Actions
+    participant B as R2 ส่วนตัว
+    participant C as SQLite ชั่วคราว
+    O->>R: อนุมัติ workflow พร้อม SHA และรันสำรองเดิม
+    R->>R: ตรวจที่มาของ backup และใบรับที่ตรึงไว้
+    R->>B: ดึง backup ที่ระบุ
+    R->>C: Restore และตรวจ ledger, integrity และ foreign keys
+    R->>C: รัน SQL batch ของ Worker ในธุรกรรม
+    R->>C: ตรวจ projection, preimage, audit และ foreign keys
+    R->>C: Rollback แล้วเทียบสถานะเดิม
+    R->>R: ลบสำเนาชั่วคราว
+    R-->>O: VERIFIED_ON_COPY หรือรหัสขั้นที่ล้ม
+```
+
+ผลซ้อมยืนยัน SQL บนสำเนา. การส่ง batch ผ่าน D1 จริงและสาเหตุ HTTP 409 เดิมต้องอาศัยหลักฐานจากรันจริง. [คู่มือซ้อม batch](../ISSUE296_EXACT_HELD_DAILY_TH.md#ซ้อม-batch-บนสำเนาแยก)
+
+### ตรวจและกู้รายการจริง
+
 ```mermaid
 sequenceDiagram
     actor O as ผู้ดูแล

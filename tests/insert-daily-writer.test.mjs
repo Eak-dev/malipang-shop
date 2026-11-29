@@ -1181,6 +1181,14 @@ for(const mode of ['received','lost','audit-rejected'])test(`historical DAILY se
    h.sqlite.exec(readFileSync(new URL('../migrations/0068_issue296_historical_daily_audit.sql',import.meta.url),'utf8'));
   }
   if(mode==='audit-rejected')h.sqlite.exec("CREATE TRIGGER fixture_reject_historical_audit BEFORE INSERT ON admin_audit WHEN NEW.action='ISSUE296_HISTORICAL_DAILY_SETTLED' BEGIN SELECT RAISE(ABORT,'fixture audit insert rejected'); END");
+  if(mode!=='lost'){
+   const {rehearseHistoricalBatch}=await import('../scripts/issue296-historical-batch-rehearsal.mjs');
+   const result=await rehearseHistoricalBatch(h.sqlite,{receipt,pin,preimageDigest});
+   assert.equal(result,mode==='received'?'VERIFIED_ON_COPY':'AUDIT_INSERT');
+   assert.equal(h.sqlite.prepare("SELECT state FROM stable_projection_writes WHERE projection='DAILY'").get().state,'IN_FLIGHT');
+   assert.equal(h.sqlite.prepare('SELECT count(*) AS n FROM stable_expense_projection_preimages').get().n,0);
+   assert.equal(h.sqlite.prepare("SELECT count(*) AS n FROM admin_audit WHERE action='ISSUE296_HISTORICAL_DAILY_SETTLED'").get().n,0);
+  }
   local=await miniflareDailyFixture(h.sqlite);
   const {db}=local;
   let batches=0;const journalChanges=new WeakSet();

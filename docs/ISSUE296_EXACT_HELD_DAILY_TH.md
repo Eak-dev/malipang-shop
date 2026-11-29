@@ -34,6 +34,14 @@ Preflight และ Deploy โหมด `historical_daily_probe=true` เที�
 
 `READY_BEFORE_BATCH` ยืนยันเฉพาะหลักฐานที่อ่านและเงื่อนไขก่อนส่ง batch ที่บันทึกผล ณ เวลาตรวจ. การเปิดสิทธิ์เขียน การอนุมัติ `SETTLE_HISTORICAL` และการตรวจผลหลังเขียนอยู่ในขั้นที่ได้รับอนุมัติแยก. สาเหตุของ HTTP 409 ครั้งเดิมยังต้องพิสูจน์จากหลักฐานของรันนั้น.
 
+## ซ้อม batch บนสำเนาแยก
+
+1. สั่ง [workflow ซ้อม batch](../.github/workflows/issue296-historical-batch-rehearsal.yml) บน `main` ผ่าน Environment `production` ที่อนุมัติแล้ว. กรอก `expected_sha` เป็น SHA เต็มของโค้ดที่ทบทวน, `backup_sha` เป็น SHA เต็มของรันสำรองเดิม และ `backup_run_id` เป็น ID ของรันสำรองและกู้คืนที่ผ่านตั้งแต่ attempt 1 และเก็บสำเนาไว้ใน R2 ส่วนตัว. ยืนยัน `REHEARSE HISTORICAL COPY <sha7>` โดยใช้ 7 ตัวแรกของ `expected_sha`.
+2. ตัวรันตรวจหลักฐานที่มาของ backup และใช้ใบรับกับ preimage ที่คาดไว้จาก `MALIPANG_HISTORICAL_DAILY_PROBE`. ตรวจว่า R2 บันทึกวัตถุในช่วงรันสำรองเดิม และไฟล์ที่ดาวน์โหลดตรง ETag ก่อน restore เข้า SQLite ชั่วคราวใน safe mode. จากนั้นตรวจ ledger ของ release, integrity และ foreign keys. ขั้นนี้ไม่มีการ export D1 สด, อ่าน Sheets หรือ deploy Worker.
+3. รัน SQL ชุดเดียวกับ batch ของ Worker ในธุรกรรมของสำเนา ตรวจ DAILY เปลี่ยนเป็น `VERIFIED`, preimage กับ audit ตรงหลักฐาน, held claim เดิมและ foreign keys ผ่าน จากนั้น rollback และอ่านกลับว่าสถานะเหตุกับ preimage และ audit กลับสู่ก่อนทดสอบ. ลบไฟล์ชั่วคราวเมื่อจบ.
+
+เก็บ run ID กับผล `HISTORICAL_BATCH_REHEARSAL VERIFIED_ON_COPY`. ถ้าขั้นใดล้ม ให้ใช้เฉพาะรหัสขั้นที่ workflow รายงานเพื่อทบทวน. ผลผ่านยืนยัน SQL บน snapshot ที่ restore. การส่ง batch ผ่าน D1 จริงและสาเหตุของ HTTP 409 เดิมยังต้องอาศัยหลักฐานจากรันจริง.
+
 ## ปล่อยเฉพาะ trigger สำหรับบันทึกผลย้อนหลัง
 
 `0068_issue296_historical_daily_audit.sql` เพิ่ม trigger สามตัวบน `admin_audit` เพื่อคุ้มครอง audit ของเหตุนี้. ก่อน apply ให้ใช้ backup ส่วนตัวที่อายุไม่เกินหนึ่งชั่วโมงและตรวจ checksum กับ restore แล้ว ซ้อม migration และการรันซ้ำบนฐานข้อมูลที่ restore พร้อมตรวจ integrity, foreign keys และแถวเดิม.

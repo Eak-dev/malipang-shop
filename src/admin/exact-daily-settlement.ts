@@ -108,9 +108,37 @@ function exactEvidenceGuard(e:FailedDailyIncidentEvidence){
  };
 }
 
+function exactPendingDaily(e:FailedDailyIncidentEvidence){
+ const guard=exactEvidenceGuard(e);
+ return {
+  sql:`spreadsheet_id=? AND entity_type='EXPENSE' AND projection='DAILY' AND entity_id=? AND operation_token=?
+    AND state='IN_FLIGHT' AND ${guard.sql} AND NOT EXISTS(SELECT 1 FROM admin_audit WHERE id=?)`,
+  args:[e.spreadsheet_id,e.entity_id,e.claim_token,...guard.args,historicalAuditId(e)],
+ };
+}
+
+type HistoricalBatchProof={receiptDigest:string;settlementDigest:string};
+
+/** Prepare only. The caller owns proof, write authorization and atomic execution. */
+export function prepareExactDailySettlementBatch(db:D1Database,e:FailedDailyIncidentEvidence,preimage:D1PreparedStatement,
+ preimageDigest:string,historical?:HistoricalBatchProof){
+ const pending=exactPendingDaily(e);
+ const audit=historical?historicalAuditArgs(e,historical.receiptDigest,historical.settlementDigest,preimageDigest):null;
+ const update=db.prepare(`UPDATE stable_projection_writes SET state='VERIFIED',updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')
+   WHERE ${pending.sql} ${audit?`AND ${historicalAuditGuard}`:''}
+   RETURNING 1 AS changed`).bind(...pending.args);
+ const history=audit?db.prepare(`INSERT INTO admin_audit(id,action,entity_key,reason,before_json,after_json,created_at)
+   SELECT ?,?,?,?,NULL,?,strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE changes()=1`).bind(...audit):null;
+ // Fail the transaction if either CAS or immutable preimage did not land.
+ const assertion=db.prepare(`SELECT CASE WHEN changes()=1 AND EXISTS(${storedPreimage} AND preimage_digest=?)
+    ${audit?`AND ${historicalAuditGuard} AND EXISTS(${historicalAuditProof})`:''} THEN 1 ELSE json_extract('invalid-json','$') END AS ok`)
+  .bind(e.spreadsheet_id,e.entity_id,e.sheet_id,e.sheet_name,e.source_version,e.source_digest,e.before_columns,preimageDigest,...(audit??[]));
+ return {statements:history?[update,preimage,history,assertion]:[update,preimage,assertion],audit};
+}
+
 /** Atomic D1 predicate for the verified projection, immutable preimage and exact proof kind. */
 export function verifiedHeldDailyGuard(e:FailedDailyIncidentEvidence,preimageDigest:string,
- historical?:{receiptDigest:string;settlementDigest:string}){
+ historical?:HistoricalBatchProof){
  if(e.projection_state!=='VERIFIED'||!hash.test(preimageDigest))throw Error('EXACT_HELD_DAILY_INVALID');
  const guard=exactEvidenceGuard(e);
  const auditCondition=historical?`${historicalAuditGuard} AND EXISTS(${historicalAuditProof})`:
@@ -210,30 +238,18 @@ export async function operateExactDailySettlement(env:IncidentEnv,operation:Oper
   const preimage=await stableExpensePreimageStatement(env,{book,entity:e.entity_id,projection:'DAILY',sheetId:e.sheet_id,
    sheetName:e.sheet_name,version:e.source_version,sourceDigest:e.source_digest,row,width:e.before_columns});
   if(!preimage||!stable())return held();
-  const guard=exactEvidenceGuard(e);
-  const pending=`spreadsheet_id=? AND entity_type='EXPENSE' AND projection='DAILY' AND entity_id=? AND operation_token=?
-    AND state='IN_FLIGHT' AND ${guard.sql} AND NOT EXISTS(SELECT 1 FROM admin_audit WHERE id=?)`;
-  const pendingArgs=[book,e.entity_id,e.claim_token,...guard.args,historicalAuditId(e)];
   if(checkOnly){
    // Recheck the write predicate with SELECT only and stop before the settlement batch.
-   const ready=await db.prepare(`SELECT 1 AS ready FROM stable_projection_writes WHERE ${pending}
+   const pending=exactPendingDaily(e);
+   const ready=await db.prepare(`SELECT 1 AS ready FROM stable_projection_writes WHERE ${pending.sql}
     AND ${historicalAuditGuard}
-    AND NOT EXISTS(SELECT 1 FROM stable_expense_projection_preimages WHERE ${dailyPreimageKey})`).bind(...pendingArgs,book,e.entity_id).first();
+    AND NOT EXISTS(SELECT 1 FROM stable_expense_projection_preimages WHERE ${dailyPreimageKey})`).bind(...pending.args,book,e.entity_id).first();
    if(!ready||!stable())return held();
    return {ok:true,outcome:'READY_BEFORE_BATCH' as const,fingerprint,preimageDigest,historicalReceiptDigest:receiptPin};
   }
-  const audit=operation.action==='SETTLE_HISTORICAL'&&receiptPin&&settlementPin?
-   historicalAuditArgs(e,receiptPin,settlementPin,preimageDigest):null;
-  const update=db.prepare(`UPDATE stable_projection_writes SET state='VERIFIED',updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')
-   WHERE ${pending} ${audit?`AND ${historicalAuditGuard}`:''}
-   RETURNING 1 AS changed`).bind(...pendingArgs);
-  const history=audit?db.prepare(`INSERT INTO admin_audit(id,action,entity_key,reason,before_json,after_json,created_at)
-   SELECT ?,?,?,?,NULL,?,strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE changes()=1`).bind(...audit):null;
-  // Fail the *transaction* if either CAS or immutable preimage did not land. Do not rely on
-  // meta.changes (which can include trigger side effects) or on JavaScript after commit.
-  const assertion=db.prepare(`SELECT CASE WHEN changes()=1 AND EXISTS(${storedPreimage} AND preimage_digest=?)
-    ${audit?`AND ${historicalAuditGuard} AND EXISTS(${historicalAuditProof})`:''} THEN 1 ELSE json_extract('invalid-json','$') END AS ok`).bind(...args,preimageDigest,...(audit??[]));
-  const statements=history?[update,preimage,history,assertion]:[update,preimage,assertion];
+  const historicalProof=operation.action==='SETTLE_HISTORICAL'&&receiptPin&&settlementPin?
+   {receiptDigest:receiptPin,settlementDigest:settlementPin}:undefined;
+  const {statements,audit}=prepareExactDailySettlementBatch(db,e,preimage,preimageDigest,historicalProof);
   dispatched=true;
   const result=await db.batch<{ok?:number;changed?:number}>(statements);
   if(!stable() || result.length!==statements.length || !result.every(x=>x.success===true) ||

@@ -173,7 +173,7 @@ export async function preflight({run,api,sha,confirmation,local,config,runId,say
   if(settlement)verifySettlementLedger(applied,local);
   if(pending.length)say(`- expected_migrate_confirmation: MIGRATE ${s} FROM ${(applied.at(-1)??'0000').slice(0,4)} TO ${local.at(-1).slice(0,4)}`);
   const live=liveVersion(run);say('- worker_status: SINGLE_VERSION_100');say(`- live_version_sha256: ${sha256Hex(live)}`);
-  const vars=await liveVars(api,settlement?live:undefined),changes=varChanges(vars,config.vars);say(`- config_changes: ${changes.join(',')||'NONE'}`);
+  const vars=await liveVars(api,probeOnly||settlement?live:undefined),changes=varChanges(vars,config.vars);say(`- config_changes: ${changes.join(',')||'NONE'}`);
   if(probeOnly&&(auditPending?changes.length!==0:changes.some(name=>name!==HISTORICAL_DAILY_PIN)))stop('HISTORICAL_PROBE_CONFIG_DRIFT');
   if(settlement){
     verifySettlementWorker(live,settlement.workerHash);
@@ -182,6 +182,7 @@ export async function preflight({run,api,sha,confirmation,local,config,runId,say
     say('- historical_settlement_state: MATCH');
   }
   try{run(['deploy','--dry-run']);}catch{stop('DRY_RUN_FAILED');}
+  if(probeOnly&&liveVersion(run)!==live)stop('HISTORICAL_PROBE_WORKER_CHANGED');
   say('- dry_run: PASS');
   putRecord(run,`preflight-${runId}`,{probe:true,sha});
   say('- rollback_record_probe: PASS');say('- preflight: PASS');return 0;
@@ -239,7 +240,7 @@ export async function deploy({run,api,sleep,sha,confirmation,local,config,runId,
   if(probeOnly)verifyProbeLedger(applied,local);
   if(settlement)verifySettlementLedger(applied,local);
   if(pending.length){say(`- pending_migrations: ${pending.join(' ')}`);stop('PENDING_MIGRATIONS');}
-  const prior=liveVersion(run),vars=await liveVars(api,settlement?prior:undefined),changes=varChanges(vars,config.vars);
+  const prior=liveVersion(run),vars=await liveVars(api,probeOnly||settlement?prior:undefined),changes=varChanges(vars,config.vars);
   say(`- config_changes: ${changes.join(',')||'NONE'}`);
   if(probeOnly&&changes.some(name=>name!==HISTORICAL_DAILY_PIN))stop('HISTORICAL_PROBE_CONFIG_DRIFT');
   if(settlement){
@@ -250,6 +251,7 @@ export async function deploy({run,api,sleep,sha,confirmation,local,config,runId,
   const want=`DEPLOY ${s} CHANGES ${changes.join(',')||'NONE'}`;
   if(confirmation!==want){say(`- expected_confirmation: ${want}`);stop('CONFIRMATION_MISMATCH');}
   try{run(['deploy','--dry-run']);}catch{stop('DRY_RUN_FAILED');}
+  if(probeOnly&&liveVersion(run)!==prior)stop('HISTORICAL_PROBE_WORKER_CHANGED');
   let backupCreatedAt;
   if(settlement){
     backupCreatedAt=await settlement.backup();
@@ -259,6 +261,7 @@ export async function deploy({run,api,sleep,sha,confirmation,local,config,runId,
   }
   putRecord(run,runId,{sha,prior,deployed:null});
   say('- rollback_record: STORED');
+  if(probeOnly&&liveVersion(run)!==prior)stop('HISTORICAL_PROBE_WORKER_CHANGED');
   if(settlement){
     verifySettlementWorker(liveVersion(run),settlement.workerHash);
     if(!historicalBackupFresh(backupCreatedAt))stop('HISTORICAL_SETTLEMENT_BACKUP_UNVERIFIED');
@@ -268,19 +271,20 @@ export async function deploy({run,api,sleep,sha,confirmation,local,config,runId,
   const after=await settle(run,sleep,v=>v!==prior);
   if(after===null){say('- deploy: UNKNOWN — status unreadable after 3 reads; do not dispatch another deploy, compare the snapshot hash with live_version_sha256 from preflight');return 1;}
   if(after===prior){say(ackLost?'- deploy: FAIL (live version unchanged after 3 reads)':'- deploy: UNKNOWN (command returned but live version unchanged after 3 reads; do not dispatch another deploy)');return 1;}
-  if(settlement){
+  if(probeOnly||settlement){
     let proven;
     try{proven=verifyVersion(deployLog,await api(`/workers/scripts/${WORKER}/deployments`),prior);}catch{/* A changed active version alone is insufficient. */}
-    if(proven!==after)stop('HISTORICAL_SETTLEMENT_DEPLOY_IDENTITY_UNVERIFIED');
+    if(proven!==after)stop(settlement?'HISTORICAL_SETTLEMENT_DEPLOY_IDENTITY_UNVERIFIED':'HISTORICAL_PROBE_DEPLOY_IDENTITY_UNVERIFIED');
   }
   try{putRecord(run,runId,{sha,prior,deployed:after});say('- rollback_record_update: STORED');}
   catch{
     say('- rollback_record_update: FAIL — the prior version is stored, but rollback_worker will refuse this run until the record names the deployed version');
-    if(settlement)return 1;
+    if(probeOnly||settlement)return 1;
   }
-  if(settlement){
-    if(varChanges(await liveVars(api,after),config.vars).length!==0||liveVersion(run)!==after)stop('HISTORICAL_SETTLEMENT_READBACK_UNVERIFIED');
-    say('- historical_settlement_bindings: MATCH');
+  if(probeOnly||settlement){
+    if(varChanges(await liveVars(api,after),config.vars).length!==0||liveVersion(run)!==after)
+      stop(settlement?'HISTORICAL_SETTLEMENT_READBACK_UNVERIFIED':'HISTORICAL_PROBE_READBACK_UNVERIFIED');
+    say(settlement?'- historical_settlement_bindings: MATCH':'- historical_probe_bindings: MATCH');
   }
   if(ackLost)say('- deploy_ack: LOST (live version changed)');
   say(`- deployed_version_sha256: ${sha256Hex(after)}`);say('- deploy: PASS');return 0;

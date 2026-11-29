@@ -45,12 +45,12 @@
     },
     {
       "issue": 296,
-      "title": "Read-only check before historical DAILY settlement",
+      "title": "Pin historical probe release to the serving Worker after rollback",
       "mode": "MANAGED",
-      "primary_branch": "codex/issue296-historical-settle-readonly-check",
+      "primary_branch": "codex/issue296-live-probe-config-after-rollback",
       "target_branch": "main",
       "coordination_chat": "[ผู้ประสานงาน] MaliPang ทีม Dev/QA",
-      "reason": "A live PROBE matched without resolving the historical SETTLE refusal. This DEV_OWNED follow-up checks pre-batch evidence without data writes. Merge and Production runs have separate approval."
+      "reason": "After rollback, Preflight read stale settings from the inactive upload. The follow-up pins the historical probe release to the serving Worker. AUTO_RELEASE is limited to the #296/#348 checklist and owner conditions."
     },
     {
       "issue": 299,
@@ -82,13 +82,35 @@
     {
       "scope": "remote",
       "source": "canonical-github",
-      "branch": "codex/issue296-historical-settle-readonly-check",
-      "source_sha": "999bb566987ec8cc3dcdd35a2e453dde71bcf7cd",
+      "branch": "codex/issue296-live-probe-config-after-rollback",
+      "source_sha": "43b36a7f0858d96139e6434450d6f45b65863bbe",
       "issues": [296],
       "pull_requests": [],
       "status": "ACTIVE",
-      "observed_at": "2026-11-29T02:23:11Z",
-      "reason": "Implementation commit observed on the remote before this registry change. Target main and authority DEV_OWNED."
+      "observed_at": "2026-11-29T02:51:03Z",
+      "reason": "Implementation commit observed on the remote before this registry change. Target main. AUTO_RELEASE limited to #296/#348."
+    },
+    {
+      "scope": "local",
+      "source": "issue348-sealed-advance-receipt",
+      "branch": "codex/issue296-live-probe-config-after-rollback",
+      "source_sha": "43b36a7f0858d96139e6434450d6f45b65863bbe",
+      "issues": [296],
+      "pull_requests": [],
+      "status": "ACTIVE",
+      "observed_at": "2026-11-29T02:51:03Z",
+      "reason": "Verified implementation commit in the coordination worktree. Canonical base d8ee332ba35e0d7a8c724395885714915251e787."
+    },
+    {
+      "scope": "remote",
+      "source": "canonical-github",
+      "branch": "codex/issue296-historical-settle-readonly-check",
+      "source_sha": "798c81d2be68a28383e2a589ff62350e3bd682d7",
+      "issues": [296],
+      "pull_requests": [374],
+      "status": "INTEGRATED",
+      "observed_at": "2026-11-29T02:51:03Z",
+      "reason": "Remote head matches the head of PR #374, merged to d8ee332ba35e0d7a8c724395885714915251e787. Preserve the ref pending lifecycle audit."
     },
     {
       "scope": "local",

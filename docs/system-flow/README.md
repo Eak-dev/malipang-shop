@@ -27,6 +27,8 @@
 
 หน้า 5–6 และ [sequence 7](serial-sequence.md#7-กู้-daily-ย้อนหลังแล้วจอง-b-หนึ่งรายการ) ระบุการกู้เฉพาะเหตุ #296. PROBE ที่ MATCHED คง DAILY ใน IN_FLIGHT. ขั้น SETTLE_HISTORICAL ที่ได้รับอนุมัติต้องได้ MATCHED สดและใช้ pin บันทึกแยกกับ trigger `0068` แล้วอ่าน INSPECT_HISTORICAL เสมอ. เมื่อหลักฐานครบ เฉพาะการส่งต่อที่อนุมัติแยกจึงจอง B หลังอ่านกริด A และตรวจ audit ในธุรกรรม. FINISH_STATUS นอกรอบใช้ release schema. เมื่อผลไม่ชัดให้อ่านคำสั่งเดิมและหยุดก่อนส่งซ้ำ. ดู [ขั้นปฏิบัติ](../ISSUE296_EXACT_HELD_DAILY_TH.md#การบันทึกผลย้อนหลังใน-d1)
 
+การเปิด Worker ก่อน SETTLE ใช้โหมด `historical_daily_settlement` ซึ่งตรวจ SHA, Worker รุ่นเดิม, backup, ledger, claim และค่าที่เปลี่ยนได้ก่อน deploy. ขั้นเปิดนี้ไม่ส่งคำสั่งให้ D1 บันทึกผลย้อนหลัง. [ขั้นเปิด Worker](../ISSUE296_EXACT_HELD_DAILY_TH.md#เปิดสิทธิ์บน-worker-สำหรับเหตุเดียว)
+
 round-mode ทดลองต้องมี identity store เฉพาะเครื่องบันทึก roundId ก่อน SETTLE/OPEN; marker เดิมหรืออ่านไม่ชัดให้หยุด ไม่สร้างรอบใหม่แม้ LIST_OPEN ว่าง. เมื่อ restart พบ OPEN ให้ RECONCILE; ถ้ารอบ CLOSED ใช้ READ_ROUND อ่านผลเดิม. CLI/workflow ปกติไม่มี store และ fail closed.
 
 หน้า 8 และ sequence 6 แสดงเฉพาะร่างทดสอบ #348: หลังพัก B ถ้าหลักฐานขัดกันก่อนเซ็น context เป็น null และงดจอง ถ้าขัดกันหลังเซ็นก่อนส่ง batch ให้คืน HELD หากพบใน batch จะ rollback โดยคง claim เดิม เมื่อได้ UNCERTAIN ให้หยุดจอง ตรวจหลักฐานเดิม และห้ามส่งซ้ำ ส่วน oracle/fence เป็นแบบจำลอง, barriers ปิด และการอ่านข้ามเดือนหรือรุ่นไม่ให้สิทธิ์เขียน. [Acceptance audit](../ISSUE348_ACCEPTANCE_AUDIT_TH.md) ระบุเกณฑ์ที่ยังไม่ผ่าน; ไม่มีการสรุปสถานะ Production จากผลทดสอบในเครื่อง.

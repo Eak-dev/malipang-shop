@@ -34,6 +34,16 @@
 
 `SETTLE_HISTORICAL` ใช้ `fingerprint`, `historicalReceipt`, `preimageDigest` และคำยืนยัน `externalWritersFenced` กับ `ownerSupervising` ของเหตุเดียว. Worker ต้องเป็นรุ่นที่ยืนยันแล้ว เปิด exact DAILY settlement กับ recovery gate และปิดตัวดำเนินการที่อาจแข่งกัน. Pin บันทึกแยกจาก pin อ่าน โดยผูก fingerprint, digest ของใบรับ และ preimage digest จาก PROBE.
 
+### เปิดสิทธิ์บน Worker สำหรับเหตุเดียว
+
+เมื่อเจ้าของอนุมัติรุ่นที่จะใช้ ให้เลือก `historical_daily_settlement=true` ใน `prod-release-migrate-deploy.yml` สำหรับ `preflight` และ `deploy` ทีละรันผ่าน Environment `production`. ระบุ SHA เต็มบน `main` และ SHA-256 ของ Worker รุ่นเดิมที่รับทราฟฟิก 100%. ใบรับจาก Environment สร้าง pin อ่านที่ต้องตรงกับค่าปัจจุบันและสร้าง pin บันทึกโดยไม่ส่งค่าผ่าน workflow inputs.
+
+Preflight ต้องพบ ledger ตรงถึง `0068`, trigger audit ครบ, DAILY เดิม `IN_FLIGHT` กับ claim `REVIEW` เพียงหนึ่งชุด และคิวกับ operator เขียนรายการอื่นอยู่ในสถานะว่าง. ผล diff ต้องเป็น `EXACT_DAILY_HISTORICAL_SETTLEMENT_SHA256,EXACT_DAILY_SETTLEMENT_ENABLED,MONTHLY_REPORT_OPERATOR_ENABLED,STABLE_RECOVERY_GATE_ENABLED` เท่านั้น. โหมดนี้เพิ่ม pin บันทึก เปิด exact DAILY และ recovery gate พร้อมปิด monthly operator.
+
+ก่อน deploy ให้ตรวจ routes, cron และ bindings ที่เกี่ยวข้อง และทำ backup/restore บน SHA เดียวกันในช่วงเงียบที่บันทึกใน #296. รัน deploy ระบุ backup run ID ซึ่งตรวจผ่านและอายุไม่เกินหนึ่งชั่วโมง พร้อมคำยืนยัน `DEPLOY <sha7> CHANGES <รายชื่อสี่ค่าข้างต้น>`. ตัวรันตรวจ hold, Worker และอายุ backup ซ้ำ เก็บ Worker ก่อนหน้าไว้สำหรับ rollback. ต้องพิสูจน์ว่า version จาก Wrangler ตรงกับ version ที่ Cloudflare ส่งทราฟฟิก 100% ก่อนผูก rollback record และตรวจค่าของ version นั้น. หาก deploy หรือ readback ไม่ชัด ให้อ่านสถานะจริงและตรวจ rollback record ก่อนตัดสินใจ.
+
+### ตรวจกริดและบันทึกผลหนึ่งครั้ง
+
 เมื่อเปิดใช้ในขอบเขตที่อนุมัติและ D1 มี trigger จาก migration `0068`, Worker เทียบกริดหลักและหลักฐานเดิมใหม่ก่อนส่ง D1 batch เดียว. Batch เปลี่ยน DAILY จาก `IN_FLIGHT` เป็น `VERIFIED` และเพิ่ม preimage กับ audit ที่แก้หรือลบด้วยคำสั่งปกติไม่ได้. claim, sync job, failed job และ epoch เดิมคงอยู่.
 
 ใน workflow `prod-historical-daily-probe.yml` เลือก `PROBE`, `SETTLE_HISTORICAL` หรือ `INSPECT_HISTORICAL` และยืนยัน `OWNER APPROVES HISTORICAL DAILY <action> <sha7>` พร้อม SHA เต็มและ hash ของ Worker ที่รับทราฟฟิก 100%. ใบรับและ preimage มาจาก secret เดิม. `SETTLE_HISTORICAL` ต้องมี backup/restore ที่ผ่านบน SHA เดียวกันและอายุไม่เกินหนึ่งชั่วโมง เมื่อเจ้าของยืนยันการพักเขียนและเฝ้าดู ให้ตรวจ PROBE สดและ Worker อีกครั้งก่อนส่ง SETTLE หนึ่งครั้ง.

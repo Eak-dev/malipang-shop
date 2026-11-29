@@ -212,6 +212,10 @@ sequenceDiagram
     participant W as Worker
     participant D as D1
     participant S as Google Sheets
+    O->>R: อนุมัติเปิด Worker สำหรับ SETTLE ของ A
+    R->>D: Preflight ตรวจ ledger, audit guards และ claim เดิม
+    R->>R: ตรวจ backup, รุ่นเดิมและรายการค่าที่อนุญาตก่อน Deploy
+    R->>W: เปิด SETTLE ของ A แล้วอ่านรุ่นและค่ากลับ
     O->>R: อนุมัติ SETTLE_HISTORICAL พร้อม backup และพักเขียน
     R->>W: PROBE สดกับใบรับและ Worker ที่ตรึงไว้
     W->>S: ตรวจกริด A สูตร และค่าที่แสดง

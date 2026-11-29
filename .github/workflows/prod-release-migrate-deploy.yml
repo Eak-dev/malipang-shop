@@ -40,9 +40,22 @@ on:
         description: "#296 preload the private read-only DAILY proof (preflight and deploy only)"
         type: boolean
         default: false
+      historical_daily_settlement:
+        description: "#296 open historical settlement for the pinned incident (preflight and deploy only)"
+        type: boolean
+        default: false
+      expected_worker_version_sha256:
+        description: "Historical settlement only: SHA-256 of the current Worker version serving 100%"
+        type: string
+        required: false
+      backup_run_id:
+        description: "Historical settlement deploy only: successful backup/restore of this SHA within one hour"
+        type: string
+        required: false
 
 permissions:
   contents: read
+  actions: read
 
 # Shared with the earlier release workflows so two release runs never overlap.
 concurrency:
@@ -63,12 +76,23 @@ jobs:
           CONFIRMATION: ${{ inputs.confirmation }}
           OPERATION: ${{ inputs.operation }}
           HISTORICAL_DAILY_PROBE: ${{ inputs.historical_daily_probe }}
+          HISTORICAL_DAILY_SETTLEMENT: ${{ inputs.historical_daily_settlement }}
+          EXPECTED_WORKER_VERSION_SHA256: ${{ inputs.expected_worker_version_sha256 }}
+          BACKUP_RUN_ID: ${{ inputs.backup_run_id }}
         run: |
           set -euo pipefail
           [[ "$EXPECTED_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo 'expected_sha must be 40 lowercase hex'; exit 1; }
           [ "$EXPECTED_SHA" = "$GITHUB_SHA" ] || { echo 'expected_sha does not match the main commit being run'; exit 1; }
           if [ "${HISTORICAL_DAILY_PROBE:-false}" = true ]; then
             [[ "$OPERATION" = preflight || "$OPERATION" = deploy ]] || exit 1
+          fi
+          if [ "${HISTORICAL_DAILY_SETTLEMENT:-false}" = true ]; then
+            [[ "${HISTORICAL_DAILY_PROBE:-false}" = false && "$GITHUB_RUN_ATTEMPT" = 1 ]] || exit 1
+            [[ "$OPERATION" = preflight || "$OPERATION" = deploy ]] || exit 1
+            [[ "$EXPECTED_WORKER_VERSION_SHA256" =~ ^[0-9a-f]{64}$ ]] || exit 1
+            if [ "$OPERATION" = deploy ]; then
+              [[ "$BACKUP_RUN_ID" =~ ^[1-9][0-9]{0,19}$ ]] || exit 1
+            fi
           fi
           s="${EXPECTED_SHA:0:7}"
           case "$OPERATION" in
@@ -88,6 +112,10 @@ jobs:
       - name: Install dependencies without lifecycle scripts
         shell: bash
         run: npm ci --ignore-scripts
+      - name: Verify current main for historical settlement
+        if: inputs.historical_daily_settlement
+        shell: bash
+        run: test "$(git ls-remote origin refs/heads/main | cut -f1)" = "$GITHUB_SHA"
       - name: Release operation
         # bash runs with -eo pipefail, so a failing script fails the step despite tee.
         shell: bash
@@ -98,5 +126,9 @@ jobs:
           EXPECTED_SHA: ${{ inputs.expected_sha }}
           CONFIRMATION: ${{ inputs.confirmation }}
           HISTORICAL_DAILY_PROBE: ${{ inputs.historical_daily_probe }}
-          MALIPANG_HISTORICAL_DAILY_PROBE: ${{ inputs.historical_daily_probe && secrets.MALIPANG_HISTORICAL_DAILY_PROBE || '' }}
+          HISTORICAL_DAILY_SETTLEMENT: ${{ inputs.historical_daily_settlement }}
+          EXPECTED_WORKER_VERSION_SHA256: ${{ inputs.expected_worker_version_sha256 }}
+          BACKUP_RUN_ID: ${{ inputs.backup_run_id }}
+          GITHUB_TOKEN: ${{ inputs.historical_daily_settlement && inputs.operation == 'deploy' && github.token || '' }}
+          MALIPANG_HISTORICAL_DAILY_PROBE: ${{ (inputs.historical_daily_probe || inputs.historical_daily_settlement) && secrets.MALIPANG_HISTORICAL_DAILY_PROBE || '' }}
         run: node scripts/prod-release.mjs | tee -a "$GITHUB_STEP_SUMMARY"

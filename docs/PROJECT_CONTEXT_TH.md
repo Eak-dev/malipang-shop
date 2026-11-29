@@ -20,6 +20,8 @@
 
 Workflow #296 รองรับ `PROBE` → `SETTLE_HISTORICAL` → `INSPECT_HISTORICAL` และ [การจองงานแรกจากหลักฐานย้อนหลัง](ISSUE296_NORMAL_QUEUE_PILOT_TH.md#ส่งต่องานแรกจากหลักฐานย้อนหลัง) ภายใต้คำอนุมัติและ profile แยกกัน. การติดตามงานนอก sealed round ใช้ release schema `0068` และอ่าน audit เดิมเมื่อคำตอบหาย. เกณฑ์การเปิด pilot และการกระทบยอดจริงยังอ้างหลักฐาน Production ของแต่ละรอบ.
 
+[โหมดเปิด SETTLE สำหรับเหตุเดิม](ISSUE296_EXACT_HELD_DAILY_TH.md#เปิดสิทธิ์บน-worker-สำหรับเหตุเดียว) จำกัด Preflight และ Deploy ด้วย SHA, Worker ที่รับทราฟฟิกทั้งหมด, backup/restore และหลักฐาน D1. อนุญาตให้เปลี่ยนค่าที่ตั้งไว้สี่ชื่อโดยใช้ pin จาก Environment `production`. สถานะการเปิดใช้ต้องอ้างผลรันและ readback ของ Worker จริง.
+
 ## ภาพรวมระบบ
 
 ตัวรันคิวค่าใช้จ่ายมีโหมด [RUN_SERIAL](ISSUE296_NORMAL_QUEUE_PILOT_TH.md#run_serial) สำหรับส่งงานหลัง cutover ทีละรายการโดยตรวจแถวเดิมและหลักฐาน D1 ก่อนจองงานถัดไป ดู [แผนผัง](system-flow/serial-expense.svg)

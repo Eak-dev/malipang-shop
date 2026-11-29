@@ -31,6 +31,10 @@
 
 หน้า 5 และ sequence 7 แสดง `CHECK_HISTORICAL_SETTLEMENT` สำหรับการอ่านก่อนเปิดสิทธิ์บันทึก ตรวจกริดและเงื่อนไข D1 แล้วจบที่ `READY_BEFORE_BATCH` หรือ `HELD` โดยไม่เขียน D1 หรือ Sheets. [ขั้นตอนตรวจ](../ISSUE296_EXACT_HELD_DAILY_TH.md#ตรวจความพร้อมก่อน-batch-แบบอ่านอย่างเดียว)
 
+นอก round-mode `RUN_SERIAL` ยอมรับรหัสงานจาก D1 สองรูปแบบคือ UUID และ `sync_<uuid>` โดยคงรหัสเต็มในชุดที่เลือก เงื่อนไขจอง และ audit. การเปลี่ยนนี้ใช้ schema release เดิม. รัน Production `46227907499` หยุดก่อนจองผู้สืบทอด จากงานเข้าเกณฑ์ 39 รายการ งานลำดับ 36 ที่สร้างตอน CONFIRM ใช้ `sync_<uuid>` ส่วนงานที่เหลือใช้ UUID. [ผลรัน](https://github.com/Eak-dev/malipang-shop/actions/runs/46227907499)
+
+การรับช่วงข้ามรุ่นใช้เฉพาะ B แรกที่จบแล้วจากการส่งต่อย้อนหลัง. Worker รุ่นเดิมตรวจ audit A และเทียบ B ครบสาม projection ขณะไฟล์ว่างจากงานที่กำลังทำและยังไม่มีลูก. ผ่าน Preflight และ backup/restore ของ SHA เดียวกันก่อน deploy โดยคง flag ของ pilot และเพิ่ม pin `HISTORICAL_SERIAL_ROOT_WORKER_VERSION`. Worker รุ่นใหม่ต้องตรวจ B และหลักฐานการจองเดิมซ้ำด้วยสิทธิ์ปัจจุบันก่อนจองลูกหนึ่งรายการใน D1. จากจุดนั้นสายงานผูกกับรุ่นใหม่. หากคำตอบไม่ชัดให้พักและอ่าน audit เดิม การย้อนกลับไป Worker รุ่น pilot เดิมทำได้ก่อนจองลูกเท่านั้น. [ขั้นตอน RUN_SERIAL](../ISSUE296_NORMAL_QUEUE_PILOT_TH.md#run_serial)
+
 `CHECK_HISTORICAL_SETTLEMENT_PAIRED` ใน workflow ส่ง `PROBE` ก่อน เมื่อได้ `MATCHED` ตรงใบรับและรุ่น Worker ที่ตรึงไว้จึงตรวจรุ่นซ้ำและส่งคำสั่ง `CHECK_HISTORICAL_SETTLEMENT` หนึ่งครั้งทันที. ทั้งสองโหมดใช้เมื่อปิด SETTLE. หากการอ่านยืนยันช่วงท้ายจบที่ `HELD` ตัวรันรายงานเฉพาะขั้นย่อยและเหตุผลที่อยู่ในรายการอนุญาต.
 
 รันตรวจแบบคู่ `46224188833` บนโค้ด `29448ec` พบ HTTP 409 ที่ `FINAL_LEGACY_COVERAGE` โดยมีเหตุ `SHEETS_HTTP_429`. หลักฐานนี้มาจากการอ่านยืนยันกริดเดิมซ้ำ. [รันตรวจ](https://github.com/Eak-dev/malipang-shop/actions/runs/46224188833)

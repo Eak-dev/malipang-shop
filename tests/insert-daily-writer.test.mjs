@@ -1358,6 +1358,7 @@ for(const mode of ['received','lost','audit-rejected'])test(`historical DAILY se
     await completeHistoricalPilotFixture(h,db,jobId,writeModel);
     assert.equal((await pilot(status)).outcome,'JOB_COMPLETE');
     await assertHistoricalPilotReadback(h,db,readFull,full,fingerprint);
+    await assertHistoricalVersionBridge(h,db,readFull,full,status,writeModel);
     return;
    }
    await db.prepare('DROP TRIGGER issue296_historical_daily_audit_no_delete').run();
@@ -1367,11 +1368,12 @@ for(const mode of ['received','lost','audit-rejected'])test(`historical DAILY se
  }finally{notice.stableNoticeStyleFingerprint=oldStyle;if(local)await local.close();h.close();}
 });
 
-async function completeHistoricalPilotFixture(h,db,jobId,writeModel){
+async function completeHistoricalPilotFixture(h,db,jobId,writeModel,
+ {mode='second-pilot',key='exp_pilot',traceId='trace-b',stages=4,offsetMs=0}={}){
  const worker=require('../dist/index.js').default;
  const originalBegin=notice.beginStableNotice,originalEnd=notice.endStableNotice;
  const now=Date.now,model=client.batchUpdateSpreadsheetWithReply;
- h.setMode('second-pilot');
+ h.setMode(mode);
  h.env.JOB_QUEUE={async send(){}};
  client.batchUpdateSpreadsheetWithReply=writeModel;
  notice.beginStableNotice=async(env,claim,_bounded,preflight)=>{
@@ -1380,19 +1382,85 @@ async function completeHistoricalPilotFixture(h,db,jobId,writeModel){
  };
  notice.endStableNotice=async(_env,_claim,_bounded,preflight)=>{if(preflight)await preflight();};
  try{
-  for(let step=0;step<4;step++){
-   Date.now=()=>now()+step*90000;
+  for(let step=0;step<stages;step++){
+   Date.now=()=>now()+offsetMs+step*90000;
    await worker.queue({queue:'malipang-jobs',messages:[{
-    body:{kind:'SHEETS_SYNC',entityType:'EXPENSE',entityKey:'exp_pilot',entityVersion:1,traceId:'trace-b'},attempts:1,
+    body:{kind:'SHEETS_SYNC',entityType:'EXPENSE',entityKey:key,entityVersion:1,traceId},attempts:1,
     ack(){},retry(){assert.fail('unexpected continuation retry');},
    }]},h.env,{});
    const state=await db.prepare('SELECT status,last_error FROM sync_jobs WHERE job_id=?').bind(jobId).first();
-   assert.equal(state.status,step===3?'COMPLETED':'PENDING',JSON.stringify(state));
+   assert.equal(state.status,step===stages-1?'COMPLETED':'PENDING',JSON.stringify(state));
   }
  }finally{
   Date.now=now;client.batchUpdateSpreadsheetWithReply=model;notice.beginStableNotice=originalBegin;
   notice.endStableNotice=originalEnd;
  }
+}
+
+async function assertHistoricalVersionBridge(h,db,read,full,status,writeModel){
+ const oldVersion=h.env.CF_VERSION_METADATA.id,newVersion='dddddddd-eeee-4444-8888-ffffffffffff';
+ const nextJobId='sync_20000000-1111-4222-8333-444444444444';
+ const {handleAdmin}=require('../dist/admin/handler.js');
+ const invoke=async(body,version=h.env.CF_VERSION_METADATA.id)=>{
+  const res=await handleAdmin(new Request('https://example.test/admin/stable-sync/normal-expense-pilot',{
+   method:'POST',headers:{authorization:'Bearer '+h.env.ADMIN_TOKEN,'x-malipang-expected-worker-version':version},body:JSON.stringify(body),
+  }),h.env,{});
+  return [res.status,await res.json()];
+ };
+ const date=(await db.prepare("SELECT transaction_date FROM expense_events WHERE expense_id='exp_pilot'").first()).transaction_date;
+ await db.batch([
+  db.prepare("INSERT INTO expense_events(expense_id,message_id,line_user_id,description,amount_satang,payment_key,source_wallet,category,transaction_date,status,created_at,version) VALUES('exp_serial','msg_c','local','C',260,'transfer','SHOP_BANK','ingredients',?,'CONFIRMED','now',1)").bind(date),
+  db.prepare("INSERT INTO sync_jobs(job_id,entity_type,entity_key,entity_version,trace_id,status,updated_at) VALUES(?,'EXPENSE','exp_serial',1,'trace-c','PENDING','now')").bind(nextJobId),
+ ]);
+ const [oldCode,oldProof]=await invoke(status);assert.equal(oldCode,200);
+ h.env.CF_VERSION_METADATA={id:newVersion};
+ assert.equal((await invoke(status))[0],409,'the replacement cannot read a prior root without its exact pin');
+ h.env.HISTORICAL_SERIAL_ROOT_WORKER_VERSION=oldVersion;
+ const [finishCode,finishProof]=await invoke(status);assert.equal(finishCode,200);
+ assert.deepEqual(finishProof,{...oldProof,servedVersion:newVersion});
+ assert.equal((await read(full))[1].outcome,'MATCHED_ALL');
+ const methods=['batchGetSheetFormulaValues','batchGetSheetEffectiveSerialValues'];
+ const originals=methods.map(name=>client[name]);
+ try{
+  for(const [i,name] of methods.entries())client[name]=async(env,ranges,policy)=>{
+   const row=/!A(\d+):AC\1$/.exec(ranges[0]);
+   if(ranges.length===2&&row&&/!Y1:Y\d+$/.test(ranges[1])){
+    const grid=i===0?h.formula():h.effective();
+    return [[grid[Number(row[1])-1].slice()],grid.map(r=>[r[24]])];
+   }
+   return originals[i](env,ranges,policy);
+  };
+  const readDaily=jobId=>read({action:'READBACK',jobId,fingerprint:status.fingerprint});
+  assert.equal((await readDaily(status.jobId))[1].outcome,'MATCHED');
+  const ordinary={...status,action:'ADVANCE_ONE',nextJobId,proof:finishProof.proof,externalWritersFenced:true,ownerSupervising:true};
+  const bridge={...ordinary,historicalReceipt:full.historicalReceipt,preimageDigest:full.preimageDigest};
+  assert.equal((await invoke(ordinary))[1].outcome,'HELD');
+  assert.equal((await invoke({...bridge,roundId:status.jobId}))[0],400);
+  assert.equal((await invoke({...bridge,nextJobId:nextJobId.toUpperCase()}))[0],400);
+  assert.equal((await invoke({...bridge,preimageDigest:'0'.repeat(64)}))[1].outcome,'HELD');
+  assert.equal((await invoke(bridge,oldVersion))[0],409);
+  const before=h.detailEffective()[1][11];h.detailEffective()[1][11]=-10;
+  try{assert.equal((await invoke(bridge))[1].outcome,'HELD');}finally{h.detailEffective()[1][11]=before;}
+  const batch=h.env.DB.batch;
+  h.env.DB.batch=statements=>batch(statements.length===6?
+   [db.prepare('DROP TRIGGER issue296_historical_daily_audit_no_delete'),...statements]:statements);
+  try{assert.equal((await invoke(bridge))[1].outcome,'UNCERTAIN');}finally{h.env.DB.batch=batch;}
+  assert.equal((await db.prepare("SELECT status FROM sync_jobs WHERE job_id=?").bind(nextJobId).first()).status,'PENDING');
+  h.env.DB.batch=async statements=>{const result=await batch(statements);if(statements.length===6)throw Error('synthetic bridge ACK lost');return result;};
+  try{assert.equal((await invoke(bridge))[1].outcome,'UNCERTAIN');}finally{h.env.DB.batch=batch;}
+  const edges=await db.prepare("SELECT entity_key AS jobId,json_extract(after_json,'$.version') AS version,json_extract(after_json,'$.bridgeFromVersion') AS bridgeFromVersion FROM admin_audit WHERE action='ISSUE296_SERIAL_EXPENSE_HANDOVER'").all();
+  assert.deepEqual(edges.results,[{jobId:nextJobId,version:newVersion,bridgeFromVersion:oldVersion}]);
+  assert.equal((await invoke(bridge))[1].outcome,'HELD');
+  assert.equal((await invoke(status))[0],409);
+  const child={...status,jobId:nextJobId};
+  assert.equal((await invoke(child))[1].outcome,'IN_PROGRESS');
+  assert.equal((await invoke({...child,roundId:status.jobId}))[0],400);
+  await completeHistoricalPilotFixture(h,db,nextJobId,writeModel,{mode:'third-pilot',key:'exp_serial',traceId:'trace-c',stages:3,offsetMs:360000});
+  assert.equal((await invoke(child))[1].outcome,'JOB_COMPLETE');
+  assert.equal((await readDaily(nextJobId))[1].outcome,'MATCHED');
+  assert.equal((await db.prepare("SELECT status FROM sync_jobs WHERE job_id='job'").first()).status,'REVIEW');
+  assert.equal((await db.prepare("SELECT status FROM failed_jobs WHERE id='failed'").first()).status,'OPEN');
+ }finally{for(const [i,name] of methods.entries())client[name]=originals[i];}
 }
 
 async function assertHistoricalPilotReadback(h,db,call,body,fingerprint){

@@ -250,7 +250,12 @@ function serialHarness(t,{selected=[jobId,nextId],chain=[],fail=()=>{}}={}){
       case 'READBACK':return serving(body,'MATCHED');
       case 'ADVANCE_ONE':
         assert.equal(body.proof,proofFor(body.jobId));
-        record(body.nextJobId,body.jobId,body.proof);return serving(body,'RESERVED');
+        record(body.nextJobId,body.jobId,body.proof);
+        if(body.historicalReceipt){
+          const previous=db.prepare("SELECT json_extract(after_json,'$.version') AS version FROM admin_audit WHERE entity_key=?").get(body.jobId).version;
+          db.prepare("UPDATE admin_audit SET after_json=json_set(after_json,'$.bridgeFromVersion',?) WHERE entity_key=?").run(previous,body.nextJobId);
+        }
+        return serving(body,'RESERVED');
       default:assert.fail('Unexpected worker action');
     }
   };
@@ -310,6 +315,44 @@ test('corrupt or disconnected serial audit fails before a new reservation',async
   p.db.exec("UPDATE admin_audit SET before_json=json_set(before_json,'$.predecessorJobId','invalid') WHERE action='ISSUE296_SERIAL_EXPENSE_HANDOVER'");
   await assert.rejects(runNormalPilot(serialEnv,p.request),/PILOT_SERIAL_CHAIN_UNVERIFIED/);
   assert.deepEqual(p.actions,[]);
+});
+
+test('historical serial continuation preserves the completed root and exact generated job identity',async t=>{
+  const previous='11111111-1111-4111-8111-111111111111',generated='sync_'+nextId;
+  const receipt={incidentFingerprint:fingerprint,archiveIdentityDigest:'1'.repeat(64),archiveGridDigest:'2'.repeat(64),
+    approvedDeltaDigest:'3'.repeat(64),liveGridDigest:'4'.repeat(64)};
+  const raw=JSON.stringify({receipt,preimageDigest});
+  const input={...serialEnv,PILOT_HISTORICAL_SERIAL_ROOT_VERSION_SHA256:createHash('sha256').update(previous).digest('hex'),
+    PILOT_CONFIRMATION:'OWNER APPROVES HISTORICAL SERIAL BRIDGE '+sha.slice(0,7),MALIPANG_HISTORICAL_DAILY_PROBE:raw};
+  for(const mode of ['ok','resume','wrong-root','wrong-receipt','wrong-child','wrong-edge','missing-edge','invalid-id','missing-root','missing-confirmation']){
+    const selected=[mode==='invalid-id'?'job_'+nextId:generated,laterId];
+    const chain=mode==='missing-root'?[]:['resume','wrong-child','wrong-edge'].includes(mode)?[jobId,generated]:[jobId];
+    const p=serialHarness(t,{selected,chain,fail(body,{serving}){
+      if(mode==='missing-edge'&&body.action==='ADVANCE_ONE')return serving(body,'RESERVED');
+    }});
+    p.db.prepare("UPDATE sync_jobs SET updated_at='0' WHERE job_id=?").run(selected[0]);
+    p.db.prepare("UPDATE admin_audit SET before_json=json_set(before_json,'$.historicalSettlementDigest',?),after_json=json_set(after_json,'$.version',?) WHERE entity_key=?").run(
+      mode==='wrong-receipt'?'f'.repeat(64):settlementDigest(parseProbeEvidence(raw)),mode==='wrong-root'?version:previous,jobId);
+    if(chain.length===2)p.db.prepare("UPDATE admin_audit SET after_json=json_set(after_json,'$.version',?,'$.bridgeFromVersion',?) WHERE entity_key=?").run(
+      mode==='wrong-child'?previous:version,mode==='wrong-edge'?version:previous,generated);
+    const run=runNormalPilot(mode==='missing-confirmation'?{...input,PILOT_CONFIRMATION:''}:input,p.request);
+    if(mode==='ok'||mode==='resume'){
+      assert.deepEqual(await run,{outcome:'PILOT_SERIAL_FINISHED',verified:mode==='ok'?3:2,remaining:0});
+      const advances=p.actions.filter(x=>x.action==='ADVANCE_ONE');
+      assert.deepEqual(advances.map(x=>x.nextJobId),mode==='ok'?[generated,laterId]:[laterId]);
+      if(mode==='ok')assert.deepEqual([advances[0].historicalReceipt,advances[0].preimageDigest],[receipt,preimageDigest]);
+      assert.ok(!Object.hasOwn(advances.at(-1),'historicalReceipt'));
+      assert.ok(!p.actions.some(x=>['SETTLE','HANDOVER_ONE','HANDOVER_HISTORICAL_ONE'].includes(x.action)));
+    }else if(mode==='missing-edge'){
+      await assert.rejects(run,{message:'PILOT_SERIAL_BRIDGE_UNVERIFIED'});
+      assert.deepEqual(p.actions.map(x=>x.action),['FINISH_STATUS','READBACK','FINISH_STATUS','ADVANCE_ONE']);
+    }else{
+      await assert.rejects(run,{message:{'wrong-root':'PILOT_SERIAL_CHAIN_UNVERIFIED','wrong-receipt':'PILOT_HISTORICAL_SETTLEMENT_UNVERIFIED',
+        'wrong-child':'PILOT_SERIAL_CHAIN_UNVERIFIED','wrong-edge':'PILOT_SERIAL_CHAIN_UNVERIFIED','invalid-id':'PILOT_SERIAL_SELECTION_UNVERIFIED','missing-root':'PILOT_SERIAL_CHAIN_UNVERIFIED',
+        'missing-confirmation':'PILOT_INPUT_INVALID'}[mode]});
+      assert.deepEqual(p.actions,[]);
+    }
+  }
 });
 
 test('round recovery reads the durable close without issuing a new write',async()=>{

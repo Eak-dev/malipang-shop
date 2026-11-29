@@ -16,11 +16,12 @@ const CONFIG={name:WORKER,vars:{APP_ENV:'production',FLAG_A_ENABLED:'false'}};
 function world({local=LOCAL,claims=[],ledger=LOCAL.slice(0,2),live=V0,liveVars={APP_ENV:'production',FLAG_A_ENABLED:'false'},settingsVars=liveVars,
   historicalState={guards:3,held_daily:1,claims:1,epochs:0,processing:0,owner_ops:0,audits:0},
   pilotState={guards:3,held_daily:1,claims:1,epochs:0,processing:0,owner_ops:0,audits:1,handoffs:0},
-  pilotRows,inspectReply={},fail={}}={}){
+  pilotRows,bridgeRows,inspectReply={},bridgeReply={},extraBindings=[],fail={}}={}){
   const calls=[],r2=new Map(),w={ledger:[...ledger],live,calls,r2,lines:[],sleeps:[],statusFailures:fail.statusFailures??0,deployed:false};
   w.run=(args,opts)=>{
     calls.push(args.join(' '));
     const [a,b]=args;
+    if(a==='d1'&&b==='execute'&&args.at(-1).includes('AS bridge_root'))return JSON.stringify([{success:true,results:bridgeRows??[eligibleBridgeState]}]);
     if(a==='d1'&&b==='execute'&&args.at(-1).includes('AS handoffs'))return JSON.stringify([{success:true,results:pilotRows??[pilotState]}]);
     if(a==='d1'&&b==='execute'&&args.at(-1).includes('AS guards'))return JSON.stringify([{success:true,results:[historicalState]}]);
     if(a==='d1'&&b==='execute'&&args.at(-1).includes('stable_workbook_claims')){if(fail.claim)throw Error('x');return JSON.stringify([{success:true,results:claims}]);}
@@ -38,7 +39,7 @@ function world({local=LOCAL,claims=[],ledger=LOCAL.slice(0,2),live=V0,liveVars={
   w.api=async path=>{
     if(fail.api)return{success:false};
     const base=`/workers/scripts/${WORKER}`;
-    const bindings=vars=>[...Object.entries(vars).map(([name,text])=>({type:'plain_text',name,text})),{type:'secret_text',name:'GOOGLE_PRIVATE_KEY_BASE64'}];
+    const bindings=vars=>[...Object.entries(vars).map(([name,text])=>({type:'plain_text',name,text})),{type:'secret_text',name:'GOOGLE_PRIVATE_KEY_BASE64'},...extraBindings];
     if(path===`${base}/deployments`)return {success:true,result:{deployments:[{versions:[{version_id:w.live,percentage:100}]}]}};
     if(path===`${base}/versions/${w.live}`)return {success:true,result:{id:fail.immutableId??w.live,resources:{bindings:bindings(liveVars)}}};
     assert.equal(path,`${base}/settings`);
@@ -52,6 +53,15 @@ function world({local=LOCAL,claims=[],ledger=LOCAL.slice(0,2),live=V0,liveVars={
       return Response.json(await w.api(`/workers/scripts/${WORKER}/deployments`));
     }
     const evidence=parseProbeEvidence(historicalEvidence);
+    if(path==='/admin/stable-sync/normal-pilot-readback'){
+      assert.equal(options.method,'POST');
+      assert.equal(options.headers['x-malipang-expected-worker-version'],w.live);
+      assert.equal(options.headers.Authorization,'Bearer admin-test-only');
+      assert.deepEqual(JSON.parse(options.body),{action:'FULL_READBACK',historicalReceipt:evidence.receipt,
+       preimageDigest:evidence.preimageDigest,externalWritersFenced:true,ownerSupervising:true});
+      w.inspectCalls.push('FULL_READBACK');
+      return Response.json({ok:true,outcome:'MATCHED_ALL',servedVersion:w.live,...bridgeReply});
+    }
     assert.equal(path,'/admin/stable-sync/exact-daily-settlement');
     assert.equal(options.method,'POST');
     assert.equal(options.headers['x-malipang-expected-worker-version'],w.live);
@@ -96,6 +106,86 @@ const pilotBaseVars=()=>{const e=parseProbeEvidence(historicalEvidence);return {
  MONTHLY_REPORT_OPERATOR_ENABLED:'false'};};
 const pilotWorld=(extra={})=>settlementWorld({liveVars:pilotBaseVars(),...extra});
 const eligiblePilotState={guards:3,held_daily:1,claims:1,epochs:0,processing:0,owner_ops:0,audits:1,handoffs:0};
+
+const bridgeBinding='HISTORICAL_SERIAL_ROOT_WORKER_VERSION';
+const bridgeConfirmation=`DEPLOY ${S} CHANGES ${bridgeBinding}`;
+const bridgeOptions={...pilotOptions,env:{...pilotOptions.env,HISTORICAL_DAILY_PILOT:'false',
+ HISTORICAL_DAILY_SERIAL_BRIDGE:'true',HISTORICAL_BRIDGE_OWNER_AND_FENCE:'true'}};
+const bridgeBaseVars=()=>({...pilotBaseVars(),CONTINUOUS_NORMAL_EXPENSE_RECOVERY_ENABLED:'false',
+ CONTINUOUS_NORMAL_QUEUE_PILOT_ENABLED:'true'});
+const bridgeWorld=(extra={})=>settlementWorld({liveVars:bridgeBaseVars(),...extra});
+const eligibleBridgeState={guards:3,held_daily:0,claims:0,epochs:0,processing:0,owner_ops:0,audits:1,
+ bridge_root:1,bridge_children:0,bridge_writes:0};
+
+test('historical serial bridge preserves the completed pilot and binds only its immutable prior Worker',async()=>{
+ const w=bridgeWorld(),evidence=parseProbeEvidence(historicalEvidence);
+ assert.equal(await w.go('preflight',`PREFLIGHT ${S}`,bridgeOptions),0,w.text());
+ assert.equal(await w.go('deploy',bridgeConfirmation,bridgeOptions),0,w.text());
+ assert.deepEqual(w.inspectCalls,['FULL_READBACK','FULL_READBACK']);
+ assert.match(w.text(),new RegExp(`config_changes: ${bridgeBinding}\n`));
+ assert.match(w.text(),/historical_serial_bridge_bindings: MATCH/);
+ const deploy=w.calls.find(c=>c.startsWith('deploy --var'));
+ assert.ok(deploy.includes(`--var ${bridgeBinding}:${V0}`));
+ assert.ok(deploy.includes(`--var ${HISTORICAL_DAILY_PIN}:${evidence.pin}`));
+ assert.ok(deploy.includes(`--var ${settlePin}:${settlementDigest(evidence)}`));
+ assert.deepEqual(JSON.parse(w.r2.get(`${BUCKET}/release-versions/44300000001.json`)),{sha:SHA,prior:V0,deployed:V1});
+ for(const privateValue of [V0,V1,evidence.pin,evidence.preimageDigest,evidence.receipt.incidentFingerprint,
+  settlementDigest(evidence),'admin-test-only'])assert.ok(!w.text().includes(privateValue));
+});
+
+test('historical serial bridge refuses unsupported phase, stale data or the wrong Worker before deployment',async()=>{
+ const badState=Object.entries({held_daily:1,claims:1,epochs:1,processing:1,owner_ops:1,audits:0,
+   bridge_root:2,bridge_children:1,bridge_writes:1,guards:'3'}).map(([name,value])=>
+    [{bridgeRows:[{...eligibleBridgeState,[name]:value}]},bridgeOptions,'HISTORICAL_SERIAL_BRIDGE_STATE_UNVERIFIED']);
+ for(const [overrides,opts,code] of [
+  ...badState,
+  [{live:V2},bridgeOptions,'HISTORICAL_SERIAL_BRIDGE_WORKER_CHANGED'],
+  [{fail:{immutableId:V2}},bridgeOptions,'LIVE_SETTINGS_UNREADABLE'],
+  [{liveVars:{...bridgeBaseVars(),[bridgeBinding]:V0}},bridgeOptions,'HISTORICAL_SERIAL_BRIDGE_CONFIG_DRIFT'],
+  [{extraBindings:[{name:bridgeBinding,type:'secret_text'}]},bridgeOptions,'HISTORICAL_SERIAL_BRIDGE_CONFIG_DRIFT'],
+  [{},{...bridgeOptions,config:{...pilotConfig,vars:{...pilotConfig.vars,[bridgeBinding]:V2}}},'HISTORICAL_SERIAL_BRIDGE_CONFIG_DRIFT'],
+  [{liveVars:{...bridgeBaseVars(),[settlePin]:'f'.repeat(64)}},bridgeOptions,'HISTORICAL_SERIAL_BRIDGE_CONFIG_DRIFT'],
+  [{liveVars:{...bridgeBaseVars(),CONTINUOUS_NORMAL_QUEUE_PILOT_ENABLED:'false'}},bridgeOptions,'HISTORICAL_SERIAL_BRIDGE_CONFIG_DRIFT'],
+  [{ledger:settleLedger.slice(0,-1)},bridgeOptions,'HISTORICAL_SERIAL_BRIDGE_LEDGER_MISMATCH'],
+  [{bridgeReply:{servedVersion:V2,private:'opaque-proof-fixture'}},bridgeOptions,'HISTORICAL_SERIAL_BRIDGE_EVIDENCE_UNVERIFIED'],
+  [{bridgeReply:{outcome:'UNVERIFIED'}},bridgeOptions,'HISTORICAL_SERIAL_BRIDGE_EVIDENCE_UNVERIFIED'],
+  [{},{...bridgeOptions,verifyBackup:async()=>Date.now()-3600001},'HISTORICAL_SERIAL_BRIDGE_BACKUP_UNVERIFIED'],
+  [{},{...bridgeOptions,env:{...bridgeOptions.env,HISTORICAL_BRIDGE_OWNER_AND_FENCE:'false'}},'HISTORICAL_SERIAL_BRIDGE_MODE_INVALID'],
+  [{},{...bridgeOptions,env:{...bridgeOptions.env,GITHUB_REF:'refs/heads/legacy'}},'HISTORICAL_SERIAL_BRIDGE_MODE_INVALID'],
+ ]){
+  const w=bridgeWorld(overrides);
+  assert.equal(await w.go('deploy',bridgeConfirmation,opts),1,w.text());
+  assert.match(w.text(),new RegExp(code));
+  assert.ok(!w.deployed);
+  assert.doesNotMatch(w.text(),/opaque-proof-fixture/);
+ }
+ const legacy=bridgeWorld();
+ assert.equal(await legacy.go('migrate',`MIGRATE ${S} FROM 0067 TO 0068`,bridgeOptions),1);
+ assert.deepEqual(legacy.calls,[]);
+});
+
+test('historical serial bridge keeps rollback unarmed after an unproven deployment',async()=>{
+ const w=bridgeWorld({fail:{unrelatedDeploy:true}});
+ assert.equal(await w.go('deploy',bridgeConfirmation,bridgeOptions),1,w.text());
+ assert.match(w.text(),/HISTORICAL_SERIAL_BRIDGE_DEPLOY_IDENTITY_UNVERIFIED/);
+ assert.deepEqual(JSON.parse(w.r2.get(`${BUCKET}/release-versions/44300000001.json`)),{sha:SHA,prior:V0,deployed:null});
+});
+
+test('historical serial bridge rechecks idle state after the provider proof',async()=>{
+ for(const op of ['preflight','deploy']){
+  const w=bridgeWorld(),run=w.run;
+  w.run=(args,options)=>{
+   if(w.inspectCalls.length&&args.at(-1).includes('AS bridge_root'))
+    return JSON.stringify([{success:true,results:[{...eligibleBridgeState,bridge_writes:1}]}]);
+   return run(args,options);
+  };
+  const confirmation=op==='preflight'?`PREFLIGHT ${S}`:bridgeConfirmation;
+  assert.equal(await w.go(op,confirmation,bridgeOptions),1,w.text());
+  assert.match(w.text(),/HISTORICAL_SERIAL_BRIDGE_STATE_UNVERIFIED/);
+  assert.equal(w.deployed,false);
+  assert.deepEqual(w.inspectCalls,['FULL_READBACK']);
+ }
+});
 
 test('historical pilot accepts only the exact settled held source and two pilot flag changes',async()=>{
  const w=pilotWorld(),evidence=parseProbeEvidence(historicalEvidence);
@@ -533,11 +623,12 @@ test('release workflow is manual-only, main-only, gated, pinned and scopes the t
   assert.match(wf,/\[ "\$EXPECTED_SHA" = "\$GITHUB_SHA" \]/);
   const inputs=[...on.matchAll(/^ {6}([a-z_0-9]+):$/gm)].map(m=>m[1]);
   assert.deepEqual(inputs,['operation','expected_sha','confirmation','historical_daily_probe',
-   'historical_daily_settlement','historical_daily_pilot','expected_worker_version_sha256','backup_run_id']);
+   'historical_daily_settlement','historical_daily_pilot','historical_daily_serial_bridge',
+   'historical_bridge_owner_and_fence','expected_worker_version_sha256','backup_run_id']);
   assert.match(wf,/permissions:\n {2}contents: read\n {2}actions: read/);
-  assert.match(wf,/name: Verify current main for historical activation\n\s+if: inputs\.historical_daily_settlement \|\| inputs\.historical_daily_pilot[\s\S]+git ls-remote origin refs\/heads\/main/);
-  assert.match(wf,/MALIPANG_HISTORICAL_DAILY_PROBE: \$\{\{ \(inputs\.historical_daily_probe \|\| inputs\.historical_daily_settlement \|\| inputs\.historical_daily_pilot\) && secrets\.MALIPANG_HISTORICAL_DAILY_PROBE \|\| '' \}\}/);
-  assert.match(wf,/MALIPANG_ADMIN_TOKEN: \$\{\{ inputs\.historical_daily_pilot && secrets\.MALIPANG_ADMIN_TOKEN \|\| '' \}\}/);
+  assert.match(wf,/name: Verify current main for historical activation\n\s+if: inputs\.historical_daily_settlement \|\| inputs\.historical_daily_pilot \|\| inputs\.historical_daily_serial_bridge[\s\S]+git ls-remote origin refs\/heads\/main/);
+  assert.match(wf,/MALIPANG_HISTORICAL_DAILY_PROBE: \$\{\{ \(inputs\.historical_daily_probe \|\| inputs\.historical_daily_settlement \|\| inputs\.historical_daily_pilot \|\| inputs\.historical_daily_serial_bridge\) && secrets\.MALIPANG_HISTORICAL_DAILY_PROBE \|\| '' \}\}/);
+  assert.match(wf,/MALIPANG_ADMIN_TOKEN: \$\{\{ \(inputs\.historical_daily_pilot \|\| inputs\.historical_daily_serial_bridge\) && secrets\.MALIPANG_ADMIN_TOKEN \|\| '' \}\}/);
 });
 
 test('the workflow pins confirmation, modes, version hash and backup inputs',()=>{
@@ -545,10 +636,12 @@ test('the workflow pins confirmation, modes, version hash and backup inputs',()=
   const script=wf.slice(wf.indexOf('set -euo pipefail'),wf.indexOf('      - uses: actions/checkout')).split('\n').map(l=>l.replace(/^ {10}/,'')).join('\n');
   const check=(operation,confirmation,sha=SHA,mode='false',extra={})=>{
     const r=JSON.parse(JSON.stringify(process.env));
-    return import('node:child_process').then(({spawnSync})=>spawnSync('bash',['-c',script],{env:{...r,EXPECTED_SHA:sha,GITHUB_SHA:SHA,OPERATION:operation,CONFIRMATION:confirmation,HISTORICAL_DAILY_PROBE:mode,HISTORICAL_DAILY_SETTLEMENT:'false',HISTORICAL_DAILY_PILOT:'false',...extra}}).status);
+    return import('node:child_process').then(({spawnSync})=>spawnSync('bash',['-c',script],{env:{...r,EXPECTED_SHA:sha,GITHUB_SHA:SHA,OPERATION:operation,CONFIRMATION:confirmation,HISTORICAL_DAILY_PROBE:mode,HISTORICAL_DAILY_SETTLEMENT:'false',HISTORICAL_DAILY_PILOT:'false',HISTORICAL_DAILY_SERIAL_BRIDGE:'false',GITHUB_REF:'refs/heads/main',...extra}}).status);
   };
   const release={HISTORICAL_DAILY_SETTLEMENT:'true',GITHUB_RUN_ATTEMPT:'1',EXPECTED_WORKER_VERSION_SHA256:sha256Hex(V0)};
   const pilot={...release,HISTORICAL_DAILY_SETTLEMENT:'false',HISTORICAL_DAILY_PILOT:'true'};
+  const bridge={...release,HISTORICAL_DAILY_SETTLEMENT:'false',HISTORICAL_DAILY_SERIAL_BRIDGE:'true',
+   HISTORICAL_BRIDGE_OWNER_AND_FENCE:'true'};
   return Promise.all([
     check('migrate',`MIGRATE ${S} FROM 0023 TO 0061`).then(s=>assert.equal(s,0)),
     check('preflight',`PREFLIGHT ${S}`).then(s=>assert.equal(s,0)),
@@ -564,6 +657,15 @@ test('the workflow pins confirmation, modes, version hash and backup inputs',()=
     check('migrate',`MIGRATE ${S} FROM 0023 TO 0061`,SHA,'false',pilot).then(s=>assert.notEqual(s,0)),
     check('deploy',pilotConfirmation,SHA,'false',{...pilot,BACKUP_RUN_ID:''}).then(s=>assert.notEqual(s,0)),
     check('deploy',pilotConfirmation,SHA,'false',{...pilot,BACKUP_RUN_ID:'1234'}).then(s=>assert.equal(s,0)),
+    check('preflight',`PREFLIGHT ${S}`,SHA,'false',bridge).then(s=>assert.equal(s,0)),
+    check('preflight',`PREFLIGHT ${S}`,SHA,'true',bridge).then(s=>assert.notEqual(s,0)),
+    check('preflight',`PREFLIGHT ${S}`,SHA,'false',{...bridge,HISTORICAL_DAILY_PILOT:'true'}).then(s=>assert.notEqual(s,0)),
+    check('preflight',`PREFLIGHT ${S}`,SHA,'false',{...bridge,HISTORICAL_BRIDGE_OWNER_AND_FENCE:'false'}).then(s=>assert.notEqual(s,0)),
+    check('preflight',`PREFLIGHT ${S}`,SHA,'false',{...bridge,GITHUB_REF:'refs/heads/legacy'}).then(s=>assert.notEqual(s,0)),
+    check('preflight',`PREFLIGHT ${S}`,SHA,'false',{...bridge,GITHUB_RUN_ATTEMPT:'2'}).then(s=>assert.notEqual(s,0)),
+    check('migrate',`MIGRATE ${S} FROM 0023 TO 0061`,SHA,'false',bridge).then(s=>assert.notEqual(s,0)),
+    check('deploy',bridgeConfirmation,SHA,'false',{...bridge,BACKUP_RUN_ID:''}).then(s=>assert.notEqual(s,0)),
+    check('deploy',bridgeConfirmation,SHA,'false',{...bridge,BACKUP_RUN_ID:'1234'}).then(s=>assert.equal(s,0)),
     check('migrate',`MIGRATE ${S} FROM 0023 TO 0061`,SHA,'true').then(s=>assert.notEqual(s,0)),
     check('review_fingerprint',`FINGERPRINT ${S}`).then(s=>assert.equal(s,0)),
     check('preflight',`PREFLIGHT ${S} x`).then(s=>assert.notEqual(s,0)),

@@ -1,5 +1,6 @@
 import {verifyNormalPilotRow} from './normal-pilot-readback';
-import {parseHistoricalPilotReadback,verifyHistoricalPilotReadback} from './historical-pilot-readback';
+import {parseHistoricalPilotReadback,verifyHistoricalPilotReadback,verifyHistoricalRootDailyReadback} from './historical-pilot-readback';
+import {isPilotJobId} from './serial-pilot-identity';
 import {closeUnverifiedSerialRound,findOpenSerialRounds,findRecentSerialRounds,observeSerialRound,openSerialRound,readRoundReservations,readSerialRound,serialSelectionGuard} from './serial-round-store';
 import {parseParkedPilot,operateParkedPilot} from './parked-expense-handover';
 import { recoverPendingSheetJobs } from "../db/repositories";
@@ -244,14 +245,18 @@ export async function handleAdmin(request:Request,env:Env,_ctx:ExecutionContext)
       const historical=body.action==='READ_HISTORICAL';
       let identity;
       if(Object.keys(body).length!==1){
-        if(Object.keys(body).length!==3||typeof body.jobId!=='string'||typeof body.fingerprint!=='string'||
-          !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(body.jobId)||!/^[0-9a-f]{64}$/.test(body.fingerprint))
+        if(Object.keys(body).length!==3||!isPilotJobId(body.jobId,historical)||typeof body.fingerprint!=='string'||
+          !/^[0-9a-f]{64}$/.test(body.fingerprint))
           return Response.json({ok:false},{status:400,headers});
         identity={jobId:body.jobId,fingerprint:body.fingerprint};
       }
-      if(historical&&!identity)return Response.json({ok:false},{status:400,headers});
+      if((historical||env.HISTORICAL_SERIAL_ROOT_WORKER_VERSION!==undefined)&&!identity)
+        return Response.json({ok:false},{status:400,headers});
       let matched=false;
-      try{matched=await verifyNormalPilotRow(env,identity,historical);}catch{/* Unavailable evidence keeps the pilot held. */}
+      try{
+        matched=await verifyNormalPilotRow(env,identity,historical)||
+          (!!identity&&!historical&&await verifyHistoricalRootDailyReadback(env,identity,served!));
+      }catch{/* Unavailable evidence keeps the pilot held. */}
       return Response.json({ok:matched,outcome:matched?(historical?'MATCHED_READ_ONLY':'MATCHED'):'UNVERIFIED',servedVersion:served},{status:matched?200:409,headers});
     }
     if(request.method==='POST'&&url.pathname==='/admin/stable-sync/normal-expense-pilot'&&env.CONTINUOUS_NORMAL_QUEUE_PILOT_ENABLED==='true'){

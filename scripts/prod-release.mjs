@@ -22,6 +22,7 @@ import {pathToFileURL} from 'node:url';
 import {localMigrations,pendingMigrations,sha256Hex} from './prod-ops-snapshot.mjs';
 import {HISTORICAL_BACKUP_MAX_AGE_MS,HISTORICAL_DAILY_PIN,historicalBackupFresh,parseProbeEvidence,runHistoricalDailyProbe,settlementDigest} from './prod-historical-daily-probe.mjs';
 import {requireVerifiedBackup} from './prod-monthly-report.mjs';
+import {runNormalPilot} from './prod-normal-queue-pilot.mjs';
 import {verifyVersion} from './issue248-version-proof.mjs';
 
 export const DB='malipang-v5-2',WORKER='malipang-backend-v5-2',BUCKET='malipang-private-backups',RECORD_PREFIX='release-versions/';
@@ -30,6 +31,7 @@ const VERSION_ID=/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$
 const VAR_NAME=/^[A-Z][A-Z0-9_]{0,63}$/;
 const RUN_ID=/^[1-9][0-9]{0,19}$/;
 const SETTLEMENT_PIN='EXACT_DAILY_HISTORICAL_SETTLEMENT_SHA256';
+const BRIDGE_PIN='HISTORICAL_SERIAL_ROOT_WORKER_VERSION';
 const settlementFlags={EXACT_DAILY_SETTLEMENT_ENABLED:'true',MONTHLY_REPORT_OPERATOR_ENABLED:'false',STABLE_RECOVERY_GATE_ENABLED:'true'};
 const settlementChanges=[SETTLEMENT_PIN,...Object.keys(settlementFlags)].sort().join(',');
 const PILOT_FLAG='CONTINUOUS_NORMAL_QUEUE_PILOT_ENABLED';
@@ -63,6 +65,15 @@ const settlementStateSql=`${heldDailyStateSql('IN_FLIGHT')},
 const pilotStateSql=`${heldDailyStateSql('VERIFIED')},
   (SELECT count(*) FROM admin_audit WHERE action='ISSUE296_HISTORICAL_DAILY_SETTLED') AS audits,
   (SELECT count(*) FROM admin_audit WHERE action IN ('ISSUE296_PAUSED_NOTICE_HANDOVER','ISSUE296_SERIAL_EXPENSE_HANDOVER')) AS handoffs`;
+const bridgeStateSql=`${heldDailyStateSql('VERIFIED')},
+  (SELECT count(*) FROM admin_audit WHERE action='ISSUE296_HISTORICAL_DAILY_SETTLED') AS audits,
+  (SELECT count(*) FROM admin_audit WHERE action='ISSUE296_PAUSED_NOTICE_HANDOVER') AS bridge_root,
+  (SELECT count(*) FROM admin_audit WHERE action='ISSUE296_SERIAL_EXPENSE_HANDOVER') AS bridge_children,
+  (EXISTS(SELECT 1 FROM stable_recovery_operations WHERE state='ADMITTED')
+    OR EXISTS(SELECT 1 FROM stable_projection_writes WHERE state<>'VERIFIED')
+    OR EXISTS(SELECT 1 FROM stable_expense_cancellation_writes WHERE state<>'VERIFIED')
+    OR EXISTS(SELECT 1 FROM continuous_publication_intents WHERE state='IN_FLIGHT')
+    OR EXISTS(SELECT 1 FROM continuous_notice_dispatches WHERE state IN ('PENDING','RUNNING'))) AS bridge_writes`;
 
 /** A refusal with a fixed code; nothing from the input or tools is echoed. */
 export class ReleaseStop extends Error{constructor(code){super(code);this.name='ReleaseStop';}}
@@ -72,43 +83,60 @@ function verifyProbeLedger(applied,local){
   if(applied.length!==local.length||applied.some((name,i)=>name!==local[i]))stop('HISTORICAL_PROBE_LEDGER_MISMATCH');
 }
 
-const activationError=(activation,suffix)=>`HISTORICAL_${activation.pilot?'PILOT':'SETTLEMENT'}_${suffix}`;
+const activationError=(activation,suffix)=>`HISTORICAL_${activation.mode.toUpperCase()}_${suffix}`;
+const isBridge=activation=>activation?.mode==='serial_bridge';
 
 function verifyActivationLedger(applied,local,activation){
   if(local.at(-1)!=='0068_issue296_historical_daily_audit.sql'||applied.length!==local.length||
      applied.some((name,i)=>name!==local[i]))stop(activationError(activation,'LEDGER_MISMATCH'));
 }
 
-async function verifyActivationState(run,activation){
-  const {pilot,inspect}=activation;
+async function verifyActivationState(run,activation,readBridgeProof=true){
+  const {mode,inspect}=activation;
+  const pilot=mode==='pilot',bridge=isBridge(activation);
   const invalid=activationError(activation,'STATE_UNVERIFIED');
   let result;
-  try{result=JSON.parse(run(['d1','execute',DB,'--remote','--json','--command',pilot?pilotStateSql:settlementStateSql]));}catch{stop(invalid);}
+  const sql=bridge?bridgeStateSql:pilot?pilotStateSql:settlementStateSql;
+  try{result=JSON.parse(run(['d1','execute',DB,'--remote','--json','--command',sql]));}catch{stop(invalid);}
   const rows=result?.[0]?.results,row=rows?.[0];
-  if(result?.[0]?.success!==true||!Array.isArray(rows)||rows.length!==1||row?.guards!==3||row.held_daily!==1||row.claims!==1||
-     row.epochs!==0||row.processing!==0||row.owner_ops!==0||row.audits!==(pilot?1:0)||
-     (pilot&&row.handoffs!==0))stop(invalid);
-  if(pilot){
-    // The live Worker proves the source revision, exact held incident and audit against the approved receipt.
+  if(result?.[0]?.success!==true||!Array.isArray(rows)||rows.length!==1||row?.guards!==3||
+     row.held_daily!==(bridge?0:1)||row.claims!==(bridge?0:1)||row.epochs!==0||row.processing!==0||
+     row.owner_ops!==0||row.audits!==(pilot||bridge?1:0)||(pilot&&row.handoffs!==0)||
+     (bridge&&(!Array.isArray(result)||result.length!==1||row.bridge_root!==1||row.bridge_children!==0||row.bridge_writes!==0)))stop(invalid);
+  if(pilot||(bridge&&readBridgeProof)){
+    // The pinned Worker checks the exact incident and audit. The bridge additionally reads back completed B.
     let outcome;
     try{outcome=await inspect();}catch{/* The remote response is private. */}
-    if(outcome!=='VERIFIED')stop(activationError(activation,'EVIDENCE_UNVERIFIED'));
+    if(outcome!==(bridge?'PILOT_HISTORICAL_PROJECTIONS_MATCHED':'VERIFIED'))
+      stop(activationError(activation,'EVIDENCE_UNVERIFIED'));
   }
 }
 
 function verifyActivationBindings(live,vars,changes,activation){
-  const {pilot}=activation;
+  const pilot=activation.mode==='pilot',bridge=isBridge(activation);
   const off=value=>value===undefined||value==='false';
-  const competing=competingOperators.some(name=>!off(name===PILOT_FLAG&&pilot?live.get(name):vars[name]));
-  const unsafePilot=pilot&&(!off(live.get(NORMAL_RECOVERY_FLAG))||pilotCompetingOperators.some(name=>!off(vars[name]))||
+  const competing=competingOperators.some(name=>{
+    if(name===PILOT_FLAG&&bridge)return live.get(name)!=='true';
+    return !off(name===PILOT_FLAG&&pilot?live.get(name):vars[name]);
+  });
+  const unsafePilot=(pilot||bridge)&&(pilotCompetingOperators.some(name=>!off(vars[name]))||
     ['SHEETS_SYNC_ENABLED','STABLE_PHASE1_ENABLED','STABLE_SHEETS_PACING_ENABLED','STABLE_CANCELLATION_PREIMAGE_ENABLED',
       'CONTINUOUS_DAILY_ENABLED'].some(name=>vars[name]!=='true')||vars.CONTINUOUS_DAILY_SHEET!=='รายวันต่อเนื่อง_แบบร่าง');
-  if(changes.join(',')!==(pilot?pilotChanges:settlementChanges)||competing||unsafePilot||
-     (!pilot&&live.has(SETTLEMENT_PIN)))stop(activationError(activation,'CONFIG_DRIFT'));
+  if(changes.join(',')!==(bridge?BRIDGE_PIN:pilot?pilotChanges:settlementChanges)||competing||unsafePilot||
+     (pilot&&!off(live.get(NORMAL_RECOVERY_FLAG)))||
+     (!pilot&&!bridge&&live.has(SETTLEMENT_PIN)))stop(activationError(activation,'CONFIG_DRIFT'));
 }
 
 function verifyActivationWorker(version,activation){
   if(sha256Hex(version)!==activation.workerHash)stop(activationError(activation,'WORKER_CHANGED'));
+}
+
+function withBridgeBinding(run,config,prior,activation){
+  if(Object.hasOwn(config.vars??{},BRIDGE_PIN))stop(activationError(activation,'CONFIG_DRIFT'));
+  return {
+    config:{...config,vars:{...config.vars,[BRIDGE_PIN]:prior}},
+    run:(args,options)=>run(args[0]==='deploy'?[...args,'--var',`${BRIDGE_PIN}:${prior}`]:args,options),
+  };
 }
 
 export function readLedger(run){
@@ -152,11 +180,12 @@ export function varChanges(live,configVars){
   return [...names].filter(k=>live.get(k)!==configVars[k]).sort();
 }
 
-export async function liveVars(api,version){
+export async function liveVars(api,version,bridgePrior=false){
   const path=`/workers/scripts/${WORKER}/${version?`versions/${version}`:'settings'}`;
   let body;try{body=await api(path);}catch{stop('LIVE_SETTINGS_UNREADABLE');}
   const bindings=version?body?.result?.resources?.bindings:body?.result?.bindings;
   if(body?.success!==true||!Array.isArray(bindings)||(version&&body.result.id!==version))stop('LIVE_SETTINGS_UNREADABLE');
+  if(bridgePrior&&bindings.some(binding=>binding?.name===BRIDGE_PIN))stop('HISTORICAL_SERIAL_BRIDGE_CONFIG_DRIFT');
   const vars=new Map();
   for(const b of bindings)if(b?.type==='plain_text'){if(typeof b.name!=='string'||typeof b.text!=='string')stop('LIVE_SETTINGS_UNREADABLE');vars.set(b.name,b.text);}
   return vars;
@@ -205,17 +234,19 @@ export async function preflight({run,api,sha,confirmation,local,config,runId,say
   if(activation)verifyActivationLedger(applied,local,activation);
   if(pending.length)say(`- expected_migrate_confirmation: MIGRATE ${s} FROM ${(applied.at(-1)??'0000').slice(0,4)} TO ${local.at(-1).slice(0,4)}`);
   const live=liveVersion(run);say('- worker_status: SINGLE_VERSION_100');say(`- live_version_sha256: ${sha256Hex(live)}`);
-  const vars=await liveVars(api,probeOnly||activation?live:undefined),changes=varChanges(vars,config.vars);say(`- config_changes: ${changes.join(',')||'NONE'}`);
+  if(isBridge(activation))({run,config}=withBridgeBinding(run,config,live,activation));
+  const vars=await liveVars(api,probeOnly||activation?live:undefined,isBridge(activation)),changes=varChanges(vars,config.vars);say(`- config_changes: ${changes.join(',')||'NONE'}`);
   if(probeOnly&&(auditPending?changes.length!==0:changes.some(name=>name!==HISTORICAL_DAILY_PIN)))stop('HISTORICAL_PROBE_CONFIG_DRIFT');
   if(activation){
     verifyActivationWorker(live,activation);
     verifyActivationBindings(vars,config.vars,changes,activation);
     await verifyActivationState(run,activation);
-    say(activation.pilot?'- historical_pilot_state: MATCH':'- historical_settlement_state: MATCH');
+    if(isBridge(activation))await verifyActivationState(run,activation,false);
+    say(`- historical_${activation.mode}_state: MATCH`);
   }
   try{run(['deploy','--dry-run']);}catch{stop('DRY_RUN_FAILED');}
   if(probeOnly&&liveVersion(run)!==live)stop('HISTORICAL_PROBE_WORKER_CHANGED');
-  if(activation?.pilot)verifyActivationWorker(liveVersion(run),activation);
+  if(activation&&activation.mode!=='settlement')verifyActivationWorker(liveVersion(run),activation);
   say('- dry_run: PASS');
   putRecord(run,`preflight-${runId}`,{probe:true,sha});
   say('- rollback_record_probe: PASS');say('- preflight: PASS');return 0;
@@ -273,13 +304,16 @@ export async function deploy({run,api,sleep,sha,confirmation,local,config,runId,
   if(probeOnly)verifyProbeLedger(applied,local);
   if(activation)verifyActivationLedger(applied,local,activation);
   if(pending.length){say(`- pending_migrations: ${pending.join(' ')}`);stop('PENDING_MIGRATIONS');}
-  const prior=liveVersion(run),vars=await liveVars(api,probeOnly||activation?prior:undefined),changes=varChanges(vars,config.vars);
+  const prior=liveVersion(run);
+  const bridge=isBridge(activation);
+  if(bridge)({run,config}=withBridgeBinding(run,config,prior,activation));
+  const vars=await liveVars(api,probeOnly||activation?prior:undefined,bridge),changes=varChanges(vars,config.vars);
   say(`- config_changes: ${changes.join(',')||'NONE'}`);
   if(probeOnly&&changes.some(name=>name!==HISTORICAL_DAILY_PIN))stop('HISTORICAL_PROBE_CONFIG_DRIFT');
   if(activation){
     verifyActivationWorker(prior,activation);
     verifyActivationBindings(vars,config.vars,changes,activation);
-    await verifyActivationState(run,activation);
+    await verifyActivationState(run,activation,!bridge);
   }
   const want=`DEPLOY ${s} CHANGES ${changes.join(',')||'NONE'}`;
   if(confirmation!==want){say(`- expected_confirmation: ${want}`);stop('CONFIRMATION_MISMATCH');}
@@ -290,15 +324,16 @@ export async function deploy({run,api,sleep,sha,confirmation,local,config,runId,
     backupCreatedAt=await activation.backup();
     if(!historicalBackupFresh(backupCreatedAt))stop(activationError(activation,'BACKUP_UNVERIFIED'));
     verifyActivationWorker(liveVersion(run),activation);
-    if(!activation.pilot)await verifyActivationState(run,activation);
+    if(activation.mode!=='pilot')await verifyActivationState(run,activation);
   }
   putRecord(run,runId,{sha,prior,deployed:null});
   say('- rollback_record: STORED');
   if(probeOnly&&liveVersion(run)!==prior)stop('HISTORICAL_PROBE_WORKER_CHANGED');
   if(activation){
-    if(activation.pilot)await verifyActivationState(run,activation);
+    if(activation.mode!=='settlement')await verifyActivationState(run,activation,!bridge);
     verifyActivationWorker(liveVersion(run),activation);
     if(!historicalBackupFresh(backupCreatedAt))stop(activationError(activation,'BACKUP_UNVERIFIED'));
+    if(bridge)say('- historical_serial_bridge_state: MATCH');
   }
   let ackLost=false,deployLog;
   try{deployLog=run(['deploy']);}catch(error){ackLost=true;deployLog=error?.stdout;}
@@ -318,7 +353,7 @@ export async function deploy({run,api,sleep,sha,confirmation,local,config,runId,
   if(probeOnly||activation){
     if(varChanges(await liveVars(api,after),config.vars).length!==0||liveVersion(run)!==after)
       stop(activation?activationError(activation,'READBACK_UNVERIFIED'):'HISTORICAL_PROBE_READBACK_UNVERIFIED');
-    say(activation?.pilot?'- historical_pilot_bindings: MATCH':activation?'- historical_settlement_bindings: MATCH':'- historical_probe_bindings: MATCH');
+    say(`- historical_${activation?.mode??'probe'}_bindings: MATCH`);
   }
   if(ackLost)say('- deploy_ack: LOST (live version changed)');
   say(`- deployed_version_sha256: ${sha256Hex(after)}`);say('- deploy: PASS');return 0;
@@ -351,30 +386,40 @@ export async function runOperation(op,{run=wrangler,api=cloudflare,send=fetch,ve
   try{
     const cfg=()=>config??JSON.parse(readFileSync(new URL('../wrangler.jsonc',import.meta.url),'utf8'));
     const probeOnly=env.HISTORICAL_DAILY_PROBE==='true';
-    const activate=env.HISTORICAL_DAILY_SETTLEMENT==='true';
+    const settle=env.HISTORICAL_DAILY_SETTLEMENT==='true';
     const pilot=env.HISTORICAL_DAILY_PILOT==='true';
-    const gated=activate||pilot;
-    if(gated&&(probeOnly||(activate&&pilot)||!['preflight','deploy'].includes(op)||env.GITHUB_RUN_ATTEMPT!=='1'||
-       !/^[0-9a-f]{64}$/.test(env.EXPECTED_WORKER_VERSION_SHA256??'')))stop(activationError({pilot},'MODE_INVALID'));
+    const bridge=env.HISTORICAL_DAILY_SERIAL_BRIDGE==='true';
+    const mode=bridge?'serial_bridge':pilot?'pilot':settle?'settlement':null;
+    const invalidBridge=bridge&&(env.HISTORICAL_BRIDGE_OWNER_AND_FENCE!=='true'||env.GITHUB_REF!=='refs/heads/main'||
+      env.EXPECTED_SHA!==env.GITHUB_SHA);
+    if(mode&&([probeOnly,settle,pilot,bridge].filter(Boolean).length!==1||!['preflight','deploy'].includes(op)||
+       env.GITHUB_RUN_ATTEMPT!=='1'||!/^[0-9a-f]{64}$/.test(env.EXPECTED_WORKER_VERSION_SHA256??'')||
+       invalidBridge))stop(activationError({mode},'MODE_INVALID'));
     if(probeOnly&&op!=='preflight'&&op!=='deploy')stop('HISTORICAL_PROBE_OPERATION_INVALID');
     if(op==='preflight'||op==='deploy'){
       let effective=cfg(),releaseRun=run,activation;
-      if(probeOnly||gated){
+      if(probeOnly||mode){
         const evidence=parseProbeEvidence(env.MALIPANG_HISTORICAL_DAILY_PROBE);
         if(!evidence)stop('HISTORICAL_PROBE_EVIDENCE_INVALID');
         const overrides={[HISTORICAL_DAILY_PIN]:evidence.pin};
-        if(gated){
+        if(mode){
           Object.assign(overrides,settlementFlags,{[SETTLEMENT_PIN]:settlementDigest(evidence)});
-          if(pilot)Object.assign(overrides,pilotFlags);
+          if(pilot||bridge)Object.assign(overrides,pilotFlags);
           const backup=async()=>{
-            const invalid=activationError({pilot},'BACKUP_UNVERIFIED');
+            const invalid=activationError({mode},'BACKUP_UNVERIFIED');
             if(!RUN_ID.test(env.BACKUP_RUN_ID??'')||!env.GITHUB_TOKEN)stop(invalid);
             try{return await verifyBackup(env,send,HISTORICAL_BACKUP_MAX_AGE_MS);}catch{stop(invalid);}
           };
-          activation={pilot,workerHash:env.EXPECTED_WORKER_VERSION_SHA256,backup};
+          activation={mode,workerHash:env.EXPECTED_WORKER_VERSION_SHA256,backup};
           if(pilot){
             activation.inspect=()=>runHistoricalDailyProbe({...env,HISTORICAL_DAILY_ACTION:'INSPECT_HISTORICAL',
               CONFIRMATION:`OWNER APPROVES HISTORICAL DAILY INSPECT_HISTORICAL ${short(env.EXPECTED_SHA)}`},send);
+          }
+          if(bridge){
+            activation.inspect=()=>runNormalPilot({...env,PILOT_PHASE:'FULL_READBACK',
+              PILOT_CONFIRMATION:`OWNER APPROVES FULL_READBACK ${short(env.EXPECTED_SHA)}`,
+              OWNER_SUPERVISING:env.HISTORICAL_BRIDGE_OWNER_AND_FENCE,
+              EXTERNAL_WRITERS_FENCED:env.HISTORICAL_BRIDGE_OWNER_AND_FENCE},send);
           }
         }
         effective={...effective,vars:{...effective.vars,...overrides}};

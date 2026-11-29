@@ -6,6 +6,7 @@ import {verifyNormalPilotRow} from './normal-pilot-readback';
 import {normalExpenseEpochStatements} from '../sheets/continuous-normal-recovery';
 import {readSerialRound} from './serial-round-store';
 import {notStartedClassificationPredicate} from './serial-classification-predicates';
+import type {HistoricalRoot} from './historical-pilot-root';
 
 export type PilotIdentity={jobId:string;fingerprint:string;roundId?:string};
 export type AdvancePilot=PilotIdentity & {action:'ADVANCE_ONE';nextJobId:string;proof:string;ownerSupervising:true;externalWritersFenced:true};
@@ -272,8 +273,9 @@ export async function closeAllVerifiedRound(env:ParkedPilotEnv,roundId:string,ve
  }
 }
 
-export async function advancePilot(env:ParkedPilotEnv,action:AdvancePilot,version:string,valid:()=>boolean){
+export async function advancePilot(env:ParkedPilotEnv,action:AdvancePilot,version:string,valid:()=>boolean,bridge?:HistoricalRoot){
  const held=()=>({ok:false,outcome:'HELD'}), db=env.DB;
+ const observedVersion=bridge?.version??version;
  // A sealed handover must leave a successor edge that READ can reconcile.
  const receiptPredicate=action.roundId?` AND EXISTS(
   SELECT 1 FROM serial_pilot_verified_evidence receipt
@@ -288,28 +290,32 @@ export async function advancePilot(env:ParkedPilotEnv,action:AdvancePilot,versio
   [action.roundId,action.jobId,version,action.proof,env.GOOGLE_SPREADSHEET_ID,action.fingerprint]:[];
  let submitted=false;
  try{
-  if(!valid())return held();
-  const first=await finishStatus(env,action,version);
+  if(!valid()||bridge&&(action.roundId||bridge.version===version||bridge.version!==env.HISTORICAL_SERIAL_ROOT_WORKER_VERSION||
+    bridge.row.jobId!==action.jobId))return held();
+  const first=await finishStatus(env,action,observedVersion);
   if(typeof first==='string'||first.proof!==action.proof||!valid())return held();
-  if(!await verifyNormalPilotRow(env,action)||!valid())return held();
+  if(!bridge&&(!await verifyNormalPilotRow(env,action)||!valid()))return held();
   const result=await db.prepare(observation(action)+' SELECT * FROM observed t WHERE '+complete+receiptPredicate)
-   .bind(...bindings(env,action,version),...receiptArgs).all<Observation>();
+   .bind(...bindings(env,action,observedVersion),...receiptArgs).all<Observation>();
   const row=result.results?.[0];
   if(result.success!==true||result.results?.length!==1||!row||!row.epoch_id||
-     await completionProof(version,action,row)!==action.proof||!valid())return held();
+     (bridge&&(row.audit_id!==bridge.row.id||row.epoch_id!==bridge.row.epochId))||
+     await completionProof(observedVersion,action,row)!==action.proof||!valid())return held();
   const epoch='normal_pilot296_'+crypto.randomUUID(),now=new Date().toISOString();
   // One unique child per predecessor, even on concurrent calls, ACK loss or
   // replay after the child completes. Keep A, B, their epochs and audit intact.
   const audit=db.prepare(observation(action)+`
    INSERT INTO admin_audit(id,action,entity_key,reason,before_json,after_json,created_at)
-   SELECT ?,?,?,?,json_set(a.before_json,'$.predecessorJobId',?,'$.proof',?),${action.roundId?"json_object('epoch',?,'version',?,'roundId',?)":"json_object('epoch',?,'version',?)"},?
+   SELECT ?,?,?,?,json_set(a.before_json,'$.predecessorJobId',?,'$.proof',?),${bridge?"json_object('epoch',?,'version',?,'bridgeFromVersion',?)":action.roundId?"json_object('epoch',?,'version',?,'roundId',?)":"json_object('epoch',?,'version',?)"},?
    FROM observed t JOIN admin_audit a ON a.id=t.audit_id
    WHERE ${complete} AND t.epoch_id=? AND t.revision=? AND t.proof_inputs=?
      AND NOT EXISTS(SELECT 1 FROM admin_audit child WHERE child.id=?)
-     AND NOT EXISTS(SELECT 1 FROM admin_audit existing WHERE existing.action IN (?,?) AND existing.entity_key=?)${receiptPredicate}`);
+     AND NOT EXISTS(SELECT 1 FROM admin_audit existing WHERE existing.action IN (?,?) AND existing.entity_key=?)${receiptPredicate}
+     ${bridge?`AND ${bridge.guard.sql}`:''}`);
   const auditId='issue296:serial:'+action.jobId;
-  const insert=audit.bind(...bindings(env,action,version),auditId,serialAuditAction,action.nextJobId,action.fingerprint,
-   action.jobId,action.proof,epoch,version,...(action.roundId?[action.roundId]:[]),now,row.epoch_id,row.revision,row.proof_inputs,auditId,parkedAuditAction,serialAuditAction,action.nextJobId,...receiptArgs);
+  const insert=audit.bind(...bindings(env,action,observedVersion),auditId,serialAuditAction,action.nextJobId,action.fingerprint,
+   action.jobId,action.proof,epoch,version,...(bridge?[bridge.version]:action.roundId?[action.roundId]:[]),now,row.epoch_id,row.revision,row.proof_inputs,
+   auditId,parkedAuditAction,serialAuditAction,action.nextJobId,...receiptArgs,...(bridge?.guard.args??[]));
   const [arm,admit]=normalExpenseEpochStatements(env,epoch,now,action.nextJobId,row.epoch_id);
   const changed=db.prepare("SELECT CASE WHEN changes()=1 THEN 1 ELSE json_extract('invalid','$') END AS ok");
   if(!arm||!admit||!valid())return held();

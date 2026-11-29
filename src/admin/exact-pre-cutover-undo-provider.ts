@@ -1,8 +1,9 @@
 import type {Env} from '../types';
-import {batchGetSheetEffectiveSerialValues,batchGetSheetFormulaValues,getSpreadsheetSheetProperties,type ContinuousSheetsReadPolicy} from '../sheets/client';
+import {getSpreadsheetSheetProperties} from '../sheets/client';
+import {batchGetExactSheetValues} from '../sheets/exact-range-read';
 import {dailyCancelTombstone} from '../sheets/continuous-daily-cancel-evidence';
 import {assertContinuousDailyActivated} from '../sheets/continuous-daily-route';
-import {readContinuousReportHealth} from '../sheets/continuous-report-health';
+import {readContinuousReportHealth,type ContinuousReportReadPolicy} from '../sheets/continuous-report-health';
 import type {ReviewRequestBudget} from '../sheets/review-request-budget';
 import type {ExactUndoPreimage} from './exact-pre-cutover-undo-claim';
 
@@ -78,7 +79,7 @@ export async function verifyExactUndoProviderBoundary(env:Env,evidence:ExactUndo
  const names=[env.SHEET_EXPENSE_DAILY,daily.sheet,env.SHEET_EXPENSE_RAW,env.CONTINUOUS_RAW_SHEET,
   env.SHEET_PURCHASE_DETAILS||'รายละเอียดการซื้อ',env.CONTINUOUS_DETAIL_SHEET];
  if(names.some(name=>!name)||new Set(names).size!==wanted.length)return false;
- const policy:ContinuousSheetsReadPolicy={kind:'continuous-expense',budget,exactRanges:true};
+ const policy:ContinuousReportReadPolicy={kind:'continuous-expense',budget,exactRanges:true};
  const legacy=await db.prepare("SELECT legacy_sheet_id FROM continuous_daily_cutovers WHERE spreadsheet_id=? AND state='ACTIVE'")
   .bind(book).first<{legacy_sheet_id:number}>();
  const select=(all:SheetGrid[])=>names.map(name=>{
@@ -105,8 +106,8 @@ export async function verifyExactUndoProviderBoundary(env:Env,evidence:ExactUndo
  const target=new RegExp(`(?:^|[^A-Za-z0-9_-])(?:${ids.join('|')})(?=$|[^A-Za-z0-9_-])`);
  const tombstone=await dailyCancelTombstone(evidence.claim_token);
  const a1=ranges.map(value=>value.range);
- const formula=await batchGetSheetFormulaValues(env,a1,policy);
- const effective=await batchGetSheetEffectiveSerialValues(env,a1,policy);
+ const formula=await batchGetExactSheetValues(env,a1,'FORMULA',policy);
+ const effective=await batchGetExactSheetValues(env,a1,'EFFECTIVE',policy);
  if(!stable()||formula.length!==ranges.length||effective.length!==ranges.length)return false;
  for(const [index,{spec,grid}] of ranges.entries()){
   for(const values of [formula[index],effective[index]]){

@@ -1,0 +1,53 @@
+import type {Env} from '../types';
+import {fetchWithTimeout} from '../shared/async';
+import {numberEnv} from '../shared/env';
+import {readSheetsBody} from './bounded-response';
+import type {ContinuousSheetsReadPolicy} from './client';
+import {getGoogleAccessToken} from './google-auth';
+
+type BatchSheetValues={spreadsheetId?:string;valueRanges?:Array<{range?:string;majorDimension?:string;values?:unknown[][]}>};
+
+function normalizeSheetRange(value:unknown):string|null{
+ if(typeof value!=='string')return null;
+ const boundary=value.lastIndexOf('!');
+ const title=value.slice(0,boundary),cells=value.slice(boundary+1);
+ if(boundary<1||!/^[A-Z]+[1-9]\d*(?::[A-Z]+[1-9]\d*)?$/.test(cells))return null;
+ const normalized=title.startsWith("'")&&title.endsWith("'")?title.slice(1,-1).replaceAll("''","'"):title;
+ return JSON.stringify([normalized,cells.includes(':')?cells:`${cells}:${cells}`]);
+}
+
+export function exactBatchSheetValues(book:string,ranges:string[],response:BatchSheetValues):unknown[][][]{
+ const entries=response?.valueRanges;
+ if(response?.spreadsheetId!==book||!Array.isArray(entries)||entries.length!==ranges.length)throw Error('SHEETS_VALUES_IDENTITY_UNVERIFIED');
+ return ranges.map((range,index)=>{
+  const entry=entries[index],requested=normalizeSheetRange(range);
+  if(!requested||normalizeSheetRange(entry?.range)!==requested||entry?.majorDimension!=='ROWS'||
+     (entry.values!==undefined&&(!Array.isArray(entry.values)||entry.values.some(row=>!Array.isArray(row)))))throw Error('SHEETS_VALUES_IDENTITY_UNVERIFIED');
+  return entry.values??[];
+ });
+}
+
+/** One paced read for recovery evidence with verified response identity. */
+export async function batchGetExactSheetValues(env:Env,ranges:string[],mode:'FORMULA'|'EFFECTIVE',policy:ContinuousSheetsReadPolicy):Promise<unknown[][][]>{
+ if(!ranges.length)return [];
+ const book=env.GOOGLE_SPREADSHEET_ID,db=env.DB;
+ if(!book)throw Error('SHEETS_VALUES_IDENTITY_UNVERIFIED');
+ const token=await getGoogleAccessToken(env,policy.budget,policy.oauthLease);
+ if(env.DB!==db||env.GOOGLE_SPREADSHEET_ID!==book)throw Error('SHEETS_VALUES_IDENTITY_UNVERIFIED');
+ const query=new URLSearchParams({majorDimension:'ROWS',valueRenderOption:mode==='FORMULA'?'FORMULA':'UNFORMATTED_VALUE',
+  dateTimeRenderOption:mode==='FORMULA'?'FORMATTED_STRING':'SERIAL_NUMBER'});
+ for(const range of ranges)query.append('ranges',range);
+ const timeout=numberEnv(env.EXTERNAL_API_TIMEOUT_MS,15000),deadline=Date.now()+timeout;
+ policy.budget?.consumeRead();
+ const label='Google Sheets exact range GET';
+ const response=await fetchWithTimeout(`https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(book)}/values:batchGet?${query}`,{
+  method:'GET',headers:{authorization:`Bearer ${token}`},redirect:'manual',
+ },timeout,label);
+ if(!response.ok){
+  void response.body?.cancel().catch(()=>{});
+  throw Error('SHEETS_EXACT_RANGE_READ_FAILED');
+ }
+ const body=await readSheetsBody(response,deadline-Date.now(),label);
+ if(env.DB!==db||env.GOOGLE_SPREADSHEET_ID!==book)throw Error('SHEETS_VALUES_IDENTITY_UNVERIFIED');
+ return exactBatchSheetValues(book,ranges,JSON.parse(new TextDecoder().decode(body)) as BatchSheetValues);
+}

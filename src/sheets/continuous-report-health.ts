@@ -5,6 +5,7 @@ import {columnName} from './daily-expense';
 import {combinedLedgerSpillFormulas} from '../../scripts/combined-ledger-report-formulas.mjs';
 import {publicationSnapshotRange,type PublicationBatchSnapshot} from './publication-batch-snapshot';
 import {knownProviderFormulaEquivalent,knownProviderFormulaVariants} from './provider-formula-variants';
+import {batchGetExactSheetValues} from './exact-range-read';
 
 const rawView='V52_EXPENSE_RAW_ALL',detailView='V52_PURCHASE_DETAIL_ALL',clean='97_EXPENSE_CLEAN';
 const expectedHeaders=['Date','Expense_ID / Legacy row','Description','Amount','Wallet','Category','Source','Sales_Addback_Basis'];
@@ -12,6 +13,12 @@ const blank=(x:unknown)=>x===undefined||x===null||x==='';
 const error=(x:unknown)=>typeof x==='string'&&/^#(?:REF!|N\/A|ERROR!|DIV\/0!|VALUE!|NUM!|NAME\?|NULL!)/i.test(x);
 const sha256=async(value:string)=>Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',new TextEncoder().encode(value))),v=>v.toString(16).padStart(2,'0')).join('');
 const quote=(s:string)=>`'${s.replace(/'/g,"''")}'`;
+export type ContinuousReportReadPolicy=ContinuousSheetsReadPolicy&{readonly exactRanges?:true};
+function readReportValues(env:Env,ranges:string[],mode:'FORMULA'|'EFFECTIVE',policy:ContinuousReportReadPolicy){
+ if(policy.exactRanges)return batchGetExactSheetValues(env,ranges,mode,policy);
+ const read=mode==='FORMULA'?batchGetSheetFormulaValues:batchGetSheetEffectiveSerialValues;
+ return read(env,ranges,policy);
+}
 export type SheetProperty={sheetId:number;title:string;rowCount:number;columnCount:number};
 type ReportManifestEntry={sheetId:number;sheetName:string;row:number;column:number;after:string};
 export type FormulaGroup={sheet:SheetProperty;minRow:number;maxRow:number;minColumn:number;maxColumn:number;entries:ReportManifestEntry[]};
@@ -36,9 +43,9 @@ export async function planInstalledReportFormulas(env:Env,allSheets:SheetPropert
  const grouped=[...groups.values()];if(grouped.length>10)throw Error('REPORT_HEALTH_MANIFEST');
  if(env.DB!==db||env.GOOGLE_SPREADSHEET_ID!==book)throw Error('REPORT_HEALTH_READ');return grouped;
 }
-export async function verifyInstalledReportFormulas(env:Env,allSheets:SheetProperty[],policy:ContinuousSheetsReadPolicy=continuousSheetsReadPolicy,snapshot?:PublicationBatchSnapshot):Promise<SheetProperty[]>{
+export async function verifyInstalledReportFormulas(env:Env,allSheets:SheetProperty[],policy:ContinuousReportReadPolicy=continuousSheetsReadPolicy,snapshot?:PublicationBatchSnapshot):Promise<SheetProperty[]>{
  const db=env.DB,book=env.GOOGLE_SPREADSHEET_ID,grouped=await planInstalledReportFormulas(env,allSheets);
- const values=snapshot?grouped.map(g=>publicationSnapshotRange(snapshot,g.sheet.sheetId,g.minRow,g.maxRow,g.minColumn,g.maxColumn,'FORMULA')):await batchGetSheetFormulaValues(env,grouped.map(g=>`${quote(g.sheet.title)}!${columnName(g.minColumn)}${g.minRow}:${columnName(g.maxColumn)}${g.maxRow}`),policy);
+ const values=snapshot?grouped.map(g=>publicationSnapshotRange(snapshot,g.sheet.sheetId,g.minRow,g.maxRow,g.minColumn,g.maxColumn,'FORMULA')):await readReportValues(env,grouped.map(g=>`${quote(g.sheet.title)}!${columnName(g.minColumn)}${g.minRow}:${columnName(g.maxColumn)}${g.maxRow}`),'FORMULA',policy);
  if(env.DB!==db||env.GOOGLE_SPREADSHEET_ID!==book||values.length!==grouped.length)throw Error('REPORT_HEALTH_READ');
  for(let i=0;i<grouped.length;i++){
   const g=grouped[i]!,rows=values[i];if(!Array.isArray(rows)||rows.length>g.maxRow-g.minRow+1||rows.some(r=>!Array.isArray(r)||r.length>g.maxColumn-g.minColumn+1))throw Error('REPORT_HEALTH_READ');
@@ -82,7 +89,7 @@ export function verifyContinuousReportRows(rows:ReportRows,expected?:ReportExpec
 
 /** Bounded health read; errors, missing rows, duplicate IDs and report spill
  * capacity are held. This is a point-in-time check, not a collaborator lock. */
-export async function readContinuousReportHealth(env:Env,expected?:ReportExpectation,publication?:{dailySheet:string},policy:ContinuousSheetsReadPolicy=continuousSheetsReadPolicy,snapshot?:PublicationBatchSnapshot):Promise<'OK'|'CAPACITY'>{
+export async function readContinuousReportHealth(env:Env,expected?:ReportExpectation,publication?:{dailySheet:string},policy:ContinuousReportReadPolicy=continuousSheetsReadPolicy,snapshot?:PublicationBatchSnapshot):Promise<'OK'|'CAPACITY'>{
  const db=env.DB,book=env.GOOGLE_SPREADSHEET_ID,raw=env.CONTINUOUS_RAW_SHEET,detail=env.CONTINUOUS_DETAIL_SHEET;
  if(!book||!raw||!detail||env.SHEET_EXPENSE_RAW!=='V52_EXPENSE_RAW'||(env.SHEET_PURCHASE_DETAILS||'รายละเอียดการซื้อ')!=='รายละเอียดการซื้อ')throw Error('REPORT_HEALTH_SCOPE');
  const manifest=await db.prepare("SELECT manifest_json,manifest_digest FROM continuous_report_cutover_attempts WHERE spreadsheet_id=? AND stage='VIEWS' AND state='VERIFIED'").bind(book).first<{manifest_json:string;manifest_digest:string}>();
@@ -97,10 +104,10 @@ export async function readContinuousReportHealth(env:Env,expected?:ReportExpecta
  if(new Set(grids.map(g=>g.sheetId)).size!==names.length||grids.slice(0,4).some(g=>g.rowCount>5000)||grids[4]!.rowCount<grids[0]!.rowCount+grids[1]!.rowCount-1||grids[5]!.rowCount<grids[2]!.rowCount+grids[3]!.rowCount-1||grids[6]!.rowCount!==4500||grids[6]!.columnCount<8)throw Error('REPORT_HEALTH_CAPACITY');
  if(publication&&(!publication.dailySheet||publication.dailySheet!==env.CONTINUOUS_DAILY_SHEET))throw Error('REPORT_HEALTH_SCOPE');
  const expectedFormula=combinedLedgerSpillFormulas({rawNew:raw,detailNew:detail,rawCombined:rawView,detailCombined:detailView,rawOldRows:grids[0]!.rowCount,rawNewRows:grids[1]!.rowCount,detailOldRows:grids[2]!.rowCount,detailNewRows:grids[3]!.rowCount,...publication?{publishedDaily:publication.dailySheet}:{}});
- const formulas=snapshot?[publicationSnapshotRange(snapshot,grids[4]!.sheetId,1,1,1,1,'FORMULA'),publicationSnapshotRange(snapshot,grids[5]!.sheetId,1,1,1,1,'FORMULA')]:await batchGetSheetFormulaValues(env,[`'${rawView}'!A1`,`'${detailView}'!A1`],policy);
+ const formulas=snapshot?[publicationSnapshotRange(snapshot,grids[4]!.sheetId,1,1,1,1,'FORMULA'),publicationSnapshotRange(snapshot,grids[5]!.sheetId,1,1,1,1,'FORMULA')]:await readReportValues(env,[`'${rawView}'!A1`,`'${detailView}'!A1`],'FORMULA',policy);
  if(formulas.length!==2||!knownProviderFormulaEquivalent(formulas[0]?.[0]?.[0],expectedFormula.raw)||!knownProviderFormulaEquivalent(formulas[1]?.[0]?.[0],expectedFormula.detail))throw Error('REPORT_HEALTH_FORMULA');
  const reportSheets=await verifyInstalledReportFormulas(env,allSheets,policy,snapshot);
- const values=snapshot?[publicationSnapshotRange(snapshot,grids[6]!.sheetId,1,4500,1,8,'EFFECTIVE'),publicationSnapshotRange(snapshot,grids[4]!.sheetId,1,grids[4]!.rowCount,1,1,'EFFECTIVE'),publicationSnapshotRange(snapshot,grids[5]!.sheetId,1,grids[5]!.rowCount,1,2,'EFFECTIVE')]:await batchGetSheetEffectiveSerialValues(env,[`'${clean}'!A1:H4500`,`'${rawView}'!A1:A${grids[4]!.rowCount}`,`'${detailView}'!A1:B${grids[5]!.rowCount}`],policy);
+ const values=snapshot?[publicationSnapshotRange(snapshot,grids[6]!.sheetId,1,4500,1,8,'EFFECTIVE'),publicationSnapshotRange(snapshot,grids[4]!.sheetId,1,grids[4]!.rowCount,1,1,'EFFECTIVE'),publicationSnapshotRange(snapshot,grids[5]!.sheetId,1,grids[5]!.rowCount,1,2,'EFFECTIVE')]:await readReportValues(env,[`'${clean}'!A1:H4500`,`'${rawView}'!A1:A${grids[4]!.rowCount}`,`'${detailView}'!A1:B${grids[5]!.rowCount}`],'EFFECTIVE',policy);
  const allAgain=snapshot?snapshot.metadata:await getSpreadsheetSheetProperties(env,policy),again=select(allAgain),reportsAgain=reportSheets.map(s=>allAgain.find(x=>x.sheetId===s.sheetId&&x.title===s.title));
  if(env.DB!==db||env.GOOGLE_SPREADSHEET_ID!==book||env.CONTINUOUS_RAW_SHEET!==raw||env.CONTINUOUS_DETAIL_SHEET!==detail||publication&&env.CONTINUOUS_DAILY_SHEET!==publication.dailySheet||JSON.stringify(grids)!==JSON.stringify(again)||JSON.stringify(reportSheets)!==JSON.stringify(reportsAgain)||values.length!==3||values[1]?.[0]?.[0]!=='Expense_ID'||values[2]?.[0]?.[0]!=='Purchase_Item_ID')throw Error('REPORT_HEALTH_READ');
  const status=verifyContinuousReportRows({clean:values[0]!,rawIds:values[1]!,detailIds:values[2]!},expected);if(status==='INVALID')throw Error('REPORT_HEALTH_UNVERIFIED');return status;

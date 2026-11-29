@@ -14,6 +14,7 @@ const {verifyExactUndoProviderBoundary} = require('../dist/admin/exact-pre-cutov
 const {dailyCancelTombstone} = require('../dist/sheets/continuous-daily-cancel-evidence.js');
 const {ReviewRequestBudget} = require('../dist/sheets/review-request-budget.js');
 const client = require('../dist/sheets/client.js');
+const exactReader = require('../dist/sheets/exact-range-read.js');
 const report = require('../dist/sheets/continuous-report-health.js');
 const workerVersion = 'aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa';
 const style = 'b'.repeat(64);
@@ -184,21 +185,50 @@ test('lost final commit acknowledgement is readable without permitting another n
 test('strict Sheets reads require exact workbook, ranges and row dimensions, including empty ranges',()=>{
  const requested=["'รายวัน'!X4:X100", "'raw'!Z2:Z100"];
  const valueRanges=[{range:"'รายวัน'!X4:X100",majorDimension:'ROWS'},{range:'raw!Z2:Z100',majorDimension:'ROWS',values:[['value']]}];
- assert.deepEqual(client.exactBatchSheetValues('fixture-book',requested,{spreadsheetId:'fixture-book',valueRanges}),[[],[['value']]]);
+ assert.deepEqual(exactReader.exactBatchSheetValues('fixture-book',requested,{spreadsheetId:'fixture-book',valueRanges}),[[],[['value']]]);
  for(const response of [
   {spreadsheetId:'other-book',valueRanges},
   {spreadsheetId:'fixture-book',valueRanges:[{},{}]},
   {spreadsheetId:'fixture-book',valueRanges:[...valueRanges].reverse()},
   {spreadsheetId:'fixture-book',valueRanges:[{...valueRanges[0],majorDimension:'COLUMNS'},valueRanges[1]]},
   {spreadsheetId:'fixture-book',valueRanges:[{...valueRanges[0],range:"'รายวัน'!X4:X99"},valueRanges[1]]},
- ])assert.throws(()=>client.exactBatchSheetValues('fixture-book',requested,response),/IDENTITY_UNVERIFIED/);
+ ])assert.throws(()=>exactReader.exactBatchSheetValues('fixture-book',requested,response),/IDENTITY_UNVERIFIED/);
+});
+
+test('exact provider read uses a single bounded request and rejects target binding changes',async()=>{
+ const oauth=require('../dist/sheets/google-auth.js'),network=require('../dist/shared/async.js');
+ const savedToken=oauth.getGoogleAccessToken,savedFetch=network.fetchWithTimeout;
+ const env={DB:{},GOOGLE_SPREADSHEET_ID:'fixture-book'},range="'draft'!X4:Y100";
+ const policy={kind:'continuous-expense',budget:new ReviewRequestBudget(40)};
+ try{
+  oauth.getGoogleAccessToken=async()=> 'synthetic-token';
+  let moved=false,calls=0;
+  network.fetchWithTimeout=async(value,init,timeout)=>{
+   calls++;
+   const url=new URL(value);
+   assert.equal(url.origin,'https://sheets.googleapis.com');
+   assert.equal(url.pathname,'/v4/spreadsheets/fixture-book/values:batchGet');
+   assert.deepEqual(url.searchParams.getAll('ranges'),[range]);
+   assert.equal(url.searchParams.get('majorDimension'),'ROWS');
+   assert.equal(url.searchParams.get('valueRenderOption'),'UNFORMATTED_VALUE');
+   assert.equal(url.searchParams.get('dateTimeRenderOption'),'SERIAL_NUMBER');
+   assert.equal(init.redirect,'manual');assert.equal(timeout,15000);
+   if(moved)env.GOOGLE_SPREADSHEET_ID='moved-book';
+   return Response.json({spreadsheetId:'fixture-book',valueRanges:[{range:'draft!X4:Y100',majorDimension:'ROWS'}]});
+  };
+  assert.deepEqual(await exactReader.batchGetExactSheetValues(env,[range],'EFFECTIVE',policy),[[]]);
+  assert.equal(calls,1);assert.equal(policy.budget.used,1);
+  moved=true;
+  await assert.rejects(exactReader.batchGetExactSheetValues(env,[range],'EFFECTIVE',policy),/IDENTITY_UNVERIFIED/);
+  assert.equal(calls,2);assert.equal(policy.budget.used,2);
+ }finally{oauth.getGoogleAccessToken=savedToken;network.fetchWithTimeout=savedFetch;}
 });
 
 for(const mode of ['clear','hidden-carrier','exact-tombstone','anonymous-same-day','anonymous-undated','anonymous-invalid-date','anonymous-credit-posting','provider-view-mismatch','short-response','grid-drift']){
  test(`provider boundary ${mode} evaluates markers, legacy rows, reports and grid identity`,async()=>{
   const h=await fixture();
-  const methods=['getSpreadsheetSheetProperties','batchGetSheetEffectiveSerialValues','batchGetSheetFormulaValues'];
-  const saved=Object.fromEntries(methods.map(name=>[name,client[name]])),readReport=report.readContinuousReportHealth;
+  const savedGrid=client.getSpreadsheetSheetProperties,savedExactRead=exactReader.batchGetExactSheetValues;
+  const readReport=report.readContinuousReportHealth;
   try{
    Object.assign(h.env,{
     STABLE_PHASE1_ENABLED:'true',STABLE_CANCELLATION_PREIMAGE_ENABLED:'true',CONTINUOUS_DAILY_ENABLED:'true',
@@ -235,8 +265,7 @@ for(const mode of ['clear','hidden-carrier','exact-tombstone','anonymous-same-da
     return [];
    });
    // Use Promise.all because the test carrier for the exact operation is hashed.
-   client.batchGetSheetFormulaValues=async(_env,ranges)=>mode==='short-response'?[]:Promise.all(await fill(ranges,true));
-   client.batchGetSheetEffectiveSerialValues=async(_env,ranges)=>Promise.all(await fill(ranges,false));
+   exactReader.batchGetExactSheetValues=async(_env,ranges,render)=>mode==='short-response'?[]:Promise.all(await fill(ranges,render==='FORMULA'));
    report.readContinuousReportHealth=async(_env,expected)=>{
     reportReads++;
     assert.deepEqual(expected,{expenseId:'exp_fixture',absent:true,absentFromViews:true});
@@ -246,7 +275,7 @@ for(const mode of ['clear','hidden-carrier','exact-tombstone','anonymous-same-da
    if(mode==='anonymous-credit-posting')evidence.source_payment='kbank';
    assert.equal(await verifyExactUndoProviderBoundary(h.env,evidence,new ReviewRequestBudget(40)),mode==='clear');
    if(mode==='clear')assert.equal(reportReads,1);
-  }finally{Object.assign(client,saved);report.readContinuousReportHealth=readReport;h.close();}
+  }finally{client.getSpreadsheetSheetProperties=savedGrid;exactReader.batchGetExactSheetValues=savedExactRead;report.readContinuousReportHealth=readReport;h.close();}
  });
 }
 

@@ -16,9 +16,11 @@
 
 งานต่อของ #348 ในเครื่องทดสอบให้ผู้ใช้เติมข้อมูลที่ขาดในเอกสารสลิปเดิมเมื่อยืนยันการจ่ายได้ จากนั้นตรวจรายการและหมวดใน draft ผู้ใช้ยืนยันหมวด General ที่ระบบเสนอได้ด้วยการเลือกหมวดนั้น แล้วกด Save เอง หากหลักฐานการจ่ายไม่ผ่าน ระบบพักรายการโดยไม่บันทึกค่าใช้จ่าย ดู [ขั้นตอนใน LINE](05_LINE_FLEX_FLOW_TH.md#รูปภาพ) และ [แผนผังหน้า 2](system-flow/system-map.html#p2)
 
-ทางตรวจ [DAILY เดิมของ #296](ISSUE296_EXACT_HELD_DAILY_TH.md#probe-แบบอ่านอย่างเดียวด้วยสำเนาหลังเหตุ) ผูกหลักฐานสำเนาหลังเหตุกับกริดหลักและรุ่น Worker. เมื่อปิด operator และมีเพียง pin อ่านจะใช้ PROBE. ทางบันทึกผลย้อนหลังต้องมี pin แยกและ trigger จาก release migration `0068_issue296_historical_daily_audit.sql` จึงบันทึก DAILY, preimage และ audit ใน D1 พร้อมกันโดยคง claim เดิม. ผลตรวจสดต้องอ้างรันจาก Environment production.
+ทางตรวจ [DAILY เดิมของ #296](ISSUE296_EXACT_HELD_DAILY_TH.md#probe-แบบอ่านอย่างเดียวด้วยสำเนาหลังเหตุ) ผูกหลักฐานสำเนาหลังเหตุกับกริดหลักและรุ่น Worker. ทางบันทึกผลย้อนหลังต้องมี pin แยกและ trigger จาก release migration `0068_issue296_historical_daily_audit.sql` จึงบันทึก DAILY, preimage และ audit ใน D1 พร้อมกันโดยคง claim เดิม. ผลตรวจสดต้องอ้างรันจาก Environment production.
 
 Workflow #296 รองรับ `PROBE` → `SETTLE_HISTORICAL` → `INSPECT_HISTORICAL` และ [การจองงานแรกจากหลักฐานย้อนหลัง](ISSUE296_NORMAL_QUEUE_PILOT_TH.md#ส่งต่องานแรกจากหลักฐานย้อนหลัง) ภายใต้คำอนุมัติและ profile แยกกัน. การติดตามงานนอก sealed round ใช้ release schema `0068` และอ่าน audit เดิมเมื่อคำตอบหาย. หาก INSPECT ยืนยันผล SETTLE ไม่ได้ ตัวรันบันทึกเฉพาะสถานะ HTTP, ผล และรหัสขั้นที่อนุญาตตาม [คู่มือ #296](ISSUE296_EXACT_HELD_DAILY_TH.md#ตรวจกริดและบันทึกผลหนึ่งครั้ง). เกณฑ์การเปิด pilot และการกระทบยอดจริงยังอ้างหลักฐาน Production ของแต่ละรอบ.
+
+Worker ที่รองรับ `CHECK_HISTORICAL_SETTLEMENT` ใช้ได้ทั้ง `PROBE` และคำสั่งตรวจใหม่นี้บน profile เดิมที่ปิดสิทธิ์ SETTLE และมีเพียง pin อ่าน. ขั้นตรวจจบที่ `READY_BEFORE_BATCH` หรือ `HELD` โดยไม่ส่ง batch ที่บันทึก D1 และไม่เขียน Sheets. ผลตรวจสดต้องอ้างรันที่อนุมัติแยกใน Environment `production`. [ขั้นตอนตรวจ](ISSUE296_EXACT_HELD_DAILY_TH.md#ตรวจความพร้อมก่อน-batch-แบบอ่านอย่างเดียว)
 
 [โหมดเปิด SETTLE สำหรับเหตุเดิม](ISSUE296_EXACT_HELD_DAILY_TH.md#เปิดสิทธิ์บน-worker-สำหรับเหตุเดียว) จำกัด Preflight และ Deploy ด้วย SHA, Worker ที่รับทราฟฟิกทั้งหมด, backup/restore และหลักฐาน D1. อนุญาตให้เปลี่ยนค่าที่ตั้งไว้สี่ชื่อโดยใช้ pin จาก Environment `production`. สถานะการเปิดใช้ต้องอ้างผลรันและ readback ของ Worker จริง.
 

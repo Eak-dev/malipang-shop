@@ -18,7 +18,7 @@ type Operation =
  | {action:'INSPECT_HISTORICAL';fingerprint:string}
  | {action:'PROBE';fingerprint:string;historicalReceipt?:HistoricalDailyReceipt}
  | ({action:'SETTLE'}&SettlementObservations)
- | ({action:'SETTLE_HISTORICAL';historicalReceipt:HistoricalDailyReceipt}&SettlementObservations);
+ | ({action:'SETTLE_HISTORICAL'|'CHECK_HISTORICAL_SETTLEMENT';historicalReceipt:HistoricalDailyReceipt}&SettlementObservations);
 const hash = /^[a-f0-9]{64}$/;
 export function parseExactDailyOperation(value:unknown):Operation|null {
  if(!value || typeof value!=='object' || Array.isArray(value))return null;
@@ -34,9 +34,9 @@ export function parseExactDailyOperation(value:unknown):Operation|null {
  if(typeof body.preimageDigest==='string'&&hash.test(body.preimageDigest)&&body.externalWritersFenced===true&&body.ownerSupervising===true){
   const observations={fingerprint:body.fingerprint,preimageDigest:body.preimageDigest,externalWritersFenced:true,ownerSupervising:true} as const;
   if(body.action==='SETTLE'&&n===5)return {action:'SETTLE',...observations};
-  if(body.action==='SETTLE_HISTORICAL'&&n===6){
+  if((body.action==='SETTLE_HISTORICAL'||body.action==='CHECK_HISTORICAL_SETTLEMENT')&&n===6){
    const historicalReceipt=parseHistoricalDailyReceipt(body.historicalReceipt);
-   if(historicalReceipt?.incidentFingerprint===body.fingerprint)return {action:'SETTLE_HISTORICAL',...observations,historicalReceipt};
+   if(historicalReceipt?.incidentFingerprint===body.fingerprint)return {action:body.action,...observations,historicalReceipt};
   }
  }
  return null;
@@ -67,8 +67,9 @@ export function dailyIncidentScope(env:IncidentEnv):string{
  return JSON.stringify([env.CF_VERSION_METADATA?.id,...scopeKeys.map(k=>env[k])]);
 }
 const off=(value:string|undefined)=>value===undefined||value==='false';
-const storedPreimage=`SELECT preimage_digest FROM stable_expense_projection_preimages WHERE spreadsheet_id=?
- AND entity_type='EXPENSE' AND entity_id=? AND projection='DAILY' AND sheet_id=? AND sheet_name=?
+const dailyPreimageKey="spreadsheet_id=? AND entity_type='EXPENSE' AND entity_id=? AND projection='DAILY'";
+const storedPreimage=`SELECT preimage_digest FROM stable_expense_projection_preimages WHERE ${dailyPreimageKey}
+ AND sheet_id=? AND sheet_name=?
  AND source_version=? AND source_digest=? AND preimage_width=?`;
 const historicalAuditAction='ISSUE296_HISTORICAL_DAILY_SETTLED';
 const historicalAuditReason='APPROVED_HISTORICAL_DAILY_RECEIPT';
@@ -127,23 +128,25 @@ export async function operateExactDailySettlement(env:IncidentEnv,operation:Oper
  const receiptPin=env.EXACT_DAILY_HISTORICAL_RECEIPT_SHA256;
  const probeOnly=receiptPin!==undefined;
  const settlementPin=env.EXACT_DAILY_HISTORICAL_SETTLEMENT_SHA256;
+ const checkOnly=operation.action==='CHECK_HISTORICAL_SETTLEMENT';
  const scope=()=>dailyIncidentScope(env);
  const initial=scope(),stable=()=>env.DB===db&&scope()===initial;
  let stage='CONFIG',dispatched=false;
  const held=()=>({ok:false,outcome:dispatched?'UNCERTAIN' as const:'HELD' as const,stage});
  if(!expectedVersion || env.CF_VERSION_METADATA?.id!==expectedVersion || !book ||
     (!probeOnly&&env.EXACT_DAILY_SETTLEMENT_ENABLED!=='true') || env.STABLE_PHASE1_ENABLED!=='true' ||
+    (checkOnly&&(!probeOnly||!off(env.EXACT_DAILY_SETTLEMENT_ENABLED)||settlementPin!==undefined)) ||
     env.STABLE_CANCELLATION_PREIMAGE_ENABLED!=='true' || env.STABLE_SHEETS_PACING_ENABLED!=='true' ||
     env.CONTINUOUS_DAILY_ENABLED!=='true' || !['true','false'].includes(env.STABLE_RECOVERY_GATE_ENABLED??'') ||
     ![env.CONTINUOUS_PUBLICATION_ENABLED,env.CONTINUOUS_NORMAL_NOTICE_HANDOFF_ENABLED,
       env.CONTINUOUS_CANARY_OPERATOR_ENABLED,env.CANARY_UNWRITTEN_RECOVERY_ENABLED].every(off))return held();
  try {
-  const historical=operation.action==='PROBE'||operation.action==='SETTLE_HISTORICAL'?operation.historicalReceipt:undefined;
+  const historical=operation.action==='PROBE'||operation.action==='SETTLE_HISTORICAL'||checkOnly?operation.historicalReceipt:undefined;
   if(probeOnly||historical){
    stage='HISTORICAL_RECEIPT';
    if(operation.action==='INSPECT_HISTORICAL'){
     if(env.EXACT_DAILY_SETTLEMENT_ENABLED!=='true'||!receiptPin||!hash.test(receiptPin))return held();
-   }else if((operation.action!=='PROBE'&&operation.action!=='SETTLE_HISTORICAL')||
+   }else if((operation.action!=='PROBE'&&operation.action!=='SETTLE_HISTORICAL'&&!checkOnly)||
     !historical||!receiptPin||!hash.test(receiptPin)||historical.incidentFingerprint!==operation.fingerprint||
     await historicalDailyReceiptDigest(historical)!==receiptPin||!stable())return held();
   }
@@ -158,7 +161,7 @@ export async function operateExactDailySettlement(env:IncidentEnv,operation:Oper
    if(!historical||!receiptPin||!settlementPin||!hash.test(settlementPin)||
     await historicalDailySettlementDigest(operation.fingerprint,receiptPin,operation.preimageDigest)!==settlementPin||!stable())return held();
   }
-  if(operation.action==='SETTLE_HISTORICAL'||operation.action==='INSPECT_HISTORICAL'){
+  if(operation.action==='SETTLE_HISTORICAL'||operation.action==='INSPECT_HISTORICAL'||checkOnly){
    stage='HISTORICAL_AUDIT_GUARD';
    if(!await db.prepare(`SELECT 1 AS ok WHERE ${historicalAuditGuard}`).first()||!stable())return held();
   }
@@ -208,12 +211,22 @@ export async function operateExactDailySettlement(env:IncidentEnv,operation:Oper
    sheetName:e.sheet_name,version:e.source_version,sourceDigest:e.source_digest,row,width:e.before_columns});
   if(!preimage||!stable())return held();
   const guard=exactEvidenceGuard(e);
+  const pending=`spreadsheet_id=? AND entity_type='EXPENSE' AND projection='DAILY' AND entity_id=? AND operation_token=?
+    AND state='IN_FLIGHT' AND ${guard.sql} AND NOT EXISTS(SELECT 1 FROM admin_audit WHERE id=?)`;
+  const pendingArgs=[book,e.entity_id,e.claim_token,...guard.args,historicalAuditId(e)];
+  if(checkOnly){
+   // Recheck the write predicate with SELECT only and stop before the settlement batch.
+   const ready=await db.prepare(`SELECT 1 AS ready FROM stable_projection_writes WHERE ${pending}
+    AND ${historicalAuditGuard}
+    AND NOT EXISTS(SELECT 1 FROM stable_expense_projection_preimages WHERE ${dailyPreimageKey})`).bind(...pendingArgs,book,e.entity_id).first();
+   if(!ready||!stable())return held();
+   return {ok:true,outcome:'READY_BEFORE_BATCH' as const,fingerprint,preimageDigest,historicalReceiptDigest:receiptPin};
+  }
   const audit=operation.action==='SETTLE_HISTORICAL'&&receiptPin&&settlementPin?
    historicalAuditArgs(e,receiptPin,settlementPin,preimageDigest):null;
   const update=db.prepare(`UPDATE stable_projection_writes SET state='VERIFIED',updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')
-   WHERE spreadsheet_id=? AND entity_type='EXPENSE' AND projection='DAILY' AND entity_id=? AND operation_token=?
-    AND state='IN_FLIGHT' AND ${guard.sql} AND NOT EXISTS(SELECT 1 FROM admin_audit WHERE id=?) ${audit?`AND ${historicalAuditGuard}`:''}
-   RETURNING 1 AS changed`).bind(book,e.entity_id,e.claim_token,...guard.args,historicalAuditId(e));
+   WHERE ${pending} ${audit?`AND ${historicalAuditGuard}`:''}
+   RETURNING 1 AS changed`).bind(...pendingArgs);
   const history=audit?db.prepare(`INSERT INTO admin_audit(id,action,entity_key,reason,before_json,after_json,created_at)
    SELECT ?,?,?,?,NULL,?,strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE changes()=1`).bind(...audit):null;
   // Fail the *transaction* if either CAS or immutable preimage did not land. Do not rely on

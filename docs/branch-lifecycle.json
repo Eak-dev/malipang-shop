@@ -45,12 +45,12 @@
     },
     {
       "issue": 296,
-      "title": "Bounded operator diagnostics for historical DAILY settlement",
+      "title": "Read-only check before historical DAILY settlement",
       "mode": "MANAGED",
-      "primary_branch": "codex/issue296-historical-settle-diagnostics",
+      "primary_branch": "codex/issue296-historical-settle-readonly-check",
       "target_branch": "main",
       "coordination_chat": "[ผู้ประสานงาน] MaliPang ทีม Dev/QA",
-      "reason": "The historical Production run failed after PROBE matched. This DEV_OWNED follow-up records bounded operator diagnostics. Production runs and merge have separate approval."
+      "reason": "A live PROBE matched without resolving the historical SETTLE refusal. This DEV_OWNED follow-up checks pre-batch evidence without data writes. Merge and Production runs have separate approval."
     },
     {
       "issue": 299,
@@ -82,13 +82,35 @@
     {
       "scope": "remote",
       "source": "canonical-github",
-      "branch": "codex/issue296-historical-settle-diagnostics",
-      "source_sha": "fcedac63d269541352764378ca7d5b322ec8283c",
+      "branch": "codex/issue296-historical-settle-readonly-check",
+      "source_sha": "999bb566987ec8cc3dcdd35a2e453dde71bcf7cd",
       "issues": [296],
       "pull_requests": [],
       "status": "ACTIVE",
-      "observed_at": "2026-11-29T01:54:00Z",
+      "observed_at": "2026-11-29T02:23:11Z",
       "reason": "Implementation commit observed on the remote before this registry change. Target main and authority DEV_OWNED."
+    },
+    {
+      "scope": "local",
+      "source": "issue348-sealed-advance-receipt",
+      "branch": "codex/issue296-historical-settle-readonly-check",
+      "source_sha": "999bb566987ec8cc3dcdd35a2e453dde71bcf7cd",
+      "issues": [296],
+      "pull_requests": [],
+      "status": "ACTIVE",
+      "observed_at": "2026-11-29T02:23:11Z",
+      "reason": "Verified implementation commit in the coordination worktree. Canonical base d2ec912240c7feca7f576bb88dd79795d75948c0."
+    },
+    {
+      "scope": "remote",
+      "source": "canonical-github",
+      "branch": "codex/issue296-historical-settle-diagnostics",
+      "source_sha": "9679e3f100f70897accfe7bf9437c7199c310efa",
+      "issues": [296],
+      "pull_requests": [373],
+      "status": "INTEGRATED",
+      "observed_at": "2026-11-29T02:23:11Z",
+      "reason": "Remote head matches the head of PR #373, merged to d2ec912240c7feca7f576bb88dd79795d75948c0. Preserve the ref pending lifecycle audit."
     },
     {
       "scope": "local",

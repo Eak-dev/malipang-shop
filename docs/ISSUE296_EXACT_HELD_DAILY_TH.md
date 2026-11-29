@@ -18,9 +18,19 @@
 
 1. ให้ #296 ระบุ SHA บน `main`, ขอบเขตเหตุเดียว และสิทธิ์สำหรับแต่ละรัน. ใช้ workflow Production release เลือก `historical_daily_probe=true` ตอน `preflight` และ `deploy`. ตัวรันสร้างค่า `EXACT_DAILY_HISTORICAL_RECEIPT_SHA256` จากใบรับและส่งเฉพาะค่านี้ให้ Worker. ถ้าค่า config อื่นต่างจาก Production จะหยุด. เมื่อมี migration ค้าง จะอนุญาตเฉพาะ preflight ตามขั้น audit-only ด้านล่าง. Rollback ใช้ `rollback_worker` กับ run ID ที่บันทึกรุ่นก่อนหน้า.
 2. เมื่อ Worker รุ่นที่อนุมัติรับทราฟฟิก 100% ให้รัน `prod-historical-daily-probe.yml` ผ่าน Environment `production` บน SHA เดิม โดยระบุ hash ของ Worker และยืนยันว่าหยุดผู้เขียนภายนอกกับมีเจ้าของเฝ้าดู. ตัวรันส่ง `PROBE` พร้อมใบรับหนึ่งครั้ง แล้วเทียบ fingerprint, receipt digest, preimage digest และรุ่น Worker. ตรวจ deployment ซ้ำก่อนรายงาน `MATCHED`.
-3. Worker ค้นเหตุเดิมใน D1 แล้วตรวจกริดหลัก, source, carrier, บัญชี, รายงาน, รูปแบบตัวเลขและ notice ซ้ำ. เมื่อมีเพียง pin อ่านและปิด operator สำหรับ SETTLE, endpoint รับเฉพาะ `PROBE` ที่มีใบรับตรงกัน. หากหลักฐานไม่ตรงหรือผลไม่ชัด ให้คง claim เดิมและหยุดเพื่อทบทวน. การบันทึกผลใช้คำอนุมัติแยก.
+3. Worker ค้นเหตุเดิมใน D1 แล้วตรวจกริดหลัก, source, carrier, บัญชี, รายงาน, รูปแบบตัวเลขและ notice ซ้ำ. เมื่อมีเพียง pin อ่านและปิด operator สำหรับ SETTLE ให้ใช้ `PROBE` พร้อมใบรับที่ตรงกัน. Worker รุ่นที่รองรับคำสั่งใหม่ใช้ขั้นตรวจความพร้อมด้านล่างบน profile เดียวกันได้. หากหลักฐานไม่ตรงหรือผลไม่ชัด ให้คง claim เดิมและหยุดเพื่อทบทวน. การบันทึกผลใช้คำอนุมัติแยก.
 
 เมื่อผลยืนยันไม่ได้ log แสดง `PROBE_RESULT_UNVERIFIED` พร้อม HTTP status ถ้าได้รับคำตอบ. สำหรับ HTTP 409 ที่ Worker ตอบ `HELD` จะรายงานชื่อขั้นตรวจที่อยู่ในรายการอนุญาต เช่น `HTTP_409 STAGE_NOTICE`. ข้อมูลใน response ใช้ตรวจในหน่วยความจำ และคำขอคงส่งครั้งเดียว.
+
+## ตรวจความพร้อมก่อน batch แบบอ่านอย่างเดียว
+
+ใช้ `CHECK_HISTORICAL_SETTLEMENT` กับเหตุเดิม #296 บน Worker ที่รองรับคำสั่งนี้ โดยปิด `EXACT_DAILY_SETTLEMENT_ENABLED`, ไม่มี `EXACT_DAILY_HISTORICAL_SETTLEMENT_SHA256` และมี pin อ่านตรงใบรับ. ใช้ admin authorization และ Worker version header เดิม. ค่าที่ตั้งจริงและผลตรวจ Production ต้องอ้างรันที่ได้รับอนุมัติ.
+
+1. เลือก `CHECK_HISTORICAL_SETTLEMENT` ใน [`prod-historical-daily-probe.yml`](../.github/workflows/prod-historical-daily-probe.yml) บน `main` ผ่านการอนุมัติใน Environment `production`. ระบุ `expected_sha` แบบเต็ม, `expected_worker_version_sha256` ของรุ่นที่รับทราฟฟิก 100% และ `OWNER APPROVES HISTORICAL DAILY CHECK_HISTORICAL_SETTLEMENT <sha7>`. ยืนยันการกันผู้เขียนภายนอกและเจ้าของเฝ้าดูขณะรันด้วย `external_writers_fenced=true` และ `owner_supervising=true`. เว้น `backup_run_id`. ตัวรันใช้ใบรับและ preimage ที่คาดไว้จาก secret เดิม และส่งคำขอตรวจครั้งเดียว.
+2. Worker ตรวจกริดและ source ตามหลักฐานย้อนหลัง เทียบ preimage และตรวจด้วย `SELECT` ว่า claim กับสถานะของเหตุเดิมยังตรงเงื่อนไขก่อนบันทึก ไม่มี preimage หรือ historical audit ที่บันทึกไว้แล้ว และมี audit guards ครบ. ขั้นตรวจจบก่อน batch ที่บันทึก SETTLE และไม่มีการเขียน Sheets.
+3. เมื่อหลักฐานทั้งหมดตรงและ Worker ยังเป็นรุ่นเดียวกัน summary แสดง `HISTORICAL_DAILY_CHECK: READY_BEFORE_BATCH`, `WORKER_VERSION_MATCH` และ `EVIDENCE_MATCH`. เมื่อได้ HTTP 409 `HELD` ตัวรันแสดง `CHECK_RESULT_UNVERIFIED HTTP_409` และ `STAGE_<รหัส>` เมื่อรหัสอยู่ในรายการที่อนุญาต เก็บเฉพาะสถานะและรหัสขั้นเพื่อทบทวนโดยคง hold เดิมและไม่ส่งซ้ำอัตโนมัติ.
+
+`READY_BEFORE_BATCH` ยืนยันเฉพาะหลักฐานที่อ่านและเงื่อนไขก่อนส่ง batch ที่บันทึกผล ณ เวลาตรวจ. การเปิดสิทธิ์เขียน การอนุมัติ `SETTLE_HISTORICAL` และการตรวจผลหลังเขียนอยู่ในขั้นที่ได้รับอนุมัติแยก. สาเหตุของ HTTP 409 ครั้งเดิมยังต้องพิสูจน์จากหลักฐานของรันนั้น.
 
 ## ปล่อยเฉพาะ trigger สำหรับบันทึกผลย้อนหลัง
 
@@ -28,7 +38,7 @@
 
 ในโหมด `historical_daily_probe=true`, preflight ยอมให้ ledger ตรงตามชุด release ถึง `0067_monthly_report_journal.sql` และมี `0068_issue296_historical_daily_audit.sql` ค้างเพียงไฟล์เดียว. ผลต้องระบุ `config_changes: NONE` เพื่อให้ pin อ่านและ settings คงเดิม. ใช้คำยืนยัน `MIGRATE <sha7> FROM 0067 TO 0068` ในขั้น migrate ปกติเมื่อได้รับอนุมัติ. Deploy ยังต้องรอ ledger ครบ และรอบนี้ยืนยัน `DEPLOY <sha7> CHANGES NONE`.
 
-หลัง apply ให้อ่าน ledger และตรวจว่ามี trigger ตรงทั้งสามตัว, audit เดิมและ claim คงอยู่. หากต้องย้อน Worker ให้ใช้รุ่นก่อนจากบันทึก rollback และคง trigger ไว้. การปล่อย migration และ Worker ด้วย settings เดิมยังเปิดให้ตรวจ PROBE เท่านั้น.
+หลัง apply ให้อ่าน ledger และตรวจว่ามี trigger ตรงทั้งสามตัว, audit เดิมและ claim คงอยู่. หากต้องย้อน Worker ให้ใช้รุ่นก่อนจากบันทึก rollback และคง trigger ไว้. เมื่อคงการตั้งค่าอ่านอย่างเดียว Worker รุ่นเดิมรองรับ `PROBE` ส่วนรุ่นที่มีคำสั่งใหม่รองรับ `CHECK_HISTORICAL_SETTLEMENT` เพิ่มด้วย.
 
 ## การบันทึกผลย้อนหลังใน D1
 
@@ -46,7 +56,7 @@ Preflight ต้องพบ ledger ตรงถึง `0068`, trigger audit ค
 
 เมื่อเปิดใช้ในขอบเขตที่อนุมัติและ D1 มี trigger จาก migration `0068`, Worker เทียบกริดหลักและหลักฐานเดิมใหม่ก่อนส่ง D1 batch เดียว. Batch เปลี่ยน DAILY จาก `IN_FLIGHT` เป็น `VERIFIED` และเพิ่ม preimage กับ audit ที่แก้หรือลบด้วยคำสั่งปกติไม่ได้. claim, sync job, failed job และ epoch เดิมคงอยู่.
 
-ใน workflow `prod-historical-daily-probe.yml` เลือก `PROBE`, `SETTLE_HISTORICAL` หรือ `INSPECT_HISTORICAL` และยืนยัน `OWNER APPROVES HISTORICAL DAILY <action> <sha7>` พร้อม SHA เต็มและ hash ของ Worker ที่รับทราฟฟิก 100%. ใบรับและ preimage มาจาก secret เดิม. `SETTLE_HISTORICAL` ต้องมี backup/restore ที่ผ่านบน SHA เดียวกันและอายุไม่เกินหนึ่งชั่วโมง เมื่อเจ้าของยืนยันการพักเขียนและเฝ้าดู ให้ตรวจ PROBE สดและ Worker อีกครั้งก่อนส่ง SETTLE หนึ่งครั้ง.
+สำหรับขั้นบันทึกและอ่านผล ใน workflow `prod-historical-daily-probe.yml` เลือก `PROBE`, `SETTLE_HISTORICAL` หรือ `INSPECT_HISTORICAL` และยืนยัน `OWNER APPROVES HISTORICAL DAILY <action> <sha7>` พร้อม SHA เต็มและ hash ของ Worker ที่รับทราฟฟิก 100%. ใบรับและ preimage มาจาก secret เดิม. `SETTLE_HISTORICAL` ต้องมี backup/restore ที่ผ่านบน SHA เดียวกันและอายุไม่เกินหนึ่งชั่วโมง เมื่อเจ้าของยืนยันการพักเขียนและเฝ้าดู ให้ตรวจ PROBE สดและ Worker อีกครั้งก่อนส่ง SETTLE หนึ่งครั้ง.
 
 ตัวรันใช้ `INSPECT_HISTORICAL` หลังส่ง SETTLE ทั้งเมื่อได้รับและเมื่อไม่ได้รับคำตอบ. ต้องเห็น `VERIFIED`, preimage และ digest ใน audit ตรงหลักฐานที่อนุมัติ. หากผลไม่ครบ ให้คง hold และอ่านด้วย `INSPECT_HISTORICAL` ของ fingerprint เดิมโดยผูก Worker ปัจจุบัน งดส่ง SETTLE ซ้ำ. ขั้นอ่านอย่างเดียวใช้ตรวจผลก่อนพิจารณาส่งต่อหนึ่งรายการตาม [คู่มือคิว](ISSUE296_NORMAL_QUEUE_PILOT_TH.md#ส่งต่องานแรกจากหลักฐานย้อนหลัง).
 

@@ -1158,11 +1158,12 @@ for(const mode of ['received','lost','audit-rejected'])test(`historical DAILY se
    EXACT_DAILY_HISTORICAL_RECEIPT_SHA256:pin,STABLE_RECOVERY_GATE_ENABLED:'true',STABLE_SHEETS_PACING_ENABLED:'true'});
   notice.stableNoticeStyleFingerprint=async()=> 'a'.repeat(64);
   client.batchUpdateSpreadsheetWithReply=async()=>{throw Error('unexpected provider mutation');};
-  const call=async(body)=>{
+  const call=async(body,headers={})=>{
    const res=await handleAdmin(new Request('https://example.test/admin/stable-sync/exact-daily-settlement',{
-    method:'POST',headers:{authorization:'Bearer '+token,'x-malipang-expected-worker-version':h.env.CF_VERSION_METADATA.id},
+    method:'POST',headers:{authorization:'Bearer '+token,'x-malipang-expected-worker-version':h.env.CF_VERSION_METADATA.id,...headers},
     body:JSON.stringify(body),
    }),h.env,{});
+   if(res.status===401)return {status:res.status};
    return res.json();
   };
   const probe=await call({action:'PROBE',historicalReceipt:receipt,fingerprint});assert.equal(probe.outcome,'MATCHED');
@@ -1197,6 +1198,52 @@ for(const mode of ['received','lost','audit-rejected'])test(`historical DAILY se
   const holdings=['stable_workbook_claims','sync_jobs','failed_jobs','expense_events','stable_recovery_epochs'];
   const state=()=>Promise.all(holdings.map(async name=>(await db.prepare(`SELECT * FROM ${name} ORDER BY rowid`).all()).results));
   const before=await state();
+  if(mode==='received'){
+   const check={...settle,action:'CHECK_HISTORICAL_SETTLEMENT'};
+   assert.deepEqual(await call(check,{authorization:'Bearer unauthorized'}),{status:401});
+   assert.equal((await call(check,{'x-malipang-expected-worker-version':'bbbbbbbb-bbbb-cccc-dddd-eeeeeeeeeeee'})).error,'WORKER_VERSION_MISMATCH');
+   assert.equal((await call(check)).stage,'CONFIG');
+   h.env.EXACT_DAILY_SETTLEMENT_ENABLED='false';
+   assert.equal((await call(check)).stage,'CONFIG','the diagnostic requires the write pin to be absent');
+   delete h.env.EXACT_DAILY_HISTORICAL_SETTLEMENT_SHA256;
+   h.env.STABLE_RECOVERY_GATE_ENABLED='false';
+   h.env.MONTHLY_REPORT_OPERATOR_ENABLED='true';
+   assert.equal((await call({...check,ownerSupervising:false})).error,'INVALID_EXACT_DAILY_OPERATION');
+   h.env.EXACT_DAILY_HISTORICAL_RECEIPT_SHA256='1'.repeat(64);
+   assert.equal((await call(check)).stage,'HISTORICAL_RECEIPT','the diagnostic requires the original read pin');
+   h.env.EXACT_DAILY_HISTORICAL_RECEIPT_SHA256=pin;
+   assert.equal((await call({...check,preimageDigest:'1'.repeat(64)})).stage,'PREIMAGE');
+   h.formula()[0][0]='drift before read-only check';
+   assert.equal((await call(check)).stage,'POSTIMAGE');
+   h.formula()[0][0]='synthetic approved header edit';
+   // Seed a conflicting immutable key with a different width in this disposable fixture.
+   const preimageSource='stable_expense_preimage_verified_source';
+   const preimageRetention='stable_expense_preimage_no_delete';
+   const ddl=async(name)=>(await db.prepare("SELECT sql FROM sqlite_master WHERE type='trigger' AND name=?").bind(name).first()).sql;
+   const sourceGuard=await ddl(preimageSource),retentionGuard=await ddl(preimageRetention);
+   await db.prepare(`DROP TRIGGER ${preimageSource}`).run();
+   await db.prepare(`INSERT INTO stable_expense_projection_preimages
+    (spreadsheet_id,entity_id,projection,sheet_id,sheet_name,source_version,source_digest,preimage_width,preimage_digest,created_at)
+    VALUES(?,?,'DAILY',?,?,?,?,?,?,'fixture')`).bind(original.spreadsheet_id,original.entity_id,original.sheet_id,
+    original.sheet_name,original.source_version,original.source_digest,original.before_columns-1,preimageDigest).run();
+   await db.prepare(sourceGuard).run();
+   assert.equal((await call(check)).stage,'SETTLEMENT','the final eligibility SELECT must reject a conflicting preimage key');
+   await db.prepare(`DROP TRIGGER ${preimageRetention}`).run();
+   await db.prepare('DELETE FROM stable_expense_projection_preimages').run();
+   await db.prepare(retentionGuard).run();
+   const checked=await call(check);
+   assert.deepEqual(checked,{ok:true,outcome:'READY_BEFORE_BATCH',fingerprint,preimageDigest,
+    historicalReceiptDigest:pin,servedVersion:version});
+   assert.equal(batches,0);
+   assert.deepEqual(await state(),before);
+   assert.equal((await db.prepare("SELECT state FROM stable_projection_writes WHERE projection='DAILY'").first()).state,'IN_FLIGHT');
+   assert.equal((await db.prepare('SELECT count(*) AS n FROM stable_expense_projection_preimages').first()).n,0);
+   assert.equal((await db.prepare("SELECT count(*) AS n FROM admin_audit WHERE action='ISSUE296_HISTORICAL_DAILY_SETTLED'").first()).n,0);
+   h.env.EXACT_DAILY_SETTLEMENT_ENABLED='true';
+   h.env.EXACT_DAILY_HISTORICAL_SETTLEMENT_SHA256=approval;
+   h.env.STABLE_RECOVERY_GATE_ENABLED='true';
+   delete h.env.MONTHLY_REPORT_OPERATOR_ENABLED;
+  }
   for(const flag of ['CONTINUOUS_NORMAL_QUEUE_PILOT_ENABLED','CONTINUOUS_NORMAL_EXPENSE_RECOVERY_ENABLED',
    'MONTHLY_REPORT_OPERATOR_ENABLED','CONTINUOUS_REVIEW_CLOSE_ENABLED','CONTINUOUS_REVOKE_REVIEW_CLOSE_ENABLED']){
    h.env[flag]='true';assert.equal((await call(settle)).stage,'CONFIG',flag);delete h.env[flag];

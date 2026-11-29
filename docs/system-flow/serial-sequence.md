@@ -133,6 +133,7 @@ sequenceDiagram
 | สิ่งที่เห็น | หลักฐานที่ต้องเทียบ | การทำงานต่อ |
 | --- | --- | --- |
 | คำตอบ SETTLE ปกติของ A หาย | INSPECT ต้องพบ VERIFIED พร้อม fingerprint และ preimage digest เดิม | ตรงจึงตรวจเงื่อนไขจอง B หากหลักฐานเป็น HISTORICAL ให้คง claim เดิม |
+| การตรวจ CHECK_HISTORICAL_SETTLEMENT ได้ HELD หรือผลไม่ชัด | HTTP status และรหัสขั้นที่อยู่ในรายการอนุญาต | คง claim เดิมและหยุดทบทวนหลักฐาน |
 | คำตอบ SETTLE_HISTORICAL หายหลังเปิดใช้ที่อนุมัติ | INSPECT_HISTORICAL ตรวจ VERIFIED, preimage และ audit ที่ migration 0068 คุ้มครอง | คง claim เดิม งดส่ง SETTLE ซ้ำและงดจอง B |
 | คำตอบ HANDOVER_ONE หาย | audit การจองแรกต้องมีรายการเดียว ตรงทั้ง jobId ของ B และ fingerprint | ติดตาม B เมื่อพบตรง เก็บสถานะไม่แน่ชัดหากยืนยันไม่ได้ |
 | B เป็น JOB_REVIEW หรือ JOB_FAILED | ตัวรันพยายามอ่าน DAILY หนึ่งครั้งและรายงานผลควบคู่กับสถานะงาน | จบรอบก่อนจอง C แม้ DAILY เพียงขั้นเดียวจะตรง |
@@ -212,6 +213,14 @@ sequenceDiagram
     participant W as Worker
     participant D as D1
     participant S as Google Sheets
+    opt รันตรวจแบบอ่านอย่างเดียวขณะปิดสิทธิ์ SETTLE
+        O->>R: อนุมัติ CHECK_HISTORICAL_SETTLEMENT และยืนยันพักเขียนกับเฝ้าดู
+        R->>W: ตรวจเหตุเดียวด้วยใบรับ preimage และรุ่น Worker ที่ตรึงไว้
+        W->>S: อ่านกริดและหลักฐานต้นทาง
+        W->>D: SELECT ตรวจ held claim, preimage และ audit guards
+        W-->>R: READY_BEFORE_BATCH หรือ HELD พร้อมรหัสขั้นที่อนุญาต
+        Note over R,D: จบรันตรวจโดยไม่เขียน D1 หรือ Sheets
+    end
     O->>R: อนุมัติเปิด Worker สำหรับ SETTLE ของ A
     R->>D: Preflight ตรวจ ledger, audit guards และ claim เดิม
     R->>R: ตรวจ backup, รุ่นเดิมและรายการค่าที่อนุญาตก่อน Deploy
@@ -237,4 +246,4 @@ sequenceDiagram
     end
 ```
 
-การบันทึกผลย้อนหลังกับการจอง B ใช้ profile และคำอนุมัติคนละขั้น. A คง REVIEW และ failed job คง OPEN. ตัวรันยังปิดการส่งต่อหาก `INSPECT_HISTORICAL` ยืนยันไม่ได้. การตรวจจบ B อาศัย journal ของ DAILY, RAW, DETAIL และ FINAL ใน D1 และการอ่าน DAILY สดจาก Sheets. การเทียบ RAW และ DETAIL จาก Sheets เป็นส่วนของการกระทบยอดก่อนอนุมัติส่งรายการถัดไป.
+การตรวจแบบอ่านอย่างเดียว การเปิดสิทธิ์ การบันทึกผลย้อนหลัง และการจอง B ใช้คำอนุมัติแยกกัน. ระหว่างตรวจ A คง REVIEW และ failed job คง OPEN. หาก `INSPECT_HISTORICAL` ยืนยันผลบันทึกไม่ได้ให้หยุดก่อนจอง B. การตรวจจบ B อาศัย journal ของ DAILY, RAW, DETAIL และ FINAL ใน D1 และการอ่าน DAILY สดจาก Sheets. การเทียบ RAW และ DETAIL จาก Sheets เป็นส่วนของการกระทบยอดก่อนอนุมัติส่งรายการถัดไป. [คู่มือ #296](../ISSUE296_EXACT_HELD_DAILY_TH.md#ตรวจความพร้อมก่อน-batch-แบบอ่านอย่างเดียว)

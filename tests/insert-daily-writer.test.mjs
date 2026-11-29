@@ -1151,9 +1151,10 @@ async function miniflareDailyFixture(sqlite){
  }catch(error){await close();throw error;}
 }
 
-for(const mode of ['received','lost','audit-rejected'])test(`historical DAILY settlement on Miniflare ${mode} preserves the original hold`,async()=>{
+for(const mode of ['received','received-429','lost','audit-rejected'])test(`historical DAILY settlement on Miniflare ${mode} preserves the original hold`,async()=>{
+ const received=mode.startsWith('received'),unsaved=mode==='received-429';
  const jobId='10000000-1111-2222-3333-444444444444';
- const h=await failedDailyProbeFixture('รายวันต่อเนื่อง_แบบร่าง',mode==='received'?jobId:undefined),oldStyle=notice.stableNoticeStyleFingerprint;
+ const h=await failedDailyProbeFixture('รายวันต่อเนื่อง_แบบร่าง',received?jobId:undefined),oldStyle=notice.stableNoticeStyleFingerprint;
  const writeModel=client.batchUpdateSpreadsheetWithReply;
  const {handleAdmin}=require('../dist/admin/handler.js');
  const {verifiedHeldDailyGuard}=require('../dist/admin/exact-daily-settlement.js');
@@ -1183,7 +1184,7 @@ for(const mode of ['received','lost','audit-rejected'])test(`historical DAILY se
   assert.equal((await call(settle)).stage,'HISTORICAL_SETTLEMENT_APPROVAL');
   h.env.EXACT_DAILY_HISTORICAL_SETTLEMENT_SHA256=approval;
   assert.equal((await call({...settle,preimageDigest:'1'.repeat(64)})).stage,'HISTORICAL_SETTLEMENT_APPROVAL');
-  if(mode==='received'){
+  if(received){
    for(const guard of ['no_update','no_delete','no_replace'])
     h.sqlite.exec('DROP TRIGGER issue296_historical_daily_audit_'+guard);
    assert.equal((await call(settle)).stage,'HISTORICAL_AUDIT_GUARD');
@@ -1193,7 +1194,7 @@ for(const mode of ['received','lost','audit-rejected'])test(`historical DAILY se
   if(mode!=='lost'){
    const {rehearseHistoricalBatch}=await import('../scripts/issue296-historical-batch-rehearsal.mjs');
    const result=await rehearseHistoricalBatch(h.sqlite,{receipt,pin,preimageDigest});
-   assert.equal(result,mode==='received'?'VERIFIED_ON_COPY':'AUDIT_INSERT');
+   assert.equal(result,received?'VERIFIED_ON_COPY':'AUDIT_INSERT');
    assert.equal(h.sqlite.prepare("SELECT state FROM stable_projection_writes WHERE projection='DAILY'").get().state,'IN_FLIGHT');
    assert.equal(h.sqlite.prepare('SELECT count(*) AS n FROM stable_expense_projection_preimages').get().n,0);
    assert.equal(h.sqlite.prepare("SELECT count(*) AS n FROM admin_audit WHERE action='ISSUE296_HISTORICAL_DAILY_SETTLED'").get().n,0);
@@ -1215,7 +1216,7 @@ for(const mode of ['received','lost','audit-rejected'])test(`historical DAILY se
   const holdings=['stable_workbook_claims','sync_jobs','failed_jobs','expense_events','stable_recovery_epochs'];
   const state=()=>Promise.all(holdings.map(async name=>(await db.prepare(`SELECT * FROM ${name} ORDER BY rowid`).all()).results));
   const before=await state();
-  if(mode==='received'){
+  if(received){
    const check={...settle,action:'CHECK_HISTORICAL_SETTLEMENT'};
    assert.deepEqual(await call(check,{authorization:'Bearer unauthorized'}),{status:401});
    assert.equal((await call(check,{'x-malipang-expected-worker-version':'bbbbbbbb-bbbb-cccc-dddd-eeeeeeeeeeee'})).error,'WORKER_VERSION_MISMATCH');
@@ -1285,8 +1286,8 @@ for(const mode of ['received','lost','audit-rejected'])test(`historical DAILY se
   h.formula()[0][0]='synthetic approved header edit';
   assert.equal(batches,0);
   const result=await call(settle);
-  assert.equal(result.outcome,mode==='received'?'SETTLED':'UNCERTAIN');
-  if(mode==='received')assert.equal(result.historicalSettlementDigest,approval);
+  assert.equal(result.outcome,received?'SETTLED':'UNCERTAIN');
+  if(received)assert.equal(result.historicalSettlementDigest,approval);
   assert.equal(batches,1);
   const blockedReplay=mode!=='audit-rejected'?await call(settle):null;
   if(blockedReplay)assert.equal(blockedReplay.outcome,'HELD');
@@ -1316,7 +1317,7 @@ for(const mode of ['received','lost','audit-rejected'])test(`historical DAILY se
    await db.prepare("INSERT INTO admin_audit(id,action,entity_key,reason,created_at) VALUES('unrelated','fixture','entity','fixture','now')").run();
    await assert.rejects(db.prepare("UPDATE OR REPLACE admin_audit SET rowid=? WHERE id='unrelated'")
     .bind(entries[0].rowid).run(),/historical daily audit is immutable/);
-   if(mode==='received'){
+   if(received){
     const {parseParkedPilot,operateParkedPilot}=require('../dist/admin/parked-expense-handover.js');
     const handover={...settle,action:'HANDOVER_HISTORICAL_ONE',jobId};
     assert.deepEqual(parseParkedPilot(handover),handover);
@@ -1359,7 +1360,7 @@ for(const mode of ['received','lost','audit-rejected'])test(`historical DAILY se
     await completeHistoricalPilotFixture(h,db,jobId,writeModel);
     assert.equal((await pilot(status)).outcome,'JOB_COMPLETE');
     await assertHistoricalPilotReadback(h,db,readFull,full,fingerprint);
-    await assertHistoricalVersionBridge(h,db,readFull,full,status,writeModel);
+    await assertHistoricalVersionBridge(h,db,readFull,full,status,writeModel,unsaved);
     return;
    }
    await db.prepare('DROP TRIGGER issue296_historical_daily_audit_no_delete').run();
@@ -1380,9 +1381,11 @@ async function completeHistoricalPilotFixture(h,db,jobId,writeModel,
  let started=0;
  notice.beginStableNotice=async(env,claim,_bounded,preflight)=>{
   await preflight();
+  const held=holdLastAtNotice&&++started===stages;
+  if(held&&holdLastAtNotice==='unsaved')throw new client.SheetsHttpError(429,'STABLE_NOTICE_READ');
   const identity=holdLastAtNotice?JSON.stringify([1815870717,'status-id','time-id']):'identity';
   await env.DB.prepare("UPDATE stable_workbook_claims SET notice_stamp='next',notice_identity=? WHERE state='HELD' AND operation_token=?").bind(identity,claim).run();
-  if(holdLastAtNotice&&++started===stages)throw Error('STABLE_NOTICE_UNVERIFIED');
+  if(held)throw Error('STABLE_NOTICE_UNVERIFIED');
  };
  notice.endStableNotice=async(_env,_claim,_bounded,preflight)=>{if(preflight)await preflight();};
  try{
@@ -1401,7 +1404,7 @@ async function completeHistoricalPilotFixture(h,db,jobId,writeModel,
  }
 }
 
-async function assertHistoricalVersionBridge(h,db,read,full,status,writeModel){
+async function assertHistoricalVersionBridge(h,db,read,full,status,writeModel,unsaved){
  const oldVersion=h.env.CF_VERSION_METADATA.id,newVersion='dddddddd-eeee-4444-8888-ffffffffffff';
  const nextJobId='sync_20000000-1111-4222-8333-444444444444';
  const {handleAdmin}=require('../dist/admin/handler.js');
@@ -1459,9 +1462,9 @@ async function assertHistoricalVersionBridge(h,db,read,full,status,writeModel){
   const child={...status,jobId:nextJobId};
   assert.equal((await invoke(child))[1].outcome,'IN_PROGRESS');
   assert.equal((await invoke({...child,roundId:status.jobId}))[0],400);
-  await completeHistoricalPilotFixture(h,db,nextJobId,writeModel,{mode:'third-pilot',key:'exp_serial',traceId:'trace-c',stages:2,offsetMs:360000,holdLastAtNotice:true});
+  await completeHistoricalPilotFixture(h,db,nextJobId,writeModel,{mode:'third-pilot',key:'exp_serial',traceId:'trace-c',stages:2,offsetMs:360000,holdLastAtNotice:unsaved?'unsaved':true});
   assert.equal((await invoke(child))[1].outcome,'JOB_REVIEW');
-  await assertHeldRawRecovery(h,db,nextJobId,status.fingerprint,newVersion,writeModel);
+  await assertHeldRawRecovery(h,db,nextJobId,status.fingerprint,newVersion,writeModel,unsaved);
   assert.equal((await invoke(child))[1].outcome,'JOB_COMPLETE');
   assert.equal((await readDaily(nextJobId))[1].outcome,'MATCHED');
   assert.equal((await db.prepare("SELECT status FROM sync_jobs WHERE job_id='job'").first()).status,'REVIEW');
@@ -1469,16 +1472,19 @@ async function assertHistoricalVersionBridge(h,db,read,full,status,writeModel){
  }finally{for(const [i,name] of methods.entries())client[name]=originals[i];}
 }
 
-async function assertHeldRawRecovery(h,db,jobId,reservationFingerprint,reservationVersion,writeModel){
- const stage=await db.prepare("SELECT c.operation_token, c.notice_stamp, c.notice_identity, ep.epoch_id FROM stable_workbook_claims c JOIN stable_recovery_operations o ON o.operation_token=c.operation_token JOIN stable_recovery_epochs ep ON ep.epoch_id=o.epoch_id WHERE c.state='REVIEW' AND c.phase='BEGIN_NOTICE' AND o.state='ADMITTED'").first();
+async function assertHeldRawRecovery(h,db,jobId,reservationFingerprint,reservationVersion,writeModel,unsaved){
+ const stage=await db.prepare("SELECT c.operation_token,c.notice_stamp,c.notice_identity,c.review_reason,c.created_at,o.admitted_at,ep.epoch_id,strftime('%Y-%m-%d %H:%M:%S',c.created_at,'+7 hours') earliest_stamp FROM stable_workbook_claims c JOIN stable_recovery_operations o ON o.operation_token=c.operation_token JOIN stable_recovery_epochs ep ON ep.epoch_id=o.epoch_id WHERE c.state='REVIEW' AND c.phase='BEGIN_NOTICE' AND o.state='ADMITTED'").first();
  assert.ok(stage);
- const fingerprint=createHash('sha256').update(JSON.stringify(['MP296_SERIAL_HELD_RAW_V1',jobId,reservationFingerprint,reservationVersion,stage.epoch_id,stage.operation_token,stage.notice_stamp,stage.notice_identity])).digest('hex');
+ assert.equal(stage.review_reason,unsaved?'STABLE_NOTICE_READ:HTTP_429':'STABLE_NOTICE_UNVERIFIED');
+ const fingerprint=createHash('sha256').update(JSON.stringify([unsaved?'MP296_SERIAL_HELD_RAW_429_V1':'MP296_SERIAL_HELD_RAW_V1',
+  jobId,reservationFingerprint,reservationVersion,stage.epoch_id,stage.operation_token,
+  ...(unsaved?[stage.created_at,stage.admitted_at]:[stage.notice_stamp,stage.notice_identity])])).digest('hex');
  const tempVersion='bbbbbbbb-cccc-4444-8888-aaaaaaaaaaaa';
  const {handleAdmin}=require('../dist/admin/handler.js');
- const call=async(action,proof=fingerprint,version=tempVersion)=>{
+ const call=async(action,proof=fingerprint,version=tempVersion,pauseDigest)=>{
   const res=await handleAdmin(new Request('https://example.test/admin/stable-sync/serial-held-raw-recovery',{
    method:'POST',headers:{authorization:'Bearer '+h.env.ADMIN_TOKEN,'x-malipang-expected-worker-version':version},
-   body:JSON.stringify({action,fingerprint:proof}),
+   body:JSON.stringify({action,fingerprint:proof,pauseDigest}),
   }),h.env,{});
   return [res.status,await res.json()];
  };
@@ -1489,7 +1495,8 @@ async function assertHeldRawRecovery(h,db,jobId,reservationFingerprint,reservati
  const sheetId=1815870717,sheetName=h.env.SHEET_EXPENSE_DAILY;
  const ranges=['MLP_DAILY_STATUS','MLP_DAILY_STATUS_TIME'].map((name,i)=>({name,namedRangeId:i?'time-id':'status-id',
   range:{sheetId,startRowIndex:0,endRowIndex:1,startColumnIndex:i+1,endColumnIndex:i+2}}));
- let status='พักแก้ไฟล์',time=stage.notice_stamp,writes=0,noticeWrites=0,noticeRequests=0;
+ const pauseStamp=unsaved?stage.earliest_stamp:stage.notice_stamp;
+ let status='พักแก้ไฟล์',time=pauseStamp,writes=0,noticeWrites=0,noticeRequests=0;
  googleAuth.getGoogleAccessToken=async()=>'synthetic-sheets-token';
  notice.stableNoticeStyleFingerprint=realStableNoticeStyle;
  globalThis.fetch=async(address,init)=>{
@@ -1521,18 +1528,41 @@ async function assertHeldRawRecovery(h,db,jobId,reservationFingerprint,reservati
   assert.equal((await call('PROBE'))[1].outcome,'UNVERIFIED');
   assert.equal(writes,0);
   status='พักแก้ไฟล์';
-  assert.equal((await call('PROBE'))[1].outcome,'MATCHED');
+  if(unsaved){
+   assert.equal(stage.notice_stamp,null);
+   assert.equal(stage.notice_identity,null);
+   time='1900-01-01 00:00:00';
+   try{
+    assert.equal((await call('PROBE'))[1].outcome,'UNVERIFIED');
+    assert.equal((await call('RESUME'))[1].outcome,'UNVERIFIED');
+    time='2026-11-29 18:12:60';
+    assert.equal(await notice.readOriginalPauseInWindow(h.env,'2026-11-29 18:12:59','2026-11-29 18:13:01'),null);
+   }finally{time=pauseStamp;}
+   assert.equal(writes,0);
+  }
+  const probe=(await call('PROBE'))[1],pauseDigest=probe.pauseDigest;
+  assert.equal(probe.outcome,'MATCHED');
+  assert.equal(typeof pauseDigest,unsaved?'string':'undefined');
+  const resume=()=>call('RESUME',fingerprint,tempVersion,pauseDigest);
+  if(unsaved){
+   assert.match(pauseDigest,/^[0-9a-f]{64}$/);
+   assert.equal((await call('RESUME'))[1].outcome,'UNVERIFIED');
+   const id=ranges[0].namedRangeId;
+   ranges[0].namedRangeId='changed-after-probe';
+   try{assert.equal((await resume())[1].outcome,'UNVERIFIED');}finally{ranges[0].namedRangeId=id;}
+   assert.equal(writes,0);
+  }
   assert.equal((await db.prepare("SELECT status FROM sync_jobs WHERE job_id=?").bind(jobId).first()).status,'REVIEW');
   const daily=h.formula().find(row=>decodeAtomicDailyPayload(row[24])?.expenseId==='exp_serial');
   const dailyCell=daily[4];
   daily[4]='changed after PROBE';
-  try{assert.equal((await call('RESUME'))[1].outcome,'UNVERIFIED');}finally{daily[4]=dailyCell;}
+  try{assert.equal((await resume())[1].outcome,'UNVERIFIED');}finally{daily[4]=dailyCell;}
   assert.equal(writes,0);
   const batch=h.env.DB.batch;
   h.env.DB.batch=statements=>batch([
    db.prepare("UPDATE sync_jobs SET updated_at='synthetic-race' WHERE job_id=?").bind(jobId),...statements,
   ]);
-  try{assert.equal((await call('RESUME'))[1].outcome,'UNVERIFIED');}finally{h.env.DB.batch=batch;}
+  try{assert.equal((await resume())[1].outcome,'UNVERIFIED');}finally{h.env.DB.batch=batch;}
   assert.equal(writes,0);
   assert.equal((await db.prepare("SELECT count(*) n FROM admin_audit WHERE action='ISSUE296_SERIAL_HELD_RAW_RECOVERY'").first()).n,0);
   assert.equal((await db.prepare("SELECT state FROM stable_workbook_claims WHERE operation_token=?").bind(stage.operation_token).first()).state,'REVIEW');
@@ -1544,7 +1574,7 @@ async function assertHeldRawRecovery(h,db,jobId,reservationFingerprint,reservati
   for(const [i,name] of apiNames.entries())client[name]=async(...args)=>{sheetReads++;return originalApi[i](...args);};
   const beforeNotice=noticeRequests;
   h.env.DB=budget.wrapD1(originalDB);
-  try{resumed=await call('RESUME');}finally{
+  try{resumed=await resume();}finally{
    h.env.DB=originalDB;
    for(const [i,name] of apiNames.entries())client[name]=originalApi[i];
   }
@@ -1554,7 +1584,7 @@ async function assertHeldRawRecovery(h,db,jobId,reservationFingerprint,reservati
   assert.match(status,/^พร้อมแก้ไข/);
   assert.ok(budget.snapshot().used.d1<=48,JSON.stringify(budget.snapshot()));
   assert.ok(sheetReads+noticeRequests-beforeNotice+writes+1<=48,{sheetReads,noticeRequests});
-  assert.equal((await call('RESUME'))[1].outcome,'UNVERIFIED');
+  assert.equal((await resume())[1].outcome,'UNVERIFIED');
   assert.equal(writes,1);
   assert.equal((await call('INSPECT'))[1].outcome,'ADVANCED');
   await completeHistoricalPilotFixture(h,db,jobId,writeModel,{mode:'third-pilot',key:'exp_serial',traceId:'trace-c',stages:1,offsetMs:180000});

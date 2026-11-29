@@ -17,9 +17,10 @@ const env={GITHUB_REF:'refs/heads/main',GITHUB_SHA:sha,EXPECTED_SHA:sha,GITHUB_R
 const runEnv=action=>({...env,SERIAL_HELD_RAW_RECOVERY_ACTION:action,
  CONFIRMATION:`OWNER APPROVES SERIAL HELD RAW ${action} ${sha.slice(0,7)}`});
 
-function fixture({lost=false,probe='MATCHED',resume='ADVANCED',inspect=['ADVANCED','RESOLVED'],drift,backupAge=10_000}={}){
+function fixture({lost=false,probe='MATCHED',resume='ADVANCED',inspect=['ADVANCED','RESOLVED'],drift,backupAge=10_000,
+  replyFields={}}={}){
  let now=time,mainReads=0,workerReads=0,backupReads=0;
- const calls=[],sleeps=[];
+ const calls=[],sleeps=[],bodies=[];
  const send=async(url,options)=>{
   const path=new URL(url).pathname;
   if(path.endsWith('/git/ref/heads/main')){
@@ -37,12 +38,14 @@ function fixture({lost=false,probe='MATCHED',resume='ADVANCED',inspect=['ADVANCE
   assert.equal(options.redirect,'error');
   assert.equal(options.headers.authorization,'Bearer '+env.MALIPANG_ADMIN_TOKEN);
   assert.equal(options.headers['x-malipang-expected-worker-version'],worker);
-  const {action,...data}=JSON.parse(options.body);assert.deepEqual(data,{fingerprint});
+  const body=JSON.parse(options.body),{action}=body;
+  assert.equal(body.fingerprint,fingerprint);
+  bodies.push(body);
   calls.push(action);
   if(action==='RESUME'&&lost)throw Error('private incident payload');
   const outcome=action==='PROBE'?probe:action==='RESUME'?resume:inspect.length>1?inspect.shift():inspect[0];
   return Response.json({ok:outcome!=='UNVERIFIED',outcome,servedVersion:action==='INSPECT'&&drift==='reply-version'?'another-worker':worker,
-   privateRow:'private incident payload'},
+   ...replyFields[action]},
    {status:outcome==='UNVERIFIED'?409:200});
  };
  const hooks={now:()=>now,sleep:async ms=>{sleeps.push(ms);now+=ms;},
@@ -51,7 +54,7 @@ function fixture({lost=false,probe='MATCHED',resume='ADVANCED',inspect=['ADVANCE
    assert.equal(fetcher,send);assert.equal(maxAge,3_600_000);
    calls.push('BACKUP');return time-backupAge+(++backupReads===2&&drift==='backup'?1000:0);
   }};
- return {send,hooks,calls,sleeps};
+ return {send,hooks,calls,sleeps,bodies};
 }
 
 test('one fenced RESUME follows exact PROBE, quota wait and guard rechecks; terminal readback is independent of its ACK',async()=>{
@@ -60,6 +63,47 @@ test('one fenced RESUME follows exact PROBE, quota wait and guard rechecks; term
   assert.equal(await runSerialHeldRawRecovery(runEnv('RESUME'),f.send,f.hooks),'RESOLVED');
   assert.deepEqual(f.calls,['MAIN','WORKER','BACKUP','PROBE','BACKUP','MAIN','WORKER','RESUME','INSPECT','WORKER','INSPECT','WORKER']);
   assert.deepEqual(f.sleeps,[65_000,60_000]);
+    assert.deepEqual(f.bodies,f.bodies.map(({action})=>({action,fingerprint})));
+ }
+});
+
+test('PROBE pause evidence is carried unchanged only in the single RESUME, including after a lost ACK',async()=>{
+ const pauseDigest='d'.repeat(64);
+ for(const lost of [false,true]){
+  const f=fixture({lost,replyFields:{PROBE:{pauseDigest}},inspect:['RESOLVED']});
+  assert.equal(await runSerialHeldRawRecovery(runEnv('RESUME'),f.send,f.hooks),'RESOLVED');
+  assert.deepEqual(f.bodies,[{action:'PROBE',fingerprint},{action:'RESUME',fingerprint,pauseDigest},{action:'INSPECT',fingerprint}]);
+  assert.deepEqual(f.sleeps,[65_000]);
+ }
+ const drift=fixture({resume:'UNVERIFIED',replyFields:{PROBE:{pauseDigest}},inspect:['RESOLVED']});
+ await assert.rejects(runSerialHeldRawRecovery(runEnv('RESUME'),drift.send,drift.hooks),{message:'RAW_RECOVERY_RESUME_UNVERIFIED_NO_RETRY'});
+ assert.deepEqual(drift.bodies,[{action:'PROBE',fingerprint},{action:'RESUME',fingerprint,pauseDigest},{action:'INSPECT',fingerprint}]);
+});
+
+test('malformed or unexpected PROBE fields stop before waiting or dispatching RESUME',async()=>{
+ const pauseDigest='d'.repeat(64);
+ for(const options of [
+  ...[null,0,[pauseDigest],'D'.repeat(64),'d'.repeat(63),'d'.repeat(65)].map(value=>({replyFields:{PROBE:{pauseDigest:value}}})),
+  {replyFields:{PROBE:{pauseDigest,privateRow:'private incident payload'}}},
+  {probe:'UNVERIFIED',replyFields:{PROBE:{pauseDigest}}},
+  {probe:'RESOLVED',replyFields:{PROBE:{pauseDigest}}},
+ ]){
+  const f=fixture(options);
+  await assert.rejects(runSerialHeldRawRecovery(runEnv('RESUME'),f.send,f.hooks),{message:'RAW_RECOVERY_PROBE_UNVERIFIED'});
+  assert.deepEqual(f.bodies,[{action:'PROBE',fingerprint}]);
+  assert.deepEqual(f.sleeps,[]);
+ }
+});
+
+test('pause evidence outside a successful PROBE is rejected without a second mutation',async()=>{
+ const pauseDigest='d'.repeat(64);
+ for(const [replyFields,reason] of [
+  [{RESUME:{pauseDigest}},'RESUME_UNVERIFIED_NO_RETRY'],
+  [{INSPECT:{pauseDigest}},'INSPECT_UNVERIFIED_NO_RETRY'],
+ ]){
+  const f=fixture({replyFields,inspect:['RESOLVED']});
+  await assert.rejects(runSerialHeldRawRecovery(runEnv('RESUME'),f.send,f.hooks),{message:`RAW_RECOVERY_${reason}`});
+  assert.deepEqual(f.bodies,[{action:'PROBE',fingerprint},{action:'RESUME',fingerprint},{action:'INSPECT',fingerprint}]);
  }
 });
 
@@ -124,6 +168,21 @@ test('CLI logs neither private provider errors nor the candidate pin',()=>{
  assert.equal(result.stderr,'RAW_RECOVERY_PROBE_UNVERIFIED\n');
  assert.doesNotMatch(result.stderr,/private incident payload|fixture-token/);
  assert.ok(!result.stderr.includes(fingerprint));
+});
+
+test('CLI prints only MATCHED for a valid PROBE with private pause evidence',()=>{
+ const pauseDigest='d'.repeat(64);
+ const fake=`globalThis.fetch=async (url)=>{
+   const path=new URL(url).pathname;
+   if(path.endsWith('/git/ref/heads/main'))return Response.json({ref:'refs/heads/main',object:{type:'commit',sha:${JSON.stringify(sha)}}});
+   if(path.endsWith('/deployments'))return Response.json({success:true,result:{deployments:[{versions:[{version_id:${JSON.stringify(worker)},percentage:100}]}]}});
+   return Response.json({ok:true,outcome:'MATCHED',servedVersion:${JSON.stringify(worker)},pauseDigest:${JSON.stringify(pauseDigest)}});
+  };`;
+ const script=fileURLToPath(new URL('../scripts/prod-serial-held-raw-recovery.mjs',import.meta.url));
+ const result=spawnSync(process.execPath,['--import','data:text/javascript,'+encodeURIComponent(fake),script],{env:runEnv('PROBE'),encoding:'utf8'});
+ assert.equal(result.status,0);
+ assert.equal(result.stdout,'RAW_RECOVERY_MATCHED\n');
+ assert.equal(result.stderr,'');
 });
 
 test('workflow uses exact main, protected production and the shared release lock, keeping the candidate out of dispatch inputs',()=>{

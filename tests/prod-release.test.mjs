@@ -17,12 +17,15 @@ const CONFIG={name:WORKER,vars:{APP_ENV:'production',FLAG_A_ENABLED:'false'}};
 function world({local=LOCAL,claims=[],ledger=LOCAL.slice(0,2),live=V0,liveVars={APP_ENV:'production',FLAG_A_ENABLED:'false'},settingsVars=liveVars,
   historicalState={guards:3,held_daily:1,claims:1,epochs:0,processing:0,owner_ops:0,audits:0},
   pilotState={guards:3,held_daily:1,claims:1,epochs:0,processing:0,owner_ops:0,audits:1,handoffs:0},
-  pilotRows,bridgeRows,heldRawRows,inspectReply={},bridgeReply={},extraBindings=[],fail={}}={}){
+  pilotRows,bridgeRows,heldRawRows,heldRaw429Rows=[],inspectReply={},bridgeReply={},extraBindings=[],fail={}}={}){
   const calls=[],r2=new Map(),w={ledger:[...ledger],live,calls,r2,lines:[],sleeps:[],statusFailures:fail.statusFailures??0,deployed:false};
   w.run=(args,opts)=>{
     calls.push(args.join(' '));
     const [a,b]=args;
-    if(a==='d1'&&b==='execute'&&args.at(-1).includes('held_raw_lineage'))return JSON.stringify([{success:true,results:heldRawRows??[heldRawEvidence]}]);
+    if(a==='d1'&&b==='execute'&&args.at(-1).includes('held_raw_lineage')){
+      const results=args.at(-1).includes('STABLE_NOTICE_READ:HTTP_429')?heldRaw429Rows:heldRawRows??[heldRawEvidence];
+      return JSON.stringify([{success:true,results}]);
+    }
     if(a==='d1'&&b==='execute'&&args.at(-1).includes('AS bridge_root'))return JSON.stringify([{success:true,results:bridgeRows??[eligibleBridgeState]}]);
     if(a==='d1'&&b==='execute'&&args.at(-1).includes('AS handoffs'))return JSON.stringify([{success:true,results:pilotRows??[pilotState]}]);
     if(a==='d1'&&b==='execute'&&args.at(-1).includes('AS guards'))return JSON.stringify([{success:true,results:[historicalState]}]);
@@ -198,6 +201,13 @@ const heldRawOpts={...pilotOptions,env:{...pilotOptions.env,HISTORICAL_DAILY_PIL
  SERIAL_HELD_RAW_RECOVERY_SHA256:heldRawPin,SERIAL_HELD_RAW_OWNER_AND_FENCE:'true',MALIPANG_HISTORICAL_DAILY_PROBE:''}};
 const heldRawLive=()=>({...bridgeBaseVars(),[bridgeBinding]:V2});
 const heldRawWorld=(extra={})=>settlementWorld({liveVars:heldRawLive(),...extra});
+const heldRaw429Evidence={...heldRawEvidence,notice_stamp:null,notice_identity:null,
+ claim_created_at:'2026-11-29T11:10:00.000Z',admitted_at:'2026-11-29T11:10:01.174Z'};
+function heldRaw429Options(r){
+ const proof=sha256Hex(JSON.stringify(['MP296_SERIAL_HELD_RAW_429_V1',r.job_id,r.fingerprint,r.worker_version,
+  r.epoch_id,r.operation_token,r.claim_created_at,r.admitted_at]));
+ return {...heldRawOpts,env:{...heldRawOpts.env,SERIAL_HELD_RAW_RECOVERY_SHA256:proof}};
+}
 
 test('held RAW release derives only its pin from the exact private row and preserves the serving pilot bindings',async()=>{
  const w=heldRawWorld();
@@ -245,12 +255,42 @@ test('held RAW release refuses a changed incident, flags, prior Worker, ledger, 
  assert.deepEqual(w.calls,[]);
 });
 
+test('held RAW 429 release binds the exact unrecorded pause window without printing it',async()=>{
+ const opts=heldRaw429Options(heldRaw429Evidence);
+ const w=heldRawWorld({heldRawRows:[],heldRaw429Rows:[heldRaw429Evidence]});
+ assert.equal(await w.go('preflight',`PREFLIGHT ${S}`,opts),0,w.text());
+ assert.equal(await w.go('deploy',heldRawConfirmation,opts),0,w.text());
+ const {SERIAL_HELD_RAW_RECOVERY_SHA256:pin}=opts.env;
+ const deploy=w.calls.find(c=>c.startsWith('deploy --var'));
+ assert.ok(deploy.includes(`--var ${heldRawBinding}:${pin}`));
+ for(const value of [pin,...Object.values(heldRaw429Evidence).filter(Boolean)])assert.ok(!w.text().includes(value),value);
+ const invalid=[
+  {...heldRaw429Evidence,notice_stamp:heldRawEvidence.notice_stamp},
+  {...heldRaw429Evidence,notice_identity:heldRawEvidence.notice_identity},
+  {...heldRaw429Evidence,admitted_at:'2026-11-29T11:10:05.001Z'},
+  {...heldRaw429Evidence,admitted_at:'2026-11-29T11:09:59.999Z'},
+  {...heldRaw429Evidence,admitted_at:'2026-11-29T11:10:01Z'},
+ ];
+ for(const row of invalid){
+  const denied=heldRawWorld({heldRawRows:[],heldRaw429Rows:[row]});
+  assert.equal(await denied.go('deploy',heldRawConfirmation,heldRaw429Options(row)),1,denied.text());
+  assert.match(denied.text(),/SERIAL_HELD_RAW_RECOVERY_STATE_UNVERIFIED/);
+  assert.equal(denied.deployed,false);
+ }
+ const wrong=heldRawWorld({heldRawRows:[],heldRaw429Rows:[heldRaw429Evidence]});
+ assert.equal(await wrong.go('deploy',heldRawConfirmation,heldRawOpts),1,wrong.text());
+ assert.match(wrong.text(),/SERIAL_HELD_RAW_RECOVERY_STATE_UNVERIFIED/);
+ assert.equal(wrong.deployed,false);
+});
+
 test('held RAW eligibility SQL selects the exact unbranched release-schema tip and rejects a competing RAW intent',()=>{
  const db=new DatabaseSync(':memory:');
  try{
   for(const file of localMigrations())db.exec(readFileSync(new URL('../migrations/'+file,import.meta.url),'utf8'));
   const select=db.prepare(heldRawStateSql(V0,V2));
+  const select429=db.prepare(heldRawStateSql(V0,V2,true));
   assert.deepEqual(select.all(),[]);
+  assert.deepEqual(select429.all(),[]);
   // Seed an already admitted historical job; the ordinary admission trigger
   // accepts only untouched jobs when the initial canary and cutover exist.
   db.exec('DROP TRIGGER continuous_normal_recovery_insert');
@@ -271,7 +311,7 @@ test('held RAW eligibility SQL selects the exact unbranched release-schema tip a
   db.prepare(`INSERT INTO stable_recovery_epochs VALUES(?,?,'ARMED','EXPENSE',?,1,?,?)`).run(held.epoch_id,book,expense,stamp,stamp);
   db.prepare(`INSERT INTO continuous_normal_recovery_admissions VALUES(?,?,?,1,?)`).run(held.epoch_id,book,expense,stamp);
   db.prepare(`INSERT INTO stable_recovery_operations VALUES(?,?,'VERIFIED',?,?),(?,?,'ADMITTED',?,NULL)`)
-   .run(dailyOp,held.epoch_id,stamp,stamp,held.operation_token,held.epoch_id,stamp);
+   .run(dailyOp,held.epoch_id,stamp,stamp,held.operation_token,held.epoch_id,heldRaw429Evidence.admitted_at);
   db.prepare(`INSERT INTO stable_workbook_claims(spreadsheet_id,operation_token,state,notice_stamp,notice_identity,
    created_at,updated_at,phase,review_reason) VALUES(?,?,'REVIEW',?,?,?,?,'BEGIN_NOTICE','STABLE_NOTICE_UNVERIFIED')`)
    .run(book,held.operation_token,held.notice_stamp,held.notice_identity,stamp,stamp);
@@ -284,8 +324,35 @@ test('held RAW eligibility SQL selects the exact unbranched release-schema tip a
   db.prepare(`INSERT INTO stable_expense_projection_preimages VALUES(?,'EXPENSE',?,'DAILY',31,'fixture',1,?,29,?,?)`)
    .run(book,expense,digest,digest,stamp);
   assert.deepEqual(select.all().map(row=>({...row})),[held]);
+  assert.deepEqual(select429.all(),[]);
+  const claim=db.prepare(`UPDATE stable_workbook_claims SET review_reason=?,notice_stamp=?,notice_identity=?,
+   created_at=?,updated_at=? WHERE operation_token=?`);
+  const reason='STABLE_NOTICE_READ:HTTP_429',reviewed='2026-11-29T11:10:04.000Z';
+  const change=(why=reason,noticeStamp=null,identity=null,created=stamp,reviewedAt=reviewed)=>
+   claim.run(why,noticeStamp,identity,created,reviewedAt,held.operation_token);
+  change();
+  assert.deepEqual(select.all(),[]);
+  assert.deepEqual(select429.all().map(row=>({...row})),[heldRaw429Evidence]);
+  for(const args of [
+   ['STABLE_NOTICE_READ:HTTP_503'],
+   ['STABLE_NOTICE_UNVERIFIED'],
+   [reason,held.notice_stamp],
+   [reason,null,held.notice_identity],
+   [reason,null,null,'2026-11-29T11:09:56.173Z'],
+   [reason,null,null,'2026-11-29T11:10:01.175Z'],
+   [reason,null,null,stamp,heldRaw429Evidence.admitted_at],
+  ]){
+   change(...args);
+   assert.deepEqual(select429.all(),[]);
+  }
+  change(reason,null,null,'2026-11-29T11:09:56.174Z');
+  assert.equal(select429.all().length,1,'5.000s is allowed');
+  change(reason,null,null,heldRaw429Evidence.admitted_at);
+  assert.equal(select429.all().length,1,'0.000s is allowed');
+  change();
   journal.run(book,expense,'EXPENSE_RAW',digest,held.operation_token,stamp);
   assert.deepEqual(select.all(),[]);
+  assert.deepEqual(select429.all(),[]);
  }finally{db.close();}
 });
 

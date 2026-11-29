@@ -72,13 +72,29 @@ async function noticeStyleDigest(x:Snapshot):Promise<string>{
  const digest=await crypto.subtle.digest('SHA-256',new TextEncoder().encode(JSON.stringify(styles)));
  return Array.from(new Uint8Array(digest),b=>b.toString(16).padStart(2,'0')).join('');
 }
+const originalNoticeCells=(x:Snapshot)=>x.ranges[0].sheetId===1815870717&&x.ranges[0].row===0&&x.ranges[0].column===1&&
+ x.ranges[1].sheetId===1815870717&&x.ranges[1].row===0&&x.ranges[1].column===2;
+
+/** Read an unrecorded pause only at the original cells and within the exact
+ * claim/acquisition window. The caller still owns the D1 admission guard. */
+export async function readOriginalPauseInWindow(env:Env,earliest:string,latest:string):Promise<{stamp:string;identity:string;style:string}|null>{
+ const db=env.DB,initial=scope(env),x=await snapshot(env),time=text(x.cells[1]);
+ const stable=()=>env.DB===db&&scope(env)===initial;
+ if(!stable()||!originalNoticeCells(x)||text(x.cells[0])!=='พักแก้ไฟล์'||time===null||
+   !/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/.test(time)||time<earliest||time>latest)return null;
+ const calendarText=time.replace(' ','T')+'.000Z',calendarTime=new Date(calendarText);
+ if(!Number.isFinite(calendarTime.getTime())||calendarTime.toISOString()!==calendarText)return null;
+ const style=await noticeStyleDigest(x);
+ return stable()?{stamp:time,identity:identity(x),style}:null;
+}
+
 /** Sanitized read-only G6b evidence. Never returns sheet values or identifiers. */
 export async function stableNoticeStyleFingerprint(env:Env,identityValue:string,expectedStatus:string,expectedTime:string,budget?:ReviewRequestBudget,strict=false):Promise<string|null>{
  try{
   const db=env.DB,initial=scope(env),x=await snapshot(env,budget);
   // The G6b operator writes the existing รายวัน B1:C1 explicitly.  A named
   // range may move while retaining its ID; do not attest a different location.
-  if(env.DB!==db||scope(env)!==initial||identity(x)!==identityValue||x.ranges[0].sheetId!==1815870717||x.ranges[0].row!==0||x.ranges[0].column!==1||x.ranges[1].sheetId!==1815870717||x.ranges[1].row!==0||x.ranges[1].column!==2||text(x.cells[0])!==expectedStatus||text(x.cells[1])!==expectedTime)return null;
+  if(env.DB!==db||scope(env)!==initial||identity(x)!==identityValue||!originalNoticeCells(x)||text(x.cells[0])!==expectedStatus||text(x.cells[1])!==expectedTime)return null;
   const digest=await noticeStyleDigest(x);
   return env.DB===db&&scope(env)===initial?digest:null;
  }catch(error){if(strict)throw error;return null;}

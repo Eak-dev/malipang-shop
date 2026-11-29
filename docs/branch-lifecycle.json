@@ -45,12 +45,12 @@
     },
     {
       "issue": 296,
-      "title": "Resume the exact held historical serial RAW stage",
+      "title": "Finish exact scoped sync recovery after a notice read HTTP 429",
       "mode": "MANAGED",
-      "primary_branch": "codex/issue296-resume-held-raw-stage",
+      "primary_branch": "codex/issue296-recover-unrecorded-pause-readback",
       "target_branch": "main",
       "coordination_chat": "[ผู้ประสานงาน] MaliPang ทีม Dev/QA",
-      "reason": "The original approved serial run completed 29 of 40 jobs and held its exact RAW tail. Scoped AUTO_RELEASE for #296/#348 preserves the original claim, epoch, audit and cohort."
+      "reason": "The final reserved job is held prior to RAW after a Sheets notice read throttle. Scoped #296/#348 AUTO_RELEASE preserves the earlier reconciled work and final target identity."
     },
     {
       "issue": 299,
@@ -82,28 +82,58 @@
     {
       "scope": "remote",
       "source": "canonical-github",
-      "branch": "codex/issue296-resume-held-raw-stage",
-      "source_sha": "1fb473dfb9463c79725e9f612c63b1eb6087210c",
+      "branch": "codex/issue296-recover-unrecorded-pause-readback",
+      "source_sha": "e5be0642f49ac58c56fda3a1a2beea21f19c0925",
       "issues": [
         296
       ],
       "pull_requests": [],
       "status": "ACTIVE",
-      "observed_at": "2026-11-29T10:58:15Z",
-      "reason": "Exact implementation commit observed from canonical main 8fa82c0d7eeecbcd713516220c34a604250c31b5. Scoped #296/#348 AUTO_RELEASE."
+      "observed_at": "2026-11-29T13:33:13Z",
+      "reason": "Observed exact implementation from 5886cd0 with scoped #296/#348 AUTO_RELEASE."
+    },
+    {
+      "scope": "local",
+      "source": "issue348-sealed-advance-receipt",
+      "branch": "codex/issue296-recover-unrecorded-pause-readback",
+      "source_sha": "e5be0642f49ac58c56fda3a1a2beea21f19c0925",
+      "issues": [
+        296
+      ],
+      "pull_requests": [],
+      "status": "ACTIVE",
+      "observed_at": "2026-11-29T13:33:13Z",
+      "reason": "Observed exact implementation from 5886cd0 with scoped #296/#348 AUTO_RELEASE."
+    },
+    {
+      "scope": "remote",
+      "source": "canonical-github",
+      "branch": "codex/issue296-resume-held-raw-stage",
+      "source_sha": "373ec2bf8efcbc3c2f43225f6121b2116553dee1",
+      "issues": [
+        296
+      ],
+      "pull_requests": [
+        380
+      ],
+      "status": "INTEGRATED",
+      "observed_at": "2026-11-29T13:33:13Z",
+      "reason": "PR #380 merged into 5886cd0ebd3fa52646497638c689851772b7a881 and recovered the first held serial job. No deletion authority."
     },
     {
       "scope": "local",
       "source": "issue348-sealed-advance-receipt",
       "branch": "codex/issue296-resume-held-raw-stage",
-      "source_sha": "1fb473dfb9463c79725e9f612c63b1eb6087210c",
+      "source_sha": "373ec2bf8efcbc3c2f43225f6121b2116553dee1",
       "issues": [
         296
       ],
-      "pull_requests": [],
-      "status": "ACTIVE",
-      "observed_at": "2026-11-29T10:58:15Z",
-      "reason": "Exact implementation commit observed from canonical main 8fa82c0d7eeecbcd713516220c34a604250c31b5. Scoped #296/#348 AUTO_RELEASE."
+      "pull_requests": [
+        380
+      ],
+      "status": "INTEGRATED",
+      "observed_at": "2026-11-29T13:33:13Z",
+      "reason": "PR #380 merged into 5886cd0ebd3fa52646497638c689851772b7a881 and recovered the first held serial job. No deletion authority."
     },
     {
       "scope": "remote",

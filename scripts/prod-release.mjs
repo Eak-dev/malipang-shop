@@ -77,8 +77,8 @@ const bridgeStateSql=`${heldDailyStateSql('VERIFIED')},
     OR EXISTS(SELECT 1 FROM continuous_publication_intents WHERE state='IN_FLIGHT')
     OR EXISTS(SELECT 1 FROM continuous_notice_dispatches WHERE state IN ('PENDING','RUNNING'))) AS bridge_writes`;
 // Only provider-verified, syntactically validated Worker IDs are interpolated.
-// The seven fields leave Wrangler only through the subprocess pipe.
-export function heldRawStateSql(prior,root){
+// Private incident fields leave Wrangler only through the subprocess pipe.
+export function heldRawStateSql(prior,root,unrecorded429=false){
  if(!VERSION_ID.test(prior??'')||!VERSION_ID.test(root??'')||prior===root)
    stop('SERIAL_HELD_RAW_RECOVERY_CONFIG_DRIFT');
  return `WITH RECURSIVE held_raw_lineage(id,job_id,fingerprint,book,old_token) AS (
@@ -95,7 +95,7 @@ export function heldRawStateSql(prior,root){
  LIMIT 1001
 )
  SELECT j.job_id,a.reason AS fingerprint,json_extract(a.after_json,'$.version') AS worker_version,
-  ep.epoch_id,c.operation_token,c.notice_stamp,c.notice_identity
+  ep.epoch_id,c.operation_token,c.notice_stamp,c.notice_identity${unrecorded429?',c.created_at AS claim_created_at,op.admitted_at':''}
  FROM held_raw_lineage h JOIN admin_audit a ON a.id=h.id AND a.action='ISSUE296_SERIAL_EXPENSE_HANDOVER'
  JOIN stable_recovery_epochs ep ON ep.epoch_id=json_extract(a.after_json,'$.epoch') AND ep.spreadsheet_id=h.book
   AND ep.state='ARMED' AND ep.target_type='EXPENSE' AND ep.target_version=1
@@ -106,8 +106,15 @@ export function heldRawStateSql(prior,root){
  JOIN continuous_normal_recovery_admissions n ON n.epoch_id=ep.epoch_id AND n.spreadsheet_id=ep.spreadsheet_id
   AND n.expense_id=j.entity_key AND n.source_version=j.entity_version
  JOIN stable_workbook_claims c ON c.spreadsheet_id=ep.spreadsheet_id AND c.state='REVIEW' AND c.phase='BEGIN_NOTICE'
-  AND c.review_reason='STABLE_NOTICE_UNVERIFIED' AND c.notice_stamp IS NOT NULL AND c.notice_identity IS NOT NULL
+  AND ${unrecorded429
+    ?"c.review_reason='STABLE_NOTICE_READ:HTTP_429' AND c.notice_stamp IS NULL AND c.notice_identity IS NULL"
+    :"c.review_reason='STABLE_NOTICE_UNVERIFIED' AND c.notice_stamp IS NOT NULL AND c.notice_identity IS NOT NULL"}
  JOIN stable_recovery_operations op ON op.operation_token=c.operation_token AND op.epoch_id=ep.epoch_id AND op.state='ADMITTED'
+  ${unrecorded429?`AND c.created_at=strftime('%Y-%m-%dT%H:%M:%fZ',c.created_at)
+  AND op.admitted_at=strftime('%Y-%m-%dT%H:%M:%fZ',op.admitted_at)
+  AND c.updated_at=strftime('%Y-%m-%dT%H:%M:%fZ',c.updated_at)
+  AND c.created_at<=op.admitted_at AND op.admitted_at<c.updated_at
+  AND round((julianday(op.admitted_at)-julianday(c.created_at))*86400000) BETWEEN 0 AND 5000`:''}
  JOIN stable_projection_writes p ON p.spreadsheet_id=c.spreadsheet_id AND p.entity_type=j.entity_type
   AND p.entity_id=j.entity_key AND p.source_version=j.entity_version AND p.projection='DAILY' AND p.state='VERIFIED'
  JOIN stable_recovery_operations done ON done.epoch_id=ep.epoch_id AND done.operation_token=p.operation_token
@@ -162,20 +169,39 @@ function verifyProbeLedger(applied,local){
 const activationError=(activation,suffix)=>`${activation.mode==='serial_held_raw_recovery'?'':'HISTORICAL_'}${activation.mode.toUpperCase()}_${suffix}`;
 const isBridge=activation=>activation?.mode==='serial_bridge';
 const isHeldRaw=activation=>activation?.mode==='serial_held_raw_recovery';
+const canonicalTime=value=>typeof value==='string'&&
+  /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/.test(value)&&
+  Number.isFinite(Date.parse(value))&&new Date(value).toISOString()===value;
 
 function verifyHeldRawState(run,activation){
   const invalid=activationError(activation,'STATE_UNVERIFIED'),{prior,root}=activation.heldRawScope;
-  let result;
-  try{result=JSON.parse(run(['d1','execute',DB,'--remote','--json','--command',heldRawStateSql(prior,root)]));}catch{stop(invalid);}
-  const rows=result?.[0]?.results,r=rows?.[0];
-  if(!Array.isArray(result)||result.length!==1||result[0]?.success!==true||!Array.isArray(rows)||rows.length!==1||
-     !r||Object.keys(r).length!==7||typeof r.job_id!=='string'||!VERSION_ID.test(r.job_id.replace(/^sync_/,''))||
+  const read=unrecorded429=>{
+    let result;
+    try{result=JSON.parse(run(['d1','execute',DB,'--remote','--json','--command',heldRawStateSql(prior,root,unrecorded429)]));}catch{stop(invalid);}
+    if(!Array.isArray(result)||result.length!==1||result[0]?.success!==true||!Array.isArray(result[0]?.results))stop(invalid);
+    return result[0].results;
+  };
+  const saved=read(false),unrecorded429=saved.length===0;
+  const rows=unrecorded429?read(true):saved,r=rows[0];
+  if(rows.length!==1||!r||Object.keys(r).length!==(unrecorded429?9:7)||
+     typeof r.job_id!=='string'||!VERSION_ID.test(r.job_id.replace(/^sync_/,''))||
      !DIGEST.test(r.fingerprint??'')||r.worker_version!==prior||
      typeof r.epoch_id!=='string'||!r.epoch_id.startsWith('normal_pilot296_')||!VERSION_ID.test(r.epoch_id.slice(16))||
-     !VERSION_ID.test(r.operation_token??'')||!/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/.test(r.notice_stamp??'')||
-     typeof r.notice_identity!=='string'||r.notice_identity.length<1||r.notice_identity.length>1024)stop(invalid);
-  const proof=sha256Hex(JSON.stringify(['MP296_SERIAL_HELD_RAW_V1',r.job_id,r.fingerprint,r.worker_version,r.epoch_id,
-   r.operation_token,r.notice_stamp,r.notice_identity]));
+     !VERSION_ID.test(r.operation_token??''))stop(invalid);
+  let domain,noticeEvidence;
+  if(unrecorded429){
+    if(r.notice_stamp!==null||r.notice_identity!==null||!canonicalTime(r.claim_created_at)||!canonicalTime(r.admitted_at))stop(invalid);
+    const elapsed=Date.parse(r.admitted_at)-Date.parse(r.claim_created_at);
+    if(elapsed<0||elapsed>5000)stop(invalid);
+    domain='MP296_SERIAL_HELD_RAW_429_V1';
+    noticeEvidence=[r.claim_created_at,r.admitted_at];
+  }else{
+    if(!/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/.test(r.notice_stamp??'')||
+       typeof r.notice_identity!=='string'||r.notice_identity.length<1||r.notice_identity.length>1024)stop(invalid);
+    domain='MP296_SERIAL_HELD_RAW_V1';
+    noticeEvidence=[r.notice_stamp,r.notice_identity];
+  }
+  const proof=sha256Hex(JSON.stringify([domain,r.job_id,r.fingerprint,r.worker_version,r.epoch_id,r.operation_token,...noticeEvidence]));
   if(proof!==activation.heldRawPin)stop(invalid);
 }
 

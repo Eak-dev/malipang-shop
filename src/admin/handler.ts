@@ -264,8 +264,9 @@ export async function handleAdmin(request:Request,env:Env,_ctx:ExecutionContext)
       const headers={'cache-control':'no-store'};
       const action=parseSerialHeldRawRecovery(await request.json().catch(()=>null));
       if(!action)return Response.json({ok:false,outcome:'UNVERIFIED',servedVersion:served},{status:400,headers});
-      const outcome=await operateSerialHeldRawRecovery(env,action,served!);
-      return Response.json({ok:outcome!=='UNVERIFIED',outcome,servedVersion:served},{status:outcome==='UNVERIFIED'?409:200,headers});
+      const result=await operateSerialHeldRawRecovery(env,action,served!);
+      const response=typeof result==='string'?{outcome:result}:result;
+      return Response.json({ok:response.outcome!=='UNVERIFIED',...response,servedVersion:served},{status:response.outcome==='UNVERIFIED'?409:200,headers});
     }
     if(request.method==='POST'&&url.pathname==='/admin/stable-sync/normal-expense-pilot'&&env.CONTINUOUS_NORMAL_QUEUE_PILOT_ENABLED==='true'){
       const body=await request.json().catch(()=>null) as {jobId?:unknown}|null;

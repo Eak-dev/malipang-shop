@@ -52,18 +52,27 @@ export async function runSerialHeldRawRecovery(env=process.env,send=fetch,
  };
  await currentMain();
  const worker=await liveWorker();
- const request=async operation=>{
+ const invalidResponse={outcome:'INVALID'};
+ const request=async(operation,pauseDigest)=>{
+  let response;
   try{
-   const response=await send(new URL(route,base),{method:'POST',headers:{authorization:`Bearer ${env.MALIPANG_ADMIN_TOKEN}`,
+   response=await send(new URL(route,base),{method:'POST',headers:{authorization:`Bearer ${env.MALIPANG_ADMIN_TOKEN}`,
     'content-type':'application/json','x-malipang-expected-worker-version':worker},redirect:'error',
-    signal:AbortSignal.timeout(operation==='INSPECT'?30_000:240_000),body:JSON.stringify({action:operation,fingerprint})});
-   if(!response.ok&&response.status!==409)return null;
-   const body=await response.json();
-   if(body?.servedVersion!==worker)return null;
-   if(!response.ok&&body.ok===false&&body.outcome==='UNVERIFIED')return 'UNVERIFIED';
-   return response.ok&&body.ok===true&&['MATCHED','ADVANCED','RESOLVED'].includes(body.outcome)?body.outcome:null;
-  }catch{/* A missing acknowledgement may hide a committed transition. */}
-  return null;
+    signal:AbortSignal.timeout(operation==='INSPECT'?30_000:240_000),body:JSON.stringify({action:operation,fingerprint,
+     ...(operation==='RESUME'&&pauseDigest!==undefined?{pauseDigest}:{})})});
+  }catch{return null;} // A missing acknowledgement may hide a committed transition.
+  if(!response.ok&&response.status!==409)return null;
+  let body;
+  try{body=await response.json();}catch(error){return error instanceof SyntaxError?invalidResponse:null;}
+  if(!body||typeof body!=='object'||Array.isArray(body)||body.servedVersion!==worker||
+     Object.keys(body).some(key=>!['ok','outcome','servedVersion','pauseDigest'].includes(key)))return invalidResponse;
+  const hasPauseDigest=Object.hasOwn(body,'pauseDigest');
+  if(hasPauseDigest&&(operation!=='PROBE'||!response.ok||body.ok!==true||body.outcome!=='MATCHED'||
+     typeof body.pauseDigest!=='string'||!hash.test(body.pauseDigest)))return invalidResponse;
+  if(!response.ok)return body.ok===false&&body.outcome==='UNVERIFIED'?{outcome:body.outcome}:invalidResponse;
+  const validOutcome=operation==='PROBE'?body.outcome==='MATCHED':['ADVANCED','RESOLVED'].includes(body.outcome);
+  if(body.ok!==true||!validOutcome)return invalidResponse;
+  return {outcome:body.outcome,...(hasPauseDigest?{pauseDigest:body.pauseDigest}:{})};
  };
 
  let resumeResult;
@@ -75,7 +84,8 @@ export async function runSerialHeldRawRecovery(env=process.env,send=fetch,
    return createdAt;
   };
   const backup=action==='RESUME'?await checkedBackup():undefined;
-  if(await request('PROBE')!=='MATCHED')stop('PROBE_UNVERIFIED');
+  const probe=await request('PROBE');
+  if(probe?.outcome!=='MATCHED')stop('PROBE_UNVERIFIED');
   if(action==='PROBE'){
    await liveWorker();
    return 'MATCHED';
@@ -86,14 +96,14 @@ export async function runSerialHeldRawRecovery(env=process.env,send=fetch,
   await currentMain();
   await liveWorker();
   if(!historicalBackupFresh(backup,now()))stop('BACKUP_UNVERIFIED');
-  resumeResult=await request('RESUME');
+  resumeResult=await request('RESUME',probe.pauseDigest);
  }
 
  // INSPECT is the only request allowed after RESUME, including on a transport failure.
  for(let attempt=0;attempt<maxInspections;attempt++){
-  const outcome=await request('INSPECT');
+  const outcome=(await request('INSPECT'))?.outcome;
   if(outcome!=='ADVANCED'&&outcome!=='RESOLVED')stop('INSPECT_UNVERIFIED_NO_RETRY');
-  if(resumeResult==='UNVERIFIED')stop('RESUME_UNVERIFIED_NO_RETRY');
+  if(resumeResult?.outcome==='UNVERIFIED'||resumeResult?.outcome==='INVALID')stop('RESUME_UNVERIFIED_NO_RETRY');
   await liveWorker();
   if(outcome==='RESOLVED')return outcome;
   if(attempt<maxInspections-1)await sleep(pollMs);

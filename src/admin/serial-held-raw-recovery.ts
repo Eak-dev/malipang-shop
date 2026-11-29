@@ -1,6 +1,6 @@
 import type {Env,SheetsSyncJob} from '../types';
 import {sha256Hex} from '../shared/ids';
-import {stableNoticeStyleFingerprint} from '../sheets/stable-edit-notice';
+import {readOriginalPauseInWindow,stableNoticeStyleFingerprint} from '../sheets/stable-edit-notice';
 import {batchGetSheetEffectiveSerialValues,batchGetSheetFormulaValues,continuousSheetsReadPolicy,getSheetGridInfo} from '../sheets/client';
 import {columnName} from '../sheets/daily-expense';
 import {stableDailyExpenseKey} from '../sheets/daily-stable-row-plan';
@@ -21,27 +21,40 @@ export const serialHeldRawPath='/admin/stable-sync/serial-held-raw-recovery';
 const receiptAction='ISSUE296_SERIAL_HELD_RAW_RECOVERY';
 const hex=/^[0-9a-f]{64}$/;
 const receiptId=(fingerprint:string)=>'issue296:held-raw:'+fingerprint;
-type Input={action:'PROBE'|'RESUME'|'INSPECT';fingerprint:string};
+type Input={action:'PROBE'|'RESUME'|'INSPECT';fingerprint:string;pauseDigest?:string};
 type Outcome='MATCHED'|'ADVANCED'|'RESOLVED'|'UNVERIFIED';
+type ProbeProof={outcome:'MATCHED';pauseDigest:string};
 
 export function parseSerialHeldRawRecovery(body:unknown):Input|null{
- if(!body||typeof body!=='object'||Array.isArray(body)||Object.keys(body).length!==2)return null;
- const {action,fingerprint}=body as Record<string,unknown>;
+ if(!body||typeof body!=='object'||Array.isArray(body))return null;
+ const {action,fingerprint,pauseDigest}=body as Record<string,unknown>,size=Object.keys(body).length;
  if((action!=='PROBE'&&action!=='RESUME'&&action!=='INSPECT')||typeof fingerprint!=='string'||!hex.test(fingerprint))return null;
- return {action,fingerprint};
+ if(size===2&&pauseDigest===undefined)return {action,fingerprint};
+ if(action==='RESUME'&&size===3&&typeof pauseDigest==='string'&&hex.test(pauseDigest))return {action,fingerprint,pauseDigest};
+ return null;
 }
 
 type Held={
  audit:string;jobId:string;fingerprint:string;version:string;epoch:string;entity:string;trace:string;
- token:string;stamp:string;identity:string;claimUpdated:string;jobUpdated:string;revision:number;sourceDigest:string;dailyToken:string;
+ token:string;stamp:string|null;identity:string|null;reason:string;claimCreated:string;admittedAt:string;earliest:string;latest:string;
+ claimUpdated:string;jobUpdated:string;revision:number;sourceDigest:string;dailyToken:string;
  marker:string;preimageDigest:string;width:number;
 };
+type Pause={stamp:string;identity:string;style:string};
+const noticeReadThrottled='STABLE_NOTICE_READ:HTTP_429';
+const canonicalInstant=(value:string)=>/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/.test(value)&&
+ Number.isFinite(Date.parse(value))&&new Date(value).toISOString()===value;
+const pauseProof=(pin:string,pause:Pause)=>sha256Hex(new TextEncoder().encode(
+ JSON.stringify(['MP296_UNSAVED_PAUSE_OBSERVATION_V1',pin,pause.stamp,pause.identity,pause.style])).buffer);
 const targetsEntity=(t:string)=>`(${t}=j.entity_key OR substr(${t},1,length(j.entity_key)+1)=j.entity_key||'|')`;
 // Reuse this snapshot for both prospective verification and the in-transaction
 // guard. The prior DAILY operation and the paused RAW operation are distinct.
 const held=`WITH held AS MATERIALIZED (
  SELECT a.id AS audit,j.job_id AS jobId,a.reason AS fingerprint,json_extract(a.after_json,'$.version') AS version,
    ep.epoch_id AS epoch,j.entity_key AS entity,j.trace_id AS trace,c.operation_token AS token,c.notice_stamp AS stamp,c.notice_identity AS identity,
+   c.review_reason AS reason,c.created_at AS claimCreated,op.admitted_at AS admittedAt,
+   strftime('%Y-%m-%d %H:%M:%S',c.created_at,'+7 hours') AS earliest,
+   strftime('%Y-%m-%d %H:%M:%S',op.admitted_at,'+7 hours') AS latest,
    c.updated_at AS claimUpdated,j.updated_at AS jobUpdated,rev.revision,p.source_digest AS sourceDigest,p.operation_token AS dailyToken,
    m.marker,pi.preimage_digest AS preimageDigest,pi.preimage_width AS width
  FROM stable_workbook_claims c
@@ -73,8 +86,11 @@ const held=`WITH held AS MATERIALIZED (
  WHERE c.spreadsheet_id=? AND p.sheet_id=? AND p.sheet_name=? AND ${stableSourceIntegrity}
    AND ep.epoch_id GLOB 'normal_pilot296_*' AND j.entity_version=1 AND j.status='REVIEW' AND j.last_error='STABLE_SYNC_REVIEW'
    AND j.attempt_count=2 AND j.lease_token IS NULL AND j.lease_until IS NULL AND j.next_attempt_at IS NULL
-   AND c.state='REVIEW' AND c.phase='BEGIN_NOTICE' AND c.review_reason='STABLE_NOTICE_UNVERIFIED'
-   AND length(c.notice_stamp)>0 AND length(c.notice_identity)>0
+   AND c.state='REVIEW' AND c.phase='BEGIN_NOTICE'
+   AND ((c.review_reason='STABLE_NOTICE_UNVERIFIED' AND length(c.notice_stamp)>0 AND length(c.notice_identity)>0)
+     OR (c.review_reason='STABLE_NOTICE_READ:HTTP_429' AND c.notice_stamp IS NULL AND c.notice_identity IS NULL
+       AND julianday(op.admitted_at)>=julianday(c.created_at) AND julianday(c.updated_at)>julianday(op.admitted_at)
+       AND round((julianday(op.admitted_at)-julianday(c.created_at))*86400000) BETWEEN 0 AND 5000))
    AND (SELECT count(*) FROM stable_workbook_claims)=1
    AND (SELECT count(*) FROM stable_recovery_epochs WHERE spreadsheet_id=c.spreadsheet_id AND state IN ('ARMED','REVIEW'))=1
    AND (SELECT count(*) FROM stable_recovery_operations WHERE epoch_id=ep.epoch_id)=2
@@ -103,8 +119,20 @@ async function readHeld(env:Env,pin:string):Promise<Held|null>{
  const row=result.results?.[0];
  if(result.success!==true||result.results?.length!==1||!row||!isPilotJobId(row.jobId,false)||
     !hex.test(row.fingerprint)||!pilotUuid.test(row.version)||!hex.test(row.sourceDigest))return null;
- const identity=['MP296_SERIAL_HELD_RAW_V1',row.jobId,row.fingerprint,row.version,row.epoch,row.token,row.stamp,row.identity];
+ if(row.reason===noticeReadThrottled&&![row.claimCreated,row.admittedAt,row.claimUpdated].every(canonicalInstant))return null;
+ const key=[row.jobId,row.fingerprint,row.version,row.epoch,row.token];
+ const identity=row.reason===noticeReadThrottled
+  ?['MP296_SERIAL_HELD_RAW_429_V1',...key,row.claimCreated,row.admittedAt]
+  :['MP296_SERIAL_HELD_RAW_V1',...key,row.stamp,row.identity];
  return await sha256Hex(new TextEncoder().encode(JSON.stringify(identity)).buffer)===pin?row:null;
+}
+
+async function readCurrentPause(env:Env,row:Held):Promise<Pause|null>{
+ if(row.stamp===null&&row.identity===null&&row.reason===noticeReadThrottled&&row.earliest&&row.latest)
+  return readOriginalPauseInWindow(env,row.earliest,row.latest);
+ if(!row.stamp||!row.identity)return null;
+ const style=await stableNoticeStyleFingerprint(env,row.identity,'พักแก้ไฟล์',row.stamp,undefined,true);
+ return style?{stamp:row.stamp,identity:row.identity,style}:null;
 }
 
 /** Repeat exact current-row proof after the runner's quota interval. The full
@@ -156,7 +184,7 @@ async function inspect(env:Env,pin:string,served:string):Promise<Outcome>{
  return finished==='IN_PROGRESS'?'ADVANCED':'UNVERIFIED';
 }
 
-async function resume(env:Env,row:Held,pin:string,served:string,noticeStyle:string,valid:()=>boolean):Promise<Outcome>{
+async function resume(env:Env,row:Held,pin:string,served:string,pause:Pause,valid:()=>boolean):Promise<Outcome>{
  const db=env.DB,book=env.GOOGLE_SPREADSHEET_ID,lease=crypto.randomUUID(),now=Date.now();
  const stamp=new Date(now).toISOString(),until=new Date(now+15*60000).toISOString();
  const job:SheetsSyncJob={kind:'SHEETS_SYNC',entityType:'EXPENSE',entityKey:row.entity,entityVersion:1,traceId:row.trace};
@@ -166,14 +194,14 @@ async function resume(env:Env,row:Held,pin:string,served:string,noticeStyle:stri
  // the receipt. Neither the claim token nor the ADMITTED operation changes.
  const results=await db.batch([
   db.prepare(held+` INSERT INTO admin_audit(id,action,entity_key,reason,before_json,after_json,created_at)
-   SELECT ?,?,jobId,?,json_object('reservation',audit,'operation',token,'phase','BEGIN_NOTICE','reason','STABLE_NOTICE_UNVERIFIED'),
+   SELECT ?,?,jobId,?,json_object('reservation',audit,'operation',token,'phase','BEGIN_NOTICE','reason',reason),
      json_object('executor',?,'lease',?,'stage','EXPENSE_RAW'),? FROM held
    WHERE (SELECT count(*) FROM held)=1 AND ${match.map(k=>k+' IS ?').join(' AND ')}`)
    .bind(...snapshotArgs(env,pin),receiptId(pin),receiptAction,pin,served,lease,stamp,...match.map(k=>row[k])),
-  db.prepare(`UPDATE stable_workbook_claims SET state='HELD',review_reason=NULL,updated_at=?
+  db.prepare(`UPDATE stable_workbook_claims SET state='HELD',review_reason=NULL,updated_at=?,notice_stamp=?,notice_identity=?
    WHERE changes()=1 AND spreadsheet_id=? AND operation_token=? AND state='REVIEW'
-   AND phase='BEGIN_NOTICE' AND notice_stamp=? AND notice_identity=? AND updated_at=?`)
-   .bind(stamp,book,row.token,row.stamp,row.identity,row.claimUpdated),
+   AND phase='BEGIN_NOTICE' AND review_reason=? AND notice_stamp IS ? AND notice_identity IS ? AND updated_at=?`)
+   .bind(stamp,pause.stamp,pause.identity,book,row.token,row.reason,row.stamp,row.identity,row.claimUpdated),
   db.prepare(`UPDATE sync_jobs SET status='PROCESSING',lease_token=?,lease_until=?,updated_at=?,last_error=NULL
    WHERE changes()=1 AND job_id=? AND status='REVIEW' AND lease_token IS NULL AND lease_until IS NULL AND updated_at=?`)
    .bind(lease,until,stamp,row.jobId,row.jobUpdated),
@@ -182,7 +210,7 @@ async function resume(env:Env,row:Held,pin:string,served:string,noticeStyle:stri
  ]);
  if(!valid()||results.length!==5||results.some(result=>result.success!==true))return 'UNVERIFIED';
  try{
-  if(await runStableExpenseJob(env,job,lease,undefined,{token:row.token,sourceDigest:row.sourceDigest,noticeStyle})!=='CONTINUE'||!valid())return 'UNVERIFIED';
+  if(await runStableExpenseJob(env,job,lease,undefined,{token:row.token,sourceDigest:row.sourceDigest,noticeStyle:pause.style})!=='CONTINUE'||!valid())return 'UNVERIFIED';
  }catch{
   // The workbook guard holds the original token on ambiguity. Never call
   // the provider writer again on this receipt, even if status is unreadable.
@@ -192,7 +220,7 @@ async function resume(env:Env,row:Held,pin:string,served:string,noticeStyle:stri
  return 'ADVANCED';
 }
 
-export async function operateSerialHeldRawRecovery(env:Env,input:Input,served:string):Promise<Outcome>{
+export async function operateSerialHeldRawRecovery(env:Env,input:Input,served:string):Promise<Outcome|ProbeProof>{
  const db=env.DB,scope=dailyIncidentScope(env),pin=env.SERIAL_HELD_RAW_RECOVERY_SHA256,root=env.HISTORICAL_SERIAL_ROOT_WORKER_VERSION;
  const valid=()=>env.DB===db&&dailyIncidentScope(env)===scope&&env.SERIAL_HELD_RAW_RECOVERY_SHA256===pin&&
    env.HISTORICAL_SERIAL_ROOT_WORKER_VERSION===root&&historicalPilotProfile(env,served)&&stablePacingValid(env);
@@ -208,9 +236,15 @@ export async function operateSerialHeldRawRecovery(env:Env,input:Input,served:st
   // current DAILY identity and preimage in its own bounded quota interval.
   if(input.action==='PROBE'&&!await verifyNormalPilotRow(env,{jobId:row.jobId,fingerprint:row.fingerprint},false,row.version))return 'UNVERIFIED';
   if(input.action==='RESUME'&&!await verifyCurrentDaily(env,row))return 'UNVERIFIED';
-  const noticeStyle=await stableNoticeStyleFingerprint(env,row.identity,'พักแก้ไฟล์',row.stamp,undefined,true);
-  if(!noticeStyle||!valid())return 'UNVERIFIED';
-  if(input.action==='PROBE')return JSON.stringify(await readHeld(env,pin))===JSON.stringify(row)&&valid()?'MATCHED':'UNVERIFIED';
-  return await resume(env,row,pin,served,noticeStyle,valid);
+  const pause=await readCurrentPause(env,row);
+  if(!pause||!valid())return 'UNVERIFIED';
+  const digest=row.reason===noticeReadThrottled?await pauseProof(pin,pause):undefined;
+  if(!valid())return 'UNVERIFIED';
+  if(input.action==='PROBE'){
+   if(JSON.stringify(await readHeld(env,pin))!==JSON.stringify(row)||!valid())return 'UNVERIFIED';
+   return digest?{outcome:'MATCHED',pauseDigest:digest}:'MATCHED';
+  }
+  if(input.pauseDigest!==digest)return 'UNVERIFIED';
+  return await resume(env,row,pin,served,pause,valid);
  }catch{return 'UNVERIFIED';}
 }

@@ -8,6 +8,7 @@ import {HISTORICAL_BACKUP_MAX_AGE_MS,historicalBackupFresh,parseProbeEvidence,se
 const phases=['PROBE','SETTLE','HANDOVER_ONE','HANDOVER_HISTORICAL_ONE','INSPECT_HANDOVER','READBACK','FULL_READBACK','READ_HISTORICAL','FINISH_PILOT','RUN_SERIAL','RECOVER_ROUND','DISCOVER_ROUND','READ_ROUND','HOLD_RESERVED','CLOSE_MOCK_ROUND'];
 const uuid=/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
 const digest=/^[a-f0-9]{64}$/;
+const serialJobId=id=>typeof id==='string'&&(uuid.test(id)||id.startsWith('sync_')&&uuid.test(id.slice(5)));
 const recordedTime=value=>typeof value==='string'&&/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{3})?Z$/.test(value)&&Number.isFinite(Date.parse(value));
 const mutating=phase=>['SETTLE','HANDOVER_ONE','HANDOVER_HISTORICAL_ONE','RUN_SERIAL','HOLD_RESERVED','CLOSE_MOCK_ROUND'].includes(phase);
 function stop(code){throw Error(code);}
@@ -17,6 +18,11 @@ export function pilotInputs(env){
     !/^[a-f0-9]{40}$/.test(env.EXPECTED_SHA)||env.EXPECTED_SHA!==env.GITHUB_SHA||
     !digest.test(env.EXPECTED_WORKER_VERSION_SHA256))stop('PILOT_INPUT_INVALID');
   if(['RECOVER_ROUND','READ_ROUND','HOLD_RESERVED','CLOSE_MOCK_ROUND'].includes(phase)&&!uuid.test(env.PILOT_ROUND_ID||''))stop('PILOT_INPUT_INVALID');
+  const historicalRoot=env.PILOT_HISTORICAL_SERIAL_ROOT_VERSION_SHA256;
+  if(historicalRoot&&(!['RUN_SERIAL','FINISH_PILOT'].includes(phase)||!digest.test(historicalRoot)||
+    historicalRoot===env.EXPECTED_WORKER_VERSION_SHA256||env.PILOT_ROUND_ID||env.PILOT_ROUND_MODE==='true'||
+    env.PILOT_CLOSE_VERIFIED==='true'||env.PILOT_LOCAL_MOCK==='true'||
+    env.PILOT_CONFIRMATION!==`OWNER APPROVES HISTORICAL SERIAL BRIDGE ${env.EXPECTED_SHA.slice(0,7)}`))stop('PILOT_INPUT_INVALID');
   if(phase==='HANDOVER_HISTORICAL_ONE'&&(env.PILOT_ROUND_ID||env.PILOT_ROUND_MODE==='true'||env.PILOT_CLOSE_VERIFIED==='true'||
     env.PILOT_CONFIRMATION!==`OWNER APPROVES HANDOVER_HISTORICAL_ONE ${env.EXPECTED_SHA.slice(0,7)}`))stop('PILOT_INPUT_INVALID');
   if(phase==='FULL_READBACK'&&(env.PILOT_ROUND_ID||env.PILOT_ROUND_MODE==='true'||env.PILOT_CLOSE_VERIFIED==='true'||
@@ -51,23 +57,29 @@ const serialAudit=`SELECT id,action,entity_key AS job_id,reason AS fingerprint,
   json_extract(before_json,'$.book') AS book,json_extract(before_json,'$.predecessorJobId') AS predecessor,
   json_extract(before_json,'$.proof') AS proof,json_extract(after_json,'$.version') AS version,
   json_extract(after_json,'$.roundId') AS round_id,json_extract(after_json,'$.epoch') AS epoch_id,
+  json_extract(after_json,'$.bridgeFromVersion') AS bridge_from_version,
   json_extract(after_json,'$.attestationNonce') AS attestation_nonce
   FROM admin_audit WHERE action IN ('${rootAction}','${successorAction}')`;
 
 // Reconstruct one immutable chain. Creation timestamps cannot identify a committed
 // successor after response loss and cannot distinguish forks or disconnected links.
-function orderedChain(audits,version,historical=false){
+function orderedChain(audits,version,historical=false,historicalRoot){
+  if(!audits.length&&historicalRoot)stop('PILOT_SERIAL_CHAIN_UNVERIFIED');
   if(!audits.length)return [];
   const roots=audits.filter(row=>row.action===rootAction);
   if(roots.length!==1)stop('PILOT_SERIAL_CHAIN_UNVERIFIED');
   const root=roots[0],children=new Map(),jobs=new Set();
   if(!root.book||!digest.test(root.fingerprint))stop('PILOT_SERIAL_CHAIN_UNVERIFIED');
+  if(historicalRoot&&(root.round_id!==null||root.version===version||!uuid.test(root.version)||
+    createHash('sha256').update(root.version).digest('hex')!==historicalRoot))stop('PILOT_SERIAL_CHAIN_UNVERIFIED');
   for(const row of audits){
-    if(!uuid.test(row.job_id)||jobs.has(row.job_id)||!uuid.test(row.version)||!historical&&row.version!==version||
-      row.book!==root.book||row.fingerprint!==root.fingerprint)stop('PILOT_SERIAL_CHAIN_UNVERIFIED');
+    const validJobId=id=>row.round_id==null?serialJobId(id):uuid.test(id);
+    if(!validJobId(row.job_id)||jobs.has(row.job_id)||!uuid.test(row.version)||
+      !historical&&!(row===root&&historicalRoot)&&row.version!==version||
+      row.book!==root.book||row.fingerprint!==root.fingerprint||historicalRoot&&row.round_id!==null)stop('PILOT_SERIAL_CHAIN_UNVERIFIED');
     jobs.add(row.job_id);
     if(row===root)continue;
-    if(row.action!==successorAction||!uuid.test(row.predecessor)||!digest.test(row.proof)||
+    if(row.action!==successorAction||!validJobId(row.predecessor)||!digest.test(row.proof)||
       row.id!=='issue296:serial:'+row.predecessor||children.has(row.predecessor))stop('PILOT_SERIAL_CHAIN_UNVERIFIED');
     children.set(row.predecessor,row);
   }
@@ -78,11 +90,16 @@ function orderedChain(audits,version,historical=false){
     children.delete(previous);
   }
   if(children.size)stop('PILOT_SERIAL_CHAIN_UNVERIFIED');
+  if(historicalRoot&&chain.some((row,index)=>row.bridge_from_version!==(index===1?root.version:null)))
+    stop('PILOT_SERIAL_CHAIN_UNVERIFIED');
   return chain;
 }
 
 export async function runNormalPilot(env,fetchImpl=fetch,sleep=delay,mockCoordinator,identityStore){
   const {phase,base}=pilotInputs(env);
+  const historicalRoot=env.PILOT_HISTORICAL_SERIAL_ROOT_VERSION_SHA256||undefined;
+  const bridge=historicalRoot?parseProbeEvidence(env.MALIPANG_HISTORICAL_DAILY_PROBE):null;
+  if(historicalRoot&&!bridge)stop('PILOT_HISTORICAL_SETTLEMENT_UNVERIFIED');
   const fullReadback=phase==='FULL_READBACK'?parseProbeEvidence(env.MALIPANG_HISTORICAL_DAILY_PROBE):null;
   if(phase==='FULL_READBACK'&&!fullReadback)stop('PILOT_HISTORICAL_SETTLEMENT_UNVERIFIED');
   const localMockRun=phase==='RUN_SERIAL'&&env.PILOT_LOCAL_MOCK==='true',localScopeBound=localMockRun||phase==='CLOSE_MOCK_ROUND'||phase==='RUN_SERIAL'&&env.PILOT_ROUND_MODE==='true';
@@ -90,7 +107,7 @@ export async function runNormalPilot(env,fetchImpl=fetch,sleep=delay,mockCoordin
   const initialLocalScope=localScope(),assertLocalScope=()=>{if(localScopeBound&&localScope()!==initialLocalScope)stop('PILOT_MOCK_SCOPE_CHANGED');};
   const checkLocalAfterDispatch=()=>{if(localScopeBound&&localScope()!==initialLocalScope)stop('PILOT_RESPONSE_UNKNOWN_NO_RETRY');};
   const backupCreatedAt=mutating(phase)?await requireVerifiedBackup(env,fetchImpl,
-    phase==='HANDOVER_HISTORICAL_ONE'?HISTORICAL_BACKUP_MAX_AGE_MS:undefined):undefined;
+    phase==='HANDOVER_HISTORICAL_ONE'||historicalRoot?HISTORICAL_BACKUP_MAX_AGE_MS:undefined):undefined;
   const cfg=JSON.parse(readFileSync(new URL('../wrangler.jsonc',import.meta.url),'utf8'));
   const db=cfg.d1_databases?.find(x=>x.binding==='DB'&&x.database_name==='malipang-v5-2');
   if(!uuid.test(db?.database_id||'')||cfg.name!=='malipang-backend-v5-2')stop('PILOT_BINDINGS_INVALID');
@@ -309,7 +326,16 @@ export async function runNormalPilot(env,fetchImpl=fetch,sleep=delay,mockCoordin
     await readback();
     return 'PILOT_DAILY_D1_MATCHED';
   }
-  const readChain=async(historical=false)=>orderedChain(await rows(serialAudit),version,historical);
+  const readChain=async(historical=false)=>{
+    const chain=orderedChain(await rows(serialAudit),version,historical,historicalRoot);
+    if(bridge){
+      const root=chain[0],records=await rows(historicalReservation);
+      if(records.length!==1||records[0].job_id!==root.job_id||records[0].version!==root.version||
+        records[0].fingerprint!==root.fingerprint||root.fingerprint!==bridge.receipt.incidentFingerprint||
+        records[0].settlement!==settlementDigest(bridge))stop('PILOT_HISTORICAL_SETTLEMENT_UNVERIFIED');
+    }
+    return chain;
+  };
   if(phase==='READ_HISTORICAL'){
     const tip=(await readChain(true)).at(-1);
     if(!tip)stop('PILOT_FINISH_NOT_STARTED');
@@ -517,7 +543,7 @@ export async function runNormalPilot(env,fetchImpl=fetch,sleep=delay,mockCoordin
     }
     const chain=await readChain(),tip=chain.at(-1);
     const selected=(await rows(serialCandidates)).map(row=>row.job_id);
-    if(selected.some(id=>!uuid.test(id))||new Set(selected).size!==selected.length)stop('PILOT_SERIAL_SELECTION_UNVERIFIED');
+    if(selected.some(id=>!serialJobId(id))||new Set(selected).size!==selected.length)stop('PILOT_SERIAL_SELECTION_UNVERIFIED');
     const admitted=new Set(chain.map(row=>row.job_id));
     // The current tip may already be COMPLETED or in REVIEW and absent from pending.
     // New arrivals after selection are outside this protected invocation.
@@ -541,14 +567,20 @@ export async function runNormalPilot(env,fetchImpl=fetch,sleep=delay,mockCoordin
         const nextJobId=plan[index+1];
         if(!nextJobId)break;
         if(Date.now()>=advanceDeadline)stop('PILOT_SERIAL_TIME_BUDGET');
+        const fromHistoricalRoot=bridge&&chain.length===1&&index===0;
+        if(fromHistoricalRoot&&!historicalBackupFresh(backupCreatedAt))stop('PILOT_HISTORICAL_BACKUP_EXPIRED');
+        let unverifiedResponse;
         try{
           await takeover({action:'ADVANCE_ONE',jobId,fingerprint,proof,nextJobId,
-            externalWritersFenced:true,ownerSupervising:true},['RESERVED']);
-        }catch(error){
+            externalWritersFenced:true,ownerSupervising:true,
+            ...(fromHistoricalRoot?{historicalReceipt:bridge.receipt,preimageDigest:bridge.preimageDigest}:{})},['RESERVED']);
+        }catch(error){unverifiedResponse=error;}
+        if(unverifiedResponse||fromHistoricalRoot){
           // Only the exact durable edge proves that this attempted reservation committed.
           // A different tip, even if also complete, does not authorize another advance.
           const last=(await readChain()).at(-1);
-          if(last?.job_id!==nextJobId||last.predecessor!==jobId||last.proof!==proof||last.fingerprint!==fingerprint)throw error;
+          if(last?.job_id!==nextJobId||last.predecessor!==jobId||last.proof!==proof||last.fingerprint!==fingerprint)
+            throw unverifiedResponse??Error('PILOT_SERIAL_BRIDGE_UNVERIFIED');
         }
       }
       return {outcome:'PILOT_SERIAL_FINISHED',verified,remaining:0};

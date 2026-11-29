@@ -1,17 +1,16 @@
 import type {SheetsSyncJob} from '../types';
-import {parkedAuditAction,parkedPilotEnabled,parkedSourceJoins,serialAuditAction,type ParkedPilotEnv} from '../sheets/parked-notice-adoption';
+import type {ParkedPilotEnv} from '../sheets/parked-notice-adoption';
 import {readCompletedPilotExpenseSource} from '../sheets/stable-expense-source';
 import {verifyStableExpenseProjections} from '../sheets/stable-expense-final-check';
 import {historicalDailyReceiptDigest,parseHistoricalDailyReceipt,type HistoricalDailyReceipt} from '../sheets/exact-daily-historical-receipt';
 import {ReviewRequestBudget} from '../sheets/review-request-budget';
-import {dailyIncidentScope,historicalDailySettlementDigest,verifiedHistoricalDailyAudit} from './exact-daily-settlement';
+import {dailyIncidentScope} from './exact-daily-settlement';
 import {finishStatus} from './serial-expense-handover';
+import {historicalPilotProfile,readHistoricalPilotRoot} from './historical-pilot-root';
+import {verifyNormalPilotRow,type PilotReadbackIdentity} from './normal-pilot-readback';
 
 type Input={receipt:HistoricalDailyReceipt;preimageDigest:string};
-type Reservation={id:string;jobId:string;entityKey:string;traceId:string;epochId:string;priorEntityId:string;priorClaim:string};
 const digest=/^[0-9a-f]{64}$/;
-const uuid=/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
-const off=(value:string|undefined)=>value===undefined||value==='false';
 
 export function parseHistoricalPilotReadback(body:unknown):Input|null{
  if(!body||typeof body!=='object'||Array.isArray(body)||Object.keys(body).length!==5)return null;
@@ -23,43 +22,25 @@ export function parseHistoricalPilotReadback(body:unknown):Input|null{
 }
 
 /** Independently compare the completed, historically reserved B with the current workbook. */
-export async function verifyHistoricalPilotReadback(env:ParkedPilotEnv,input:Input,version:string){
+export async function proveHistoricalPilotReadback(env:ParkedPilotEnv,input:Input,version:string){
  const db=env.DB,book=env.GOOGLE_SPREADSHEET_ID,scope=dailyIncidentScope(env),deadline=Date.now()+210_000;
- const valid=()=>Date.now()<deadline&&env.DB===db&&dailyIncidentScope(env)===scope&&parkedPilotEnabled(env,version)&&
-  env.EXACT_DAILY_SETTLEMENT_ENABLED==='true'&&[env.CONTINUOUS_REVIEW_CLOSE_ENABLED,env.CONTINUOUS_REVOKE_REVIEW_CLOSE_ENABLED,
-   env.CONTINUOUS_NOTICE_DISPATCH_ENABLED,env.SERIAL_ATTESTED_HANDOFF_ENABLED].every(off);
+ const rootVersion=env.HISTORICAL_SERIAL_ROOT_WORKER_VERSION??version;
+ const valid=()=>Date.now()<deadline&&env.DB===db&&dailyIncidentScope(env)===scope&&historicalPilotProfile(env,version);
  let stage='CONFIG';
- const unverified=()=>({ok:false,outcome:'UNVERIFIED' as const,stage});
+ const unverified=()=>({ok:false as const,outcome:'UNVERIFIED' as const,stage});
  if(!book||!valid())return unverified();
  try{
   const {receipt,preimageDigest}=input,fingerprint=receipt.incidentFingerprint;
   const receiptDigest=await historicalDailyReceiptDigest(receipt);
-  const settlementDigest=await historicalDailySettlementDigest(fingerprint,receiptDigest,preimageDigest);
-  if(!valid()||receiptDigest!==env.EXACT_DAILY_HISTORICAL_RECEIPT_SHA256||
-    settlementDigest!==env.EXACT_DAILY_HISTORICAL_SETTLEMENT_SHA256)return unverified();
+  if(!valid()||receiptDigest!==env.EXACT_DAILY_HISTORICAL_RECEIPT_SHA256)return unverified();
 
   stage='INCIDENT';
-  const reservation=async()=>{
-   const result=await db.prepare(`SELECT a.id,j.job_id AS jobId,j.entity_key AS entityKey,j.trace_id AS traceId,ep.epoch_id AS epochId,
-     old.entity_key AS priorEntityId,w.operation_token AS priorClaim FROM admin_audit a ${parkedSourceJoins}
-     WHERE a.action=? AND a.reason=? AND w.spreadsheet_id=? AND a.id='issue296:parked:'||w.operation_token
-      AND i.preimage_digest=? AND json_extract(a.before_json,'$.historicalSettlementDigest')=?
-      AND json_extract(a.after_json,'$.version')=? AND json_type(a.after_json,'$.roundId') IS NULL
-      AND ep.epoch_id GLOB 'normal_pilot296_*' AND ep.state='COMPLETE' AND j.status='COMPLETED'
-      AND NOT EXISTS(SELECT 1 FROM admin_audit child WHERE child.action=? AND json_extract(child.before_json,'$.book')=w.spreadsheet_id)
-      AND NOT EXISTS(SELECT 1 FROM stable_workbook_claims c WHERE c.spreadsheet_id=w.spreadsheet_id)
-      AND NOT EXISTS(SELECT 1 FROM stable_recovery_epochs active WHERE active.spreadsheet_id=w.spreadsheet_id AND active.state IN ('ARMED','REVIEW'))
-     LIMIT 2`).bind(parkedAuditAction,fingerprint,book,preimageDigest,settlementDigest,version,serialAuditAction).all<Reservation>();
-   const row=result.results?.[0];
-   return result.success&&result.results?.length===1&&row&&uuid.test(row.jobId)?row:null;
-  };
-  const root=await reservation();
-  if(!root||!valid())return unverified();
-  const audit=verifiedHistoricalDailyAudit({spreadsheet_id:book,claim_token:root.priorClaim,entity_id:root.priorEntityId},
-   preimageDigest,{receiptDigest,settlementDigest});
-  if(!await db.prepare(`SELECT 1 AS ok WHERE ${audit.sql}`).bind(...audit.args).first()||!valid())return unverified();
+  const reservation=()=>readHistoricalPilotRoot(env,version,fingerprint,rootVersion);
+  const historical=await reservation();
+  if(!historical||historical.row.preimageDigest!==preimageDigest||!valid())return unverified();
+  const {row:root}=historical;
   const identity={jobId:root.jobId,fingerprint};
-  const before=await finishStatus(env,identity,version);
+  const before=await finishStatus(env,identity,rootVersion);
   if(typeof before==='string'||!valid())return unverified();
 
   stage='SOURCE';
@@ -77,10 +58,27 @@ export async function verifyHistoricalPilotReadback(env:ParkedPilotEnv,input:Inp
   stage='READBACK';
   await verifyStableExpenseProjections(env,job,source,journals,undefined,{kind:'continuous-expense',budget:new ReviewRequestBudget(26,'invocation')});
   if(!valid())return unverified();
-  const latest=await readSource(),after=await finishStatus(env,identity,version),latestRoot=await reservation();
+  const latest=await readSource(),after=await finishStatus(env,identity,rootVersion),latestRoot=await reservation();
   if(!valid()||!latest||latest.revision!==source.revision||latest.digest!==source.digest||typeof after==='string'||
-    after.proof!==before.proof||JSON.stringify(latestRoot)!==JSON.stringify(root)||
-    !await db.prepare(`SELECT 1 AS ok WHERE ${audit.sql}`).bind(...audit.args).first()||!valid())return unverified();
-  return {ok:true,outcome:'MATCHED_ALL' as const};
+    after.proof!==before.proof||JSON.stringify(latestRoot?.row)!==JSON.stringify(root))return unverified();
+  return {ok:true as const,outcome:'MATCHED_ALL' as const,proof:after.proof,root:historical};
  }catch{return unverified();}
+}
+
+export async function verifyHistoricalPilotReadback(env:ParkedPilotEnv,input:Input,version:string){
+ const result=await proveHistoricalPilotReadback(env,input,version);
+ return result.ok?{ok:true,outcome:result.outcome}:result;
+}
+
+export async function verifyHistoricalRootDailyReadback(env:ParkedPilotEnv,identity:PilotReadbackIdentity,version:string){
+ const db=env.DB,prior=env.HISTORICAL_SERIAL_ROOT_WORKER_VERSION,scope=dailyIncidentScope(env);
+ if(!prior||prior===version)return false;
+ const root=await readHistoricalPilotRoot(env,version,identity.fingerprint,prior,identity.jobId);
+ if(!root)return false;
+ const before=await finishStatus(env,identity,prior);
+ if(typeof before==='string'||!await verifyNormalPilotRow(env,identity,false,prior))return false;
+ const after=await finishStatus(env,identity,prior);
+ return typeof after!=='string'&&before.proof===after.proof&&
+  !!await db.prepare(`SELECT 1 WHERE ${root.guard.sql}`).bind(...root.guard.args).first()&&
+  env.DB===db&&dailyIncidentScope(env)===scope&&historicalPilotProfile(env,version);
 }

@@ -24,11 +24,11 @@
     },
     {
       "issue": 348,
-      "mode": "MANAGED",
-      "primary_branch": "codex/issue348-sealed-advance-receipt",
+      "mode": "MIGRATION_PENDING",
+      "primary_branch": "codex/issue348-serial-uat",
       "target_branch": "main",
-      "coordination_chat": "MaliPang #348 Sheets acknowledgement recovery (Codex)",
-      "reason": "Main contains PR #365 for read-only interrupted recovery. The active follow-up verifies a v2 predecessor receipt for sealed reservations, with separate QA and CI. Code-only scope; Production activation is separate."
+      "coordination_chat": "MaliPang #348 ส่งสิทธิ์ B ไป C และ UAT แยก",
+      "reason": "PRs #365 and #369 are integrated. The new local primary prepares isolated synthetic UAT from canonical main under DEV_OWNED. Production authority remains separate."
     },
     {
       "issue": 285,
@@ -103,6 +103,17 @@
     }
   ],
   "branches": [
+    {
+      "scope": "local",
+      "source": "issue348-work",
+      "branch": "codex/issue348-serial-uat",
+      "source_sha": "9c79d9077c0d60e7d068836be1a7a0c93cbc6493",
+      "issues": [348],
+      "pull_requests": [],
+      "status": "PENDING_INTEGRATION",
+      "observed_at": "2026-11-30T01:44:04Z",
+      "reason": "Verified canonical base of the isolated serial UAT task. This is the starting SHA before local changes, with no remote PR or deployment implied."
+    },
     {
       "scope": "remote",
       "source": "canonical-github",
@@ -522,14 +533,14 @@
       "scope": "remote",
       "source": "canonical-github",
       "branch": "codex/issue348-sealed-advance-receipt",
-      "source_sha": "d75cd59a173df5ec4bafa6e77e18a9425c768574",
+      "source_sha": "996f8261f05345e3f5ae5be6cd67ee73dc51d066",
       "issues": [
         348
       ],
-      "pull_requests": [],
-      "status": "ACTIVE",
-      "observed_at": "2026-11-28T13:32:39Z",
-      "reason": "Observed implementation head before the registry commit. Target main from the identical tested #365 merge tree. Code-only follow-up."
+      "pull_requests": [369],
+      "status": "INTEGRATED",
+      "observed_at": "2026-11-30T01:44:04Z",
+      "reason": "PR #369 shows head 996f826 and a merge commit on canonical main. The SHA records the PR head and does not claim a live remote ref or a deployment."
     },
     {
       "scope": "remote",

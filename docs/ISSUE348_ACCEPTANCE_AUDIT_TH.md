@@ -1,5 +1,55 @@
 # Issue #348: ตรวจเกณฑ์ในชุดงานร่าง
 
+## เตรียม UAT แยก · 30 พฤศจิกายน 2569
+
+ขั้นแรกเตรียมการเก็บ `roundId` ใน D1 ของ UAT โดยผูกคีย์รันกับ digest ของกรณีทดสอบ ชื่อคีย์และ scope ต้องคงเดิมเมื่ออ่านคืนหลังตัวรันหรือ Worker ถูกแทนที่ การจองที่สำเร็จครั้งแรกคืน `FRESH` คำขอซ้ำที่ scope ตรงคืน `EXISTING` พร้อม `roundId` เดิม ถ้า scope ต่างกันให้หยุดที่ `SCOPE_CONFLICT` หากคำตอบหาย ให้เรียก `/round-identity/read` แบบอ่านอย่างเดียวก่อนตรวจหลักฐานของรอบเดิม
+
+`scripts/issue348-serial-uat-runner.mjs` มีคำสั่ง `CLAIM_IDENTITY` และ `RECOVER_IDENTITY` สำหรับขั้นนี้ ใช้ UUID ของการรันเดิมและ SHA-256 ของแผนกรณีทดสอบเดิมหลังรีสตาร์ต คำตอบจองที่อ่านไม่ได้ทำให้ตัวรันอ่านคืนหนึ่งครั้ง หากยังยืนยันไม่ได้จะจบที่ `ISSUE348_UAT_IDENTITY_CLAIM_UNKNOWN` ผล `EXISTING` ใช้ตามหลักฐานของรอบเดิม การจอง identity ยังไม่เปิดรอบหรือส่งงานไป Sheets
+
+เตรียมค่า `ISSUE348_UAT_WORKER_ORIGIN`, `ISSUE348_UAT_D1_ID` และ `ISSUE348_UAT_SPREADSHEET_ID` จากโปรไฟล์ UAT ที่ตรวจ binding แล้ว ใช้ `ISSUE348_UAT_RUN_ID`, `ISSUE348_UAT_CASE` และ `ISSUE348_UAT_PLAN_SHA256` จาก fixture เดิม เก็บ `ISSUE348_UAT_IDENTITY_TOKEN` ในช่องทาง secret ของสภาพแวดล้อม จากนั้นเรียก `node scripts/issue348-serial-uat-runner.mjs RECOVER_IDENTITY` เพื่ออ่านรอบเดิมหลังรีสตาร์ต ค่าของ Worker หรือ secret อาจเปลี่ยนได้เมื่อยืนยันปลายทางแล้ว ส่วน D1 ชีต กรณี และแผนเดิมต้องตรงกัน
+
+ก่อนเปิดใช้ endpoint ให้ตรึง D1 และชีตที่ตรวจแล้วด้วย marker หนึ่งแถวใน `issue348_uat_binding_guard` Worker ตรวจ digest จาก D1 ก่อนจองหรืออ่าน หาก Worker ผูกฐานคนละตัวที่ไม่มี marker ตรงกัน คำขอจะจบที่ `BINDING_CONFLICT` ผู้ประสานงานต้องตรวจ binding ของ Worker จาก Cloudflare เพิ่มก่อน deploy
+
+```mermaid
+sequenceDiagram
+    participant R as ตัวรัน UAT
+    participant W as Worker identity ของ UAT
+    participant D as D1 ของ UAT
+    R->>W: POST claim พร้อมคีย์รันและ scope digest
+    W->>D: จองคีย์ใหม่และอ่านแถวใน D1 batch เดียว
+    D-->>W: roundId และหลักฐานว่ามีการเพิ่มแถวหรือไม่
+    W-->>R: FRESH หรือ EXISTING พร้อม roundId เดิม
+    opt คำตอบหาย
+        R->>W: POST read ด้วยคีย์และ scope เดิม
+        W->>D: อ่าน identity เดิม
+        W-->>R: คืน roundId หากหลักฐานตรง
+    end
+```
+
+ทดสอบ schema ในเครื่องด้วย `node scripts/issue348-serial-uat-schema.mjs` และทดสอบการจองแข่งกับ Workerd และ D1 จำลองด้วย `node --test tests/issue348-serial-uat-*.test.mjs` ตัวอย่างโปรไฟล์ Worker ปิด route, preview และการจองโดยปริยาย และใช้ค่า D1 ตัวอย่าง การย้อนการเปลี่ยนแปลงระยะนี้ทำได้ด้วยการปิด Worker identity และเก็บตารางกับหลักฐานเดิมไว้ ขั้นนี้มีผลเฉพาะการจองหรืออ่าน identity ตัวรันจริง การพิสูจน์สิทธิ์ผู้เขียน Sheets และผล UAT ทั้งห้าข้อยังไม่มีหลักฐาน
+
+ตรวจบริการทดสอบวันที่ 30 พฤศจิกายน 2569 เวลา 09:08 ICT เปิดตาราง identity และ trigger ป้องกันการแก้ไขสามตัวใน D1 UAT แล้ว การอ่านกลับพบ identity เป็นศูนย์ และยังมี release schema 65 migration ถึง `0068` รวมทั้งจำนวนค่าใช้จ่าย งานซิงก์ และ inbound เป็นศูนย์ ตาราง serial draft ยังไม่มีใน D1 UAT ชีตทดสอบใช้เขตเวลา `Asia/Bangkok` มีสูตร DAILY และยอดเปิดเดือนสมมติสำหรับ พ.ย.–ธ.ค. 2569 กับ ม.ค. 2570 ส่วน RAW และ DETAIL มีสูตรและ marker ว่างที่ไม่ซ้ำแท็บละ 999 แถว อ่านกลับผ่าน Sheets API และพบสิทธิ์เฉพาะเจ้าของ ผลนี้ยืนยันการเตรียมทรัพยากร ผล UAT ยังต้องรันกับ Worker แยกและบัญชีบริการของชีต UAT
+
+รอบตรวจถัดไปพบ marker ของคู่ D1/ชีตหนึ่งแถวและ identity เป็นศูนย์ เพิ่มแท็บต้นทางสมมติ `รายวัน`, `V52_EXPENSE_RAW` และ `รายละเอียดการซื้อ` พร้อมแท็บรวมและรายงาน `97_EXPENSE_CLEAN` ในไฟล์ UAT ผู้ตรวจอ่านสูตรและค่าจริงผ่าน Sheets API และใช้ `verifyLegacyMonthCoverage` ตรวจ พ.ย. 2569, ธ.ค. 2569 และ ม.ค. 2570 ได้ `VERIFIED` ทั้งสามเดือนโดยยอดค่าใช้จ่ายเดิมเป็นศูนย์ ส่วน manifest รับรองรายงานและการทดสอบเขียนจริงยังต้องทำผ่าน Worker UAT การตรวจหน้าตาผ่านเบราว์เซอร์ไม่ได้รับสิทธิ์เปิด Drive จึงยืนยันสูตรและรูปแบบเซลล์จาก API
+
+ทดสอบการคำนวณของ Sheets ด้วยข้อมูลสมมติหนึ่งรายการใน RAW และ DETAIL จากนั้นตรวจแท็บรวมกับ `97_EXPENSE_CLEAN` พบวันที่ ยอด 12.34 บาท แหล่งเงิน หมวด และรหัสตรงกัน คืน marker เดิมทั้งสองช่องและอ่านกลับยืนยันว่ารายงานว่างแล้ว หลักฐานนี้ครอบคลุมสูตรในชีต UAT เท่านั้น การเขียนโดย Worker และผลเกณฑ์ #348 ยังอยู่ระหว่างเตรียม
+
+### ข้อมูลสมมติและหลักฐานที่ผู้ตรวจต้องเก็บ
+
+สร้างข้อมูลตั้งต้นด้วย `node scripts/issue348-serial-uat-fixture.mjs <run-uuid> <case> <YYYY-MM>` ใช้ `planSha256` เดิมเมื่อรับช่วงรอบเดิม ข้อมูล A เป็นงานตั้งต้นนอกชุดที่เลือก ผลที่ระบุใน fixture คือค่าคาดหวังสำหรับให้ผู้ตรวจเทียบ ผลจริงต้องอ่านจาก D1 กับ Sheets ของรอบนั้น
+
+| เกณฑ์ | กรณีใน fixture | หลักฐานจากบริการทดสอบ |
+| --- | --- | --- |
+| B สำเร็จหรือพักอย่างปลอดภัย | `success`, `safe-hold` | A ยังมีหลักฐานเดิม B มี job/epoch และแถวที่ยืนยัน หรือมีเหตุพักก่อนส่งคำขอ C จองและปิดรายการตามหลักฐาน |
+| Google ตอบไม่ถึงผู้รัน | `google-ack-lost`, `google-ack-stays-unknown` | ระบุจุดตัดคำตอบหลังส่งถึง Sheets ตรวจ claim, intent และแถวเดิม ระหว่างผลไม่ชัดมี C ที่จองแล้วเป็นศูนย์ การรับช่วงภายหลังใช้หลักฐานใหม่และเก็บคำขอเดิม |
+| หยุดหลังจอง B/C หรือจองแข่ง | `runner-stops-after-b`, `runner-stops-after-c`, `successor-race` | ใช้ roundId เดิมหลังรีสตาร์ต อ่าน audit และหลักฐาน job/epoch ของการจอง C พบผู้สืบทอดจาก B ได้มากสุดหนึ่ง |
+| ข้ามเดือน เปลี่ยนรุ่น และหลาย DETAIL | `cross-month`, `worker-replaced`, `worker-replaced-unreadable`, `many-detail` | เทียบเดือนที่ผูกกับรายการและรุ่นที่สร้างหลักฐาน ตรวจผลทีละ DETAIL เคสที่อ่านข้ามรุ่นไม่ได้มีเหตุให้กระทบยอดและขั้นรับช่วง |
+| ทวนยอดและคำสั่งถัดไปโดยผู้ตรวจอิสระ | `four-statuses` | อ่านตัวเลือกและผลปิดรอบจาก D1 เทียบกับแถวจริงของงานที่ยืนยัน ตรวจสถานะ claim การจอง C และขั้นถัดไปตามคู่มือ |
+
+ผู้ตรวจใช้ `roundId` จากใบรับ identity ที่ยืนยันไว้แล้วเป็นตัวอ้างอิง ดึง `round` จาก `serial_pilot_rounds`, `items` จาก `serial_pilot_round_items` และ `results` จาก `serial_pilot_round_results` โดยตรึงรอบเดียวกัน ดึง `audit` จาก `admin_audit` เฉพาะ `ISSUE296_SERIAL_EXPENSE_HANDOVER` ของรอบเดียวกัน ใช้ `after_json.roundId`, `before_json.predecessorJobId` และ `entity_key` เป็น `round_id`, `predecessor_job_id` และ `successor_job_id` ตามลำดับ ใส่ `predecessorJobId`, `expectedSuccessorJobId` และ `expectedByJob` จากการจับคู่รหัสงานกับ fixture เรียก `node scripts/issue348-serial-uat-results.mjs <round-uuid> <expected-successor-count> <snapshot.json>` โดยใช้ `expectedSuccessorReservations` จาก fixture ตัวตรวจนี้ทวนยอดและ audit ที่บันทึกแล้ว การตัดสินผลคำขอที่ยังอาจค้างต้องอ่านหลักฐาน Sheets และ journal เพิ่ม
+
+## หลักฐานในเครื่อง ณ 23 พฤศจิกายน 2569
+
 สถานะนี้เป็นหลักฐานการพัฒนาในเครื่อง ณ 23 พฤศจิกายน 2569 ไม่ใช่สถานะ Production และ **ยังไม่พร้อมรับงาน #348** การเขียน Google/D1 จริงและการปล่อยรุ่นต้องมีอำนาจและ gate แยกตาม #296 ค่า barrier ใน migration คงปิดโดยปริยาย
 
 | เกณฑ์ | สิ่งที่มีและหลักฐานในเครื่อง | ที่ยังต้องทำก่อนรับงาน |

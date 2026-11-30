@@ -6,16 +6,18 @@ import type {Env,SheetsSyncJob} from '../types';
 import type {ReviewRequestBudget} from './review-request-budget';
 import type {GoogleOAuthLease} from './google-auth';
 import {hasNormalNoticeHandoff,normalNoticeHandoffReady,wakeNormalNoticeHandoff} from './continuous-normal-notice-handoff';
-import {beginStableNotice,endStableNotice,stableNoticePaused,readStablePausedNotice} from './stable-edit-notice';
+import {beginStableNotice,endStableNotice,stableNoticePaused,readStablePausedNotice,type ScopedNoticeAuthority} from './stable-edit-notice';
 import {stableFaultReason} from './stable-fault';
 import {SheetsHttpError} from './client';
 import {admitStableRecovery,verifyStableRecoveryAdmission,holdStableRecoveryCapacity,completeStableRecoveryTarget,stableRecoveryGateBlocked,recoveryGateConfigured,STABLE_RECOVERY_BLOCKED,type RecoveryIdentity} from './stable-recovery-admission';
 import {admitPacedWorkbookOperation,pacingPreflightBlocked,STABLE_SHEETS_PACING_BLOCKED,STABLE_SHEETS_PACING_UNAVAILABLE} from './stable-sheet-pacing';
+import {pilotUuid} from '../admin/serial-pilot-identity';
 
 export type StableClaimPhase='ADMISSION'|'BEGIN_NOTICE'|'OPERATION'|'END_NOTICE'|'RELEASE';
 export const STABLE_NOTICE_READ_DEFERRED='STABLE_NOTICE_READ_DEFERRED';
 export const STABLE_NONFINANCIAL_JOB_CLOSED='STABLE_NONFINANCIAL_JOB_CLOSED';
 type SheetIdentity=Extract<RecoveryIdentity,{entityType:string}>;
+export type ScopedUatOriginClaim={operationToken:string;admitGuard:D1PreparedStatement;notice:ScopedNoticeAuthority};
 async function nonfinancialJobClosed(db:D1Database,job:SheetIdentity):Promise<boolean>{
  const row=await db.prepare("SELECT status FROM sync_jobs WHERE entity_type=? AND entity_key=? AND entity_version=?").bind(job.entityType,job.entityKey,job.entityVersion).first<{status:string}>();
  return row?.status==='REVIEW'||row?.status==='COMPLETED';
@@ -34,7 +36,7 @@ export async function stableWorkbookInReview(env:Env):Promise<boolean>{
   return row?.review===1;
 }
 
-async function retainForReview(db:D1Database,book:string,token:string,phase:StableClaimPhase,error:unknown):Promise<void>{
+export async function retainForReview(db:D1Database,book:string,token:string,phase:StableClaimPhase,error:unknown):Promise<void>{
   const reason=stableFaultReason(error);
   console.error('stable-workbook-review',{phase,reason,operation:token.slice(0,8)});
   try{await db.prepare("UPDATE stable_workbook_claims SET state='REVIEW',phase=?,review_reason=?,updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE spreadsheet_id=? AND operation_token=? AND state='HELD'").bind(phase,reason,book,token).run();return;}
@@ -106,9 +108,10 @@ export async function stableWorkbookClaimOwned(env:Env,token:string,budget?:Revi
  * human editor, an old deployment, or any writer not using this guard.
  * The caller must return only after all provider writes are read back and
  * verified; an exception retains the claim for review rather than retrying. */
-export async function withStableWorkbookClaim<T>(env:Env,operation:(token:string,captureFinalProof?: (proof:CapturedProjectionProof)=>Promise<void>)=>Promise<T>,identity?:RecoveryIdentity,onUntouchedNoticeFailure?:(token:string,error:unknown)=>Promise<{value:T}|null>,invocationBudget?:ReviewRequestBudget,expenseInvocation?:{job:SheetsSyncJob;lease:string},heldRaw?:{token:string;noticeStyle:string}):Promise<T>{
+export async function withStableWorkbookClaim<T>(env:Env,operation:(token:string,captureFinalProof?: (proof:CapturedProjectionProof)=>Promise<void>)=>Promise<T>,identity?:RecoveryIdentity,onUntouchedNoticeFailure?:(token:string,error:unknown)=>Promise<{value:T}|null>,invocationBudget?:ReviewRequestBudget,expenseInvocation?:{job:SheetsSyncJob;lease:string},heldRaw?:{token:string;noticeStyle:string},
+  uatOrigin?:ScopedUatOriginClaim):Promise<T>{
   const db=env.DB,book=env.GOOGLE_SPREADSHEET_ID,flag=env.STABLE_PHASE1_ENABLED,gateSetting=env.STABLE_RECOVERY_GATE_ENABLED,pacingSetting=env.STABLE_SHEETS_PACING_ENABLED;
-  let token:string=crypto.randomUUID(),pilot:PausedPilot|null=null,continuation=false;
+  let token:string=uatOrigin?.operationToken??crypto.randomUUID(),pilot:PausedPilot|null=null,continuation=false;
   let finalProof:CapturedProjectionProof|undefined;
   const mockEnabled=serialMockEnabled(env),mockScope=serialMockScope(env);
   const mockStable=()=>db===env.DB&&serialMockEnabled(env)===mockEnabled&&serialMockScope(env)===mockScope;
@@ -118,6 +121,10 @@ export async function withStableWorkbookClaim<T>(env:Env,operation:(token:string
   const boundedNotice=sheetJob?.entityType==='EXPENSE'&&env.CONTINUOUS_DAILY_ENABLED==='true';
   const guardedJob=sheetJob&&sheetJob.entityType!=='EXPENSE'&&sheetJob.entityType!=='PERSONAL_USE'?sheetJob:undefined;
   if(!book)throw new Error('STABLE_WORKBOOK_NOT_CONFIGURED');
+  if(uatOrigin&&(env.APP_ENV!=='uat'||env.RUNTIME_MODE!=='shadow'||flag!=='true'||pacingSetting!=='true'||
+    !boundedNotice||!invocationBudget||!expenseInvocation||expenseInvocation.job!==sheetJob||heldRaw||onUntouchedNoticeFailure||
+    mockEnabled||handoffFlag==='true'||env.CONTINUOUS_NORMAL_QUEUE_PILOT_ENABLED==='true'||!pilotUuid.test(token)||
+    !await uatOrigin.notice.authorize()))throw Error('UAT_ORIGIN_CLAIM_NOT_READY');
   // The normal notice handoff has a different release protocol. A serial
   // mock invocation must never enter it, including before notice dispatch.
   if(mockEnabled&&handoffFlag==='true')throw Error('SERIAL_MOCK_HANDOFF_INCOMPATIBLE');
@@ -160,6 +167,10 @@ export async function withStableWorkbookClaim<T>(env:Env,operation:(token:string
           if(!mockStable())throw Error('SERIAL_CONTINUATION_UNVERIFIED');
           inserted=transferred?.found===1?{success:true,meta:{changes:0}}:await db.prepare(admissionSql).bind(...args).run();
         }
+      }else if(uatOrigin){
+        const [approval,admitted]=await db.batch([uatOrigin.admitGuard,db.prepare(admissionSql).bind(...args)]);
+        if(approval?.success!==true||!admitted)throw Error('UAT_ORIGIN_CLAIM_NOT_READY');
+        inserted=admitted;
       }else inserted=await db.prepare(admissionSql).bind(...args).run();
       if(inserted.success!==true||!Number.isSafeInteger(inserted.meta?.changes))throw new Error('STABLE_WORKBOOK_CLAIM_OUTCOME_UNKNOWN');
       if(Number(inserted.meta?.changes)!==1&&sheetJob?.entityType==='EXPENSE'&&expenseInvocation&&sheetJob===expenseInvocation.job&&env.CONTINUOUS_NORMAL_QUEUE_PILOT_ENABLED==='true'){
@@ -199,7 +210,7 @@ export async function withStableWorkbookClaim<T>(env:Env,operation:(token:string
         // MUST be the last instruction before returning to mutation dispatch:
         // a lost POST acknowledgement must never look like a safe read defer.
         beginNoticeMayHaveWritten=true;
-      },boundedNotice,invocationBudget);
+      },boundedNotice,invocationBudget,uatOrigin?.notice);
     }
     if(env.DB!==db||env.GOOGLE_SPREADSHEET_ID!==book||env.STABLE_PHASE1_ENABLED!==flag||continuation&&!mockStable())throw new Error('STABLE_WORKBOOK_SCOPE_CHANGED');
     phase='OPERATION';
@@ -213,7 +224,12 @@ export async function withStableWorkbookClaim<T>(env:Env,operation:(token:string
       if(finalProof||!expenseInvocation||!mockStable()||await continuationFenceOwned(env,token,mockStable)!=='OWNED'||!mockStable()||!consumeCapturedProjectionProof(proof,env,expenseInvocation.job,token,expenseInvocation.lease))throw Error('SERIAL_FINAL_PROOF_UNVERIFIED');
       finalProof=proof;
     }:undefined;
+    if(uatOrigin&&!await uatOrigin.notice.authorize())throw Error('UAT_ORIGIN_CLAIM_NOT_READY');
     const result=await operation(token,captureFinalProof);
+    if(uatOrigin){
+      if(result==='ORIGIN_PREPARED'&&await uatOrigin.notice.authorize())return result;
+      throw Error('UAT_ORIGIN_HOLD_REQUIRED');
+    }
     if(sheetJob&&await hasTerminalSheetHold(env,sheetJob))throw Error(STABLE_TERMINAL_HOLD);
     if(env.DB!==db||env.GOOGLE_SPREADSHEET_ID!==book||env.STABLE_PHASE1_ENABLED!==flag||mockEnabled&&!mockStable())throw new Error('STABLE_WORKBOOK_SCOPE_CHANGED');
     if(continuation&&result==='COMPLETED'){

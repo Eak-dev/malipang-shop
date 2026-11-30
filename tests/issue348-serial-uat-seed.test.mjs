@@ -59,6 +59,17 @@ async function scenario(t, caseId, ready = false, month = '2026-11') {
   return { ...h, runnerEnv, workerEnv, fetch };
 }
 
+test('origin dispatch is closed by default and rejects a seeded fixture without the exact dispatch grant',async t=>{
+  const h=await scenario(t,'success',true);
+  const seeded=await runSerialUatIdentity('SEED_FIXTURE',h.runnerEnv,h.fetch);
+  for(const enabled of ['false','true']){
+    h.workerEnv.ISSUE348_UAT_ORIGIN_DISPATCH_ENABLED=enabled;
+    await assert.rejects(runSerialUatIdentity('DISPATCH_ORIGIN',h.runnerEnv,h.fetch),/ORIGIN_DISPATCH_NOT_READY/);
+  }
+  assert.equal(h.sqlite.prepare("SELECT count(*) AS n FROM sync_jobs WHERE status='PENDING' AND attempt_count=0").get().n,seeded.members.length);
+  assert.equal(h.sqlite.prepare("SELECT count(*) AS n FROM stable_workbook_claims").get().n,0);
+});
+
 async function withOriginEvidence(t, { openEnabled = true, settledRole = 'A', extraSource = false, caseId = 'success',
   beforeProof, settled = true } = {}) {
   const month = new Date(Date.now() + 7 * 60 * 60_000).toISOString().slice(0, 7);

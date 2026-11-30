@@ -30,7 +30,7 @@ sequenceDiagram
 
 ### เตรียมค่าใช้จ่ายและงานคิวของ fixture ใน D1 UAT
 
-หลังอ่านใบรับ `RELEASED` ให้ใช้ `ACTIVATE_PROVENANCE` กับ claim และ `ISSUE348_UAT_CUTOVER_FINAL_PROOF_SHA256` เดิม ผู้ตรวจบันทึกสิทธิ์ใน `issue348_uat_provenance_approvals` สำหรับรุ่น Worker และ binding ที่ตรวจแล้ว Worker ยืนยันว่า D1 UAT ยังว่างและใบรับปล่อย claim ตรงกัน ก่อนบันทึกตัวเปิดทั้งสองและใบรับ activation ในธุรกรรมเดียว เมื่อคำตอบขาดให้ใช้ `RECOVER_PROVENANCE` อ่านผลเดิมจาก D1 ก่อน seed ขั้นนี้เปิดเฉพาะ source และ job provenance ส่วนตัวกั้นเปิดรอบยังปิดอยู่
+หลังอ่านใบรับ `RELEASED` ให้ใช้ `ACTIVATE_PROVENANCE` กับ claim และ `ISSUE348_UAT_CUTOVER_FINAL_PROOF_SHA256` เดิม ผู้ตรวจบันทึกสิทธิ์ใน `issue348_uat_provenance_approvals` สำหรับรุ่น Worker และ binding ที่ตรวจแล้ว Worker ยืนยันว่า D1 UAT ยังว่างและใบรับปล่อย claim ตรงกัน ก่อนบันทึก source/job provenance เปิด `stable_sync_cutover` และบันทึกใบรับในธุรกรรมเดียว เมื่อคำตอบขาดให้ใช้ `RECOVER_PROVENANCE` อ่านผลเดิมจาก D1 ก่อน seed ตัวกั้นเปิดรอบยังปิดอยู่
 
 การซ้อม Worker bundle บน Workerd ใช้ D1 ในเครื่องและตัวจำลอง Google ตัดคำตอบหลังเปิด provenance แล้วตัวรันอ่านใบรับเดิมจาก D1 ได้ จากนั้น `SEED_FIXTURE` ยืนยันรายการ A, B และ C พร้อมงานคิวสถานะ `PENDING` ที่มี provenance ครบสามรายการ D1 ทดสอบยังไม่มีรอบเปิดและตัวกั้นอื่นอีก 15 ตัวอยู่ครบ
 
@@ -69,6 +69,16 @@ sequenceDiagram
 
 ### ตรวจและบันทึกหลักฐานของ A สำหรับ UAT
 
+`DISPATCH_ORIGIN` ใช้รอบเดิมและงาน A จาก fixture ที่ seed แล้ว ผู้ตรวจบันทึกสิทธิ์ของ A เฉพาะรุ่น Worker, D1, ชีตและบัญชีผู้เขียนที่ตรวจแล้วใน `issue348_uat_origin_dispatch_grants` คำขอแรกจอง intent และ lease ของ A แล้วตั้งป้ายพัก B1:C1 ของแท็บที่อนุมัติ คำขอถัดไปใช้ claim เดิมเมื่อพบหลักฐาน `PAUSED` แล้วจึงบันทึก intent ส่งและเรียกตัวเขียน DAILY เดิมเพียงครั้งเดียว
+
+เมื่อ Google ตอบรับสำเร็จ Worker เก็บใบรับและจำลองหยุดก่อนอ่านแถวกลับสำหรับการเตรียม A ทำให้ claim กับงาน A อยู่ใน `REVIEW` และรายการเขียน DAILY อยู่ใน `IN_FLIGHT` หากคำตอบขั้นแรกหาย ตัวรันอ่านใบรับ `PAUSED` จาก D1 ก่อนดำเนินการต่อ เมื่อรีสตาร์ตใช้ `RESUME_ORIGIN_DISPATCH` ได้เฉพาะเมื่อ D1 ยังยืนยัน `PAUSED` และ lease เดิม หากคำตอบขั้นส่ง DAILY หาย ใช้การอ่าน `INSPECT_ORIGIN` ด้วย round identity เดิม การทดสอบ Google ตอบหายระหว่างเขียน B ใช้กรณีแยก
+
+Workerd ใช้ Worker bundle กับ D1 ในเครื่องและ Google จำลอง พบคำขอตั้งป้ายพักของ A หนึ่งครั้งและคำขอ DAILY หนึ่งครั้ง เมื่อตัดคำตอบทั้งสองขั้น ตัวรันอ่านหลักฐานเดิมและกู้ fingerprint ของ A ได้ การวัดในเครื่องพบการเรียก D1 33 ครั้งในขั้นเตรียมและ 38 ครั้งในขั้นส่ง
+
+ติดตั้งโครง `0009_issue348_uat_origin_dispatch.sql` บน D1 UAT แยกแล้ว การอ่านกลับพบสองตารางและหก trigger ใหม่ ตัวกั้น serial ทั้ง 17 ตัวยังปิด และ `stable_sync_cutover` ยังเป็น `PREPARED` จำนวน approval, ใบรับ dispatch, ค่าใช้จ่าย และงานคิวเป็นศูนย์ `quick_check` ผ่านและไม่พบ foreign key violation
+
+ชุดตรวจในเครื่องรอบ dispatch ผ่าน 2,923 กรณี ข้าม 6 ชุดเฉพาะผ่าน 128 กรณี และชุด UAT ที่เริ่มจาก release schema ผ่าน 64 กรณี
+
 `INSPECT_ORIGIN` ใช้ round identity เดิมเพื่ออ่านหลักฐาน A จาก D1 แล้วคืน fingerprint และสถานะ `IN_FLIGHT` หรือ `VERIFIED` เท่าที่ตรวจได้ `PROBE_ORIGIN` ใช้ fingerprint นั้นตรวจป้ายพักและแถวที่ Google ด้วยตัวตรวจ canonical โดยยอมรับกริดที่เพิ่มหนึ่งแถวหรือเพิ่มสองแถวเมื่อแถวท้ายว่าง ผล `MATCHED` ให้ preimage digest สำหรับ `SETTLE_ORIGIN` ซึ่งอ่าน Google ซ้ำก่อนบันทึก `VERIFIED` และ preimage ใน D1 แล้วคง claim และงาน A ใน `REVIEW`
 
 `PROBE_ORIGIN` และ `SETTLE_ORIGIN` ใช้ `ISSUE348_UAT_ORIGIN_ENABLED` ที่ปิดไว้ตามค่าเริ่มต้น พร้อมบัญชีบริการของ UAT และแถวอนุมัติรุ่น Worker ใน `issue348_uat_origin_approvals` ผู้ตรวจคนละคนกับตัวรันต้องตรวจ binding, ACL และหลักฐานการแยกผู้เขียนก่อนบันทึก digest ของหลักฐานกับเวลาหมดอายุ Worker อ้างเวลา UTC ของ D1 ตรวจสิทธิ์หลัง OAuth ก่อนอ่านป้าย กริด และรายงาน และตรวจสิทธิ์พร้อมหลักฐาน A ซ้ำในธุรกรรมบันทึก ผลการอ่านจาก Worker เพียงอย่างเดียวใช้ยืนยันการแยกผู้เขียนไม่ได้
@@ -83,6 +93,15 @@ sequenceDiagram
     participant W as Worker แยก
     participant D as D1 UAT
     participant S as Google Sheets UAT
+    R->>W: DISPATCH_ORIGIN ด้วย round identity เดิม
+    W->>D: ตรวจสิทธิ์ของ A แล้วจอง intent และ lease
+    W->>S: ตั้งป้ายพัก B1:C1 และตรวจกลับ
+    W->>D: บันทึก PAUSED ด้วย claim เดิม
+    R->>W: ขอส่ง DAILY ด้วย round identity เดิม
+    W->>D: จองสิทธิ์ส่งหนึ่งครั้งจาก PAUSED
+    W->>S: ส่งคำขอ DAILY หนึ่งครั้ง
+    S-->>W: ตอบรับคำขอ
+    W->>D: เก็บใบรับและพัก claim กับงาน A ก่อนอ่านแถวกลับ
     R->>W: INSPECT_ORIGIN ด้วย round identity เดิม
     W->>D: อ่าน A ใน fixture กับหลักฐานการพัก
     R->>W: PROBE_ORIGIN และ SETTLE_ORIGIN เมื่อ digest ตรง

@@ -5,6 +5,7 @@ import {readFileSync} from 'node:fs';
 import {createRequire} from 'node:module';
 import {combinedLedgerSpillFormulas} from '../scripts/combined-ledger-report-formulas.mjs';
 import {runSerialUatIdentity} from '../scripts/issue348-serial-uat-runner.mjs';
+import {buildSerialUatFixture} from '../scripts/issue348-serial-uat-plan.mjs';
 import {expenseSqlite} from './helpers/expense-sqlite.mjs';
 import {DRAFT_DIR,migrationFiles,releaseSchemaOnly} from './helpers/migration-files.mjs';
 import {preparedReportSnapshots} from './helpers/report-cutover-preimages.mjs';
@@ -18,6 +19,7 @@ const {ReviewRequestBudget}=require('../dist/sheets/review-request-budget.js');
 const notice=require('../dist/sheets/stable-edit-notice.js');
 const worker=require('../dist/uat/issue348-serial-uat.js').default;
 const cutoverController=require('../dist/sheets/report-cutover-controller.js');
+const insertDaily=require('../dist/sheets/insert-daily-writer.js');
 const {planReportCutover}=require('../dist/sheets/report-cutover-executor.js');
 const {continuousDailyHelperFormulas}=require('../dist/sheets/continuous-daily-plan.js');
 const {ledgerCarrierBootstrapRequests,ledgerCarrierFormulas,rawCarrierHeaders,detailCarrierHeaders}=
@@ -131,9 +133,9 @@ function adoption(t,{provenance=false}={}){
       h.sqlite.exec(readFileSync(url,'utf8'));
     }
   }
-  for(const name of ['0002_issue348_serial_uat_binding_guard.sql','0004_issue348_uat_view_approval.sql',
+  for(const name of ['0001_issue348_serial_uat_round_identity.sql','0002_issue348_serial_uat_binding_guard.sql','0004_issue348_uat_view_approval.sql',
     '0005_issue348_uat_cutover_start.sql','0006_issue348_uat_report_stages.sql','0007_issue348_uat_cutover_finalize.sql',
-    '0008_issue348_uat_provenance_approval.sql']){
+    '0008_issue348_uat_provenance_approval.sql','0009_issue348_uat_origin_dispatch.sql']){
     const migration=new URL(`../migrations-uat/${name}`,import.meta.url);
     h.sqlite.exec(readFileSync(migration,'utf8'));
   }
@@ -425,6 +427,7 @@ test('UAT provenance uses the retained release, commits source and job together,
   assert.equal((await provenanceRequest(h,'apply',proof)).status,503);
   h.DB.failAt=null;
   assert.equal(h.sqlite.prepare("SELECT count(*) AS n FROM serial_source_provenance_activation").get().n,0);
+  assert.equal(h.sqlite.prepare('SELECT state FROM stable_sync_cutover WHERE singleton=1').get().state,'PREPARED');
   assert.equal(h.sqlite.prepare("SELECT count(*) AS n FROM sqlite_master WHERE type='trigger' AND name IN ('serial_source_provenance_not_ready','serial_job_provenance_not_ready')").get().n,2);
   const env={...h.workerEnv,ISSUE348_UAT_WORKER_ORIGIN:'http://localhost',ISSUE348_UAT_WORKER_VERSION:h.version,
     ISSUE348_UAT_CUTOVER_OPERATION:h.claim,ISSUE348_UAT_CUTOVER_FINAL_PROOF_SHA256:proof};
@@ -439,6 +442,8 @@ test('UAT provenance uses the retained release, commits source and job together,
   assert.deepEqual(paths,['/workbook-cutover/provenance/apply','/workbook-cutover/provenance/read']);
   assert.equal(h.sqlite.prepare("SELECT namespace FROM serial_source_provenance_activation").get().namespace,sourceNamespace);
   assert.equal(h.sqlite.prepare("SELECT spreadsheet_id AS book FROM serial_job_provenance_activation").get().book,h.book);
+  assert.equal(h.sqlite.prepare('SELECT state FROM stable_sync_cutover WHERE singleton=1').get().state,'ACTIVE');
+  assert.equal(h.sqlite.prepare('SELECT count(*) AS n FROM stable_pre_cutover_sources').get().n,0);
   assert.equal(h.sqlite.prepare("SELECT count(*) AS n FROM sqlite_master WHERE name='serial_pilot_fence_not_ready'").get().n,1);
   assert.equal(h.sqlite.prepare("SELECT count(*) AS n FROM sqlite_master WHERE name IN ('serial_source_provenance_not_ready','serial_job_provenance_not_ready')").get().n,0);
   assert.equal((await provenanceRequest(h,'apply',proof)).status,409);
@@ -446,6 +451,67 @@ test('UAT provenance uses the retained release, commits source and job together,
   assert.deepEqual(await (await provenanceRequest(h,'read',proof)).json(),
     {stage:'PROVENANCE',state:'ACTIVE',proofSha256:proof,sourceNamespace,workerVersion:h.version});
   assert.equal(model.dispatch.mock.callCount(),3);
+});
+
+test('UAT dispatch creates one held A incident and the runner recovers the exact fingerprint after losing its response',async t=>{
+  const {h,proof}=await finalizeFixture(t,{provenance:true});
+  h.workerEnv.ISSUE348_UAT_PROVENANCE_ENABLED='true';
+  h.workerEnv.ISSUE348_UAT_ORIGIN_DISPATCH_ENABLED='true';
+  h.workerEnv.ISSUE348_UAT_SEED_ENABLED='true';
+  assert.equal((await finalizeRequest(h,'ACTIVATE','apply',proof)).status,200);
+  assert.equal((await finalizeRequest(h,'RELEASE','apply',proof)).status,200);
+  const ns='malipang-issue348-serial-uat-v1',writer=h.workerEnv.ISSUE348_UAT_GOOGLE_SERVICE_ACCOUNT_EMAIL;
+  const binding=sha([ns,h.workerEnv.ISSUE348_UAT_D1_ID,h.book]),expiry=new Date(Date.now()+300_000).toISOString();
+  h.sqlite.prepare('INSERT INTO issue348_uat_provenance_approvals VALUES(?,?,?,?,?,?,NULL)')
+    .run(h.version,h.claim,binding,proof,'e'.repeat(64),expiry);
+  assert.equal((await provenanceRequest(h,'apply',proof)).status,200);
+  const runId='f71a8903-b0db-4517-8807-9edac0634616',caseId='success',month='2026-11';
+  const {planSha256}=await buildSerialUatFixture({runId,caseId,month});
+  const env={...h.workerEnv,ISSUE348_UAT_WORKER_ORIGIN:'http://localhost',ISSUE348_UAT_WORKER_VERSION:h.version,
+    ISSUE348_UAT_RUN_ID:runId,ISSUE348_UAT_CASE:caseId,ISSUE348_UAT_MONTH:month,ISSUE348_UAT_PLAN_SHA256:planSha256};
+  const local=(url,options)=>worker.fetch(new Request(url,options),h.workerEnv);
+  const {roundId}=await runSerialUatIdentity('CLAIM_IDENTITY',env,local);
+  const {members}=await runSerialUatIdentity('SEED_FIXTURE',env,local);
+  const [a,b]=members;
+  const approve=h.sqlite.prepare('INSERT INTO issue348_uat_origin_dispatch_grants VALUES(?,?,?,?,?,?,?,NULL)');
+  approve.run(roundId,b.jobId,h.version,binding,sha([ns,'origin-dispatch-writer',writer]),'e'.repeat(64),expiry);
+  await assert.rejects(runSerialUatIdentity('DISPATCH_ORIGIN',env,local),/ORIGIN_DISPATCH_NOT_READY/);
+  approve.run(roundId,a.jobId,h.version,binding,sha([ns,'origin-dispatch-writer',writer]),'e'.repeat(64),expiry);
+  const pause=t.mock.method(notice,'beginStableNotice',async(_env,claim,_wait,before,_bounded,_budget,scope)=>{
+    assert.equal(scope.sheetId,8);assert.equal(await scope.authorize(),true);
+    await before();
+    h.sqlite.prepare('UPDATE stable_workbook_claims SET notice_stamp=?,notice_identity=? WHERE operation_token=?').run(h.stamp,h.identity,claim);
+  });
+  const submit=t.mock.method(insertDaily,'insertDailyExpenseUnderClaim',async(_env,job,_lease,claim,source,sheet,sheetId,_publication,_budget,scope)=>{
+    assert.equal(job.entityKey,a.expenseId);assert.equal(sheetId,7);assert.equal(await scope.authorize(),true);
+    const args=[h.book,a.expenseId,sheetId,sheet,source.digest,claim];
+    const created=new Date().toISOString(),marker='INSERT_'+'1'.repeat(32);
+    h.sqlite.prepare("INSERT INTO stable_projection_writes VALUES(?,'EXPENSE',?,'DAILY',?,?,1,?,?,'IN_FLIGHT',?)").run(...args,created);
+    h.sqlite.prepare("INSERT INTO atomic_daily_marker_reservations VALUES(?,?,?,?,1,?,?)").run(h.book,sheetId,marker,a.expenseId,claim,created);
+    h.sqlite.prepare("INSERT INTO continuous_daily_write_evidence VALUES(?,?,?,?,1,?,?,?,5,10,29,?,?,?)")
+      .run(...args,marker,'c'.repeat(64),'d'.repeat(64),created);
+    await scope.accepted();
+    throw Error('INSERT_DAILY_SNAPSHOT_UNVERIFIED');
+  });
+  const routes=[];
+  const transport=async(url,options)=>{
+    const path=new URL(url).pathname;
+    routes.push(path);
+    const response=await local(url,options);
+    if((path.endsWith('/prepare')||path.endsWith('/dispatch'))&&response.ok)throw Error('synthetic runner response lost');
+    return response;
+  };
+  const recovered=await runSerialUatIdentity('DISPATCH_ORIGIN',env,transport);
+  assert.equal(recovered.state,'IN_FLIGHT');
+  assert.equal(recovered.roundId,roundId);
+  assert.match(recovered.fingerprint,/^[a-f0-9]{64}$/);
+  assert.deepEqual(routes,['/round-identity/read','/round-origin/prepare','/round-origin/prepared','/round-origin/dispatch','/round-origin/inspect']);
+  assert.equal(pause.mock.callCount(),1);assert.equal(submit.mock.callCount(),1);
+  await assert.rejects(runSerialUatIdentity('DISPATCH_ORIGIN',env,local),/ORIGIN_DISPATCH_NOT_READY/);
+  await assert.rejects(runSerialUatIdentity('RESUME_ORIGIN_DISPATCH',env,local),/ORIGIN_DISPATCH_NOT_READY/);
+  assert.equal(h.sqlite.prepare("SELECT count(*) AS n FROM issue348_uat_origin_dispatches WHERE accepted_at IS NOT NULL").get().n,1);
+  assert.equal(h.sqlite.prepare("SELECT status FROM sync_jobs WHERE job_id=?").get(a.jobId).status,'REVIEW');
+  assert.equal(h.sqlite.prepare("SELECT status FROM sync_jobs WHERE job_id=?").get(b.jobId).status,'PENDING');
 });
 
 test('UAT applies DAILY_J and REPORTS under one held claim and records distinct signed stage receipts',async t=>{

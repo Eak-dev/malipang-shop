@@ -112,6 +112,22 @@ async function fixture(preCutover=false,createAdmission=true,claim='claim',inclu
  return {...h,job,source,legacy,claim,realBatchUpdate:saved.batchUpdateSpreadsheetWithReply,formula:()=>f,effective:()=>e,rawFormula:()=>rawF,rawEffective:()=>rawE,detailFormula:()=>detailF,detailEffective:()=>detailE,writes:()=>writes,setMode:x=>{mode=x;},async run(){return insertDailyExpenseUnderClaim(h.env,job,'lease',claim,source,dailySheet,2);},close(){Object.assign(client,saved);route.continuousDailyTarget=originalRoute;claimApi.stableWorkbookClaimOwned=originalOwned;coverage.readLegacyDailyCoverage=originalCoverage;h.close();}};
 }
 
+test('scoped UAT origin retains the original DAILY evidence when the accepted response is held before readback',async t=>{
+ const h=await fixture(),{ReviewRequestBudget}=require('../dist/sheets/review-request-budget.js');
+ try{
+  h.env.APP_ENV='uat';h.env.STABLE_SHEETS_PACING_ENABLED='true';
+  t.mock.method(googleAuth,'createGoogleOAuthLease',async()=>({tokenFor(){return 'synthetic';}}));
+  let accepted=0;
+  const authority={authorize:async()=>true,intentGuard:h.DB.prepare('SELECT 1 AS ok'),
+   accepted:async()=>{assert.equal(h.writes(),1);accepted++;}};
+  await assert.rejects(insertDailyExpenseUnderClaim(h.env,h.job,'lease',h.claim,h.source,'draft',2,undefined,
+   new ReviewRequestBudget(36,'invocation'),authority),/INSERT_DAILY_SNAPSHOT_UNVERIFIED/);
+  assert.equal(accepted,1);assert.equal(h.writes(),1);
+  assert.equal(h.sqlite.prepare("SELECT state FROM stable_projection_writes WHERE projection='DAILY'").get().state,'IN_FLIGHT');
+  assert.equal(h.sqlite.prepare("SELECT count(*) AS n FROM stable_expense_projection_preimages").get().n,0);
+ }finally{h.close();}
+});
+
 test('monthly operator projects one record without replaying original incident or changing business data',async()=>{for(const mode of ['ok','lost-provider','post-tamper','unrelated-before','incident-child','multi']){const h=await fixture(false,true,'claim-token-recovery',false,'รายวันต่อเนื่อง_แบบร่าง'),originalRead=client.readMonthlyReportGrid,originalInfo=client.getSheetGridInfo,originalPost=client.batchUpdateSpreadsheetWithReply,originalNotice=notice.stableNoticePaused,originalLease=googleAuth.createGoogleOAuthLease;let posts=0;try{
  h.setMode('timeout');await assert.rejects(h.run(),/synthetic lost response/);h.sqlite.exec("UPDATE stable_workbook_claims SET state='REVIEW',phase='OPERATION',review_reason='INSERT_DAILY_SNAPSHOT_UNVERIFIED',notice_stamp='stamp',notice_identity='identity' WHERE spreadsheet_id='book'; UPDATE sync_jobs SET status='REVIEW',lease_token=NULL,lease_until=NULL,last_error='STABLE_SYNC_REVIEW' WHERE job_id='job'");
  Object.assign(h.env,{MONTHLY_REPORT_OPERATOR_ENABLED:'true',STABLE_SHEETS_PACING_ENABLED:'true',CF_VERSION_METADATA:{id:'test-version'}});const workerHash=createHash('sha256').update('test-version').digest('hex'),beforeExpense={...h.sqlite.prepare("SELECT * FROM expense_events WHERE expense_id='exp_test'").get()};

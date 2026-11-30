@@ -27,6 +27,22 @@ function fixture(pilot=false,fixtureSheetId){
  else notice.beginStableNotice=(env,token,_wait,onMutationAuthorized)=>oldBegin(env,token,async ms=>{waited=ms;},onMutationAuthorized);
  return{...h,restyle(){format={textFormat:{bold:true}};},shift(){first++;},shiftOnDispatch(){shiftAtDispatch=true;},get status(){return status;},get writes(){return writes;},get exactWrites(){return exactWrites;},get waited(){return waited;},lose(){lose=true;},rebind(){statusId='rebound';},rebindDuringRead(){rebindOnData=true;},pause(){status='พักแก้ไฟล์';},setStatus(v){status=v;},close(){globalThis.fetch=oldFetch;auth.getGoogleAccessToken=oldAuth;client.batchWriteValues=oldWrite;client.batchWriteContinuousNoticeValues=oldBoundedWrite;client.batchUpdateSpreadsheetWithReply=oldExactWrite;notice.beginStableNotice=oldBegin;h.close();}};
 }
+test('scoped UAT origin uses the retained claim token and exact notice cells, and holds on interrupted readback',async()=>{
+ const h=fixture(true,17),{ReviewRequestBudget}=require('../dist/sheets/review-request-budget.js');
+ try{
+  Object.assign(h.env,{APP_ENV:'uat',STABLE_SHEETS_PACING_ENABLED:'true',CONTINUOUS_DAILY_ENABLED:'true'});
+  const job={kind:'SHEETS_SYNC',entityType:'EXPENSE',entityKey:'synthetic',entityVersion:1,traceId:'fixture'};
+  const claim='c0b97655-d604-45c1-ac70-20e92f98daaf';
+  const scope={operationToken:claim,admitGuard:h.DB.prepare('SELECT 1 AS ok'),notice:{sheetId:17,authorize:async()=>true}};
+  await assert.rejects(withStableWorkbookClaim(h.env,async token=>{
+   assert.equal(token,claim);assert.equal(h.status,'พักแก้ไฟล์');
+   throw Error('INSERT_DAILY_SNAPSHOT_UNVERIFIED');
+  },job,undefined,new ReviewRequestBudget(36,'invocation'),{job,lease:'lease'},undefined,scope),/INSERT_DAILY_SNAPSHOT_UNVERIFIED/);
+  assert.equal(h.writes,1);assert.equal(h.exactWrites,1);
+  assert.deepEqual({...h.sqlite.prepare("SELECT state,phase,review_reason FROM stable_workbook_claims WHERE operation_token=?").get(claim)},
+   {state:'REVIEW',phase:'OPERATION',review_reason:'INSERT_DAILY_SNAPSHOT_UNVERIFIED'});
+ }finally{h.close();}
+});
 test('reserved and taken pilots cannot authorize a provider write; adopted legacy pilot can',async()=>{
  const h=fixture(),{stableWorkbookClaimOwned}=require('../dist/sheets/stable-workbook-claim.js');try{
   await withStableWorkbookClaim(h.env,async token=>{

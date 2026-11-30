@@ -212,7 +212,7 @@ export async function runSerialUatIdentity(action, env, fetchImpl = fetch) {
   if(reportOperation)return runReportStage(reportOperation,env,fetchImpl);
   const viewOperation=viewActions.get(action);
   if(viewOperation)return runViews(viewOperation,env,fetchImpl);
-  const originActions = ['INSPECT_ORIGIN', 'PROBE_ORIGIN', 'SETTLE_ORIGIN', 'RECOVER_SETTLE'];
+  const originActions = ['DISPATCH_ORIGIN', 'RESUME_ORIGIN_DISPATCH', 'INSPECT_ORIGIN', 'PROBE_ORIGIN', 'SETTLE_ORIGIN', 'RECOVER_SETTLE'];
   const fixtureActions = ['SEED_FIXTURE', 'OPEN_ROUND', 'RECOVER_OPEN', ...originActions];
   if (!['CLAIM_IDENTITY', 'RECOVER_IDENTITY', ...fixtureActions].includes(action)) throw new IdentityError('INPUT_INVALID');
   const { origin, headers } = runnerIdentity(env);
@@ -261,28 +261,45 @@ export async function runSerialUatIdentity(action, env, fetchImpl = fetch) {
     if (originActions.includes(action)) {
       const { ISSUE348_UAT_ORIGIN_FINGERPRINT: fingerprint, ISSUE348_UAT_ORIGIN_PREIMAGE_DIGEST: preimage } = env;
       const settle = action === 'SETTLE_ORIGIN', recover = action === 'RECOVER_SETTLE', inspect = action === 'INSPECT_ORIGIN';
-      if ((!inspect && !digest.test(fingerprint ?? '')) || ((settle || recover) && !digest.test(preimage ?? ''))) {
+      const resume=action==='RESUME_ORIGIN_DISPATCH', dispatch=action==='DISPATCH_ORIGIN'||resume, unpinned=inspect||dispatch;
+      if ((!unpinned && !digest.test(fingerprint ?? '')) || ((settle || recover) && !digest.test(preimage ?? ''))) {
         throw new IdentityError('INPUT_INVALID');
       }
       const originRequest = async (operation, expectedStates) => {
-        const extra = { ...(!inspect ? { 'x-uat-origin-fingerprint': fingerprint } : {}),
+        const extra = { ...(!unpinned ? { 'x-uat-origin-fingerprint': fingerprint } : {}),
           ...(settle || recover ? { 'x-uat-origin-preimage': preimage } : {}) };
-        const response = await fixtureRequest(`/round-origin/${operation}`, extra, operation === 'inspect' ? 15000 : 240000);
+        const response = await fixtureRequest(`/round-origin/${operation}`, extra, ['inspect','prepared'].includes(operation) ? 15000 : 240000);
         if (response.status === 401 || response.status === 403) throw new IdentityError('AUTH_DENIED');
         const result = await response.json();
         if (!response.ok) {
           const code = result?.error;
-          const rejected = ['ORIGIN_NOT_READY', 'ORIGIN_UNVERIFIED', 'WORKER_VERSION_MISMATCH', 'BINDING_CONFLICT', 'SCOPE_CONFLICT'];
+          const rejected = ['ORIGIN_NOT_READY', 'ORIGIN_DISPATCH_NOT_READY', 'ORIGIN_UNVERIFIED', 'WORKER_VERSION_MISMATCH', 'BINDING_CONFLICT', 'SCOPE_CONFLICT'];
           const knownRejection = [400, 409, 503].includes(response.status) && rejected.includes(code);
           throw new IdentityError(knownRejection ? code : 'SETTLEMENT_UNVERIFIED');
         }
         const { state, fingerprint: observed, preimageDigest } = result ?? {};
+        if(result?.roundId===roundId&&result.workerVersion===version&&state==='PAUSED'&&expectedStates.includes(state))return {roundId,state};
         if (result?.roundId !== roundId || result?.workerVersion !== version || !expectedStates.includes(state) ||
-            !digest.test(observed ?? '') || (!inspect && observed !== fingerprint) ||
+            !digest.test(observed ?? '') || (!unpinned && observed !== fingerprint) ||
             (state === 'IN_FLIGHT' ? preimageDigest !== null : !digest.test(preimageDigest ?? '')) ||
             ((settle || recover) && preimageDigest !== preimage)) throw new IdentityError('SETTLEMENT_UNVERIFIED');
         return { roundId, state, fingerprint: observed, preimageDigest };
       };
+      if(dispatch){
+        if(resume)await originRequest('prepared',['PAUSED']);
+        else{
+          try{await originRequest('prepare',['PAUSED']);}
+          catch(error){
+            if(error instanceof IdentityError&&error.code!=='SETTLEMENT_UNVERIFIED')throw error;
+            try{await originRequest('prepared',['PAUSED']);}
+            catch{throw new IdentityError('ORIGIN_DISPATCH_UNKNOWN');}
+          }
+        }
+        try{return await originRequest('dispatch',['IN_FLIGHT']);}
+        catch(error){if(error instanceof IdentityError&&error.code!=='SETTLEMENT_UNVERIFIED')throw error;}
+        try{return await originRequest('inspect',['IN_FLIGHT','VERIFIED']);}
+        catch{throw new IdentityError('ORIGIN_DISPATCH_UNKNOWN');}
+      }
       if (inspect || action === 'PROBE_ORIGIN') {
         try { return inspect ? await originRequest('inspect', ['IN_FLIGHT', 'VERIFIED']) : await originRequest('probe', ['MATCHED']); }
         catch (error) { throw error instanceof IdentityError && error.code !== 'SETTLEMENT_UNVERIFIED' ? error : new IdentityError('ORIGIN_UNVERIFIED'); }

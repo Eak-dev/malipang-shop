@@ -1,5 +1,6 @@
 import {serialUatDigest,serialUatNamespace} from '../../scripts/issue348-serial-uat-plan.mjs';
 import {pilotUuid} from '../admin/serial-pilot-identity';
+import {stableCutoverStatements,stableSourceIntegrity} from '../sheets/stable-source-cutover';
 import {uatCutoverFinalReceiptSql} from './issue348-serial-cutover-finalize';
 import type {UatCutoverEnv} from './issue348-serial-cutover-config';
 
@@ -49,7 +50,9 @@ export async function controlUatProvenance(readOnly:boolean,env:UatProvenanceEnv
     JOIN serial_source_provenance_activation s ON s.singleton=1 AND s.namespace=r.namespace AND s.activated_at=r.activated_at
     JOIN serial_job_provenance_activation j ON j.singleton=1 AND j.spreadsheet_id=s.spreadsheet_id AND j.activated_at=r.activated_at
     WHERE r.singleton=1 AND s.spreadsheet_id=? AND r.claim_token=? AND r.namespace=? AND a.binding_sha256=? AND a.report_proof_sha256=?
-      AND ${approvalIntegrity} AND ${writerIntegrity} AND NOT EXISTS(SELECT 1 FROM sqlite_master WHERE ${barrierNames}) AND ${released}`)
+      AND ${approvalIntegrity} AND ${writerIntegrity} AND ${stableSourceIntegrity}
+      AND EXISTS(SELECT 1 FROM stable_sync_cutover WHERE singleton=1 AND state='ACTIVE')
+      AND NOT EXISTS(SELECT 1 FROM sqlite_master WHERE ${barrierNames}) AND ${released}`)
     .bind(book,claim,sourceNamespace,binding,proof,...releasedArgs).first<{ok:number}>())?.ok===1&&stable();
   if(readOnly)return await observe()?activated():reject('PROVENANCE_UNVERIFIED');
   if(!eligible())return notReady();
@@ -57,13 +60,16 @@ export async function controlUatProvenance(readOnly:boolean,env:UatProvenanceEnv
   const guard=`SELECT a.isolation_evidence_sha256 AS evidence,a.expires_at AS expiry FROM issue348_uat_provenance_approvals a
     WHERE a.worker_version=? AND a.claim_token=? AND a.binding_sha256=? AND a.report_proof_sha256=?
       AND a.revoked_at IS NULL AND strftime('%Y-%m-%dT%H:%M:%fZ','now')<a.expires_at
-      AND ${approvalIntegrity} AND ${writerIntegrity}
+      AND ${approvalIntegrity} AND ${writerIntegrity} AND ${stableSourceIntegrity}
       AND (SELECT count(*) FROM sqlite_master WHERE ${barrierNames})=2
       AND (SELECT count(*) FROM sqlite_master WHERE type='trigger' AND name GLOB 'serial_*_not_ready')=17
       AND NOT EXISTS(SELECT 1 FROM issue348_uat_provenance_receipt)
       AND NOT EXISTS(SELECT 1 FROM serial_source_provenance_activation)
       AND NOT EXISTS(SELECT 1 FROM serial_job_provenance_activation)
+      AND EXISTS(SELECT 1 FROM stable_sync_cutover WHERE singleton=1 AND state='PREPARED')
+      AND NOT EXISTS(SELECT 1 FROM stable_pre_cutover_sources)
       AND NOT EXISTS(SELECT 1 FROM expense_events)
+      AND NOT EXISTS(SELECT 1 FROM owner_personal_transactions)
       AND NOT EXISTS(SELECT 1 FROM sync_jobs)
       AND NOT EXISTS(SELECT 1 FROM stable_workbook_claims)
       AND NOT EXISTS(SELECT 1 FROM serial_pilot_rounds)
@@ -84,6 +90,7 @@ export async function controlUatProvenance(readOnly:boolean,env:UatProvenanceEnv
       VALUES(1,?,?,strftime('%Y-%m-%dT%H:%M:%fZ','now'))`).bind(book,sourceNamespace),
     db.prepare(`INSERT INTO serial_job_provenance_activation(singleton,spreadsheet_id,activated_at)
       SELECT 1,spreadsheet_id,activated_at FROM serial_source_provenance_activation WHERE singleton=1 AND namespace=?`).bind(sourceNamespace),
+    ...stableCutoverStatements({DB:db}),
     db.prepare(`INSERT INTO issue348_uat_provenance_receipt(singleton,worker_version,claim_token,isolation_evidence_sha256,namespace,activated_at)
       SELECT 1,?,?,?,?,activated_at FROM serial_source_provenance_activation WHERE singleton=1 AND namespace=?`)
       .bind(version,claim,approval.evidence,sourceNamespace,sourceNamespace),

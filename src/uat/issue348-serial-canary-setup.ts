@@ -1,0 +1,90 @@
+import {serialUatDigest,serialUatNamespace} from '../../scripts/issue348-serial-uat-plan.mjs';
+import {operateContinuousCanary} from '../admin/continuous-canary-operator';
+import {pilotUuid} from '../admin/serial-pilot-identity';
+import {parseUatCutoverTabs,uatWorkbookCutoverEnv,type UatCutoverEnv} from './issue348-serial-cutover-config';
+import {uatCutoverFinalReceiptSql} from './issue348-serial-cutover-finalize';
+
+type Phase='PREPARE'|'CONFIRM'|'RECONCILE_CONFIRM'|'ARM_CONFIRM';
+export interface UatCanarySetupEnv extends UatCutoverEnv {
+  ISSUE348_UAT_CANARY_SETUP_ENABLED?:string;
+}
+const path=/^\/workbook-cutover\/canary\/(read|PREPARE|CONFIRM|RECONCILE_CONFIRM|ARM_CONFIRM)$/;
+const sha=/^[0-9a-f]{64}$/;
+const integrity=`(SELECT count(*) FROM sqlite_master WHERE type='trigger' AND tbl_name='issue348_uat_canary_setup_grants'
+  AND name IN ('issue348_uat_canary_setup_grant_insert','issue348_uat_canary_setup_grant_revoke','issue348_uat_canary_setup_grant_no_delete'))=3`;
+const complete:Record<Phase,readonly string[]>={
+  PREPARE:['DRAFT'],CONFIRM:['CONFIRMED'],RECONCILE_CONFIRM:['DRAFT','CONFIRMED'],ARM_CONFIRM:['ARMED_CONFIRM'],
+};
+
+export function parseUatCanarySetupPath(urlPath:string){
+  return (path.exec(urlPath)?.[1] as Phase|'read'|undefined)??null;
+}
+
+export async function controlUatCanarySetup(phase:Phase|'read',env:UatCanarySetupEnv,request:Request,binding:string){
+  const db=env.UAT_DB,book=env.ISSUE348_UAT_SPREADSHEET_ID,database=env.ISSUE348_UAT_D1_ID,version=env.CF_VERSION_METADATA?.id;
+  const claim=request.headers.get('x-uat-cutover-operation')??'',proof=request.headers.get('x-uat-cutover-proof-sha256')??'';
+  const conflict=(error:string)=>({status:409,body:{error}});
+  const unavailable=()=>conflict('CANARY_SETUP_NOT_READY');
+  const unknown=()=>({status:503,body:{error:'CANARY_SETUP_UNVERIFIED'}});
+  const observed=({state,recovered}:{state:string;recovered:number})=>({status:200,
+    body:{state,proofSha256:proof,workerVersion:version,...(recovered===1?{confirmationRecovered:true}:{})}});
+  if(!pilotUuid.test(claim)||!sha.test(proof))return {status:400,body:{error:'CANARY_SETUP_INPUT_INVALID'}};
+  if(!version||!pilotUuid.test(version)||request.headers.get('x-uat-worker-version')!==version)return conflict('WORKER_VERSION_MISMATCH');
+  if(!book||!/^[A-Za-z0-9_-]{20,128}$/.test(book)||!database||!pilotUuid.test(database)||
+    await serialUatDigest([serialUatNamespace,database,book])!==binding)return conflict('BINDING_CONFLICT');
+  const stable=()=>env.UAT_DB===db&&env.ISSUE348_UAT_D1_ID===database&&env.ISSUE348_UAT_SPREADSHEET_ID===book&&env.CF_VERSION_METADATA?.id===version;
+  const namespace=(await serialUatDigest([serialUatNamespace,'source-provenance',binding,claim])).slice(0,32);
+  const base=`FROM issue348_uat_provenance_receipt r
+    JOIN issue348_uat_provenance_approvals a ON a.worker_version=r.worker_version AND a.claim_token=r.claim_token
+      AND a.isolation_evidence_sha256=r.isolation_evidence_sha256
+    JOIN issue348_uat_binding_guard b ON b.singleton=1 AND b.binding_sha256=a.binding_sha256
+    JOIN serial_source_provenance_activation s ON s.singleton=1 AND s.namespace=r.namespace AND s.activated_at=r.activated_at
+    JOIN serial_job_provenance_activation j ON j.singleton=1 AND j.spreadsheet_id=s.spreadsheet_id AND j.activated_at=r.activated_at
+    JOIN continuous_daily_cutovers c ON c.spreadsheet_id=s.spreadsheet_id AND c.state='ACTIVE'
+    LEFT JOIN continuous_canary_operator w ON w.spreadsheet_id=c.spreadsheet_id`;
+  const pinned=`r.singleton=1 AND r.claim_token=? AND r.namespace=? AND a.report_proof_sha256=? AND b.binding_sha256=?
+    AND s.spreadsheet_id=? AND EXISTS(SELECT 1 FROM stable_sync_cutover WHERE singleton=1 AND state='ACTIVE')
+    AND (${uatCutoverFinalReceiptSql})='RELEASED'`;
+  const expected=[claim,namespace,proof,binding,book,binding,book,claim,'RELEASE',proof];
+  const observe=()=>db.prepare(`SELECT COALESCE(w.state,'UNPREPARED') AS state,
+    (w.state='DRAFT' AND EXISTS(SELECT 1 FROM continuous_canary_confirm_attempts x
+      JOIN expense_documents d ON d.document_id=x.document_id AND d.expense_id=x.expense_id AND d.status='WAITING_CONFIRM'
+        AND d.updated_at=x.recovered_updated_at AND d.normalized_json=x.snapshot_normalized_json
+      WHERE x.spreadsheet_id=w.spreadsheet_id AND x.expense_id=w.expense_id AND x.document_id=w.document_id
+        AND x.state='INVALIDATED')) AS recovered
+    ${base} WHERE ${pinned}`).bind(...expected).first<{state:string;recovered:number}>();
+  const phaseState=await observe();
+  if(!phaseState||!stable())return unavailable();
+  if(phase==='read')return observed(phaseState);
+
+  const writer=env.ISSUE348_UAT_GOOGLE_SERVICE_ACCOUNT_EMAIL,tabs=env.ISSUE348_UAT_CUTOVER_TABS;
+  const ids=parseUatCutoverTabs(tabs);
+  const valid=()=>stable()&&env.ISSUE348_UAT_CANARY_SETUP_ENABLED==='true'&&env.ISSUE348_UAT_CUTOVER_TABS===tabs&&
+    env.ISSUE348_UAT_GOOGLE_SERVICE_ACCOUNT_EMAIL===writer;
+  if(!ids||!writer||!/^[a-z0-9-]+@[a-z0-9-]+\.iam\.gserviceaccount\.com$/.test(writer)||!valid())return unavailable();
+  const writerHash=await serialUatDigest([serialUatNamespace,'canary-setup-writer',writer]);
+  const live=`SELECT g.isolation_sha256,g.expires_at ${base}
+    JOIN issue348_uat_canary_setup_grants g ON g.claim_token=r.claim_token AND g.binding_sha256=b.binding_sha256
+      AND g.proof_sha256=a.report_proof_sha256
+    WHERE ${pinned} AND g.phase=? AND g.worker_version=? AND g.writer_sha256=? AND g.revoked_at IS NULL
+      AND strftime('%Y-%m-%dT%H:%M:%fZ','now')<g.expires_at AND ${integrity}
+      AND c.legacy_sheet_id=? AND c.continuous_sheet_id=? AND c.raw_sheet_id=? AND c.detail_sheet_id=?
+      AND NOT EXISTS(SELECT 1 FROM expense_events e WHERE w.expense_id IS NULL OR e.expense_id<>w.expense_id)
+      AND NOT EXISTS(SELECT 1 FROM sync_jobs x WHERE w.expense_id IS NULL OR x.entity_type<>'EXPENSE' OR x.entity_key<>w.expense_id)
+      AND NOT EXISTS(SELECT 1 FROM serial_pilot_rounds)`;
+  const args=[...expected,phase,version,writerHash,ids.legacyDailyId,ids.dailyId,ids.rawId,ids.detailId];
+  const candidates=await db.prepare(live).bind(...args).all<{isolation_sha256:string;expires_at:string}>();
+  const grant=candidates.success&&candidates.results?.length===1?candidates.results[0]:null;
+  if(!grant||!valid())return unavailable();
+  const transactionGuard=()=>db.prepare(`WITH grants AS (${live}) SELECT CASE WHEN (SELECT count(*) FROM grants)=1
+    AND EXISTS(SELECT 1 FROM grants WHERE isolation_sha256=? AND expires_at=?)
+    THEN 1 ELSE json_extract('invalid','$') END AS ok`).bind(...args,grant.isolation_sha256,grant.expires_at);
+  const sheets=Object.assign(uatWorkbookCutoverEnv(db,book,writer,'',ids),{
+    CONTINUOUS_CANARY_OPERATOR_ENABLED:'true',CONTINUOUS_DAILY_ENABLED:'true',STABLE_CANCELLATION_PREIMAGE_ENABLED:'true',
+    SHEETS_SYNC_ENABLED:'true',SERIAL_JOB_PROVENANCE_ENABLED:'true',
+  });
+  await operateContinuousCanary(sheets,phase,{valid,transactionGuard});
+  const result=await observe();
+  return valid()&&result&&complete[phase].includes(result.state)&&
+    (phase!=='RECONCILE_CONFIRM'||result.state!=='DRAFT'||result.recovered===1)?observed(result):unknown();
+}

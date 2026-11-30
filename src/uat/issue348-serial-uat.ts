@@ -10,8 +10,9 @@ import { controlUatFinalize, parseUatFinalizePath, type UatFinalizeEnv } from '.
 import { controlUatProvenance, uatProvenancePath, type UatProvenanceEnv } from './issue348-serial-provenance';
 import { dispatchUatOrigin, type UatOriginDispatchEnv } from './issue348-serial-origin-dispatch';
 import { controlUatReserveB,type UatReserveBEnv } from './issue348-serial-reserve-b';
+import { controlUatCanarySetup,parseUatCanarySetupPath,type UatCanarySetupEnv } from './issue348-serial-canary-setup';
 
-interface IdentityEnv extends UatCutoverStartEnv, UatViewsEnv, UatReportStagesEnv, UatFinalizeEnv, UatProvenanceEnv, UatOriginDispatchEnv, UatReserveBEnv {
+interface IdentityEnv extends UatCutoverStartEnv, UatViewsEnv, UatReportStagesEnv, UatFinalizeEnv, UatProvenanceEnv, UatOriginDispatchEnv, UatReserveBEnv, UatCanarySetupEnv {
   ISSUE348_UAT_IDENTITY_ENABLED?: string;
   ISSUE348_UAT_IDENTITY_TOKEN?: string;
   ISSUE348_UAT_SEED_ENABLED?: string;
@@ -169,7 +170,8 @@ export default {
     const action = actions.get(path),viewsAction=viewsActions.get(path),reportStage=parseUatReportStagePath(path),finalize=parseUatFinalizePath(path);
     const recoverStart=path===`${cutoverStartPath}/read`,cutoverStart=path===cutoverStartPath||recoverStart;
     const provenanceRead=path===`${uatProvenancePath}/read`,provenance=provenanceRead||path===`${uatProvenancePath}/apply`;
-    if (!action && !viewsAction && !cutoverStart && !reportStage && !finalize && !provenance && !['/round-identity/claim', '/round-identity/read'].includes(path)) {
+    const canarySetup=parseUatCanarySetupPath(path);
+    if (!action && !viewsAction && !cutoverStart && !reportStage && !finalize && !provenance && !canarySetup && !['/round-identity/claim', '/round-identity/read'].includes(path)) {
       return reply(404, { error: 'NOT_FOUND' });
     }
     if (request.method !== 'POST') return reply(405, { error: 'METHOD_NOT_ALLOWED' });
@@ -180,6 +182,15 @@ export default {
     if (!authorized(request, token)) return reply(401, { error: 'UNAUTHORIZED' });
 
     const binding = request.headers.get('x-uat-binding-sha256') ?? '';
+    if (canarySetup) {
+      if (!digest.test(binding)) return reply(400,{error:'CANARY_SETUP_INPUT_INVALID'});
+      try {
+        const result=await controlUatCanarySetup(canarySetup,env,request,binding);
+        return reply(result.status,result.body);
+      } catch {
+        return reply(503,{error:'CANARY_SETUP_UNVERIFIED'});
+      }
+    }
     if (provenance) {
       if (!digest.test(binding)) return reply(400,{error:'PROVENANCE_INPUT_INVALID'});
       try {

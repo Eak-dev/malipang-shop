@@ -204,8 +204,48 @@ async function runCutoverFinalize({stage,readOnly},env,fetchImpl){
   }
 }
 
+const canaryActions=new Map([
+  ['PREPARE_CANARY',{phase:'PREPARE',after:['DRAFT']}],
+  ['CONFIRM_CANARY',{phase:'CONFIRM',after:['CONFIRMED']}],
+  ['RECONCILE_CANARY_CONFIRM',{phase:'RECONCILE_CONFIRM',after:['DRAFT','CONFIRMED']}],
+  ['ARM_CANARY_CONFIRM',{phase:'ARM_CONFIRM',after:['ARMED_CONFIRM']}],
+  ['READ_CANARY',{phase:'read',after:['UNPREPARED','DRAFT','CONFIRMING','CONFIRMED','ARMED_CONFIRM','DUPLICATE_ARMED',
+    'DUPLICATE_SEEN','DUPLICATE_VERIFIED','UNDOING','UNDONE','ARMED_UNDO','VERIFIED','ABORTED']}],
+]);
+
+async function runCanarySetup({phase,after},env,fetchImpl){
+  const {origin,version,headers}=cutoverScope(env);
+  const proof=env.ISSUE348_UAT_CUTOVER_FINAL_PROOF_SHA256;
+  if(!digest.test(proof??''))throw new IdentityError('INPUT_INVALID');
+  const request=async operation=>{
+    const response=await fetchImpl(`${origin}/workbook-cutover/canary/${operation}`,{method:'POST',redirect:'error',
+      signal:AbortSignal.timeout(15000),headers:{...headers,'x-uat-cutover-proof-sha256':proof}});
+    if(response.status===401||response.status===403)throw new IdentityError('AUTH_DENIED');
+    const result=await response.json();
+    if(!response.ok){
+      const known=['BINDING_CONFLICT','WORKER_VERSION_MISMATCH','CANARY_SETUP_NOT_READY','CANARY_SETUP_INPUT_INVALID'];
+      throw new IdentityError(known.includes(result?.error)?result.error:'CANARY_SETUP_UNVERIFIED');
+    }
+    if(result?.workerVersion!==version||result.proofSha256!==proof||!after.includes(result.state)||
+       (phase==='RECONCILE_CONFIRM'&&result.state==='DRAFT'&&result.confirmationRecovered!==true))
+      throw new IdentityError('CANARY_SETUP_UNVERIFIED');
+    return {state:result.state,proofSha256:proof,...(result.confirmationRecovered===true?{confirmationRecovered:true}:{})};
+  };
+  if(phase!=='read'){
+    try{return await request(phase);}
+    catch(error){if(error instanceof IdentityError&&error.code!=='CANARY_SETUP_UNVERIFIED')throw error;}
+  }
+  try{return await request('read');}
+  catch(error){
+    if(error instanceof IdentityError&&error.code!=='CANARY_SETUP_UNVERIFIED')throw error;
+    throw new IdentityError('CANARY_SETUP_UNKNOWN');
+  }
+}
+
 export async function runSerialUatIdentity(action, env, fetchImpl = fetch) {
   if(action==='START_CUTOVER'||action==='RECOVER_CUTOVER_START')return runCutoverStart(action==='RECOVER_CUTOVER_START',env,fetchImpl);
+  const canary=canaryActions.get(action);
+  if(canary)return runCanarySetup(canary,env,fetchImpl);
   const finalize=finalizeActions.get(action);
   if(finalize)return runCutoverFinalize(finalize,env,fetchImpl);
   const reportOperation=reportActions.get(action);

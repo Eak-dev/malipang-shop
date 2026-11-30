@@ -34,6 +34,19 @@ const q=(s:string)=>`'${s.replace(/'/g,"''")}'`;
 const stamp=()=>new Date().toISOString();
 const token=(p:string)=>`${p}_${crypto.randomUUID().replace(/-/g,'')}`;
 const today=()=>new Intl.DateTimeFormat('en-CA',{timeZone:'Asia/Bangkok',year:'numeric',month:'2-digit',day:'2-digit'}).format(new Date());
+
+export type UatCanarySetupAuthority={valid:()=>boolean;transactionGuard:()=>D1PreparedStatement};
+function canarySetupGuard(authority:UatCanarySetupAuthority):D1PreparedStatement{
+ if(!authority.valid())throw Error('CANARY_UAT_SETUP_NOT_READY');
+ return authority.transactionGuard();
+}
+async function canarySetupBatch(db:D1Database,statements:D1PreparedStatement[],authority?:UatCanarySetupAuthority){
+ if(!authority)return db.batch(statements);
+ const [guard,...result]=await db.batch([canarySetupGuard(authority),...statements]);
+ if(guard?.success!==true||!authority.valid())throw Error('CANARY_UAT_SETUP_UNVERIFIED');
+ return result;
+}
+
 async function row(env:CanaryEnv):Promise<Canary|null>{return env.DB.prepare(`SELECT * FROM continuous_canary_operator WHERE spreadsheet_id=? AND ${integrity}`).bind(env.GOOGLE_SPREADSHEET_ID).first<Canary>();}
 async function move(env:CanaryEnv,r:Canary,from:string,to:string):Promise<void>{
  const result=await env.DB.prepare(`UPDATE continuous_canary_operator SET state=?,updated_at=? WHERE spreadsheet_id=? AND expense_id=? AND state=? AND ${integrity}`).bind(to,stamp(),r.spreadsheet_id,r.expense_id,from).run();
@@ -54,55 +67,56 @@ async function confirmedAttempt(env:CanaryEnv,r:Canary,attempt:string):Promise<b
 /** Only a positively matched transaction may complete the attempt. If the
  * normal caller and recovery race, D1 serializes their batches and the loser
  * can accept only an exact readback of the already committed result. */
-async function settleConfirmedAttempt(env:CanaryEnv,r:Canary,attempt:string):Promise<void>{
+async function settleConfirmedAttempt(env:CanaryEnv,r:Canary,attempt:string,authority?:UatCanarySetupAuthority):Promise<void>{
  const db=env.DB,book=r.spreadsheet_id;
  try{
-  const finish=await db.batch([
+  const finish=await canarySetupBatch(db,[
    db.prepare(`UPDATE continuous_canary_confirm_attempts AS a SET state='CONFIRMED',updated_at=? WHERE a.attempt_id=? AND a.spreadsheet_id=? AND a.expense_id=? AND a.document_id=? AND a.state='STARTED' AND ${confirmedProof}`).bind(stamp(),attempt,book,r.expense_id,r.document_id,...confirmedArgs()),
    db.prepare("UPDATE continuous_canary_operator SET state='CONFIRMED',updated_at=? WHERE spreadsheet_id=? AND expense_id=? AND state='CONFIRMING' AND changes()=1 AND EXISTS(SELECT 1 FROM continuous_canary_confirm_attempts a WHERE a.attempt_id=? AND a.state='CONFIRMED')").bind(stamp(),book,r.expense_id,attempt),
    db.prepare("SELECT CASE WHEN changes()=1 THEN 1 ELSE json_extract('invalid-json','$') END AS ok")
-  ]);
+  ],authority);
   if(env.DB!==db||env.GOOGLE_SPREADSHEET_ID!==book||finish.length!==3||finish.some(x=>x.success!==true)||Number(finish[0]!.meta?.changes)!==1||Number(finish[1]!.meta?.changes)!==1)throw Error('CANARY_CONFIRM_FINAL_UNCERTAIN');
- }catch(error){if(await confirmedAttempt(env,r,attempt).catch(()=>false))return;throw error;}
+ }catch(error){if((!authority||authority.valid())&&await confirmedAttempt(env,r,attempt).catch(()=>false))return;throw error;}
 }
 
 /** Synthetic one-baht itemized transaction, clearly marked in all projections.
  * Only the normal confirmation, queue writer and Undo execute business state
  * transitions; this does not impersonate a LINE event or send a LINE message.
  * Any unknown outcome remains in a non-retryable intermediate state. */
-async function prepare(env:CanaryEnv):Promise<void>{
+async function prepare(env:CanaryEnv,authority?:UatCanarySetupAuthority):Promise<void>{
  await noActive(env);const db=env.DB,book=env.GOOGLE_SPREADSHEET_ID!,now=stamp(),date=today();
  if(!/^\d{4}-\d{2}-\d{2}$/.test(date))throw Error('CANARY_DATE_UNVERIFIED');
  const id=token('exp_canary'),doc=token('doc_canary'),item=token('item_canary'),line=token('CANARY_NO_LINE'),trace=token('trace_canary'),message=token('msg_canary');
- const result=await db.batch([
+ const result=await canarySetupBatch(db,[
   db.prepare(`INSERT INTO continuous_canary_operator(spreadsheet_id,expense_id,document_id,item_id,line_user_id,transaction_date,trace_id,state,created_at,updated_at) SELECT ?,?,?,?,?,?,?,'DRAFT',?,? WHERE ${integrity} AND ${recoveryIntegrity} AND NOT EXISTS(SELECT 1 FROM stable_workbook_claims WHERE spreadsheet_id=?) AND NOT EXISTS(SELECT 1 FROM stable_recovery_epochs WHERE spreadsheet_id=? AND state IN ('ARMED','REVIEW')) AND EXISTS(SELECT 1 FROM continuous_daily_cutovers WHERE spreadsheet_id=? AND state='ACTIVE')`).bind(book,id,doc,item,line,date,trace,now,now,book,book,book),
   db.prepare(`INSERT INTO expense_events(expense_id,message_id,line_user_id,description,amount_satang,payment_key,source_wallet,category,transaction_date,status,trace_id,created_at,updated_at,version) SELECT ?,?,?,?,?,?,?,?,?,'WAITING_CONFIRM',?,?,?,1 WHERE EXISTS(SELECT 1 FROM continuous_canary_operator WHERE spreadsheet_id=? AND expense_id=? AND state='DRAFT')`).bind(id,message,line,description,amount,payment,wallet,category,date,trace,now,now,book,id),
   db.prepare(`INSERT INTO expense_documents(document_id,message_id,line_user_id,document_type,status,trace_id,created_at,updated_at,expense_id,vendor_name,document_number,document_date,final_paid_satang,normalized_json) SELECT ?,?,?,'RECEIPT','WAITING_CONFIRM',?,?,?,?,?,?,?,?,'{}' WHERE EXISTS(SELECT 1 FROM expense_events WHERE expense_id=? AND status='WAITING_CONFIRM')`).bind(doc,token('msg_canary_doc'),line,trace,now,now,id,'[SYSTEM TEST]',token('CANARY'),date,amount,id),
   db.prepare(`INSERT INTO expense_document_items(item_id,document_id,expense_id,description,quantity,unit,unit_price_satang,line_total_satang,needs_review,created_at,updated_at) SELECT ?,?,?,'[SYSTEM TEST] Synthetic item',1,'test',?,?,0,?,? WHERE EXISTS(SELECT 1 FROM expense_documents WHERE document_id=? AND expense_id=?)`).bind(item,doc,id,amount,amount,now,now,doc,id),
   db.prepare(`INSERT INTO expense_document_links(link_id,expense_id,document_id,relation_type,match_method,reason,created_at) SELECT ?,?,?,'PRIMARY_PURCHASE_DOCUMENT','MANUAL','SYSTEM_TEST',? WHERE EXISTS(SELECT 1 FROM expense_document_items WHERE item_id=? AND expense_id=?)`).bind(token('link_canary'),id,doc,now,item,id),
   db.prepare("SELECT CASE WHEN changes()=1 THEN 1 ELSE json_extract('invalid-json','$') END AS ok")
- ]);
+ ],authority);
  if(env.DB!==db||result.length!==6||result.some(x=>x.success!==true))throw Error('CANARY_PREPARE_UNCERTAIN');
 }
-async function confirm(env:CanaryEnv,r:Canary):Promise<void>{
+async function confirm(env:CanaryEnv,r:Canary,authority?:UatCanarySetupAuthority):Promise<void>{
  await noActive(env);const doc=await env.DB.prepare("SELECT normalized_json,updated_at FROM expense_documents WHERE document_id=? AND expense_id=? AND status='WAITING_CONFIRM'").bind(r.document_id,r.expense_id).first<{normalized_json:string|null;updated_at:string|null}>();if(!doc)throw Error('CANARY_DRAFT_UNVERIFIED');
  if(typeof doc.updated_at!=='string'||!doc.updated_at||doc.normalized_json!=='{}')throw Error('CANARY_DRAFT_UNVERIFIED');
  const attempt=token('canary_confirm'),now=stamp(),db=env.DB;
- const begin=await db.batch([
+ const begin=await canarySetupBatch(db,[
   db.prepare(`INSERT INTO continuous_canary_confirm_attempts(attempt_id,spreadsheet_id,expense_id,document_id,snapshot_updated_at,snapshot_normalized_json,state,created_at,updated_at) SELECT ?,?,?,?,?,?,'STARTED',?,? WHERE ${integrity} AND ${confirmIntegrity} AND ${recoveryIntegrity} AND EXISTS(SELECT 1 FROM continuous_canary_operator c WHERE c.spreadsheet_id=? AND c.expense_id=? AND c.document_id=? AND c.state='DRAFT') AND NOT EXISTS(SELECT 1 FROM stable_workbook_claims WHERE spreadsheet_id=?) AND NOT EXISTS(SELECT 1 FROM stable_recovery_epochs WHERE spreadsheet_id=? AND state IN ('ARMED','REVIEW'))`).bind(attempt,r.spreadsheet_id,r.expense_id,r.document_id,doc.updated_at,doc.normalized_json,now,now,r.spreadsheet_id,r.expense_id,r.document_id,r.spreadsheet_id,r.spreadsheet_id),
   db.prepare("UPDATE continuous_canary_operator SET state='CONFIRMING',updated_at=? WHERE spreadsheet_id=? AND expense_id=? AND state='DRAFT' AND changes()=1 AND EXISTS(SELECT 1 FROM continuous_canary_confirm_attempts a WHERE a.attempt_id=? AND a.spreadsheet_id=continuous_canary_operator.spreadsheet_id AND a.expense_id=continuous_canary_operator.expense_id AND a.state='STARTED')").bind(now,r.spreadsheet_id,r.expense_id,attempt),
   db.prepare("SELECT CASE WHEN changes()=1 THEN 1 ELSE json_extract('invalid-json','$') END AS ok")
- ]);
+ ],authority);
  if(env.DB!==db||begin.length!==3||begin.some(x=>x.success!==true)||Number(begin[0]!.meta?.changes)!==1||Number(begin[1]!.meta?.changes)!==1)throw Error('CANARY_CONFIRM_RESERVATION_UNCERTAIN');
- const version=await confirmExpenseAtomically(env,{expenseId:r.expense_id,lineUserId:r.line_user_id,traceId:r.trace_id,actorEmployeeId:null,branchId:null,snapshot:{description,amountSatang:amount,transactionDate:r.transaction_date,paymentKey:payment,sourceWallet:wallet,category,version:1},documentSnapshot:{documentId:r.document_id,normalizedJson:doc.normalized_json,updatedAt:doc.updated_at}});
+ const version=await confirmExpenseAtomically(env,{expenseId:r.expense_id,lineUserId:r.line_user_id,traceId:r.trace_id,actorEmployeeId:null,branchId:null,snapshot:{description,amountSatang:amount,transactionDate:r.transaction_date,paymentKey:payment,sourceWallet:wallet,category,version:1},documentSnapshot:{documentId:r.document_id,normalizedJson:doc.normalized_json,updatedAt:doc.updated_at}},
+  authority?{before:canarySetupGuard(authority),after:[]}:undefined);
  if(version!==1)throw Error('CANARY_CONFIRM_UNCERTAIN');
- await settleConfirmedAttempt(env,r,attempt);
+ await settleConfirmedAttempt(env,r,attempt,authority);
 }
 /** Invalidate the exact reserved document snapshot before reopening a draft.
  * An old confirmation that reaches D1 later cannot match its captured
  * updated_at; if it committed first, the WAITING_CONFIRM guard rejects this
  * transaction. No confirmation or Queue call is issued by this action. */
-async function reconcileConfirm(env:CanaryEnv,r:Canary):Promise<void>{
+async function reconcileConfirm(env:CanaryEnv,r:Canary,authority?:UatCanarySetupAuthority):Promise<void>{
  const db=env.DB,book=r.spreadsheet_id;
  if(r.state==='CONFIRMED'){
   const previous=await db.prepare("SELECT attempt_id FROM continuous_canary_confirm_attempts WHERE spreadsheet_id=? AND expense_id=? AND document_id=? AND state='CONFIRMED' ORDER BY rowid DESC LIMIT 1").bind(book,r.expense_id,r.document_id).first<{attempt_id:string}>();
@@ -113,7 +127,7 @@ async function reconcileConfirm(env:CanaryEnv,r:Canary):Promise<void>{
  const attempt=await db.prepare(`SELECT a.attempt_id,a.snapshot_updated_at,a.snapshot_normalized_json FROM continuous_canary_confirm_attempts a WHERE a.spreadsheet_id=? AND a.expense_id=? AND a.document_id=? AND a.state='STARTED' AND ${confirmIntegrity}`).bind(book,r.expense_id,r.document_id).first<{attempt_id:string;snapshot_updated_at:string;snapshot_normalized_json:string}>();
  if(!attempt||!attempt.attempt_id||typeof attempt.snapshot_updated_at!=='string'||attempt.snapshot_normalized_json!=='{}'||env.DB!==db||env.GOOGLE_SPREADSHEET_ID!==book)throw Error('CANARY_CONFIRM_RECONCILE_UNVERIFIED');
  const source=await db.prepare("SELECT status,version FROM expense_events WHERE expense_id=?").bind(r.expense_id).first<{status:string;version:number}>();
- if(source?.status==='CONFIRMED'&&source.version===1){await settleConfirmedAttempt(env,r,attempt.attempt_id);return;}
+ if(source?.status==='CONFIRMED'&&source.version===1){await settleConfirmedAttempt(env,r,attempt.attempt_id,authority);return;}
  if(source?.status!=='WAITING_CONFIRM'||source.version!==1)throw Error('CANARY_CONFIRM_RECONCILE_UNVERIFIED');
  // Never restore any earlier snapshot: an older request may still arrive
  // after multiple recoveries. Distinct ISO seconds give a bounded choice.
@@ -123,7 +137,7 @@ async function reconcileConfirm(env:CanaryEnv,r:Canary):Promise<void>{
  for(let i=1;i<=used.size+1;i++){const candidate=new Date(base+i*1000).toISOString();if(!used.has(candidate)){next=candidate;break;}}
  if(!next)throw Error('CANARY_CONFIRM_RECONCILE_UNVERIFIED');
  let result:D1Result[];
- try{result=await db.batch([
+ try{result=await canarySetupBatch(db,[
   db.prepare(`UPDATE expense_documents AS d SET updated_at=? WHERE d.document_id=? AND d.expense_id=? AND d.status='WAITING_CONFIRM' AND d.updated_at IS ? AND d.normalized_json IS ? AND ${integrity} AND ${confirmIntegrity} AND ${recoveryIntegrity}
    AND EXISTS(SELECT 1 FROM continuous_canary_operator c JOIN expense_events e ON e.expense_id=c.expense_id JOIN expense_document_items i ON i.item_id=c.item_id AND i.expense_id=e.expense_id AND i.document_id=d.document_id JOIN expense_document_links l ON l.expense_id=e.expense_id AND l.document_id=d.document_id AND l.relation_type='PRIMARY_PURCHASE_DOCUMENT' JOIN continuous_canary_confirm_attempts a ON a.spreadsheet_id=c.spreadsheet_id AND a.expense_id=c.expense_id AND a.document_id=d.document_id
     WHERE c.spreadsheet_id=? AND c.expense_id=? AND c.document_id=d.document_id AND c.state='CONFIRMING' AND a.attempt_id=? AND a.state='STARTED' AND a.snapshot_updated_at IS d.updated_at AND a.snapshot_normalized_json IS d.normalized_json AND e.status='WAITING_CONFIRM' AND e.version=1 AND e.line_user_id=c.line_user_id AND e.trace_id=c.trace_id AND e.description=? AND e.amount_satang=? AND e.payment_key=? AND e.source_wallet=? AND e.category=? AND e.transaction_date=c.transaction_date AND d.line_user_id=c.line_user_id AND d.trace_id=c.trace_id AND i.description='[SYSTEM TEST] Synthetic item' AND i.line_total_satang=100)
@@ -138,22 +152,22 @@ async function reconcileConfirm(env:CanaryEnv,r:Canary):Promise<void>{
   db.prepare(`UPDATE continuous_canary_confirm_attempts SET state='INVALIDATED',recovered_updated_at=?,updated_at=? WHERE attempt_id=? AND spreadsheet_id=? AND expense_id=? AND state='STARTED' AND changes()=1 AND EXISTS(SELECT 1 FROM expense_documents d WHERE d.document_id=continuous_canary_confirm_attempts.document_id AND d.expense_id=continuous_canary_confirm_attempts.expense_id AND d.status='WAITING_CONFIRM' AND d.updated_at=?)`).bind(next,stamp(),attempt.attempt_id,book,r.expense_id,next),
   db.prepare(`UPDATE continuous_canary_operator SET state='DRAFT',updated_at=? WHERE spreadsheet_id=? AND expense_id=? AND state='CONFIRMING' AND changes()=1 AND EXISTS(SELECT 1 FROM continuous_canary_confirm_attempts a WHERE a.attempt_id=? AND a.state='INVALIDATED' AND a.recovered_updated_at=?)`).bind(stamp(),book,r.expense_id,attempt.attempt_id,next),
   db.prepare("SELECT CASE WHEN changes()=1 THEN 1 ELSE json_extract('invalid-json','$') END AS ok")
- ]);}catch(error){
+ ],authority);}catch(error){
   // The original request may have committed between our source read and
   // recovery transaction. Recognize it only via the same exact proof.
   const current=await db.prepare("SELECT status,version FROM expense_events WHERE expense_id=?").bind(r.expense_id).first<{status:string;version:number}>().catch(()=>null);
-  if(env.DB===db&&env.GOOGLE_SPREADSHEET_ID===book&&current?.status==='CONFIRMED'&&current.version===1){await settleConfirmedAttempt(env,r,attempt.attempt_id);return;}
+  if(env.DB===db&&env.GOOGLE_SPREADSHEET_ID===book&&current?.status==='CONFIRMED'&&current.version===1){await settleConfirmedAttempt(env,r,attempt.attempt_id,authority);return;}
   throw error;
  }
  if(env.DB!==db||env.GOOGLE_SPREADSHEET_ID!==book||env.CONTINUOUS_CANARY_OPERATOR_ENABLED!=='true'||env.STABLE_RECOVERY_GATE_ENABLED!=='true'||result.length!==4||result.some(x=>x.success!==true)||[0,1,2].some(i=>Number(result[i]!.meta?.changes)!==1))throw Error('CANARY_CONFIRM_RECONCILE_UNCERTAIN');
 }
-async function arm(env:CanaryEnv,r:Canary,version:1|2):Promise<void>{
+async function arm(env:CanaryEnv,r:Canary,version:1|2,authority?:UatCanarySetupAuthority):Promise<void>{
  await noActive(env);const expected=version===1?'CONFIRMED':'UNDONE',next=version===1?'ARMED_CONFIRM':'ARMED_UNDO',state=version===1?'CONFIRMED':'CANCELLED',now=stamp(),epoch=token('canary_epoch');
- const results=await env.DB.batch([
+ const results=await canarySetupBatch(env.DB,[
   env.DB.prepare(`INSERT INTO stable_recovery_epochs(epoch_id,spreadsheet_id,state,target_type,target_key,target_version,created_at,updated_at) SELECT ?,?,'ARMED','EXPENSE',?,?,?,? WHERE ${integrity} AND ${recoveryIntegrity} AND EXISTS(SELECT 1 FROM continuous_canary_operator c JOIN expense_events e ON e.expense_id=c.expense_id JOIN sync_jobs j ON j.entity_type='EXPENSE' AND j.entity_key=e.expense_id AND j.entity_version=e.version WHERE c.spreadsheet_id=? AND c.expense_id=? AND c.state=? AND e.status=? AND e.version=? AND j.status='PENDING' AND j.attempt_count=0 AND j.lease_token IS NULL AND j.lease_until IS NULL) AND NOT EXISTS(SELECT 1 FROM stable_workbook_claims WHERE spreadsheet_id=?) AND NOT EXISTS(SELECT 1 FROM stable_recovery_epochs WHERE spreadsheet_id=? AND state IN ('ARMED','REVIEW')) AND EXISTS(SELECT 1 FROM continuous_daily_cutovers WHERE spreadsheet_id=? AND state='ACTIVE') AND NOT EXISTS(SELECT 1 FROM failed_jobs WHERE queue_name='malipang-jobs' AND job_key='EXPENSE:'||?||':'||? AND status='OPEN')`).bind(epoch,r.spreadsheet_id,r.expense_id,version,now,now,r.spreadsheet_id,r.expense_id,expected,state,version,r.spreadsheet_id,r.spreadsheet_id,r.spreadsheet_id,r.expense_id,version),
   env.DB.prepare(`UPDATE continuous_canary_operator SET state=?,updated_at=? WHERE spreadsheet_id=? AND expense_id=? AND state=? AND EXISTS(SELECT 1 FROM stable_recovery_epochs WHERE epoch_id=? AND spreadsheet_id=? AND state='ARMED' AND target_type='EXPENSE' AND target_key=? AND target_version=?)`).bind(next,now,r.spreadsheet_id,r.expense_id,expected,epoch,r.spreadsheet_id,r.expense_id,version),
   env.DB.prepare("SELECT CASE WHEN changes()=1 THEN 1 ELSE json_extract('invalid-json','$') END AS ok")
- ]);
+ ],authority);
  if(results.length!==3||results.some(x=>x.success!==true)||Number(results[0]!.meta?.changes)!==1||Number(results[1]!.meta?.changes)!==1)throw Error('CANARY_ARM_UNCERTAIN');
 }
 async function completed(env:CanaryEnv,r:Canary,version:1|2):Promise<void>{
@@ -232,14 +246,16 @@ export async function verifyCompletedCanaryProvider(env:CanaryEnv,expectedExpens
  const db=env.DB,book=env.GOOGLE_SPREADSHEET_ID;
  try{await ready(env);const r=await row(env);if(!r||r.expense_id!==expectedExpense||r.state!=='ARMED_CONFIRM')return false;await provider(env,r,1,policy);return env.DB===db&&env.GOOGLE_SPREADSHEET_ID===book&&env.CONTINUOUS_CANARY_OPERATOR_ENABLED==='true'&&env.STABLE_RECOVERY_GATE_ENABLED==='true';}catch{return false;}
 }
-export async function operateContinuousCanary(env:CanaryEnv,action:unknown):Promise<{ok:true;action:Action}>{
+export async function operateContinuousCanary(env:CanaryEnv,action:unknown,authority?:UatCanarySetupAuthority):Promise<{ok:true;action:Action}>{
+ if(authority&&(env.APP_ENV!=='uat'||env.RUNTIME_MODE!=='shadow'||!authority.valid()||
+  !['PREPARE','CONFIRM','RECONCILE_CONFIRM','ARM_CONFIRM'].includes(String(action))))throw Error('CANARY_UAT_SETUP_NOT_READY');
  if(action==='ABORT'){await abortContinuousCanary(env);return{ok:true,action:'ABORT'};}
  await ready(env);if(!['PREPARE','CONFIRM','RECONCILE_CONFIRM','ARM_CONFIRM','ARM_DUPLICATE','VERIFY_DUPLICATE','UNDO','RECONCILE_UNDO','ARM_UNDO','VERIFY'].includes(String(action)))throw Error('CANARY_ACTION_INVALID');const a=action as Action;
- if(a==='PREPARE'){await prepare(env);return{ok:true,action:a};}
+ if(a==='PREPARE'){await prepare(env,authority);return{ok:true,action:a};}
  const r=await row(env);if(!r)throw Error('CANARY_NOT_PREPARED');
- if(a==='CONFIRM')await confirm(env,r);
- else if(a==='RECONCILE_CONFIRM')await reconcileConfirm(env,r);
- else if(a==='ARM_CONFIRM')await arm(env,r,1);
+ if(a==='CONFIRM')await confirm(env,r,authority);
+ else if(a==='RECONCILE_CONFIRM')await reconcileConfirm(env,r,authority);
+ else if(a==='ARM_CONFIRM')await arm(env,r,1,authority);
  else if(a==='ARM_DUPLICATE')await armDuplicate(env,r);
  else if(a==='VERIFY_DUPLICATE')await verifyDuplicate(env,r);
  else if(a==='RECONCILE_UNDO')await reconcileUndo(env,r);

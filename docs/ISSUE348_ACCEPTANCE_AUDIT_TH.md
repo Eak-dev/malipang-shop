@@ -164,6 +164,27 @@ sequenceDiagram
 
 ติดตั้ง migration `0003_issue348_uat_origin_approval.sql` บน D1 UAT แยกแล้ว การอ่านกลับพบ approval เป็นศูนย์ ตัวกั้น serial ยังครบ 17 ตัว release ledger ยังเป็น 65 migration และจำนวนงานกับ cutover เป็นศูนย์ การตรวจ D1 ผ่าน `quick_check` ขั้นนี้ติดตั้งโครงสำหรับบันทึกการอนุมัติเท่านั้น รอสิทธิ์ Worker Scripts Write และบัญชีบริการที่เขียนได้เฉพาะชีตทดสอบก่อนใช้บริการจริง
 
+### เตรียม canary บน D1 UAT
+
+หลัง `RELEASED` และเปิด provenance ให้ใช้ proof เดิมเตรียม canary หนึ่งรายการสำหรับสมุด UAT นั้น ผู้ตรวจบันทึกสิทธิ์รายขั้นและรุ่นใน `issue348_uat_canary_setup_grants` Worker ตรวจคู่ D1/ชีต แท็บ และบัญชีผู้เขียนตามสิทธิ์ ทุกธุรกรรมตรวจสิทธิ์ซ้ำ D1 ต้องยังไม่มีรอบหรืองานของ fixture
+
+```mermaid
+flowchart LR
+  A[เปิด provenance] --> D[PREPARE_CANARY ได้ DRAFT]
+  D --> F[CONFIRM_CANARY ได้ CONFIRMED]
+  F --> P[ARM_CANARY_CONFIRM ได้ ARMED_CONFIRM]
+  P -.-> S[รอส่งและตรวจ canary กับ Sheets]
+  F -. คำตอบหาย .-> R[READ_CANARY อ่านสถานะเดิม]
+  R -. พบ CONFIRMING .-> C[RECONCILE_CANARY_CONFIRM]
+  C -. พบการยกเลิก attempt เดิม .-> D
+```
+
+`ARMED_CONFIRM` ยืนยันว่า D1 เปิด epoch ของงาน canary เดิมและงานยัง `PENDING` การส่งแถว การส่งงานซ้ำโดยไม่เกิดการเขียนซ้ำ และการ Undo ต้องเก็บผลจาก Sheets จน canary เป็น `VERIFIED` ก่อน seed เมื่อคำตอบยืนยันหาย ตัวรันอ่าน `READ_CANARY` ครั้งเดียว ถ้าพบ `CONFIRMING` ให้ตรวจด้วย `RECONCILE_CANARY_CONFIRM` ภายใต้สิทธิ์ของขั้นนั้น ผลกลับเป็น `DRAFT` ต้องมี attempt ที่ยกเลิกแล้วและเวลาของ snapshot ผูกกับเอกสารปัจจุบัน
+
+Workerd กับ D1 ในเครื่องผ่านขั้น DRAFT, CONFIRMED และ ARMED_CONFIRM โดยจำลองคำตอบยืนยันหาย ทดสอบสิทธิ์หายและหมดอายุแล้วคำขอหยุดก่อนเขียน การทดสอบระดับธุรกรรมเพิกถอนสิทธิ์ระหว่างจอง attempt และยืนยันค่าใช้จ่าย D1 คง `CONFIRMING` และไม่มีงานคิวจนตรวจคืนสำเร็จ ทั้งสามขั้นไม่เรียก OAuth หรือ Sheets การเปิด epoch จริงและผล canary จากบริการจริงยังรอขั้นส่งงาน
+
+ติดตั้ง migration `0011` บน D1 UAT เท่านั้น การอ่านกลับยืนยันตารางสิทธิ์หนึ่งตาราง trigger สามตัว จำนวนสิทธิ์และ canary เป็นศูนย์ และตัวกั้น serial ยังปิดครบ 17 ตัว ผลนี้เป็นการเตรียม schema ก่อนเปิด Worker
+
 ### จอง B จากรอบ UAT ที่เปิดแล้ว
 
 ในการรันบริการจริง ให้เก็บผล canary ของสมุด UAT ที่ `VERIFIED` หลังเปิด provenance และก่อน seed งาน A, B และ C ระบบจองงานตามปกติใช้หลักฐาน canary นี้และยังคงตรวจเงื่อนไขเดิมใน D1 ขั้นตอนให้ Worker UAT เขียนและยืนยัน canary ครบวงจรยังอยู่ระหว่างเตรียม

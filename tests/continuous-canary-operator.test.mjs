@@ -32,6 +32,51 @@ test('disabled flag, existing claim and a changed draft prevent an unsafe start 
  await h.run('PREPARE');h.sqlite.exec("UPDATE expense_events SET amount_satang=200 WHERE status='WAITING_CONFIRM'");await assert.rejects(h.run('CONFIRM'),/CONFIRM_UNCERTAIN/);
  assert.equal(h.sqlite.prepare('SELECT state FROM continuous_canary_operator').get().state,'CONFIRMING');await assert.rejects(h.run('CONFIRM'));
  }finally{h.close()}});
+
+test('isolated canary setup checks its authority in each D1 mutation',async()=>{
+ const h=fixture(),original=confirmation.confirmExpenseAtomically;
+ try{
+  h.sqlite.exec('CREATE TABLE isolated_canary_grant (live INTEGER NOT NULL); INSERT INTO isolated_canary_grant VALUES(0)');
+  const authority={
+   valid:()=>true,
+   transactionGuard:()=>h.DB.prepare("SELECT CASE WHEN (SELECT live FROM isolated_canary_grant)=1 THEN 1 ELSE json_extract('invalid','$') END AS ok"),
+  };
+  const run=action=>operateContinuousCanary(h.env,action,authority);
+  const setLive=live=>h.sqlite.prepare('UPDATE isolated_canary_grant SET live=?').run(live);
+  const state=()=>h.sqlite.prepare('SELECT state FROM continuous_canary_operator').get()?.state;
+  await assert.rejects(run('PREPARE'),/CANARY_UAT_SETUP_NOT_READY/);
+  assert.equal(state(),undefined);
+  h.env.APP_ENV='uat';
+  await assert.rejects(run('PREPARE'),/malformed JSON/);
+  assert.equal(state(),undefined);
+
+  setLive(1);
+  await run('PREPARE');
+  await assert.rejects(run('ABORT'),/CANARY_UAT_SETUP_NOT_READY/);
+  confirmation.confirmExpenseAtomically=async(env,input,transaction)=>{
+   setLive(0);
+   return original(env,input,transaction);
+  };
+  await assert.rejects(run('CONFIRM'),/malformed JSON/);
+  assert.equal(state(),'CONFIRMING');
+  assert.equal(h.sqlite.prepare('SELECT status FROM expense_events').get().status,'WAITING_CONFIRM');
+  assert.equal(h.sqlite.prepare('SELECT count(*) AS n FROM sync_jobs').get().n,0);
+
+  confirmation.confirmExpenseAtomically=original;
+  setLive(1);
+  await run('RECONCILE_CONFIRM');
+  assert.equal(state(),'DRAFT');
+  await run('CONFIRM');
+  setLive(0);
+  await assert.rejects(run('ARM_CONFIRM'),/malformed JSON/);
+  assert.equal(state(),'CONFIRMED');
+  assert.equal(h.sqlite.prepare('SELECT count(*) AS n FROM stable_recovery_epochs').get().n,0);
+  setLive(1);
+  await run('ARM_CONFIRM');
+  assert.equal(state(),'ARMED_CONFIRM');
+  assert.equal(h.queue.length,0);
+ }finally{confirmation.confirmExpenseAtomically=original;h.close();}
+});
 test('recovery invalidates the exact old snapshot; a late confirmation cannot commit even if recovery ACK is lost',async()=>{const h=fixture(),original=confirmation.confirmExpenseAtomically;let release,signal;const pause=new Promise(r=>release=r),reached=new Promise(r=>signal=r);try{
  await h.run('PREPARE');const c=h.sqlite.prepare('SELECT * FROM continuous_canary_operator').get();let oldSnapshot;
  confirmation.confirmExpenseAtomically=async(env,input)=>{oldSnapshot=input.documentSnapshot.updatedAt;signal();await pause;return original(env,input)};

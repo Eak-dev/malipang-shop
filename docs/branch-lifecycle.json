@@ -69,12 +69,12 @@
     },
     {
       "issue": 296,
-      "title": "Recover the normal expense queue after the pause readback failed",
+      "title": "Verify the existing RAW write after the normal queue readback timed out",
       "mode": "MANAGED",
-      "primary_branch": "codex/fix-issue296-normal-notice-429",
+      "primary_branch": "codex/fix-issue296-raw-timeout-readback",
       "target_branch": "main",
       "coordination_chat": "[ผู้ประสานงาน] MaliPang ทีม Dev/QA",
-      "reason": "This branch recovers the exact post-write 429 claim and verifies the normal queue. Production recovery is owner-authorized for this incident and requires the protected release checks."
+      "reason": "Owner-authorized #296 follow-up for the exact committed RAW and normal queue. Historical admission requires a verified idle workbook after release."
     },
     {
       "issue": 299,
@@ -106,13 +106,24 @@
     {
       "scope": "remote",
       "source": "canonical-github",
-      "branch": "codex/fix-issue296-normal-notice-429",
-      "source_sha": "252fbbea0c030870d79088d932a067c95454e249",
+      "branch": "codex/fix-issue296-raw-timeout-readback",
+      "source_sha": "68eb81b30bd85272db6cfeb0ff9f6830444638b0",
       "issues": [296],
       "pull_requests": [],
       "status": "ACTIVE",
-      "observed_at": "2026-11-30T15:19:35Z",
-      "reason": "Code observed on the canonical remote before registration. Recovery requires its own Production evidence; historical admission waits for the workbook to be idle."
+      "observed_at": "2026-11-30T16:19:20Z",
+      "reason": "Code observed on the canonical remote before registration. This is the follow-up for a distinct RAW timeout after the first claim was released."
+    },
+    {
+      "scope": "remote",
+      "source": "canonical-github",
+      "branch": "codex/fix-issue296-normal-notice-429",
+      "source_sha": "18c47289b52f2a2a109858d2e4c15bbbdb0410da",
+      "issues": [296],
+      "pull_requests": [393],
+      "status": "INTEGRATED",
+      "observed_at": "2026-11-30T16:19:20Z",
+      "reason": "PR #393 was squash-merged to canonical 4b6039e596d75a031b8fa48605700d5f520ff24d with the same tree. The exact notice lock release was verified independently."
     },
     {
       "scope": "remote",

@@ -77,8 +77,8 @@ const originalNoticeCells=(x:Snapshot)=>x.ranges[0].sheetId===1815870717&&x.rang
 
 /** Read an unrecorded pause only at the original cells and within the exact
  * claim/acquisition window. The caller still owns the D1 admission guard. */
-export async function readOriginalPauseInWindow(env:Env,earliest:string,latest:string):Promise<{stamp:string;identity:string;style:string}|null>{
- const db=env.DB,initial=scope(env),x=await snapshot(env),time=text(x.cells[1]);
+export async function readOriginalPauseInWindow(env:Env,earliest:string,latest:string,budget?:ReviewRequestBudget):Promise<{stamp:string;identity:string;style:string}|null>{
+ const db=env.DB,initial=scope(env),x=await snapshot(env,budget),time=text(x.cells[1]);
  const stable=()=>env.DB===db&&scope(env)===initial;
  if(!stable()||!originalNoticeCells(x)||text(x.cells[0])!=='พักแก้ไฟล์'||time===null||
    !/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/.test(time)||time<earliest||time>latest)return null;
@@ -107,7 +107,19 @@ export async function beginStableNotice(env:Env,token:string,wait:(ms:number)=>P
  if(budget&&!budget.reserveMutation()){budget.releasePost();throw Error('STABLE_NOTICE_BUDGET');}
  const beforeDispatch=async()=>{const latest=await snapshot(env,budget),prior=text(latest.cells[0]),priorTime=text(latest.cells[1]);if(!stable()||!await claim(env,token)||!stable()||!(prior===null||prior==='พร้อมแก้ไข'||prior==='พร้อมแก้ไข • มีรายการรอตรวจ'||prior==='พร้อมแก้ไข • กำลังซิงก์'||prior==='พร้อมแก้ไข • กำลังซิงก์ • มีรายการรอตรวจ'||syncingReady(prior))||prior===null&&priorTime!==null)throw Error('STABLE_NOTICE_PREIMAGE');seen.before=latest;await onMutationAuthorized();};
  try{if(boundedMutation)await batchWriteContinuousNoticeValues(env,[{range:names[0],values:[['พักแก้ไฟล์']]},{range:names[1],values:[[time]]}],beforeDispatch,budget);else await batchWriteValues(env,[{range:names[0],values:[['พักแก้ไฟล์']]},{range:names[1],values:[[time]]}],beforeDispatch);}finally{budget?.releaseMutation();budget?.releasePost();}
- const before=seen.before,after=await snapshot(env,budget);if(!before||!stable()||!unchanged(before,after)||text(after.cells[0])!=='พักแก้ไฟล์'||text(after.cells[1])!==time)throw Error('STABLE_NOTICE_UNVERIFIED');
+ // A successful pause POST may exhaust Google's read quota for this window.
+ // Keep the same claim and retry only the post-write GET after one cooldown.
+ let after:Snapshot;
+ try{after=await snapshot(env,budget);}
+ catch(error){
+  if(!boundedMutation||env.STABLE_SHEETS_PACING_ENABLED!=='true'||env.STABLE_RECOVERY_GATE_ENABLED!=='false'||
+     !(error instanceof SheetsHttpError)||error.status!==429||(error.retryAfterSeconds??0)>65||
+     (budget?.remaining??0)<4||!stable()||!await claim(env,token))throw error;
+  await wait(65_000);
+  if(!stable()||!await claim(env,token)||!stable())throw Error('STABLE_NOTICE_UNVERIFIED');
+  after=await snapshot(env,budget);
+ }
+ const before=seen.before;if(!before||!stable()||!unchanged(before,after)||text(after.cells[0])!=='พักแก้ไฟล์'||text(after.cells[1])!==time)throw Error('STABLE_NOTICE_UNVERIFIED');
  const saved=await env.DB.prepare("UPDATE stable_workbook_claims SET notice_stamp=?,notice_identity=?,updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE spreadsheet_id=? AND operation_token=? AND state='HELD' AND notice_stamp IS NULL AND notice_identity IS NULL").bind(time,identity(after),env.GOOGLE_SPREADSHEET_ID,token).run();if(saved.success!==true||Number(saved.meta?.changes)!==1)throw Error('STABLE_NOTICE_UNCERTAIN');
  await wait(15000);
  if(!stable()||!(await claim(env,token))||!stable())throw Error('STABLE_NOTICE_UNVERIFIED');

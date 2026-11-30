@@ -4,6 +4,7 @@ import {isPilotJobId} from './serial-pilot-identity';
 import {operateSerialHeldRawRecovery,parseSerialHeldRawRecovery,serialHeldRawPath} from './serial-held-raw-recovery';
 import {exactUndoRecoveryPath,operateExactUndoRecovery,parseExactUndoRecovery} from './exact-pre-cutover-undo-operation';
 import {operatePreDispatchDailyRecovery,preDispatchDailyRecoveryPath} from './pre-dispatch-daily-recovery';
+import {operateNormalNotice429Recovery} from './normal-notice-429-recovery';
 import {historicalExpenseRecoveryPath,operateHistoricalExpenseRecovery} from './historical-expense-recovery';
 import {closeUnverifiedSerialRound,findOpenSerialRounds,findRecentSerialRounds,observeSerialRound,openSerialRound,readRoundReservations,readSerialRound,serialSelectionGuard} from './serial-round-store';
 import {parseParkedPilot,operateParkedPilot} from './parked-expense-handover';
@@ -264,7 +265,10 @@ export async function handleAdmin(request:Request,env:Env,_ctx:ExecutionContext)
       return Response.json({ok:matched,outcome:matched?(historical?'MATCHED_READ_ONLY':'MATCHED'):'UNVERIFIED',servedVersion:served},{status:matched?200:409,headers});
     }
     if(request.method==='POST'&&url.pathname===preDispatchDailyRecoveryPath){
-      const outcome=await operatePreDispatchDailyRecovery(env,await request.json().catch(()=>null),served!);
+      const body=await request.json().catch(()=>null) as {fingerprint?:unknown}|null;
+      const outcome=env.NORMAL_NOTICE_429_RECOVERY_SHA256&&body?.fingerprint===env.NORMAL_NOTICE_429_RECOVERY_SHA256
+        ?await operateNormalNotice429Recovery(env,body,served!)
+        :await operatePreDispatchDailyRecovery(env,body,served!);
       const ok=outcome!=='HELD'&&outcome!=='KEEP_HELD'&&!outcome.endsWith('_UNKNOWN');
       const status=ok?200:outcome.endsWith('_UNKNOWN')?503:409;
       return Response.json({ok,outcome,servedVersion:served},{status,headers:{'cache-control':'no-store'}});

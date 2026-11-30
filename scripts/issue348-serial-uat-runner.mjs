@@ -291,7 +291,29 @@ async function runCanaryProof(action,env,fetchImpl){
   }
 }
 
+async function readCanaryNext(env,fetchImpl){
+  const {origin,version,headers}=cutoverScope(env);
+  const proof=env.ISSUE348_UAT_CUTOVER_FINAL_PROOF_SHA256;
+  const preimage=env.ISSUE348_UAT_CANARY_DAILY_PREIMAGE_DIGEST;
+  if(!digest.test(proof??'')||!digest.test(preimage??''))throw new IdentityError('INPUT_INVALID');
+  const response=await fetchImpl(`${origin}/workbook-cutover/canary/projection/next`,{method:'POST',redirect:'error',
+    signal:AbortSignal.timeout(15000),headers:{...headers,'x-uat-cutover-proof-sha256':proof,'x-uat-canary-daily-preimage':preimage}});
+  if(response.status===401||response.status===403)throw new IdentityError('AUTH_DENIED');
+  const result=await response.json().catch(()=>null);
+  if(!response.ok){
+    const known=['BINDING_CONFLICT','WORKER_VERSION_MISMATCH','CANARY_NEXT_INPUT_INVALID','CANARY_NEXT_NOT_READY'];
+    throw new IdentityError(known.includes(result?.error)?result.error:'CANARY_NEXT_UNVERIFIED');
+  }
+  if(result?.workerVersion!==version||result.proofSha256!==proof||result.preimageDigest!==preimage||
+    result.state!=='PENDING_PROJECTION'||!['EXPENSE_RAW','DETAIL','FINAL'].includes(result.projection)||
+    !Number.isSafeInteger(result.lastAdmissionMs)||result.lastAdmissionMs<=0)
+    throw new IdentityError('CANARY_NEXT_UNVERIFIED');
+  const {state,projection,lastAdmissionMs}=result;
+  return {state,projection,lastAdmissionMs,preimageDigest:preimage,proofSha256:proof};
+}
+
 export async function runSerialUatIdentity(action, env, fetchImpl = fetch) {
+  if(action==='READ_CANARY_NEXT')return readCanaryNext(env,fetchImpl);
   if(action==='START_CUTOVER'||action==='RECOVER_CUTOVER_START')return runCutoverStart(action==='RECOVER_CUTOVER_START',env,fetchImpl);
   const canaryProof=canaryProofActions.get(action);
   if(canaryProof)return runCanaryProof(canaryProof,env,fetchImpl);

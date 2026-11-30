@@ -16,7 +16,7 @@ type Paused={operation_token:string;job_id:string;epoch_id:string;lease_token:st
 const sha=/^[a-f0-9]{64}$/;
 const unavailable={status:409,body:{error:'CANARY_DAILY_RELEASE_NOT_READY'}};
 const unknown={status:503,body:{error:'CANARY_DAILY_RELEASE_UNVERIFIED'}};
-const integrity=`(SELECT count(*) FROM sqlite_master WHERE type='trigger' AND name IN (
+export const canaryDailyReleaseIntegrity=`(SELECT count(*) FROM sqlite_master WHERE type='trigger' AND name IN (
   'issue348_uat_canary_daily_release_insert','issue348_uat_canary_daily_release_verify','issue348_uat_canary_daily_release_no_delete',
   'stable_expense_preimage_verified_source','stable_expense_preimage_no_update','stable_expense_preimage_no_delete',
   'stable_expense_preimage_no_replace','stable_recovery_epoch_no_delete','stable_recovery_epoch_transition',
@@ -43,7 +43,7 @@ export async function controlUatCanaryDailyRelease(action:Action,env:UatCanaryDa
       AND i.entity_id=w.entity_id AND i.projection=w.projection AND i.source_version=w.source_version
       AND i.source_digest=w.source_digest AND i.sheet_id=w.sheet_id AND i.sheet_name=w.sheet_name`;
   const pinned=`p.claim_token=? AND g.binding_sha256=? AND g.proof_sha256=? AND i.preimage_digest=?
-    AND p.prepared_at IS NOT NULL AND j.entity_type='EXPENSE' AND j.entity_version=1 AND ${integrity}`;
+    AND p.prepared_at IS NOT NULL AND j.entity_type='EXPENSE' AND j.entity_version=1 AND ${canaryDailyReleaseIntegrity}`;
   const visible=()=>db.prepare(`SELECT CASE WHEN r.verified_at IS NULL THEN 'IN_FLIGHT'
       WHEN o.state='VERIFIED' AND NOT EXISTS(SELECT 1 FROM stable_workbook_claims c WHERE c.operation_token=p.operation_token)
       THEN 'RELEASED' END AS state ${bound}

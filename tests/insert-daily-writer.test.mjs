@@ -964,6 +964,124 @@ for(const lost of [false,true])test(`exact pre-dispatch DAILY resumes the origin
  }
 });
 
+test('normal 429 hold proves the old DAILY and releases after one lost-ack READY write',async()=>{
+ const h=await fixture(),exact=require('../dist/sheets/exact-range-read.js');
+ const recovery=require('../dist/admin/normal-notice-429-recovery.js');
+ const savedExact=exact.batchGetExactSheetValues,savedEvidence=exact.readEvidenceRange;
+ const savedPost=client.batchUpdateSpreadsheetWithReply,savedPause=notice.readOriginalPauseInWindow,savedStyle=notice.stableNoticeStyleFingerprint;
+ const savedBegin=notice.beginStableNotice,savedEnd=notice.endStableNotice,realTime=Date.now;
+ const served='7bcb87a2-fe7b-47d0-ad16-f589cf1a377f',style='c'.repeat(64);
+ let stamp,status='พักแก้ไฟล์',posts=0,rawCarrierAppeared=false;
+ try{
+  await h.run();
+  const created=realTime()+5000,held=created+3000,admitted=created+1000;
+  stamp=new Date(admitted+7*3600000).toISOString().slice(0,19).replace('T',' ');
+  h.sqlite.exec('DELETE FROM stable_workbook_claims');
+  h.sqlite.prepare(`INSERT INTO stable_workbook_claims(spreadsheet_id,operation_token,state,phase,review_reason,created_at,updated_at)
+   VALUES('book','new-pause','REVIEW','BEGIN_NOTICE','STABLE_NOTICE_READ:HTTP_429',?,?)`).run(new Date(created).toISOString(),new Date(held).toISOString());
+  h.sqlite.prepare("UPDATE sync_jobs SET status='REVIEW',attempt_count=2,last_error='STABLE_SYNC_REVIEW',updated_at=?,lease_token=NULL,lease_until=NULL")
+   .run(new Date(held+350).toISOString());
+  h.sqlite.prepare("INSERT INTO stable_sheet_pacing VALUES('book',?,52,?,1)")
+   .run(Math.floor(admitted/60000),admitted);
+  const e=await recovery.readNormalNotice429Evidence(h.env);
+  assert.ok(e);
+  const pin=await recovery.normalNotice429Fingerprint(e);
+  Object.assign(h.env,{APP_ENV:'production',RUNTIME_MODE:'production',CF_VERSION_METADATA:{id:served},
+   NORMAL_NOTICE_429_RECOVERY_SHA256:pin,STABLE_SHEETS_PACING_ENABLED:'true',STABLE_REDRIVE_HOLD_ENABLED:'true',STABLE_RECOVERY_GATE_ENABLED:'false',
+   JOB_QUEUE:{async send(){}}});
+  const run=action=>recovery.operateNormalNotice429Recovery(h.env,{action,fingerprint:pin,ownerSupervising:true,externalWritersFenced:true},served);
+  exact.batchGetExactSheetValues=async(env,ranges,mode,policy)=>{
+   const reader=mode==='FORMULA'?client.batchGetSheetFormulaValues:client.batchGetSheetEffectiveSerialValues;
+   return Promise.all(ranges.map(async range=>{
+    if(/^'(?:V52_EXPENSE_RAW|รายละเอียดการซื้อ)'![AB]1:/.test(range))return [];
+    const legacyRaw=/^'(?:raw_new|detail_new)'!([ABZ])1:/.exec(range);
+    if(rawCarrierAppeared&&range.startsWith("'raw_new'!Z1:"))return [[`carrier:${h.job.entityKey}`]];
+    const [values]=await reader(env,[range],policy);
+    return legacyRaw?values.map(row=>[row[legacyRaw[1].charCodeAt(0)-65]]):values;
+   }));
+  };
+  exact.readEvidenceRange=exact.batchGetExactSheetValues;
+  notice.readOriginalPauseInWindow=async(_env,from,to)=>
+   status==='พักแก้ไฟล์'&&from<=stamp&&stamp<=to?{stamp,identity:'fixture-notice',style}:null;
+  notice.stableNoticeStyleFingerprint=async(_env,i,s,t)=>i==='fixture-notice'&&s===status&&t===stamp?style:null;
+  client.batchUpdateSpreadsheetWithReply=async(_env,requests,before)=>{
+   assert.equal(requests.length,2);
+   await before();
+   assert.equal(requests[0].findReplace.find,status);
+   assert.equal(requests[1].findReplace.find,stamp);
+   status=requests[0].findReplace.replacement;stamp=requests[1].findReplace.replacement;posts++;
+   throw Error('synthetic lost notice response');
+  };
+  rawCarrierAppeared=true;
+  assert.equal(await run('PROBE'),'HELD');
+  assert.equal(posts,0);
+  rawCarrierAppeared=false;
+  assert.equal(await run('PROBE'),'READY');
+  assert.equal(await run('FINALIZE'),'HELD');
+  assert.ok((await Promise.all([run('WRITE_NOTICE'),run('WRITE_NOTICE')])).includes('NOTICE_UNKNOWN'));
+  assert.equal(posts,1);
+  assert.equal(await run('WRITE_NOTICE'),'HELD');
+  assert.equal(await run('INSPECT'),'NOTICE_MATCHED');
+  assert.equal(await run('FINALIZE'),'RELEASED');
+  assert.equal(await run('INSPECT'),'RELEASED');
+  const reopened=h.sqlite.prepare('SELECT status,attempt_count,trace_id,next_attempt_at FROM sync_jobs').get();
+  assert.equal(reopened.status,'PENDING');assert.equal(reopened.attempt_count,2);assert.equal(reopened.trace_id,h.job.traceId);assert.ok(reopened.next_attempt_at);
+  assert.equal(h.sqlite.prepare('SELECT count(*) n FROM stable_workbook_claims').get().n,0);
+
+  client.batchUpdateSpreadsheetWithReply=savedPost;
+  notice.beginStableNotice=async(_env,_claim,_bounded,before)=>before();
+  notice.endStableNotice=async(_env,_claim,_bounded,before)=>before?.();
+  for(const [i,expected] of ['PENDING','COMPLETED'].entries()){
+   Date.now=()=>realTime()+(i+1)*180_000;
+   await queueWorker.queue({queue:'malipang-jobs',messages:[{body:h.job,attempts:1,ack(){},retry(){assert.fail('unexpected recovery retry');}}]},h.env,{});
+   assert.equal(h.sqlite.prepare('SELECT status FROM sync_jobs').get().status,expected);
+  }
+  assert.equal(h.writes(),2);
+  assert.equal(h.sqlite.prepare("SELECT count(*) n FROM stable_projection_writes WHERE state='VERIFIED'").get().n,2);
+ }finally{
+  exact.batchGetExactSheetValues=savedExact;exact.readEvidenceRange=savedEvidence;client.batchUpdateSpreadsheetWithReply=savedPost;
+  notice.readOriginalPauseInWindow=savedPause;notice.stableNoticeStyleFingerprint=savedStyle;
+  notice.beginStableNotice=savedBegin;notice.endStableNotice=savedEnd;Date.now=realTime;h.close();
+ }
+});
+
+test('normal Production queue does one read-only cooldown after a post-write pause 429 without a publication budget',async()=>{
+ const h=await fixture(),fetchBefore=globalThis.fetch,tokenBefore=googleAuth.getGoogleAccessToken;
+ const pauseBefore=client.batchWriteContinuousNoticeValues,begin=notice.beginStableNotice,end=notice.endStableNotice;
+ let posts=0,throttled=false,status='พร้อมแก้ไข',stamp='before',acked=0;
+ const delays=[];
+ const names=['MLP_DAILY_STATUS','MLP_DAILY_STATUS_TIME'];
+ const namedRanges=names.map((name,i)=>({name,namedRangeId:'notice-'+i,range:{sheetId:1815870717,
+  startRowIndex:0,endRowIndex:1,startColumnIndex:i+1,endColumnIndex:i+2}}));
+ try{
+  h.sqlite.exec("DELETE FROM stable_workbook_claims; UPDATE sync_jobs SET status='PENDING',attempt_count=0,lease_token=NULL,lease_until=NULL");
+  Object.assign(h.env,{APP_ENV:'production',RUNTIME_MODE:'production',SHEETS_SYNC_ENABLED:'true',
+   STABLE_SHEETS_PACING_ENABLED:'true',STABLE_RECOVERY_GATE_ENABLED:'false',CONTINUOUS_PUBLICATION_ENABLED:'false',
+   STABLE_REDRIVE_HOLD_ENABLED:'true',JOB_QUEUE:{async send(){}}});
+  googleAuth.getGoogleAccessToken=async()=> 'fixture';
+  notice.beginStableNotice=async(env,token,_wait,authorize,bounded,budget,allowReadbackRetry)=>{
+   assert.equal(bounded,true);assert.equal(budget,undefined);
+   return begin(env,token,async ms=>{delays.push(ms);},authorize,bounded,budget,allowReadbackRetry);
+  };
+  notice.endStableNotice=async(_env,_token,_bounded,before)=>before?.();
+  client.batchWriteContinuousNoticeValues=async(_env,writes,before)=>{
+   await before();posts++;status=writes[0].values[0][0];stamp=writes[1].values[0][0];
+  };
+  globalThis.fetch=async(url,req)=>{
+   assert.equal(req.method??'GET','GET');
+   if(posts===1&&!throttled){throttled=true;return new Response(null,{status:429,headers:{'Retry-After':'60'}});}
+   const data=[status,stamp].map((value,i)=>({startRow:0,startColumn:i+1,rowData:[{values:[{userEnteredValue:{stringValue:value}}]}]}));
+   return Response.json({spreadsheetId:'book',namedRanges,sheets:[{properties:{sheetId:1815870717,title:'รายวัน',gridProperties:{rowCount:10,columnCount:25,frozenRowCount:1}},data}]});
+  };
+  await queueWorker.queue({queue:'malipang-jobs',messages:[{body:h.job,attempts:1,ack(){acked++;},retry(){assert.fail('unexpected recovery retry');}}]},h.env,{});
+  assert.deepEqual(delays,[65_000,15_000]);assert.equal(posts,1);assert.equal(acked,1);
+  assert.equal(h.sqlite.prepare('SELECT count(*) n FROM stable_workbook_claims').get().n,0);
+  const job=h.sqlite.prepare('SELECT status,last_error FROM sync_jobs').get();
+  assert.deepEqual({...job},{status:'PENDING',last_error:'STABLE_STAGE_CONTINUE'});
+  assert.equal(h.writes(),1);
+ }finally{globalThis.fetch=fetchBefore;googleAuth.getGoogleAccessToken=tokenBefore;client.batchWriteContinuousNoticeValues=pauseBefore;notice.beginStableNotice=begin;notice.endStableNotice=end;h.close();}
+});
+
 for(const mode of ['complete','report-changed','detail-changed','legacy-neighbor'])test(`historical admission on the normal queue: ${mode}`,async()=>{
  const h=await fixture(true,false,'claim',true,'draft','2026-11-15',false,{
   includeLegacyNeighbor:mode==='legacy-neighbor',ledgerRows:mode==='complete'?1000:6

@@ -34,6 +34,8 @@ Worker ที่รองรับ `CHECK_HISTORICAL_SETTLEMENT` ใช้ได
 
 การกู้การจอง DAILY ที่หยุดก่อนส่งของ #296 ใช้ journal และ marker เดิม จำกัดการส่งด้วยใบรับใน D1 อ่านแถวกับป้ายกลับ แล้วคืนงานเดิมเข้าคิวปกติในขั้นปล่อย claim ผล Production อ้างตามรันและเวลาที่ตรวจจริง [คู่มือกู้ DAILY](ISSUE296_PRE_DISPATCH_DAILY_RECOVERY_TH.md)
 
+เมื่อการอ่านป้ายพักหลัง POST ที่สำเร็จได้ HTTP 429 ในคิวปกติ Worker รอแล้วอ่านป้ายซ้ำได้หนึ่งครั้ง เหตุที่พักไว้แล้วมีทางกู้เฉพาะ claim ซึ่งตรวจ DAILY เดิมและการขาด RAW ก่อนคืนงานเดิมเข้าคิว [คู่มือกู้ป้ายพัก](ISSUE296_PRE_DISPATCH_DAILY_RECOVERY_TH.md#กู้ป้ายพักที่อ่านผลกลับได้-http-429)
+
 ## ภาพรวมระบบ
 
 ตัวรันคิวค่าใช้จ่ายมีโหมด [RUN_SERIAL](ISSUE296_NORMAL_QUEUE_PILOT_TH.md#run_serial) สำหรับส่งงานหลัง cutover ทีละรายการโดยตรวจแถวเดิมและหลักฐาน D1 ก่อนจองงานถัดไป ดู [แผนผัง](system-flow/serial-expense.svg)

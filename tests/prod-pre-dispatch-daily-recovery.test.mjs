@@ -75,3 +75,18 @@ test('reserved DAILY workflow can verify a positive result through the inspectio
  assert.equal(await inspection.run(),'NOTICE_MATCHED');
  assert.deepEqual(inspection.calls,{post:1,backup:0,wait:1});
 });
+
+test('normal-notice scope requires its own pin and excludes DAILY mutation actions',async()=>{
+ const normal=fixture('PROBE','READY');
+ normal.env.RECOVERY_SCOPE='NORMAL_NOTICE_429';
+ normal.env.CONFIRMATION=`OWNER APPROVES NORMAL NOTICE 429 PROBE ${sha.slice(0,7)}`;
+ await assert.rejects(normal.run(),/PRE_DISPATCH_DAILY_PROFILE_UNVERIFIED/);
+ normal.next.profile=bindings.map(b=>b.name==='PRE_DISPATCH_DAILY_INCIDENT_SHA256'
+  ?{...b,name:'NORMAL_NOTICE_429_RECOVERY_SHA256'}:b);
+ assert.equal(await normal.run(),'READY');
+ const attemptedDaily=fixture();
+ attemptedDaily.env.RECOVERY_SCOPE='NORMAL_NOTICE_429';
+ attemptedDaily.env.CONFIRMATION=`OWNER APPROVES NORMAL NOTICE 429 RESUME ${sha.slice(0,7)}`;
+ await assert.rejects(attemptedDaily.run(),/PRE_DISPATCH_DAILY_INPUT_INVALID/);
+ assert.equal(attemptedDaily.calls.post,0);
+});

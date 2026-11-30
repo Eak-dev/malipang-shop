@@ -1,7 +1,12 @@
-name: Production reserved DAILY recovery
+name: Production exact expense recovery
 on:
   workflow_dispatch:
     inputs:
+      recovery_scope:
+        description: Reserved DAILY or normal notice readback incident
+        type: choice
+        options: [DAILY, NORMAL_NOTICE_429]
+        default: DAILY
       action:
         type: choice
         options: [PROBE, RESUME, SETTLE, WRITE_NOTICE, FINALIZE, INSPECT]
@@ -27,7 +32,7 @@ on:
         type: boolean
         default: false
       confirmation:
-        description: OWNER APPROVES PRE-DISPATCH DAILY <action> <sha7>
+        description: OWNER APPROVES PRE-DISPATCH DAILY or NORMAL NOTICE 429, then action and sha7
         type: string
         required: true
 
@@ -53,6 +58,7 @@ jobs:
       - name: Run exact recovery operation
         shell: bash
         env:
+          RECOVERY_SCOPE: ${{ inputs.recovery_scope }}
           RECOVERY_ACTION: ${{ inputs.action }}
           EXPECTED_SHA: ${{ inputs.expected_sha }}
           EXPECTED_WORKER_VERSION_SHA256: ${{ inputs.expected_worker_version_sha256 }}

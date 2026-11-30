@@ -2,6 +2,7 @@ import { pilotUuid } from '../admin/serial-pilot-identity';
 import { buildSerialUatFixture, serialUatDigest, serialUatNamespace } from '../../scripts/issue348-serial-uat-plan.mjs';
 import { seedSerialUatExpense,serialUatExpenseIdentity } from './issue348-serial-seed';
 import { controlUatFixtureRound } from './issue348-serial-round';
+import { readUatRoundEvidence } from './issue348-serial-round-evidence';
 import { controlUatOrigin, type OriginAction } from './issue348-serial-origin';
 import { controlUatViews, viewsActions, type UatViewsEnv } from './issue348-serial-views';
 import { controlUatCutoverStart, cutoverStartPath, type UatCutoverStartEnv } from './issue348-serial-cutover-start';
@@ -23,9 +24,20 @@ import {controlUatBFinal,type UatBFinalEnv} from './issue348-serial-b-final';
 import {controlUatBFinalClose,type UatBFinalCloseEnv} from './issue348-serial-b-final-close';
 import {controlUatReserveC,type UatReserveCEnv} from './issue348-serial-reserve-c';
 import {controlUatParkB,type UatParkBEnv} from './issue348-serial-park-b';
+import {controlUatCDailyPause,type UatCDailyPauseEnv} from './issue348-serial-c-daily-pause';
+import {controlUatCDailySend,type UatCDailySendEnv} from './issue348-serial-c-daily-send';
+import {controlUatCDailyProof,type UatCDailyProofEnv} from './issue348-serial-c-daily-proof';
+import {controlUatCDailyReady,type UatCDailyReadyEnv} from './issue348-serial-c-daily-ready';
 import { controlUatCanarySetup,parseUatCanarySetupPath,type UatCanarySetupEnv } from './issue348-serial-canary-setup';
+import {controlUatCProjectionPause,type UatCProjectionPauseEnv} from './issue348-serial-c-projection-pause';
+import {controlUatCProjectionSend,type UatCProjectionSendEnv} from './issue348-serial-c-projection-send';
+import {controlUatCProjectionProof,type UatCProjectionProofEnv} from './issue348-serial-c-projection-proof';
+import {controlUatCProjectionReady,type UatCProjectionReadyEnv} from './issue348-serial-c-projection-ready';
 
-interface IdentityEnv extends UatRoundFenceEnv, UatCutoverStartEnv, UatViewsEnv, UatReportStagesEnv, UatFinalizeEnv, UatProvenanceEnv, UatOriginDispatchEnv, UatReserveBEnv, UatCanarySetupEnv, UatAdoptionEnv, UatBDailySendEnv, UatBDailyProofEnv, UatBDailyReadyEnv, UatBProjectionPauseEnv, UatBProjectionSendEnv, UatBProjectionProofEnv, UatBProjectionReadyEnv, UatBFinalEnv, UatBFinalCloseEnv, UatReserveCEnv, UatParkBEnv {
+import {controlUatCFinal,type UatCFinalEnv} from './issue348-serial-c-final';
+import {controlUatCFinalClose,type UatCFinalCloseEnv} from './issue348-serial-c-final-close';
+
+interface IdentityEnv extends UatRoundFenceEnv, UatCutoverStartEnv, UatViewsEnv, UatReportStagesEnv, UatFinalizeEnv, UatProvenanceEnv, UatOriginDispatchEnv, UatReserveBEnv, UatCanarySetupEnv, UatAdoptionEnv, UatBDailySendEnv, UatBDailyProofEnv, UatBDailyReadyEnv, UatBProjectionPauseEnv, UatBProjectionSendEnv, UatBProjectionProofEnv, UatBProjectionReadyEnv, UatBFinalEnv, UatBFinalCloseEnv, UatReserveCEnv, UatParkBEnv, UatCDailyPauseEnv, UatCDailySendEnv, UatCDailyProofEnv, UatCDailyReadyEnv, UatCProjectionPauseEnv, UatCProjectionSendEnv, UatCProjectionProofEnv, UatCProjectionReadyEnv, UatCFinalEnv, UatCFinalCloseEnv {
   ISSUE348_UAT_IDENTITY_ENABLED?: string;
   ISSUE348_UAT_IDENTITY_TOKEN?: string;
   ISSUE348_UAT_SEED_ENABLED?: string;
@@ -63,7 +75,9 @@ function identityResponse(row: IdentityRow, scope: string, state: 'FRESH' | 'EXI
   return reply(200, { state, roundId: row.round_id });
 }
 
-type FixtureAction = 'seed' | 'open' | 'read' | 'prepare' | 'prepared' | 'dispatch' | 'reserve-b' | 'read-b-reservation' | 'adopt-b' | 'read-b-adoption' | 'send-b-daily' | 'read-b-daily-send' | 'settle-b-daily' | 'read-b-daily-proof' | 'release-b-daily' | 'recover-b-daily-ready' | 'read-b-daily-ready' | 'pause-b-projection' | 'read-b-projection-pause' | 'send-b-projection' | 'read-b-projection-send' | 'settle-b-projection' | 'read-b-projection-proof' | 'release-b-projection' | 'recover-b-projection-ready' | 'read-b-projection-ready' | 'verify-b-final' | 'read-b-final' | 'close-b-final' | 'recover-b-final-close' | 'read-b-final-close' | 'reserve-c' | 'read-c-reservation' | 'park-b-reserve-c' | 'read-parked-b-transfer' | OriginAction;
+type FixtureAction = 'seed' | 'open' | 'read' | 'prepare' | 'prepared' | 'dispatch' | 'reserve-b' | 'read-b-reservation' | 'adopt-b' | 'read-b-adoption' | 'send-b-daily' | 'read-b-daily-send' | 'settle-b-daily' | 'read-b-daily-proof' | 'release-b-daily' | 'recover-b-daily-ready' | 'read-b-daily-ready' | 'pause-b-projection' | 'read-b-projection-pause' | 'send-b-projection' | 'read-b-projection-send' | 'settle-b-projection' | 'read-b-projection-proof' | 'release-b-projection' | 'recover-b-projection-ready' | 'read-b-projection-ready' | 'verify-b-final' | 'read-b-final' | 'close-b-final' | 'recover-b-final-close' | 'read-b-final-close' | 'reserve-c' | 'read-c-reservation' | 'park-b-reserve-c' | 'read-parked-b-transfer' | 'pause-c-daily' | 'read-c-daily-pause' | 'send-c-daily' | 'read-c-daily-send' | 'settle-c-daily' | 'read-c-daily-proof' | 'release-c-daily' | 'recover-c-daily-ready' | 'read-c-daily-ready' | 'pause-c-projection' | 'read-c-projection-pause' | 'send-c-projection' | 'read-c-projection-send' | 'settle-c-projection' | 'read-c-projection-proof' | 'release-c-projection' | 'read-c-projection-ready' | 'recover-c-projection-ready' | 'verify-c-final' | 'read-c-final' | 'close-c-final' | 'recover-c-final-close' | 'read-c-final-close' | 'read-evidence' | OriginAction;
+type CStageScope=Parameters<typeof controlUatReserveC>[2];
+type CStageControl={code:string;park?:true;call:(scope:CStageScope)=>Promise<{state:string}>};
 const actions = new Map<string, FixtureAction>([
   ['/round-fixture/seed', 'seed'], ['/round-control/open', 'open'], ['/round-control/read', 'read'],
   ['/round-origin/inspect', 'inspect'], ['/round-origin/probe', 'probe'], ['/round-origin/settle', 'settle'],
@@ -84,6 +98,19 @@ const actions = new Map<string, FixtureAction>([
   ['/round-control/read-b-final-close','read-b-final-close'],
   ['/round-control/reserve-c','reserve-c'], ['/round-control/read-c-reservation','read-c-reservation'],
   ['/round-control/park-b-reserve-c','park-b-reserve-c'], ['/round-control/read-parked-b-transfer','read-parked-b-transfer'],
+  ['/round-control/pause-c-daily','pause-c-daily'], ['/round-control/read-c-daily-pause','read-c-daily-pause'],
+  ['/round-control/send-c-daily','send-c-daily'], ['/round-control/read-c-daily-send','read-c-daily-send'],
+  ['/round-control/settle-c-daily','settle-c-daily'], ['/round-control/read-c-daily-proof','read-c-daily-proof'],
+  ['/round-control/release-c-daily','release-c-daily'], ['/round-control/recover-c-daily-ready','recover-c-daily-ready'],
+  ['/round-control/read-c-daily-ready','read-c-daily-ready'],
+  ['/round-control/verify-c-final','verify-c-final'], ['/round-control/read-c-final','read-c-final'],
+  ['/round-control/close-c-final','close-c-final'], ['/round-control/recover-c-final-close','recover-c-final-close'],
+  ['/round-control/read-c-final-close','read-c-final-close'], ['/round-control/read-evidence','read-evidence'],
+  ['/round-control/pause-c-projection','pause-c-projection'], ['/round-control/read-c-projection-pause','read-c-projection-pause'],
+  ['/round-control/send-c-projection','send-c-projection'], ['/round-control/read-c-projection-send','read-c-projection-send'],
+  ['/round-control/settle-c-projection','settle-c-projection'], ['/round-control/read-c-projection-proof','read-c-projection-proof'],
+  ['/round-control/release-c-projection','release-c-projection'], ['/round-control/read-c-projection-ready','read-c-projection-ready'],
+  ['/round-control/recover-c-projection-ready','recover-c-projection-ready'],
 ]);
 
 async function fixtureAction(action: FixtureAction, request: Request, env: IdentityEnv, runKey: string, scope: string,
@@ -156,6 +183,13 @@ async function fixtureAction(action: FixtureAction, request: Request, env: Ident
   }
   const saved = await db.prepare(fixtureSql).bind(...readiness).first<{ namespace: string }>();
   if (!saved || !/^[0-9a-f]{32}$/.test(saved.namespace)) return failed('SCOPE_CONFLICT');
+  if(action==='read-evidence'){
+    const memberExpenses=await Promise.all(fixture.plan.expenses.slice(1).map(async expense=>
+      (await serialUatExpenseIdentity(saved.namespace,roundId,expense)).expenseId));
+    const evidence=await readUatRoundEvidence({db,roundId,workbook,binding,fingerprint,month,memberExpenses}).catch(()=>null);
+    return evidence?reply(200,{...evidence,workerVersion:version}):reply(503,{error:'ROUND_EVIDENCE_UNVERIFIED'});
+  }
+
   if (action === 'inspect' || action === 'probe' || action === 'settle' || originDispatch) {
     const expense = fixture.plan.expenses[0];
     if (!expense || expense.role !== 'A') return failed('ORIGIN_UNVERIFIED');
@@ -172,18 +206,45 @@ async function fixtureAction(action: FixtureAction, request: Request, env: Ident
     if(action==='dispatch'&&(!('receipt'in result)||result.receipt?.state!=='IN_FLIGHT'))return reply(503,{error:'ORIGIN_DISPATCH_UNVERIFIED'});
     return 'receipt' in result ? reply(200, result.receipt) : failed(result.error);
   }
-  const parkB=action==='park-b-reserve-c'||action==='read-parked-b-transfer';
-  if(parkB||action==='reserve-c'||action==='read-c-reservation'){
-    const code=parkB?'PARK_B_TRANSFER':'C_RESERVATION';
+  const cControl=({
+    'reserve-c':{code:'C_RESERVATION',call:(pin:CStageScope)=>controlUatReserveC(false,env,pin)},
+    'read-c-reservation':{code:'C_RESERVATION',call:(pin:CStageScope)=>controlUatReserveC(true,env,pin)},
+    'park-b-reserve-c':{code:'PARK_B_TRANSFER',park:true,call:(pin:CStageScope)=>controlUatParkB(false,env,pin)},
+    'read-parked-b-transfer':{code:'PARK_B_TRANSFER',park:true,call:(pin:CStageScope)=>controlUatParkB(true,env,pin)},
+    'pause-c-daily':{code:'C_DAILY_PAUSE',call:(pin:CStageScope)=>controlUatCDailyPause(false,env,pin)},
+    'read-c-daily-pause':{code:'C_DAILY_PAUSE',call:(pin:CStageScope)=>controlUatCDailyPause(true,env,pin)},
+    'send-c-daily':{code:'C_DAILY_SEND',call:(pin:CStageScope)=>controlUatCDailySend(false,env,pin)},
+    'read-c-daily-send':{code:'C_DAILY_SEND',call:(pin:CStageScope)=>controlUatCDailySend(true,env,pin)},
+    'settle-c-daily':{code:'C_DAILY_PROOF',call:(pin:CStageScope)=>controlUatCDailyProof(false,env,pin)},
+    'read-c-daily-proof':{code:'C_DAILY_PROOF',call:(pin:CStageScope)=>controlUatCDailyProof(true,env,pin)},
+    'release-c-daily':{code:'C_DAILY_READY',call:(pin:CStageScope)=>controlUatCDailyReady('write',env,pin)},
+    'recover-c-daily-ready':{code:'C_DAILY_READY',call:(pin:CStageScope)=>controlUatCDailyReady('recover',env,pin)},
+    'read-c-daily-ready':{code:'C_DAILY_READY',call:(pin:CStageScope)=>controlUatCDailyReady('read',env,pin)},
+    'pause-c-projection':{code:'C_PROJECTION_PAUSE',call:(pin:CStageScope)=>controlUatCProjectionPause(false,env,pin)},
+    'read-c-projection-pause':{code:'C_PROJECTION_PAUSE',call:(pin:CStageScope)=>controlUatCProjectionPause(true,env,pin)},
+    'send-c-projection':{code:'C_PROJECTION_SEND',call:(pin:CStageScope)=>controlUatCProjectionSend(false,env,pin)},
+    'read-c-projection-send':{code:'C_PROJECTION_SEND',call:(pin:CStageScope)=>controlUatCProjectionSend(true,env,pin)},
+    'settle-c-projection':{code:'C_PROJECTION_PROOF',call:(pin:CStageScope)=>controlUatCProjectionProof(false,env,pin)},
+    'read-c-projection-proof':{code:'C_PROJECTION_PROOF',call:(pin:CStageScope)=>controlUatCProjectionProof(true,env,pin)},
+    'release-c-projection':{code:'C_PROJECTION_READY',call:(pin:CStageScope)=>controlUatCProjectionReady('write',env,pin)},
+    'recover-c-projection-ready':{code:'C_PROJECTION_READY',call:(pin:CStageScope)=>controlUatCProjectionReady('recover',env,pin)},
+    'read-c-projection-ready':{code:'C_PROJECTION_READY',call:(pin:CStageScope)=>controlUatCProjectionReady('read',env,pin)},
+    'verify-c-final':{code:'C_FINAL',call:(pin:CStageScope)=>controlUatCFinal(false,env,pin)},
+    'read-c-final':{code:'C_FINAL',call:(pin:CStageScope)=>controlUatCFinal(true,env,pin)},
+    'close-c-final':{code:'C_FINAL_CLOSE',call:(pin:CStageScope)=>controlUatCFinalClose('write',env,pin)},
+    'recover-c-final-close':{code:'C_FINAL_CLOSE',call:(pin:CStageScope)=>controlUatCFinalClose('recover',env,pin)},
+    'read-c-final-close':{code:'C_FINAL_CLOSE',call:(pin:CStageScope)=>controlUatCFinalClose('read',env,pin)},
+  } satisfies Partial<Record<FixtureAction,CStageControl>>) as Partial<Record<FixtureAction,CStageControl>>;
+  const control=cControl[action];
+  if(control){
+    const {code,park,call}=control;
     const grantId=request.headers.get('x-uat-c-grant-id')??'',bJobId=request.headers.get('x-uat-b-job-id')??'';
     const cJobId=request.headers.get('x-uat-c-job-id')??'';
     if(![grantId,bJobId,cJobId].every(id=>pilotUuid.test(id)))return reply(400,{error:`${code}_INPUT_INVALID`});
     const expense=fixture.plan.expenses.find(member=>member.role==='C');
-    if(!expense||parkB&&!['safe-hold','four-statuses'].includes(caseId))return failed(`${code}_NOT_READY`);
+    if(!expense||park&&!['safe-hold','four-statuses'].includes(caseId))return failed(`${code}_NOT_READY`);
     const {expenseId:cExpenseId}=await serialUatExpenseIdentity(saved.namespace,roundId,expense);
-    const pin={roundId,bJobId,cJobId,cExpenseId,grantId,binding,month,fingerprint};
-    const result=parkB?await controlUatParkB(action==='read-parked-b-transfer',env,pin):
-      await controlUatReserveC(action==='read-c-reservation',env,pin);
+    const result=await call({roundId,bJobId,cJobId,cExpenseId,grantId,binding,month,fingerprint}).catch(()=>({state:'UNKNOWN'}));
     if(result.state==='NOT_READY')return failed(`${code}_NOT_READY`);
     return result.state==='UNKNOWN'?reply(503,{error:`${code}_UNVERIFIED`}):reply(200,{...result,workerVersion:version});
   }
@@ -407,6 +468,10 @@ export default {
     } catch {
       const error = action === 'seed' ? 'SEED_UNVERIFIED' : action === 'open' || action === 'read' ? 'OPEN_UNVERIFIED' :
         action === 'dispatch' || action === 'prepare' || action === 'prepared' ? 'ORIGIN_DISPATCH_UNVERIFIED' :
+        action === 'release-c-daily' || action === 'recover-c-daily-ready' || action === 'read-c-daily-ready' ? 'C_DAILY_READY_UNVERIFIED' :
+        action === 'settle-c-daily' || action === 'read-c-daily-proof' ? 'C_DAILY_PROOF_UNVERIFIED' :
+        action === 'send-c-daily' || action === 'read-c-daily-send' ? 'C_DAILY_SEND_UNVERIFIED' :
+        action === 'pause-c-daily' || action === 'read-c-daily-pause' ? 'C_DAILY_PAUSE_UNVERIFIED' :
         action === 'park-b-reserve-c' || action === 'read-parked-b-transfer' ? 'PARK_B_TRANSFER_UNVERIFIED' :
         action === 'reserve-c' || action === 'read-c-reservation' ? 'C_RESERVATION_UNVERIFIED' :
         action === 'reserve-b' || action === 'read-b-reservation' ? 'B_RESERVATION_UNVERIFIED' :

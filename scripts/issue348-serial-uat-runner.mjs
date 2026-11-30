@@ -595,10 +595,32 @@ export async function runSerialUatIdentity(action, env, fetchImpl = fetch) {
     {code:'C_RESERVATION',receiptVersion:'reservationWorkerVersion',states:['RESERVED'],read:'read-c-reservation',successor:true,
       actions:{RESERVE_C:'reserve-c',RECOVER_C_RESERVATION:'read-c-reservation'}},
     {code:'PARK_B_TRANSFER',receiptVersion:'reservationWorkerVersion',states:['RESERVED'],read:'read-parked-b-transfer',successor:true,
-      predecessorState:'PARKED',actions:{PARK_B_AND_RESERVE_C:'park-b-reserve-c',RECOVER_C_AFTER_PARK_B:'read-parked-b-transfer'}},
+      predecessorStates:['PARKED'],actions:{PARK_B_AND_RESERVE_C:'park-b-reserve-c',RECOVER_C_AFTER_PARK_B:'read-parked-b-transfer'}},
+    {code:'C_DAILY_PAUSE',receiptVersion:'pauseWorkerVersion',states:['PAUSE_RECORDED','ADMITTED'],read:'read-c-daily-pause',successor:true,
+      predecessorStates:['VERIFIED','PARKED'],actions:{PAUSE_C_DAILY:'pause-c-daily',READ_C_DAILY_PAUSE:'read-c-daily-pause'}},
+    {code:'C_DAILY_SEND',receiptVersion:'sendWorkerVersion',states:['ACCEPTED','IN_FLIGHT'],read:'read-c-daily-send',successor:true,
+      predecessorStates:['VERIFIED','PARKED'],actions:{DISPATCH_C_DAILY:'send-c-daily',READ_C_DAILY_SEND:'read-c-daily-send'}},
+    {code:'C_DAILY_PROOF',receiptVersion:'proofWorkerVersion',states:['VERIFIED'],read:'read-c-daily-proof',successor:true,
+      predecessorStates:['VERIFIED','PARKED'],digest:'proofSha256',actions:{SETTLE_C_DAILY:'settle-c-daily',READ_C_DAILY_PROOF:'read-c-daily-proof'}},
+    {code:'C_DAILY_READY',receiptVersion:'readyWorkerVersion',states:['RELEASED','IN_FLIGHT'],read:'read-c-daily-ready',successor:true,
+      recovery:'recover-c-daily-ready',predecessorStates:['VERIFIED','PARKED'],
+      actions:{RELEASE_C_DAILY:'release-c-daily',RECOVER_C_DAILY_READY:'recover-c-daily-ready',READ_C_DAILY_READY:'read-c-daily-ready'}},
+    {code:'C_PROJECTION_PAUSE',receiptVersion:'pauseWorkerVersion',states:['PAUSE_RECORDED','ADMITTED'],read:'read-c-projection-pause',successor:true,
+      predecessorStates:['VERIFIED','PARKED'],projections:['DETAIL','FINAL'],actions:{PAUSE_C_PROJECTION:'pause-c-projection',READ_C_PROJECTION_PAUSE:'read-c-projection-pause'}},
+    {code:'C_PROJECTION_SEND',receiptVersion:'sendWorkerVersion',states:['VERIFIED','IN_FLIGHT'],read:'read-c-projection-send',successor:true,
+      predecessorStates:['VERIFIED','PARKED'],projections:['DETAIL'],digest:'preimageSha256',actions:{DISPATCH_C_PROJECTION:'send-c-projection',READ_C_PROJECTION_SEND:'read-c-projection-send'}},
+    {code:'C_PROJECTION_PROOF',receiptVersion:'proofWorkerVersion',states:['VERIFIED'],read:'read-c-projection-proof',successor:true,
+      predecessorStates:['VERIFIED','PARKED'],projections:['DETAIL'],digest:'preimageSha256',actions:{SETTLE_C_PROJECTION:'settle-c-projection',READ_C_PROJECTION_PROOF:'read-c-projection-proof'}},
+    {code:'C_PROJECTION_READY',receiptVersion:'readyWorkerVersion',states:['RELEASED','IN_FLIGHT'],read:'read-c-projection-ready',successor:true,
+      predecessorStates:['VERIFIED','PARKED'],projections:['DETAIL'],recovery:'recover-c-projection-ready',actions:{RELEASE_C_PROJECTION:'release-c-projection',READ_C_PROJECTION_READY:'read-c-projection-ready',RECOVER_C_PROJECTION_READY:'recover-c-projection-ready'}},
+    {code:'C_FINAL',receiptVersion:'proofWorkerVersion',states:['VERIFIED'],read:'read-c-final',successor:true,
+      predecessorStates:['VERIFIED','PARKED'],digest:'proofSha256',actions:{VERIFY_C_FINAL:'verify-c-final',READ_C_FINAL:'read-c-final'}},
+    {code:'C_FINAL_CLOSE',receiptVersion:'closeWorkerVersion',states:['COMPLETED','IN_FLIGHT'],read:'read-c-final-close',successor:true,
+      predecessorStates:['VERIFIED','PARKED'],recovery:'recover-c-final-close',digest:'proofSha256',digestStates:['COMPLETED','IN_FLIGHT'],
+      actions:{CLOSE_C_FINAL:'close-c-final',RECOVER_C_FINAL_CLOSE:'recover-c-final-close',READ_C_FINAL_CLOSE:'read-c-final-close'}},
   ];
   const bStep=bSteps.find(step=>Object.hasOwn(step.actions,action));
-  const fixtureActions=['SEED_FIXTURE','OPEN_ROUND','RECOVER_OPEN','RESERVE_B','RECOVER_B_RESERVATION',
+  const fixtureActions=['SEED_FIXTURE','OPEN_ROUND','RECOVER_OPEN','RESERVE_B','RECOVER_B_RESERVATION','READ_ROUND_EVIDENCE',
     ...bSteps.flatMap(step=>Object.keys(step.actions)),...originActions];
   if (!['CLAIM_IDENTITY', 'RECOVER_IDENTITY', ...fixtureActions].includes(action)) throw new IdentityError('INPUT_INVALID');
   const { origin, headers } = runnerIdentity(env);
@@ -728,7 +750,7 @@ export async function runSerialUatIdentity(action, env, fetchImpl = fetch) {
         const proof=needsDigest?result?.[bStep.digest]:undefined;
         if(!states.includes(result?.state)||result.roundId!==roundId||result.jobId!==jobId||result.workerVersion!==version||
           !uuid.test(recorded??'')||(bStep.successor&&result.predecessorJobId!==bJobId)||
-          (bStep.predecessorState&&result.predecessorState!==bStep.predecessorState)||(needsDigest&&!digest.test(proof??''))||
+          (bStep.predecessorStates&&!bStep.predecessorStates.includes(result.predecessorState))||(needsDigest&&!digest.test(proof??''))||
           (endpoint!==bStep.read&&endpoint!==bStep.recovery&&recorded!==version))throw new IdentityError(`${code}_UNVERIFIED`);
         const details={};
         if(projections){
@@ -740,7 +762,7 @@ export async function runSerialUatIdentity(action, env, fetchImpl = fetch) {
         }
         return {state:result.state,roundId,jobId,[receiptVersion]:recorded,...details,...(proof?{[bStep.digest]:proof}:{}),
           ...(bStep.successor?{predecessorJobId:bJobId}:{}),
-          ...(bStep.predecessorState?{predecessorState:bStep.predecessorState}:{})};
+          ...(bStep.predecessorStates?{predecessorState:result.predecessorState}:{})};
       };
       if(operation!==bStep.read){
         try{return await request(operation);}
@@ -748,6 +770,34 @@ export async function runSerialUatIdentity(action, env, fetchImpl = fetch) {
       }
       try{return await request(bStep.read);}
       catch(error){if(error instanceof IdentityError&&error.code!==`${code}_UNVERIFIED`)throw error;throw new IdentityError(`${code}_UNKNOWN`);}
+    }
+
+    if(action==='READ_ROUND_EVIDENCE'){
+      const fingerprint=env.ISSUE348_UAT_ORIGIN_FINGERPRINT;
+      if(!digest.test(fingerprint??''))throw new IdentityError('INPUT_INVALID');
+      const response=await fixtureRequest('/round-control/read-evidence',{'x-uat-origin-fingerprint':fingerprint})
+        .catch(()=>null);
+      if(response?.status===401||response?.status===403)throw new IdentityError('AUTH_DENIED');
+      const body=await response?.json().catch(()=>null);
+      if(!response?.ok||body?.roundId!==roundId||body?.workerVersion!==version||!['OPEN','CLOSED'].includes(body.state)||
+        body.selected!==fixture.plan.selectedRoles.length||!Array.isArray(body.members)||body.members.length!==body.selected)
+        throw new IdentityError('ROUND_EVIDENCE_UNVERIFIED');
+      const counts={VERIFIED:0,PARKED:0,RECONCILE:0,NOT_STARTED:0};
+      const jobs=body.members.map(row=>row?.jobId);
+      if(new Set(jobs).size!==jobs.length)throw new IdentityError('ROUND_EVIDENCE_UNVERIFIED');
+      for(const [index,row] of body.members.entries()){
+        if(!uuid.test(row?.jobId??'')||row.ordinal!==index||!Object.hasOwn(counts,row.category)||
+          !['RECORDED','NO_RECORDED_RESERVATION'].includes(row.reservation)||
+          (row.successorJobId!==null&&(row.successorJobId!==jobs[index+1]||body.members[index+1]?.reservation!=='RECORDED'))||
+          (['VERIFIED','PARKED'].includes(row.category)&&!digest.test(row.proofSha256??''))||
+          (row.category==='VERIFIED'&&!uuid.test(row.proofWorkerVersion??''))||
+          (body.state==='CLOSED'&&row.closedCategory!==row.category))
+          throw new IdentityError('ROUND_EVIDENCE_UNVERIFIED');
+        counts[row.category]++;
+      }
+      if(Object.keys(counts).some(key=>body.counts?.[key]!==counts[key]))throw new IdentityError('ROUND_EVIDENCE_UNVERIFIED');
+      const {workerVersion,...evidence}=body;
+      return evidence;
     }
 
     if (action !== 'SEED_FIXTURE') {

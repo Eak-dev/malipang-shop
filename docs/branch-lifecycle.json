@@ -8323,6 +8323,17 @@
       "status": "INTEGRATED",
       "observed_at": "2026-11-28T13:04:14Z",
       "reason": "PR #356 merged to ccd9c738bea85aadff5a0975da803632c9ba7d8b. Its final head matches the live branch ref. Keep the ref for stacked dependencies and separate lifecycle review."
+    },
+    {
+      "scope": "remote",
+      "source": "canonical-github",
+      "branch": "codex/test-issue296-handover-observation",
+      "source_sha": "068669915d51c3ab21b3df5ee1590ab65957052a",
+      "issues": [296],
+      "pull_requests": [],
+      "status": "PENDING_INTEGRATION",
+      "observed_at": "2026-11-30T03:46:22Z",
+      "reason": "Regression-only follow-up to Draft #357. Depends on the HANDOVER_ONE observation guard and release-schema support merged in #371. Integrate through the dedicated test PR to main after CI and owner review. SHA observed on the remote before this registry commit. Coordinate through the PR #357 work chat."
     }
   ],
   "canonical_main_observed_at": "2026-11-28T13:17:36Z",

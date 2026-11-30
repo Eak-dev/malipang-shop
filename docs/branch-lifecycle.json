@@ -69,12 +69,12 @@
     },
     {
       "issue": 296,
-      "title": "Verify the exact DETAIL projection after the queue lease expires",
+      "title": "Release the retained notice after the completed normal FINAL",
       "mode": "MANAGED",
-      "primary_branch": "codex/fix-issue296-expired-detail-readback",
+      "primary_branch": "codex/fix-issue296-completed-notice-claim",
       "target_branch": "main",
       "coordination_chat": "[ผู้ประสานงาน] MaliPang ทีม Dev/QA",
-      "reason": "Owner-authorized #296 recovery for one retained DETAIL claim. The integrated anchor RAW and preflight resume remain pending Production steps."
+      "reason": "Owner-authorized #296 follow-up for the single completed FINAL with a retained notice. Anchor RAW and one preflight resume remain pending Production steps."
     },
     {
       "issue": 299,
@@ -106,13 +106,24 @@
     {
       "scope": "remote",
       "source": "canonical-github",
-      "branch": "codex/fix-issue296-expired-detail-readback",
-      "source_sha": "54a81eb2ece6ad41e2f39acbe5e62787635cd61e",
+      "branch": "codex/fix-issue296-completed-notice-claim",
+      "source_sha": "e5e849c48082f7d7de65308689e6ac63f89b388c",
       "issues": [296],
       "pull_requests": [],
       "status": "ACTIVE",
-      "observed_at": "2026-11-30T22:58:46.584Z",
-      "reason": "Exact pushed recovery implementation for the single expired DETAIL reservation. PR creation follows this observation."
+      "observed_at": "2026-11-30T23:59:15.746Z",
+      "reason": "Exact pushed repair for the completed confirmation which retained its workbook notice. PR creation follows this observation."
+    },
+    {
+      "scope": "remote",
+      "source": "canonical-github",
+      "branch": "codex/fix-issue296-expired-detail-readback",
+      "source_sha": "e456d2ab8b6feb9e328eea049441a72bd47b9eb6",
+      "issues": [296],
+      "pull_requests": [398],
+      "status": "INTEGRATED",
+      "observed_at": "2026-11-30T23:12:56Z",
+      "reason": "PR 398 merged to 2f33c2c8d4ee5492862d6a7ee0732c2a6c16c574. Protected Production receipts verified the original DETAIL and released its job."
     },
     {
       "scope": "remote",

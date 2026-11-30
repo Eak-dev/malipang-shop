@@ -76,17 +76,20 @@ test('reserved DAILY workflow can verify a positive result through the inspectio
  assert.deepEqual(inspection.calls,{post:1,backup:0,wait:1});
 });
 
-test('normal-notice scope requires its own pin and excludes DAILY mutation actions',async()=>{
+for(const [scope,label,binding] of [
+ ['NORMAL_NOTICE_429','NORMAL NOTICE 429','NORMAL_NOTICE_429_RECOVERY_SHA256'],
+ ['NORMAL_RAW_TIMEOUT','NORMAL RAW TIMEOUT','NORMAL_RAW_TIMEOUT_RECOVERY_SHA256'],
+])test(`${scope} requires its own pin and excludes DAILY mutation actions`,async()=>{
  const normal=fixture('PROBE','READY');
- normal.env.RECOVERY_SCOPE='NORMAL_NOTICE_429';
- normal.env.CONFIRMATION=`OWNER APPROVES NORMAL NOTICE 429 PROBE ${sha.slice(0,7)}`;
+ normal.env.RECOVERY_SCOPE=scope;
+ normal.env.CONFIRMATION=`OWNER APPROVES ${label} PROBE ${sha.slice(0,7)}`;
  await assert.rejects(normal.run(),/PRE_DISPATCH_DAILY_PROFILE_UNVERIFIED/);
  normal.next.profile=bindings.map(b=>b.name==='PRE_DISPATCH_DAILY_INCIDENT_SHA256'
-  ?{...b,name:'NORMAL_NOTICE_429_RECOVERY_SHA256'}:b);
+  ?{...b,name:binding}:b);
  assert.equal(await normal.run(),'READY');
  const attemptedDaily=fixture();
- attemptedDaily.env.RECOVERY_SCOPE='NORMAL_NOTICE_429';
- attemptedDaily.env.CONFIRMATION=`OWNER APPROVES NORMAL NOTICE 429 RESUME ${sha.slice(0,7)}`;
+ attemptedDaily.env.RECOVERY_SCOPE=scope;
+ attemptedDaily.env.CONFIRMATION=`OWNER APPROVES ${label} RESUME ${sha.slice(0,7)}`;
  await assert.rejects(attemptedDaily.run(),/PRE_DISPATCH_DAILY_INPUT_INVALID/);
  assert.equal(attemptedDaily.calls.post,0);
 });

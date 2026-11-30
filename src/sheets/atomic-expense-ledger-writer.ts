@@ -1,6 +1,7 @@
 import {normalNoticeHandoffEnabled,finishVerifiedNormalStage} from './continuous-normal-notice-handoff';
 import {continuousSheetsReadPolicy,type ContinuousSheetsReadPolicy} from './client';
 import type {Env,SheetsSyncJob} from '../types';
+import {OperationTimeoutError} from '../shared/async';
 import {batchGetSheetEffectiveSerialValues,batchGetSheetFormulaValues,batchUpdateSpreadsheetWithReply,getSheetGridInfo,getSpreadsheetSheetProperties} from './client';
 import {columnName} from './daily-expense';
 import {assertContinuousDailyActivated,continuousDailyTarget} from './continuous-daily-route';
@@ -182,8 +183,22 @@ export async function writeCarrierLedgerUnderClaim(env:Env,job:SheetsSyncJob,lea
  // A RAW write can trigger a slow workbook recalculation. Extend only the
  // following read-only verification; the mutation is still sent exactly once.
  const postReadPolicy:ContinuousSheetsReadPolicy=projection==='EXPENSE_RAW'&&!publication?{...policy,postWriteRead:true}:policy;
- const afterGrid=publication?{...grid,rowCount:grid.rowCount+(appending?1:0)}:await readGrid(postReadPolicy);if(!stable()||afterGrid.sheetId!==sheetId||afterGrid.columnCount!==26||afterGrid.rowCount!==(appending?grid.rowCount+1:grid.rowCount))throw Error('LEDGER_CARRIER_GRID_CHANGED');
- const afterCapture=await snapshot(afterGrid,postReadPolicy),after=afterCapture.ledger;if(!await verifyPublication(afterCapture.batch))throw Error('LEDGER_CARRIER_READBACK_UNCERTAIN');for(let i=0;i<grid.rowCount;i++)for(let c=0;c<26;c++){if(!appending&&i===row-1&&c===25)continue;if(!same(before.formula[i]?.[c],after.formula[i]?.[c]))throw Error('LEDGER_CARRIER_READBACK_UNCERTAIN');if(!appending&&i===row-1&&c<headers(projection).length)continue;if(!same(before.effective[i]?.[c],after.effective[i]?.[c]))throw Error('LEDGER_CARRIER_READBACK_UNCERTAIN');}
+ const readAfter=async()=>{
+  const endRows=grid.rowCount+(appending?1:0);
+  const afterGrid=publication?{...grid,rowCount:endRows}:await readGrid(postReadPolicy);
+  if(!stable()||afterGrid.sheetId!==sheetId||afterGrid.columnCount!==26||afterGrid.rowCount!==endRows)throw Error('LEDGER_CARRIER_GRID_CHANGED');
+  return {afterGrid,afterCapture:await snapshot(afterGrid,postReadPolicy)};
+ };
+ let resultAfter:Awaited<ReturnType<typeof readAfter>>;
+ try{resultAfter=await readAfter();}
+ catch(error){
+  // The confirmed ACK is already in hand. If recalculation exceeds even the
+  // extended RAW deadline, take a fresh read under the same paced lease.
+  if(!postReadPolicy.postWriteRead||env.STABLE_SHEETS_PACING_ENABLED!=='true'||env.STABLE_RECOVERY_GATE_ENABLED!=='false'||
+     !(error instanceof OperationTimeoutError)||!await sourceMatches())throw error;
+  resultAfter=await readAfter();
+ }
+ const {afterGrid,afterCapture}=resultAfter,after=afterCapture.ledger;if(!await verifyPublication(afterCapture.batch))throw Error('LEDGER_CARRIER_READBACK_UNCERTAIN');for(let i=0;i<grid.rowCount;i++)for(let c=0;c<26;c++){if(!appending&&i===row-1&&c===25)continue;if(!same(before.formula[i]?.[c],after.formula[i]?.[c]))throw Error('LEDGER_CARRIER_READBACK_UNCERTAIN');if(!appending&&i===row-1&&c<headers(projection).length)continue;if(!same(before.effective[i]?.[c],after.effective[i]?.[c]))throw Error('LEDGER_CARRIER_READBACK_UNCERTAIN');}
  if(appending&&!appendedLedgerInputsBlank(projection,after.formula[row-1]??[],after.effective[row-1]??[])||projection==='EXPENSE_RAW'&&(!blank(after.formula[row-1]?.[17])||!blank(after.effective[row-1]?.[17]))||verifyCarrierLedgerSnapshot(after,afterGrid.rowCount,afterGrid.columnCount,projection,expected)!==row)throw Error('LEDGER_CARRIER_READBACK_UNCERTAIN');
  await authenticateCarrierLedgerSnapshot(env,after,afterGrid.rowCount,projection,sheet,sheetId,{entityId:entity,version:job.entityVersion,claim,payload,kind:'CONFIRMED'});if(!await sourceMatches()||!await paused())throw Error('LEDGER_CARRIER_READBACK_UNCERTAIN');
  const verified=db.prepare(`UPDATE stable_projection_writes SET state='VERIFIED',updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE spreadsheet_id=? AND entity_type='EXPENSE' AND entity_id=? AND projection=? AND sheet_id=? AND sheet_name=? AND source_version=? AND source_digest=? AND operation_token=? AND state='IN_FLIGHT' AND ${guarded}`).bind(book,entity,projection,sheetId,sheet,job.entityVersion,source.digest,claim,...args);

@@ -3,9 +3,9 @@ on:
   workflow_dispatch:
     inputs:
       recovery_scope:
-        description: Reserved DAILY or normal notice readback incident
+        description: Reserved DAILY, normal notice readback, or confirmed RAW readback
         type: choice
-        options: [DAILY, NORMAL_NOTICE_429]
+        options: [DAILY, NORMAL_NOTICE_429, NORMAL_RAW_TIMEOUT]
         default: DAILY
       action:
         type: choice
@@ -32,7 +32,7 @@ on:
         type: boolean
         default: false
       confirmation:
-        description: OWNER APPROVES PRE-DISPATCH DAILY or NORMAL NOTICE 429, then action and sha7
+        description: OWNER APPROVES PRE-DISPATCH DAILY, NORMAL NOTICE 429 or NORMAL RAW TIMEOUT, then action and sha7
         type: string
         required: true
 

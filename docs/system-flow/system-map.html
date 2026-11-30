@@ -97,7 +97,7 @@ header{font:600 15px/1.4 -apple-system,'Thonburi',sans-serif;letter-spacing:.045
 <div class="drop left">↓</div>
 <div class="row"><article class="node external">
 <h3>อ่านผลจากชีต</h3>
-<div>ตรวจสูตร ค่า และรหัสแถว หากอ่านป้ายพักได้ 429 หลังส่งสำเร็จ ให้รอแล้วอ่านป้ายซ้ำหนึ่งครั้ง</div></article> <b class="arrow">→</b> <article class="node db">
+<div>ตรวจสูตร ค่า และรหัสแถว อ่านซ้ำหนึ่งครั้งเมื่อป้ายพักได้ 429 หรือเมื่ออ่าน RAW หมดเวลาหลัง Google ตอบรับ</div></article> <b class="arrow">→</b> <article class="node db">
 <h3>เทียบกับ D1</h3>
 <div>เมื่อขั้นที่เขียนตรงกับ D1 ให้บันทึกผล แล้วส่งงานเดิมกลับคิวอีก 90 วินาที (CONTINUE)</div></article> <b class="arrow">→</b> <article class="node ">
 <h3>กลับมารับงานเดิม</h3>
@@ -110,7 +110,7 @@ header{font:600 15px/1.4 -apple-system,'Thonburi',sans-serif;letter-spacing:.045
 <div>
 <h4>แท็บรายละเอียดซื้อ</h4><p>รายละเอียดการซื้อ_ต่อเนื่อง</p></div></div>
 <p class="micro">#296 · ถ้า Undo ก่อน cutover ถือ claim ค้างอยู่ ตัวกู้ตรวจ D1 และชีต ส่งป้ายหนึ่งครั้ง อ่านผลกลับ แล้วพักรุ่น 1 และปิด claim ใน D1 batch เดียว ดู sequence 10</p>
-<p class="micro">#296 · DAILY หยุดก่อนส่ง → ตรวจกริดเดิมและแถวข้างเคียง → ส่ง marker เดิมครั้งเดียว → อ่านแถวและป้ายกลับ → ปล่อย claim และคืนงานเดิมเข้าคิว</p>
+<p class="micro">#296 · DAILY หยุดก่อนส่งใช้ marker เดิม • RAW อ่านหมดเวลายืนยันแถวและ preimage • อ่านป้ายกลับก่อนคืนงานเดิมเข้าคิว</p>
 <p class="micro">#296 · ค่าใช้จ่ายที่พักก่อนย้ายแท็บใช้ PROBE เทียบ D1 กับชีต แล้ว ADMIT คืน PENDING เมื่อผลไม่ชัดให้ INSPECT จากหลักฐานเดิม หลังคืนโปรไฟล์ คิวตรวจรายงานซ้ำก่อนเขียน</p>
 <footer><span>หลักฐาน &nbsp; <a href="https://github.com/Eak-dev/malipang-shop/blob/05fd3ebd3a0b04ab62e2eee85cfa8f4179315537/src/expense/confirm.ts">การยืนยันค่าใช้จ่าย</a> · <a href="https://github.com/Eak-dev/malipang-shop/blob/05fd3ebd3a0b04ab62e2eee85cfa8f4179315537/src/sheets/stable-expense-job.ts">ตัวส่งงาน</a> · <a href="https://github.com/Eak-dev/malipang-shop/blob/05fd3ebd3a0b04ab62e2eee85cfa8f4179315537/src/sheets/insert-daily-writer.ts">การเขียน DAILY</a></span><span>3 / 8</span></footer>
 </section>

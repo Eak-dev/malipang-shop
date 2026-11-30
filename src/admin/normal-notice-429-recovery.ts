@@ -9,11 +9,12 @@ import {columnName} from '../sheets/daily-expense';
 import {batchGetExactSheetValues} from '../sheets/exact-range-read';
 import {readVerifiedLegacyDailyIds,verifiedInsertDailyPayment,verifyInsertedDailyFinalSnapshot} from '../sheets/insert-daily-writer';
 import {readLegacyDailyCoverage} from '../sheets/legacy-daily-coverage';
-import {readVerifiedExpenseNeighbor} from '../sheets/stable-expense-source';
+import {readVerifiedExpenseNeighbor,type StableExpenseSource} from '../sheets/stable-expense-source';
 import {planStableExpenseProjections} from '../sheets/stable-expense-projection-plan';
 import {ReviewRequestBudget} from '../sheets/review-request-budget';
 import {readOriginalPauseInWindow,stableNoticeStyleFingerprint} from '../sheets/stable-edit-notice';
 import {noticeReplace,noticeWasAccepted,stampedNonce} from './exact-pre-cutover-undo-operation';
+import {normalRawTimeoutEvidenceSql,normalRawTimeoutFingerprint,proveNormalRawTimeout,type NormalDailyEvidence,type NormalRawTimeoutEvidence} from './normal-raw-timeout-evidence';
 
 const oldMain='fd24a198340632aa96a5d21c250ef2068909b0de';
 const reason='STABLE_NOTICE_READ:HTTP_429';
@@ -23,11 +24,8 @@ const workerId=/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/;
 const checkOne="SELECT CASE WHEN changes()=1 THEN 1 ELSE json_extract('invalid notice release','$') END AS ok";
 type Action='PROBE'|'WRITE_NOTICE'|'INSPECT'|'FINALIZE';
 type Receipt={worker:string;identity:string;style:string;stamp:string};
-interface Evidence {
- book:string; claim:string; job_id:string; trace_id:string; entity_id:string; version:number;
- earliest:string; latest:string; revision:number; identity:string;
- sheet_id:number; sheet_name:string; source_digest:string; operation_token:string; width:number;
-}
+type Evidence=NormalDailyEvidence&{earliest:string;latest:string};
+type RecoveryEvidence=Evidence|NormalRawTimeoutEvidence;
 
 // The ordinary queue has no recovery epoch. Match one retained claim to the
 // only job which entered REVIEW within its exact hold window and pin the pair.
@@ -81,21 +79,33 @@ const evidenceSql=`WITH candidate AS (
   AND ${stableSourceIntegrity} AND ${continuousDailyCutoverIntegrity} AND ${continuousReportCutoverIntegrity} AND ${continuousAdmissionIntegrity}
 )`;
 const candidate='FROM candidate WHERE identity=? AND revision=?';
-const auditId=(pin:string,kind:'notice'|'release')=>'issue296:historical-daily:normal-notice-429:'+pin+':'+kind;
-const noticeAudit='ISSUE296_NORMAL_NOTICE_429_SENT',releaseAudit='ISSUE296_NORMAL_NOTICE_429_RELEASED';
+const cases={notice:{sql:evidenceSql,key:'normal-notice-429',audit:'ISSUE296_NORMAL_NOTICE_429',phase:'BEGIN_NOTICE',reason},
+ raw:{sql:normalRawTimeoutEvidenceSql,key:'normal-raw-timeout',audit:'ISSUE296_NORMAL_RAW_TIMEOUT',phase:'OPERATION',reason:'TIMEOUT'}} as const;
+type Incident=typeof cases[keyof typeof cases];
+const auditId=(incident:Incident,pin:string,kind:'notice'|'release')=>'issue296:historical-daily:'+incident.key+':'+pin+':'+kind;
+const noticeAudit=(incident:Incident)=>incident.audit+'_SENT';
+const releaseAudit=(incident:Incident)=>incident.audit+'_RELEASED';
 
 export async function readNormalNotice429Evidence(env:Env):Promise<Evidence|null>{
- const rows=await env.DB.prepare(evidenceSql+' SELECT * FROM candidate LIMIT 2').bind(env.GOOGLE_SPREADSHEET_ID).all<Evidence>();
+ return readEvidence<Evidence>(env,cases.notice);
+}
+
+async function readEvidence<T extends RecoveryEvidence>(env:Env,incident:Incident):Promise<T|null>{
+ const rows=await env.DB.prepare(incident.sql+' SELECT * FROM candidate LIMIT 2').bind(env.GOOGLE_SPREADSHEET_ID).all<T>();
  return rows.success===true&&rows.results?.length===1?rows.results[0]!:null;
+}
+
+export function readNormalRawTimeoutEvidence(env:Env):Promise<NormalRawTimeoutEvidence|null>{
+ return readEvidence<NormalRawTimeoutEvidence>(env,cases.raw);
 }
 
 export function normalNotice429Fingerprint(e:Evidence):Promise<string>{
  return sha256Hex(new TextEncoder().encode(JSON.stringify(['MP296_NORMAL_NOTICE_429_V1',oldMain,e.identity])).buffer);
 }
 
-async function receipt(env:Env,pin:string):Promise<Receipt|null>{
+async function receipt(env:Env,incident:Incident,pin:string):Promise<Receipt|null>{
  const r=await env.DB.prepare('SELECT after_json FROM admin_audit WHERE id=? AND action=? AND reason=?')
-  .bind(auditId(pin,'notice'),noticeAudit,pin).first<{after_json:string}>();
+  .bind(auditId(incident,pin,'notice'),noticeAudit(incident),pin).first<{after_json:string}>();
  if(!r)return null;
  const v=JSON.parse(r.after_json) as Partial<Receipt>;
  if(!v||!workerId.test(v.worker??'')||!hex.test(v.style??'')||typeof v.identity!=='string'||
@@ -103,42 +113,48 @@ async function receipt(env:Env,pin:string):Promise<Receipt|null>{
  return v as Receipt;
 }
 
-async function released(env:Env,pin:string):Promise<boolean>{
+async function released(env:Env,incident:Incident,pin:string):Promise<boolean>{
  const r=await env.DB.prepare('SELECT 1 AS ok FROM admin_audit WHERE id=? AND action=? AND reason=?')
-  .bind(auditId(pin,'release'),releaseAudit,pin).first<{ok:number}>();
+  .bind(auditId(incident,pin,'release'),releaseAudit(incident),pin).first<{ok:number}>();
  return r?.ok===1;
 }
 
-async function reserve(env:Env,e:Evidence,pin:string,value:Receipt):Promise<boolean>{
- const id=auditId(pin,'notice');
- const r=await env.DB.prepare(`${evidenceSql} INSERT INTO admin_audit(id,action,entity_key,reason,before_json,after_json,created_at)
+async function reserve(env:Env,incident:Incident,e:RecoveryEvidence,pin:string,value:Receipt):Promise<boolean>{
+ const id=auditId(incident,pin,'notice');
+ const r=await env.DB.prepare(`${incident.sql} INSERT INTO admin_audit(id,action,entity_key,reason,before_json,after_json,created_at)
   SELECT ?,?,entity_id,?,NULL,?,strftime('%Y-%m-%dT%H:%M:%fZ','now') ${candidate}
-  ON CONFLICT(id) DO NOTHING RETURNING id`).bind(e.book,id,noticeAudit,pin,JSON.stringify(value),e.identity,e.revision).all<{id:string}>();
+  ON CONFLICT(id) DO NOTHING RETURNING id`).bind(e.book,id,noticeAudit(incident),pin,JSON.stringify(value),e.identity,e.revision).all<{id:string}>();
  return r.success===true&&r.results?.length===1&&r.results[0]?.id===id;
 }
 
-async function release(env:Env,e:Evidence,pin:string,value:Receipt):Promise<void>{
+async function release(env:Env,incident:Incident,e:RecoveryEvidence,pin:string,value:Receipt,preimage:D1PreparedStatement|null):Promise<void>{
  const db=env.DB;
+ const raw='raw_sheet_id' in e?e:null;
+ if(raw&&!preimage)throw Error('NORMAL_RAW_PREIMAGE_MISSING');
  await db.batch([
-  db.prepare(`${evidenceSql} INSERT INTO admin_audit(id,action,entity_key,reason,before_json,after_json,created_at)
+  db.prepare(`${incident.sql} INSERT INTO admin_audit(id,action,entity_key,reason,before_json,after_json,created_at)
    SELECT ?,?,entity_id,?,NULL,?,strftime('%Y-%m-%dT%H:%M:%fZ','now') ${candidate}
    AND EXISTS(SELECT 1 FROM admin_audit WHERE id=? AND action=? AND reason=? AND after_json=?)`)
-   .bind(e.book,auditId(pin,'release'),releaseAudit,pin,JSON.stringify(value),e.identity,e.revision,
-    auditId(pin,'notice'),noticeAudit,pin,JSON.stringify(value)),
+   .bind(e.book,auditId(incident,pin,'release'),releaseAudit(incident),pin,JSON.stringify(value),e.identity,e.revision,
+    auditId(incident,pin,'notice'),noticeAudit(incident),pin,JSON.stringify(value)),
+  ...(raw&&preimage?[db.prepare(`UPDATE stable_projection_writes SET state='VERIFIED',updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')
+    WHERE changes()=1 AND spreadsheet_id=? AND entity_type='EXPENSE' AND entity_id=? AND projection='EXPENSE_RAW' AND state='IN_FLIGHT'
+     AND source_version=? AND source_digest=? AND sheet_id=? AND sheet_name=? AND operation_token=?`)
+    .bind(e.book,e.entity_id,e.version,e.source_digest,raw.raw_sheet_id,raw.raw_sheet_name,e.claim),preimage]:[]),
   db.prepare(`UPDATE sync_jobs SET status='PENDING',last_error=NULL,next_attempt_at=strftime('%Y-%m-%dT%H:%M:%fZ','now','+90 seconds'),
    updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE changes()=1 AND job_id=? AND trace_id=? AND status='REVIEW'`).bind(e.job_id,e.trace_id),
   db.prepare(`DELETE FROM stable_workbook_claims WHERE changes()=1 AND spreadsheet_id=? AND operation_token=?
-   AND phase='BEGIN_NOTICE' AND state='REVIEW' AND review_reason=? AND notice_stamp IS NULL AND notice_identity IS NULL`).bind(e.book,e.claim,reason),
+   AND phase=? AND state='REVIEW' AND review_reason=? AND notice_stamp IS ? AND notice_identity IS ?`)
+    .bind(e.book,e.claim,incident.phase,incident.reason,raw?.notice_stamp??null,raw?.notice_identity??null),
   db.prepare(checkOne),
  ]);
 }
 
 const quote=(name:string)=>`'${name.replaceAll("'","''")}'`;
 
-async function verifyProjection(env:Env,e:Evidence,job:SheetsSyncJob,budget:ReviewRequestBudget):Promise<boolean>{
+async function verifyDaily(env:Env,e:NormalDailyEvidence,job:SheetsSyncJob,source:StableExpenseSource,budget:ReviewRequestBudget):Promise<boolean>{
  const target=await assertContinuousDailyActivated(env);
- const source=await readVerifiedExpenseNeighbor(env,job,e.source_digest);
- if(!source||source.revision!==e.revision||target?.sheet!==e.sheet_name||target.sheetId!==e.sheet_id)return false;
+ if(source.revision!==e.revision||target?.sheet!==e.sheet_name||target.sheetId!==e.sheet_id)return false;
  const policy={...continuousSheetsReadPolicy,budget,exactRanges:true as const};
  const grid=await getSheetGridInfo(env,target.sheet,policy);
  if(grid.sheetId!==e.sheet_id||grid.rowCount<4||grid.rowCount>5000||grid.columnCount!==e.width)return false;
@@ -153,10 +169,16 @@ async function verifyProjection(env:Env,e:Evidence,job:SheetsSyncJob,budget:Revi
  if(!await readVerifiedLegacyDailyIds(env,`${quote(env.SHEET_EXPENSE_DAILY)}!X1:X${legacy.grid.rowCount}`,legacy.grid.rowCount,job.entityKey,policy))return false;
  await verifyInsertedDailyFinalSnapshot(env,job,source,target.sheet,target.sheetId,grid,{formula,effective},
   {...e,state:'VERIFIED',source_version:1},legacy.coverage,undefined,policy);
- if(await readContinuousReportHealth(env,{expenseId:e.entity_id,absent:true,absentFromViews:true},undefined,policy)!=='OK')return false;
+ return true;
+}
+
+async function verifyAbsentLedgers(env:Env,e:RecoveryEvidence,budget:ReviewRequestBudget,rawAlreadyWritten:boolean):Promise<boolean>{
+ const policy={...continuousSheetsReadPolicy,budget,exactRanges:true as const};
+ if(!rawAlreadyWritten&&await readContinuousReportHealth(env,{expenseId:e.entity_id,absent:true,absentFromViews:true},undefined,policy)!=='OK')return false;
  const sheets=await getSpreadsheetSheetProperties(env,policy);
  const names=[env.SHEET_EXPENSE_RAW,env.CONTINUOUS_RAW_SHEET,env.SHEET_PURCHASE_DETAILS||'รายละเอียดการซื้อ',env.CONTINUOUS_DETAIL_SHEET];
  const ranges=names.flatMap((name,idx)=>{
+  if(rawAlreadyWritten&&idx===1)return [];
   const matches=sheets.filter(s=>s.title===name),s=matches[0];
   if(matches.length!==1||!s||s.rowCount<1||s.rowCount>5000||idx%2===1&&s.columnCount<26)throw Error('NORMAL_NOTICE_LEDGER_SCOPE');
   return (idx===0?['A']:idx===1?['A','Z']:idx===2?['B']:['B','Z']).map(c=>`${quote(s.title)}!${c}1:${c}${s.rowCount}`);
@@ -166,11 +188,21 @@ async function verifyProjection(env:Env,e:Evidence,job:SheetsSyncJob,budget:Revi
  return values.every(mode=>mode.every(rows=>rows.every(row=>row.length<=1&&!row.some(cell=>typeof cell==='string'&&key.test(cell)))));
 }
 
-/** Recover only the paused notice. The normal job retains the verified DAILY
- * and performs RAW through the original queue after the atomic release. */
-export async function operateNormalNotice429Recovery(env:Env,body:unknown,served:string):Promise<string>{
+export function operateNormalNotice429Recovery(env:Env,body:unknown,served:string):Promise<string>{
+ return operateNormalClaimRecovery(env,body,served,cases.notice);
+}
+
+export function operateNormalRawTimeoutRecovery(env:Env,body:unknown,served:string):Promise<string>{
+ return operateNormalClaimRecovery(env,body,served,cases.raw);
+}
+
+// Only the nonce-stamped notice is sent. Both cases preserve the original job
+// and resolve a lost acknowledgement from the exact durable release receipt.
+async function operateNormalClaimRecovery(env:Env,body:unknown,served:string,incident:Incident):Promise<string>{
  if(!body||typeof body!=='object'||Array.isArray(body))return 'HELD';
- const input=body as Record<string,unknown>,action=input.action as Action,pin=env.NORMAL_NOTICE_429_RECOVERY_SHA256;
+ const input=body as Record<string,unknown>,action=input.action as Action;
+ const pinFor=()=>incident===cases.raw?env.NORMAL_RAW_TIMEOUT_RECOVERY_SHA256:env.NORMAL_NOTICE_429_RECOVERY_SHA256;
+ const pin=pinFor();
  if(!['PROBE','WRITE_NOTICE','INSPECT','FINALIZE'].includes(action)||!pin||!hex.test(pin)||input.fingerprint!==pin||
     input.externalWritersFenced!==true||input.ownerSupervising!==true||!workerId.test(served))return 'HELD';
  const db=env.DB,book=env.GOOGLE_SPREADSHEET_ID;
@@ -178,24 +210,33 @@ export async function operateNormalNotice429Recovery(env:Env,body:unknown,served
   env.SHEET_EXPENSE_DAILY,env.SHEET_EXPENSE_RAW,env.SHEET_PURCHASE_DETAILS,env.CONTINUOUS_DAILY_SHEET,env.CONTINUOUS_DAILY_SHEET_ID,
   env.CONTINUOUS_RAW_SHEET,env.CONTINUOUS_RAW_SHEET_ID,env.CONTINUOUS_DETAIL_SHEET,env.CONTINUOUS_DETAIL_SHEET_ID]);
  const initial=scope(),stable=()=>db===env.DB&&scope()===initial&&env.CF_VERSION_METADATA?.id===served&&
-  env.NORMAL_NOTICE_429_RECOVERY_SHA256===pin&&env.APP_ENV==='production'&&env.RUNTIME_MODE==='production'&&
+  pinFor()===pin&&env.APP_ENV==='production'&&env.RUNTIME_MODE==='production'&&
   env.SHEETS_SYNC_ENABLED==='true'&&env.STABLE_PHASE1_ENABLED==='true'&&env.STABLE_SHEETS_PACING_ENABLED==='true'&&
   env.STABLE_CANCELLATION_PREIMAGE_ENABLED==='true'&&env.STABLE_RECOVERY_GATE_ENABLED==='false'&&
   env.STABLE_REDRIVE_HOLD_ENABLED==='true'&&env.CONTINUOUS_NORMAL_QUEUE_PILOT_ENABLED!=='true'&&env.CONTINUOUS_PUBLICATION_ENABLED!=='true';
  if(!book||!stable())return 'HELD';
  try{
-  if(await released(env,pin)&&stable())return 'RELEASED';
-  const e=await readNormalNotice429Evidence(env);
-  if(!e||!/^exp_[a-zA-Z0-9_-]{1,128}$/.test(e.entity_id)||await normalNotice429Fingerprint(e)!==pin||!stable())return 'HELD';
+  if(await released(env,incident,pin)&&stable())return 'RELEASED';
+  const read=()=>incident===cases.raw?readNormalRawTimeoutEvidence(env):readNormalNotice429Evidence(env);
+  const e=await read();
+  if(!e||!/^exp_[a-zA-Z0-9_-]{1,128}$/.test(e.entity_id)||
+     await ('raw_sheet_id' in e?normalRawTimeoutFingerprint(e):normalNotice429Fingerprint(e))!==pin||!stable())return 'HELD';
   const job:SheetsSyncJob={kind:'SHEETS_SYNC',entityType:'EXPENSE',entityKey:e.entity_id,entityVersion:e.version,traceId:e.trace_id};
-  const existing=await receipt(env,pin),budget=new ReviewRequestBudget(40);
+  const existing=await receipt(env,incident,pin),budget=new ReviewRequestBudget(40);
   if(existing?.worker&&existing.worker!==served)return 'HELD';
   const fresh=async()=>{
-   const next=await readNormalNotice429Evidence(env);
+   const next=await read();
    return next?.identity===e.identity&&next.revision===e.revision&&stable();
   };
-  const before=async()=>await readOriginalPauseInWindow(env,e.earliest,e.latest,budget);
-  if(!await verifyProjection(env,e,job,budget))return 'HELD';
+  const before=async()=>{
+   if(!('raw_sheet_id' in e))return readOriginalPauseInWindow(env,e.earliest,e.latest,budget);
+   const style=await stableNoticeStyleFingerprint(env,e.notice_identity,paused,e.notice_stamp,budget,true);
+   return style?{stamp:e.notice_stamp,identity:e.notice_identity,style}:null;
+  };
+  const source=await readVerifiedExpenseNeighbor(env,job,e.source_digest),alreadyWritten='raw_sheet_id' in e;
+  if(!source||!await verifyDaily(env,e,job,source,budget)||!await verifyAbsentLedgers(env,e,budget,alreadyWritten))return 'HELD';
+  const preimage=alreadyWritten?await proveNormalRawTimeout(env,e,job,source,{...continuousSheetsReadPolicy,budget}):null;
+  if(alreadyWritten&&!preimage)return 'HELD';
   if(action==='PROBE')return !existing&&await before()&&await fresh()?'READY':'HELD';
   if(action==='WRITE_NOTICE'){
    if(existing)return 'HELD';
@@ -207,7 +248,7 @@ export async function operateNormalNotice429Recovery(env:Env,body:unknown,served
     const result=await batchUpdateSpreadsheetWithReply(env,[noticeReplace(1,paused,ready),noticeReplace(2,pause.stamp,value.stamp)],async()=>{
      if(JSON.stringify(await before())!==JSON.stringify(pause)||!await fresh())throw Error('NORMAL_NOTICE_PREIMAGE_CHANGED');
      attempting=true;
-     if(!await reserve(env,e,pin,value)||!stable())throw Error('NORMAL_NOTICE_RESERVATION_UNVERIFIED');
+     if(!await reserve(env,incident,e,pin,value)||!stable())throw Error('NORMAL_NOTICE_RESERVATION_UNVERIFIED');
     },budget);
     return noticeWasAccepted(result)&&stable()?'NOTICE_SENT':'NOTICE_UNKNOWN';
    }catch{return attempting?'NOTICE_UNKNOWN':'HELD';}
@@ -215,7 +256,7 @@ export async function operateNormalNotice429Recovery(env:Env,body:unknown,served
   }
   if(!existing||await stableNoticeStyleFingerprint(env,existing.identity,ready,existing.stamp,budget,true)!==existing.style||!await fresh())return 'HELD';
   if(action==='INSPECT')return 'NOTICE_MATCHED';
-  try{await release(env,e,pin,existing);return await released(env,pin)&&stable()?'RELEASED':'RELEASE_UNKNOWN';}
+  try{await release(env,incident,e,pin,existing,preimage);return await released(env,incident,pin)&&stable()?'RELEASED':'RELEASE_UNKNOWN';}
   catch{return 'RELEASE_UNKNOWN';}
  }catch{return 'HELD';}
 }

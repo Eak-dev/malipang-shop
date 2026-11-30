@@ -1113,6 +1113,108 @@ test('normal Production queue does one read-only cooldown after a post-write pau
  }finally{globalThis.fetch=fetchBefore;googleAuth.getGoogleAccessToken=tokenBefore;client.batchWriteContinuousNoticeValues=pauseBefore;notice.beginStableNotice=begin;notice.endStableNotice=end;h.close();}
 });
 
+test('normal RAW timeout proves the existing carrier and atomically releases it after one notice',async()=>{
+ const h=await fixture(),exact=require('../dist/sheets/exact-range-read.js');
+ const recovery=require('../dist/admin/normal-notice-429-recovery.js');
+ const {normalRawTimeoutFingerprint}=require('../dist/admin/normal-raw-timeout-evidence.js');
+ const {writeCarrierLedgerUnderClaim}=require('../dist/sheets/atomic-expense-ledger-writer.js');
+ const {OperationTimeoutError}=require('../dist/shared/async.js');
+ const grid=client.getSheetGridInfo,post=client.batchUpdateSpreadsheetWithReply,styleFn=notice.stableNoticeStyleFingerprint;
+ const exactFn=exact.batchGetExactSheetValues,readFn=exact.readEvidenceRange;
+ const begin=notice.beginStableNotice,close=notice.endStableNotice,realTime=Date.now;
+ const worker='5841310a-5f67-4d5e-89a8-9198bccecf7b',previous='a'.repeat(64),style='b'.repeat(64),claim='raw-after-daily';
+ let status='พักแก้ไฟล์',stamp='2026-11-30 23:05:00',notices=0;
+ try{
+  await h.run();
+  await new Promise(resolve=>setTimeout(resolve,5));
+  const start=new Date().toISOString();
+  h.sqlite.exec('DELETE FROM stable_workbook_claims');
+  h.sqlite.prepare(`INSERT INTO stable_workbook_claims(spreadsheet_id,operation_token,state,notice_stamp,notice_identity,created_at,updated_at)
+   VALUES('book',?,'HELD',?,'raw-notice',?,?)`).run(claim,stamp,start,start);
+  h.sqlite.prepare(`INSERT INTO admin_audit(id,action,entity_key,reason,after_json,created_at)
+   VALUES(?,'ISSUE296_PRE_DISPATCH_DAILY_RELEASE',?,?,'{}','2026-11-28T00:00:00.000Z')`)
+   .run('issue296:historical-daily:pre-dispatch:'+previous+':release',h.job.entityKey,previous);
+  client.getSheetGridInfo=async(env,sheet,policy)=>{
+   if(sheet==='raw_new'&&policy?.postWriteRead)throw new OperationTimeoutError('fixture after RAW ACK',45000);
+   return grid(env,sheet,policy);
+  };
+  await assert.rejects(writeCarrierLedgerUnderClaim(h.env,h.job,'lease',claim,h.source,'EXPENSE_RAW'),OperationTimeoutError);
+  assert.equal(h.writes(),2);
+  client.getSheetGridInfo=grid;
+  const end=new Date().toISOString();
+  h.sqlite.prepare("UPDATE stable_workbook_claims SET state='REVIEW',phase='OPERATION',review_reason='TIMEOUT',updated_at=?").run(end);
+  h.sqlite.prepare("UPDATE sync_jobs SET status='REVIEW',attempt_count=2,last_error='STABLE_SYNC_REVIEW',lease_token=NULL,lease_until=NULL,updated_at=?").run(end);
+  const e=await recovery.readNormalRawTimeoutEvidence(h.env);assert.ok(e);
+  const pin=await normalRawTimeoutFingerprint(e);
+  Object.assign(h.env,{APP_ENV:'production',RUNTIME_MODE:'production',CF_VERSION_METADATA:{id:worker},
+   NORMAL_RAW_TIMEOUT_RECOVERY_SHA256:pin,STABLE_SHEETS_PACING_ENABLED:'true',STABLE_REDRIVE_HOLD_ENABLED:'true',STABLE_RECOVERY_GATE_ENABLED:'false'});
+  const run=action=>recovery.operateNormalRawTimeoutRecovery(h.env,{action,fingerprint:pin,ownerSupervising:true,externalWritersFenced:true},worker);
+  exact.batchGetExactSheetValues=async(env,ranges,mode,policy)=>{
+   const reader=mode==='FORMULA'?client.batchGetSheetFormulaValues:client.batchGetSheetEffectiveSerialValues;
+   return Promise.all(ranges.map(async range=>{
+    if(/^'(?:V52_EXPENSE_RAW|รายละเอียดการซื้อ)'![AB]1:/.test(range))return [];
+    const col=/^'detail_new'!([BZ])1:/.exec(range),[values]=await reader(env,[range],policy);
+    return col?values.map(row=>[row[col[1].charCodeAt(0)-65]]):values;
+   }));
+  };
+  exact.readEvidenceRange=exact.batchGetExactSheetValues;
+  notice.stableNoticeStyleFingerprint=async(_env,i,s,t)=>i==='raw-notice'&&s===status&&t===stamp?style:null;
+  client.batchUpdateSpreadsheetWithReply=async(_env,requests,before)=>{
+   assert.equal(requests[0].findReplace.range.sheetId,1815870717);
+   await before();notices++;
+   status=requests[0].findReplace.replacement;stamp=requests[1].findReplace.replacement;
+   throw Error('synthetic lost notice reply');
+  };
+  assert.equal(await run('FINALIZE'),'HELD');
+  const raw=h.rawEffective(),old=raw[e.target_row-1][3];
+  raw[e.target_row-1][3]=old+1;
+  assert.equal(await run('PROBE'),'HELD');
+  raw[e.target_row-1][3]=old;
+  assert.equal(await run('PROBE'),'READY');
+  assert.equal(await run('WRITE_NOTICE'),'NOTICE_UNKNOWN');
+  assert.equal(await run('WRITE_NOTICE'),'HELD');
+  assert.equal(await run('INSPECT'),'NOTICE_MATCHED');
+  assert.equal(await run('FINALIZE'),'RELEASED');
+  assert.equal(await run('INSPECT'),'RELEASED');
+  assert.equal(notices,1);assert.equal(h.writes(),2);
+  assert.equal(h.sqlite.prepare("SELECT state FROM stable_projection_writes WHERE projection='EXPENSE_RAW'").get().state,'VERIFIED');
+  assert.equal(h.sqlite.prepare("SELECT count(*) n FROM stable_expense_projection_preimages WHERE projection='EXPENSE_RAW' AND preimage_width=26").get().n,1);
+  const job=h.sqlite.prepare('SELECT status,attempt_count,trace_id FROM sync_jobs').get();
+  assert.deepEqual({...job},{status:'PENDING',attempt_count:2,trace_id:h.job.traceId});
+  assert.equal(h.sqlite.prepare('SELECT count(*) n FROM stable_workbook_claims').get().n,0);
+  client.batchUpdateSpreadsheetWithReply=post;
+  notice.beginStableNotice=async(_env,_token,_wait,before)=>before();
+  notice.endStableNotice=async(_env,_token,_bounded,before)=>before?.();
+  Date.now=()=>realTime()+180_000;
+  h.env.JOB_QUEUE={async send(){}};
+  await queueWorker.queue({queue:'malipang-jobs',messages:[{body:h.job,attempts:1,ack(){},retry(){assert.fail('unexpected final retry');}}]},h.env,{});
+  assert.equal(h.sqlite.prepare('SELECT status FROM sync_jobs').get().status,'COMPLETED');
+  assert.equal(h.writes(),2);
+ }finally{
+  client.getSheetGridInfo=grid;client.batchUpdateSpreadsheetWithReply=post;notice.stableNoticeStyleFingerprint=styleFn;
+  exact.batchGetExactSheetValues=exactFn;exact.readEvidenceRange=readFn;
+  notice.beginStableNotice=begin;notice.endStableNotice=close;Date.now=realTime;h.close();
+ }
+});
+
+test('paced normal RAW retries only its passive read once after a confirmed POST',async()=>{
+ const h=await fixture(),grid=client.getSheetGridInfo;
+ const {writeCarrierLedgerUnderClaim}=require('../dist/sheets/atomic-expense-ledger-writer.js');
+ const {OperationTimeoutError}=require('../dist/shared/async.js');
+ let postReads=0;
+ try{
+  await h.run();
+  Object.assign(h.env,{STABLE_SHEETS_PACING_ENABLED:'true',STABLE_RECOVERY_GATE_ENABLED:'false'});
+  client.getSheetGridInfo=async(env,sheet,policy)=>{
+   if(sheet==='raw_new'&&policy?.postWriteRead&&postReads++===0)throw new OperationTimeoutError('fixture after RAW ACK',45000);
+   return grid(env,sheet,policy);
+  };
+  await writeCarrierLedgerUnderClaim(h.env,h.job,'lease',h.claim,h.source,'EXPENSE_RAW');
+  assert.equal(h.writes(),2);assert.equal(postReads,4);
+  assert.equal(h.sqlite.prepare("SELECT state FROM stable_projection_writes WHERE projection='EXPENSE_RAW'").get().state,'VERIFIED');
+ }finally{client.getSheetGridInfo=grid;h.close();}
+});
+
 for(const mode of ['complete','report-changed','detail-changed','legacy-neighbor'])test(`historical admission on the normal queue: ${mode}`,async()=>{
  const h=await fixture(true,false,'claim',true,'draft','2026-11-15',false,{
   includeLegacyNeighbor:mode==='legacy-neighbor',ledgerRows:mode==='complete'?1000:6

@@ -34,15 +34,19 @@ export async function runPreDispatchDailyRecovery(env=process.env,send=fetch,{
 }={}){
  const action=env.RECOVERY_ACTION,sha=env.EXPECTED_SHA,workerHash=env.EXPECTED_WORKER_VERSION_SHA256;
  const scope=env.RECOVERY_SCOPE||'DAILY';
- if(scope!=='DAILY'&&scope!=='NORMAL_NOTICE_429')stop('INPUT_INVALID');
- if(scope==='NORMAL_NOTICE_429'&&(action==='RESUME'||action==='SETTLE'))stop('INPUT_INVALID');
- const binding=scope==='DAILY'?'PRE_DISPATCH_DAILY_INCIDENT_SHA256':'NORMAL_NOTICE_429_RECOVERY_SHA256';
+ const scopes=new Map([
+  ['DAILY',['PRE_DISPATCH_DAILY_INCIDENT_SHA256','PRE-DISPATCH DAILY']],
+  ['NORMAL_NOTICE_429',['NORMAL_NOTICE_429_RECOVERY_SHA256','NORMAL NOTICE 429']],
+  ['NORMAL_RAW_TIMEOUT',['NORMAL_RAW_TIMEOUT_RECOVERY_SHA256','NORMAL RAW TIMEOUT']],
+ ]);
+ const selected=scopes.get(scope);
+ if(!selected||scope!=='DAILY'&&(action==='RESUME'||action==='SETTLE'))stop('INPUT_INVALID');
+ const [binding,approval]=selected;
  const pin=explicitPin??configuredPin(binding);
  const write=writeActions.has(action);
  if(!actionOutcomes.has(action)||!/^[0-9a-f]{40}$/.test(sha??'')||env.GITHUB_SHA!==sha||env.GITHUB_REF!=='refs/heads/main'||
     env.GITHUB_RUN_ATTEMPT!=='1'||!hex.test(workerHash??'')||!pin||!hex.test(pin)||
-    env.CONFIRMATION!==(scope==='DAILY'?`OWNER APPROVES PRE-DISPATCH DAILY ${action} ${sha.slice(0,7)}`:
-     `OWNER APPROVES NORMAL NOTICE 429 ${action} ${sha.slice(0,7)}`)||
+    env.CONFIRMATION!==`OWNER APPROVES ${approval} ${action} ${sha.slice(0,7)}`||
     env.EXTERNAL_WRITERS_FENCED!=='true'||env.OWNER_SUPERVISING!=='true'||
     (write&&!/^[1-9][0-9]{0,19}$/.test(env.BACKUP_RUN_ID??'')))stop('INPUT_INVALID');
  if(!env.CLOUDFLARE_ACCOUNT_ID||!env.CLOUDFLARE_API_TOKEN||!env.GITHUB_TOKEN||!env.MALIPANG_ADMIN_TOKEN)stop('ENV_INVALID');

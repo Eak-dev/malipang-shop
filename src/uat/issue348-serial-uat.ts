@@ -9,8 +9,9 @@ import { controlUatReportStage, parseUatReportStagePath, type UatReportStagesEnv
 import { controlUatFinalize, parseUatFinalizePath, type UatFinalizeEnv } from './issue348-serial-cutover-finalize';
 import { controlUatProvenance, uatProvenancePath, type UatProvenanceEnv } from './issue348-serial-provenance';
 import { dispatchUatOrigin, type UatOriginDispatchEnv } from './issue348-serial-origin-dispatch';
+import { controlUatReserveB,type UatReserveBEnv } from './issue348-serial-reserve-b';
 
-interface IdentityEnv extends UatCutoverStartEnv, UatViewsEnv, UatReportStagesEnv, UatFinalizeEnv, UatProvenanceEnv, UatOriginDispatchEnv {
+interface IdentityEnv extends UatCutoverStartEnv, UatViewsEnv, UatReportStagesEnv, UatFinalizeEnv, UatProvenanceEnv, UatOriginDispatchEnv, UatReserveBEnv {
   ISSUE348_UAT_IDENTITY_ENABLED?: string;
   ISSUE348_UAT_IDENTITY_TOKEN?: string;
   ISSUE348_UAT_SEED_ENABLED?: string;
@@ -48,17 +49,19 @@ function identityResponse(row: IdentityRow, scope: string, state: 'FRESH' | 'EXI
   return reply(200, { state, roundId: row.round_id });
 }
 
-type FixtureAction = 'seed' | 'open' | 'read' | 'prepare' | 'prepared' | 'dispatch' | OriginAction;
+type FixtureAction = 'seed' | 'open' | 'read' | 'prepare' | 'prepared' | 'dispatch' | 'reserve-b' | 'read-b-reservation' | OriginAction;
 const actions = new Map<string, FixtureAction>([
   ['/round-fixture/seed', 'seed'], ['/round-control/open', 'open'], ['/round-control/read', 'read'],
   ['/round-origin/inspect', 'inspect'], ['/round-origin/probe', 'probe'], ['/round-origin/settle', 'settle'],
   ['/round-origin/prepare', 'prepare'], ['/round-origin/prepared', 'prepared'], ['/round-origin/dispatch', 'dispatch'],
+  ['/round-control/reserve-b','reserve-b'], ['/round-control/read-b-reservation','read-b-reservation'],
 ]);
 
 async function fixtureAction(action: FixtureAction, request: Request, env: IdentityEnv, runKey: string, scope: string,
   binding: string): Promise<Response> {
   if (action === 'seed' && env.ISSUE348_UAT_SEED_ENABLED !== 'true') return reply(503, { error: 'SEED_NOT_READY' });
   if (action === 'open' && env.ISSUE348_UAT_OPEN_ENABLED !== 'true') return reply(503, { error: 'OPEN_NOT_READY' });
+  if (action === 'reserve-b' && env.ISSUE348_UAT_B_RESERVATION_ENABLED !== 'true') return reply(409, { error: 'B_RESERVATION_NOT_READY' });
   const originDispatch=action==='prepare'||action==='prepared'||action==='dispatch';
   if (originDispatch && action!=='prepared' && env.ISSUE348_UAT_ORIGIN_DISPATCH_ENABLED !== 'true')
     return reply(409, { error: 'ORIGIN_DISPATCH_NOT_READY' });
@@ -119,7 +122,7 @@ async function fixtureAction(action: FixtureAction, request: Request, env: Ident
   const fingerprint = request.headers.get('x-uat-origin-fingerprint') ?? '';
   const preimageDigest = request.headers.get('x-uat-origin-preimage');
   if ((((action !== 'inspect' && !originDispatch) || fingerprint || preimageDigest !== null) && !digest.test(fingerprint)) ||
-      ((action === 'open' || action === 'settle' || preimageDigest !== null) && !digest.test(preimageDigest ?? ''))) {
+      ((action === 'open' || action === 'settle' || action==='reserve-b' || preimageDigest !== null) && !digest.test(preimageDigest ?? ''))) {
     return reply(400, { error: 'FIXTURE_INPUT_INVALID' });
   }
   const saved = await db.prepare(fixtureSql).bind(...readiness).first<{ namespace: string }>();
@@ -139,6 +142,14 @@ async function fixtureAction(action: FixtureAction, request: Request, env: Ident
     const result = await controlUatOrigin(originDispatch?'inspect':action, env, context);
     if(action==='dispatch'&&(!('receipt'in result)||result.receipt?.state!=='IN_FLIGHT'))return reply(503,{error:'ORIGIN_DISPATCH_UNVERIFIED'});
     return 'receipt' in result ? reply(200, result.receipt) : failed(result.error);
+  }
+  if(action==='reserve-b'||action==='read-b-reservation'){
+    const selected=await controlUatFixtureRound({db,workbook,namespace:saved.namespace,roundId,expenses:fixture.plan.expenses,fingerprint,preimageDigest});
+    const expense=fixture.plan.expenses[1],b='receipt'in selected?selected.receipt.members[0]:null;
+    if(!b||b.role!=='B'||!expense||expense.role!=='B')return failed('B_RESERVATION_NOT_READY');
+    const result=await controlUatReserveB(action==='read-b-reservation',env,{db,workbook,binding,roundId,version,namespace:saved.namespace,
+      fingerprint,preimageDigest,b,expense});
+    return 'receipt'in result?reply(200,{...result.receipt,workerVersion:version}):failed(result.error);
   }
   const openReadySql = `${readySql}
     AND EXISTS (SELECT 1 FROM serial_pilot_round_fence_activation WHERE singleton=1)
@@ -256,6 +267,7 @@ export default {
     } catch {
       const error = action === 'seed' ? 'SEED_UNVERIFIED' : action === 'open' || action === 'read' ? 'OPEN_UNVERIFIED' :
         action === 'dispatch' || action === 'prepare' || action === 'prepared' ? 'ORIGIN_DISPATCH_UNVERIFIED' :
+        action === 'reserve-b' || action === 'read-b-reservation' ? 'B_RESERVATION_UNVERIFIED' :
         action === 'settle' ? 'SETTLEMENT_UNVERIFIED' : action ? 'ORIGIN_UNVERIFIED' : 'IDENTITY_UNVERIFIED';
       return reply(503, { error });
     }

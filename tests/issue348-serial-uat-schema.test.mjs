@@ -4,11 +4,12 @@ import { existsSync, readFileSync, readdirSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { migrationFiles } from './helpers/migration-files.mjs';
+import { DRAFT_DIR, migrationFiles } from './helpers/migration-files.mjs';
 
 const migration = new URL('../migrations-uat/0001_issue348_serial_uat_round_identity.sql', import.meta.url);
 const bindingMigration = new URL('../migrations-uat/0002_issue348_serial_uat_binding_guard.sql', import.meta.url);
 const originApprovalMigration = new URL('../migrations-uat/0003_issue348_uat_origin_approval.sql', import.meta.url);
+const bGrantMigration = new URL('../migrations-uat/0010_issue348_uat_b_reservation_grant.sql', import.meta.url);
 const checkScript = fileURLToPath(new URL('../scripts/issue348-serial-uat-schema.mjs', import.meta.url));
 const runKey = 'a'.repeat(64);
 const otherKey = 'b'.repeat(64);
@@ -68,7 +69,7 @@ test('UAT schema check validates the full order and closed barriers purely in me
   assert.deepEqual(JSON.parse(invocation.stdout), {
     releaseMigrations: migrationFiles({ draft: false }).length,
     draftMigrations: 12,
-    uatMigrations: 9,
+    uatMigrations: 10,
     closedBarriers: 17,
     integrity: 'ok',
     foreignKeyViolations: 0,
@@ -108,4 +109,41 @@ test('an approved UAT workbook binding can be provisioned once and never remappe
   assert.throws(() => db.prepare('UPDATE issue348_uat_binding_guard SET binding_sha256 = ?').run(otherKey), /binding is immutable/);
   assert.throws(() => db.exec('DELETE FROM issue348_uat_binding_guard'), /binding is retained/);
   assert.equal(db.prepare('SELECT binding_sha256 FROM issue348_uat_binding_guard').get().binding_sha256, scope);
+});
+
+test('B reservation grants apply only to the first sealed job and retain one-way revocation', t => {
+  const db = withReleaseSchema(t);
+  for (const { url } of migrationFiles({ draft: true })) {
+    if (url.href.startsWith(DRAFT_DIR.href)) db.exec(readFileSync(url, 'utf8'));
+  }
+  applyUatIdentity(db);
+  db.exec(readFileSync(bindingMigration, 'utf8'));
+  db.exec(readFileSync(bGrantMigration, 'utf8'));
+  db.prepare('INSERT INTO issue348_uat_binding_guard VALUES(1,?)').run(runKey);
+  db.prepare('INSERT INTO issue348_uat_round_identity VALUES(?,?,?)').run(runKey, scope, round);
+  const now = '2026-11-30T00:00:00.000Z', expires = '2026-12-01T00:00:00.000Z';
+  const jobB = 'b5d6ab7d-b1d6-4916-b17d-2da075167527', jobC = 'cbb50bd8-5cdb-4573-827a-31fe50ccdd1e';
+  const addJob = db.prepare(`INSERT INTO sync_jobs(job_id,entity_type,entity_key,entity_version,trace_id,status,updated_at)
+    VALUES(?,'EXPENSE',?,1,'trace-test','PENDING',?)`);
+  addJob.run(jobB, 'expense-b', now);
+  addJob.run(jobC, 'expense-c', now);
+  db.prepare("INSERT INTO serial_pilot_rounds VALUES(?,NULL,2,'PREPARING',?,NULL,NULL)").run(round, now);
+  const addMember = db.prepare('INSERT INTO serial_pilot_round_items VALUES(?,?,?)');
+  addMember.run(round, 0, jobB);
+  addMember.run(round, 1, jobC);
+  const grant = "INTO issue348_uat_b_reservation_grants VALUES(?,?,?,?,?,?,?,NULL)";
+  const row = [round, jobB, otherRound, runKey, otherKey, scope, expires];
+  const insert = db.prepare(`INSERT ${grant}`);
+  assert.throws(() => insert.run(...row), /grant invalid/);
+  db.prepare("UPDATE serial_pilot_rounds SET state='OPEN' WHERE round_id=?").run(round);
+  assert.throws(() => insert.run(round, jobC, ...row.slice(2)), /grant invalid/);
+  assert.throws(() => insert.run(...row.slice(0, 5), scope + '\0suffix', expires), /CHECK constraint failed/);
+  assert.throws(() => insert.run(round, jobB, 'z'.repeat(36), ...row.slice(3)), /CHECK constraint failed/);
+  insert.run(...row);
+  assert.throws(() => db.prepare(`INSERT OR REPLACE ${grant}`).run(...row), /grant invalid/);
+  assert.throws(() => db.prepare("UPDATE issue348_uat_b_reservation_grants SET expires_at=?").run(now), /grant retained/);
+  db.prepare('UPDATE issue348_uat_b_reservation_grants SET revoked_at=?').run(now);
+  assert.throws(() => db.exec('UPDATE issue348_uat_b_reservation_grants SET revoked_at=NULL'), /grant retained/);
+  assert.throws(() => db.exec('DELETE FROM issue348_uat_b_reservation_grants'), /grant retained/);
+  assert.equal(db.prepare('SELECT revoked_at FROM issue348_uat_b_reservation_grants').get().revoked_at, now);
 });

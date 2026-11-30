@@ -213,7 +213,7 @@ export async function runSerialUatIdentity(action, env, fetchImpl = fetch) {
   const viewOperation=viewActions.get(action);
   if(viewOperation)return runViews(viewOperation,env,fetchImpl);
   const originActions = ['DISPATCH_ORIGIN', 'RESUME_ORIGIN_DISPATCH', 'INSPECT_ORIGIN', 'PROBE_ORIGIN', 'SETTLE_ORIGIN', 'RECOVER_SETTLE'];
-  const fixtureActions = ['SEED_FIXTURE', 'OPEN_ROUND', 'RECOVER_OPEN', ...originActions];
+  const fixtureActions = ['SEED_FIXTURE', 'OPEN_ROUND', 'RECOVER_OPEN', 'RESERVE_B', 'RECOVER_B_RESERVATION', ...originActions];
   if (!['CLAIM_IDENTITY', 'RECOVER_IDENTITY', ...fixtureActions].includes(action)) throw new IdentityError('INPUT_INVALID');
   const { origin, headers } = runnerIdentity(env);
 
@@ -318,7 +318,7 @@ export async function runSerialUatIdentity(action, env, fetchImpl = fetch) {
 
     if (action !== 'SEED_FIXTURE') {
       const { ISSUE348_UAT_ORIGIN_FINGERPRINT: fingerprint, ISSUE348_UAT_ORIGIN_PREIMAGE_DIGEST: preimage } = env;
-      if (!digest.test(fingerprint ?? '') || (action === 'OPEN_ROUND' && !digest.test(preimage ?? ''))) {
+      if (!digest.test(fingerprint ?? '') || (['OPEN_ROUND','RESERVE_B'].includes(action) && !digest.test(preimage ?? ''))) {
         throw new IdentityError('INPUT_INVALID');
       }
       const openRequest = async operation => {
@@ -344,6 +344,34 @@ export async function runSerialUatIdentity(action, env, fetchImpl = fetch) {
         }
         return { state, roundId, members };
       };
+      if(action==='RESERVE_B'||action==='RECOVER_B_RESERVATION'){
+        const round=await openRequest('read'),b=round.members[0];
+        if(!b||b.role!=='B'||action==='RESERVE_B'&&round.state!=='OPEN')throw new IdentityError('B_RESERVATION_NOT_READY');
+        const read=async(operation)=>{
+          const response=await fixtureRequest('/round-control/'+operation,{'x-uat-origin-fingerprint':fingerprint,
+            ...(operation==='reserve-b'?{'x-uat-origin-preimage':preimage}:{})},operation==='reserve-b'?240000:15000);
+          if(response.status===401||response.status===403)throw new IdentityError('AUTH_DENIED');
+          const result=await response.json();
+          if(!response.ok){
+            const rejected=['B_RESERVATION_NOT_READY','SCOPE_CONFLICT','BINDING_CONFLICT','WORKER_VERSION_MISMATCH'];
+            throw new IdentityError(rejected.includes(result?.error)?result.error:'B_RESERVATION_UNVERIFIED');
+          }
+          const {state,jobId,reservationWorkerVersion}=result??{};
+          if(result?.roundId!==roundId||result.workerVersion!==version||state!=='RESERVED'||jobId!==b.jobId||
+            !uuid.test(reservationWorkerVersion??'')||operation==='reserve-b'&&reservationWorkerVersion!==version)
+            throw new IdentityError('B_RESERVATION_UNVERIFIED');
+          return {state,roundId,jobId,reservationWorkerVersion};
+        };
+        if(action==='RESERVE_B'){
+          try{return await read('reserve-b');}
+          catch(error){if(error instanceof IdentityError&&error.code!=='B_RESERVATION_UNVERIFIED')throw error;}
+        }
+        try{return await read('read-b-reservation');}
+        catch(error){
+          if(error instanceof IdentityError&&error.code!=='B_RESERVATION_UNVERIFIED')throw error;
+          throw new IdentityError('B_RESERVATION_UNKNOWN');
+        }
+      }
       if (action === 'OPEN_ROUND') {
         try { return await openRequest('open'); }
         catch (error) {

@@ -28,20 +28,6 @@ export function isIsoDate(value: string): boolean {
   if (!match) return false;
   return validDate(Number(match[1]), Number(match[2]), Number(match[3])) !== null;
 }
-export function resolveClockDate(month:number,day:number,receivedAtIso:string):string|null{
-  const received=new Date(receivedAtIso);
-  const year=Number(new Intl.DateTimeFormat("en",{timeZone:"Asia/Bangkok",year:"numeric"}).format(received));
-  const candidates=[year-1,year,year+1].map((y)=>validDate(y,month,day)).filter((d):d is Date=>d!==null);
-  if(!candidates.length)return null;
-  candidates.sort((a,b)=>Math.abs(a.getTime()-received.getTime())-Math.abs(b.getTime()-received.getTime()));
-  return isoDateInBangkok(candidates[0]);
-}
-export function dayDiff(aIso:string,bIso:string):number{
-  const a=new Date(`${aIso}T12:00:00+07:00`).getTime(),b=new Date(`${bIso}T12:00:00+07:00`).getTime();
-  return Math.round(Math.abs(a-b)/86400000);
-}
-export function minuteDiffSameDate(a:string,b:string):number{return Math.abs(minutesOf(a)-minutesOf(b));}
-export function weekdayShort(dateIso:string):string{return ["Sun","Mon","Tue","Wed","Thu","Fri","Sat"][new Date(`${dateIso}T12:00:00+07:00`).getUTCDay()]||"";}
 export function weekStartMonday(workDate:string):string{
   const d=new Date(`${workDate}T12:00:00+07:00`),dow=(d.getUTCDay()+6)%7;d.setUTCDate(d.getUTCDate()-dow);return d.toISOString().slice(0,10);
 }

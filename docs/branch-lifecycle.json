@@ -7,6 +7,14 @@
   "coverage": "Scoped remote observations, older registry records, and issue248 heads in one separately observed handoff clone. Other clones and live writer state are not fully inventoried. Selected #248 staging primary and preserved/excluded source disposition recorded incrementally; observations do not certify writer quiescence. Registry refresh time is top-level observed_at; per-record timestamps preserve older observations for sources not re-audited in this task.",
   "work_items": [
     {
+      "issue": 389,
+      "mode": "MANAGED",
+      "primary_branch": "codex/refactor-unused-time-helpers",
+      "target_branch": "main",
+      "coordination_chat": "MaliPang Superpowers and Ponytail code refactor (Codex)",
+      "reason": "DEV_OWNED cleanup of four shared time exports with no callers. Review and integrate through one PR to main."
+    },
+    {
       "issue": 386,
       "mode": "MANAGED",
       "primary_branch": "codex/refactor-test-config",
@@ -95,6 +103,19 @@
     }
   ],
   "branches": [
+    {
+      "scope": "remote",
+      "source": "canonical-github",
+      "branch": "codex/refactor-unused-time-helpers",
+      "source_sha": "c86cb20bbcec6bc7bbf668cd038e67e26466e66b",
+      "issues": [
+        389
+      ],
+      "pull_requests": [],
+      "status": "ACTIVE",
+      "observed_at": "2026-11-30T09:07:41Z",
+      "reason": "Dead-code cleanup from the Ponytail audit. Source SHA was observed on remote before this registry commit; integration requires CI and owner review."
+    },
     {
       "scope": "remote",
       "source": "canonical-github",

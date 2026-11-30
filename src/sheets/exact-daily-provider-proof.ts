@@ -1,6 +1,6 @@
 import type {Env,SheetsSyncJob} from '../types';
-import type {ContinuousSheetsReadPolicy} from './client';
-import {batchGetSheetEffectiveSerialValues,batchGetSheetFormulaValues,getSheetCellNumberFormats,getSheetGridInfo} from './client';
+import {getSheetCellNumberFormats,getSheetGridInfo} from './client';
+import {readEvidenceRange,type EvidenceRangeReadPolicy} from './exact-range-read';
 import {columnName,legacySourceWallet} from './daily-expense';
 import {encodeAtomicDailyPayload} from './atomic-daily-template';
 import {matchesCommittedDailyInsert} from './continuous-daily-write-evidence';
@@ -19,7 +19,7 @@ type HistoricalDailyReadback=Readonly<{fingerprint:string;receipt:HistoricalDail
 /** Read-only formula/effective and scoped target-format proof, not full CellData.
  * Notes, validation, protection and comment anchors are outside this proof.
  * Caller authenticates source and notice; success never grants mutation authority. */
-export async function proveDailyProviderPostimage(env:Env,job:SheetsSyncJob,operationToken:string,row:Evidence,source:StableExpenseSource,target:{sheet:string;sheetId:number},policy:ContinuousSheetsReadPolicy,stable:()=>boolean,readSource:()=>Promise<StableExpenseSource|null>,verifyNotice:()=>Promise<boolean>,allowExtraBlankTail:boolean,mark:(stage:string)=>void,repeatFormatAndReports=false,historical?:HistoricalDailyReadback):Promise<{snapshot:{formula:unknown[][];effective:unknown[][]}}|null>{
+export async function proveDailyProviderPostimage(env:Env,job:SheetsSyncJob,operationToken:string,row:Evidence,source:StableExpenseSource,target:{sheet:string;sheetId:number},policy:EvidenceRangeReadPolicy,stable:()=>boolean,readSource:()=>Promise<StableExpenseSource|null>,verifyNotice:()=>Promise<boolean>,allowExtraBlankTail:boolean,mark:(stage:string)=>void,repeatFormatAndReports=false,historical?:HistoricalDailyReadback):Promise<{snapshot:{formula:unknown[][];effective:unknown[][]}}|null>{
  const book=env.GOOGLE_SPREADSHEET_ID,db=env.DB,pin=env.EXACT_DAILY_HISTORICAL_RECEIPT_SHA256;
  const sameScope=historical?()=>stable()&&env.GOOGLE_SPREADSHEET_ID===book&&env.DB===db&&env.EXACT_DAILY_HISTORICAL_RECEIPT_SHA256===pin:stable;
  if(historical&&(!pin||!allowExtraBlankTail||
@@ -29,7 +29,7 @@ export async function proveDailyProviderPostimage(env:Env,job:SheetsSyncJob,oper
  mark('GRID');const grid=await getSheetGridInfo(env,target.sheet,policy),coords={sheetId:row.sheet_id,row:row.target_row,rowCount:row.before_rows,columnCount:row.before_columns};
  if(grid.sheetId!==row.sheet_id||grid.columnCount!==row.before_columns||grid.rowCount!==row.before_rows+(allowExtraBlankTail?2:1)||!sameScope())return null;
  const range=`'${target.sheet.replace(/'/g,"''")}'!A1:${columnName(grid.columnCount)}${grid.rowCount}`;
- const take=async()=>{const a=await getSheetGridInfo(env,target.sheet,policy),f=await batchGetSheetFormulaValues(env,[range],policy),e=await batchGetSheetEffectiveSerialValues(env,[range],policy),b=await getSheetGridInfo(env,target.sheet,policy);if(!sameScope()||JSON.stringify(a)!==JSON.stringify(grid)||JSON.stringify(b)!==JSON.stringify(grid)||f.length!==1||e.length!==1||f[0]!.length>grid.rowCount||e[0]!.length>grid.rowCount)throw Error('DAILY_POSITIVE_READ_UNVERIFIED');return {formula:f[0]!,effective:e[0]!};};
+ const take=async()=>{const a=await getSheetGridInfo(env,target.sheet,policy),f=await readEvidenceRange(env,[range],'FORMULA',policy),e=await readEvidenceRange(env,[range],'EFFECTIVE',policy),b=await getSheetGridInfo(env,target.sheet,policy);if(!sameScope()||JSON.stringify(a)!==JSON.stringify(grid)||JSON.stringify(b)!==JSON.stringify(grid)||f.length!==1||e.length!==1||f[0]!.length>grid.rowCount||e[0]!.length>grid.rowCount)throw Error('DAILY_POSITIVE_READ_UNVERIFIED');return {formula:f[0]!,effective:e[0]!};};
  mark('SNAPSHOT');const snapshot=await take(),payment=verifiedInsertDailyPayment(snapshot.formula,record.paymentKey,Number(date[1]),Number(date[2]),Number(date[3]));
  // This opt-in is reserved for a separately pinned incident where the old
  // append+insert batch left one extra blank row. Verify every cell before

@@ -2,10 +2,16 @@ import type {Env} from '../types';
 import {fetchWithTimeout} from '../shared/async';
 import {numberEnv} from '../shared/env';
 import {readSheetsBody} from './bounded-response';
-import type {ContinuousSheetsReadPolicy} from './client';
+import {batchGetSheetEffectiveSerialValues,batchGetSheetFormulaValues,type ContinuousSheetsReadPolicy} from './client';
 import {getGoogleAccessToken} from './google-auth';
 
 type BatchSheetValues={spreadsheetId?:string;valueRanges?:Array<{range?:string;majorDimension?:string;values?:unknown[][]}>};
+export type EvidenceRangeReadPolicy=ContinuousSheetsReadPolicy&{readonly exactRanges?:true};
+
+export function readEvidenceRange(env:Env,ranges:string[],mode:'FORMULA'|'EFFECTIVE',policy?:EvidenceRangeReadPolicy):Promise<unknown[][][]>{
+ if(policy?.exactRanges)return batchGetExactSheetValues(env,ranges,mode,policy);
+ return mode==='FORMULA'?batchGetSheetFormulaValues(env,ranges,policy):batchGetSheetEffectiveSerialValues(env,ranges,policy);
+}
 
 function normalizeSheetRange(value:unknown):string|null{
  if(typeof value!=='string')return null;

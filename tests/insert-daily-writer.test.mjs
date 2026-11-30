@@ -862,7 +862,7 @@ for(const lost of [false,true])test(`exact pre-dispatch DAILY resumes the origin
  const exact=require('../dist/sheets/exact-range-read.js');
  const server=require('../dist/admin/pre-dispatch-daily-recovery.js');
  const evidence=require('../dist/admin/pre-dispatch-daily-evidence.js');
- const originalPost=client.batchUpdateSpreadsheetWithReply,originalExact=exact.batchGetExactSheetValues;
+ const originalPost=client.batchUpdateSpreadsheetWithReply,originalExact=exact.batchGetExactSheetValues,originalEvidenceRange=exact.readEvidenceRange;
  const originalStyle=notice.stableNoticeStyleFingerprint,originalBegin=notice.beginStableNotice,originalEnd=notice.endStableNotice;
  const originalTime=Date.now,served='7bcb87a2-fe7b-47d0-ad16-f589cf1a377f';
  let noticeStatus='พักแก้ไฟล์',noticeStamp='2026-11-30 17:43:20',noticeWrites=0;
@@ -888,6 +888,7 @@ for(const lost of [false,true])test(`exact pre-dispatch DAILY resumes the origin
   const run=action=>server.operatePreDispatchDailyRecovery(h.env,{...request,action},served);
   exact.batchGetExactSheetValues=(env,ranges,mode,policy)=>
    (mode==='FORMULA'?client.batchGetSheetFormulaValues:client.batchGetSheetEffectiveSerialValues)(env,ranges,policy);
+  exact.readEvidenceRange=exact.batchGetExactSheetValues;
   notice.stableNoticeStyleFingerprint=async(_env,identity,status,stamp)=>
    identity==='fixture-notice'&&status===noticeStatus&&stamp===noticeStamp?'a'.repeat(64):null;
   client.batchUpdateSpreadsheetWithReply=async(env,requests,before,budget)=>{
@@ -942,7 +943,7 @@ for(const lost of [false,true])test(`exact pre-dispatch DAILY resumes the origin
   assert.equal(h.sqlite.prepare("SELECT count(*) n FROM stable_projection_writes WHERE state='VERIFIED'").get().n,3);
   assert.deepEqual({...h.sqlite.prepare("SELECT status,version FROM expense_events WHERE expense_id='exp_test'").get()},{status:'CONFIRMED',version:1});
  }finally{
-  Date.now=originalTime;exact.batchGetExactSheetValues=originalExact;client.batchUpdateSpreadsheetWithReply=originalPost;
+  Date.now=originalTime;exact.batchGetExactSheetValues=originalExact;exact.readEvidenceRange=originalEvidenceRange;client.batchUpdateSpreadsheetWithReply=originalPost;
   notice.stableNoticeStyleFingerprint=originalStyle;notice.beginStableNotice=originalBegin;notice.endStableNotice=originalEnd;h.close();
  }
 });

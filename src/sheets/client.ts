@@ -7,7 +7,6 @@ import { legacyOwnerMonthClosePersonalUseCells,ownerMonthClosePersonalUseCells,p
 import {readSheetsBody} from './bounded-response';
 import {parseMonthlyReportGrid} from './monthly-report-grid';
 import {reportBaselineDigest,type ReportGrid} from './monthly-report-baseline';
-import {batchGetExactSheetValues} from './exact-range-read';
 export class SheetsReadNetworkError extends Error{constructor(){super('SHEETS_READ_NETWORK');this.name='SheetsReadNetworkError';}}
 export class SheetsHttpError extends Error{
   constructor(public readonly status:number,message:string,public readonly retryAfterSeconds?:number){super(message);this.name="SheetsHttpError";}
@@ -39,7 +38,7 @@ export async function retryIdempotentRead(read:()=>Promise<Response>,allowInClai
 type BeforeSheetsMutationDispatch=()=>void|Promise<void>;
 /** Explicit opt-in for continuous expense operations. Other callers retain the
  * pre-existing read behavior, including their own retry and body handling. */
-export type ContinuousSheetsReadPolicy={readonly kind:'continuous-expense';readonly budget?:ReviewRequestBudget;readonly oauthLease?:GoogleOAuthLease;readonly postWriteRead?:true;readonly exactRanges?:true};
+export type ContinuousSheetsReadPolicy={readonly kind:'continuous-expense';readonly budget?:ReviewRequestBudget;readonly oauthLease?:GoogleOAuthLease;readonly postWriteRead?:true};
 export const continuousSheetsReadPolicy:ContinuousSheetsReadPolicy=Object.freeze({kind:'continuous-expense'});
 export type MonthlyGridReadOperation='GRID_METADATA_INITIAL'|'GRID_FULL_INITIAL'|'GRID_VALUES_FORMULA'|'GRID_VALUES_EFFECTIVE'|'GRID_FULL_REPEAT'|'GRID_METADATA_FINAL';
 /** Only PREVIEW uses this wrapper. The original error is never serialized. */
@@ -92,12 +91,10 @@ export async function batchGetSheetValues(env:Env,ranges:string[],readPolicy?:Co
   const data=await sheetsFetch(env,`/values:batchGet?${query.toString()}`,{method:"GET"},false,undefined,false,readPolicy).then(r=>r.json()) as{valueRanges?:Array<{values?:unknown[][]}>};return(data.valueRanges||[]).map(item=>item.values||[]);
 }
 export async function batchGetSheetEffectiveSerialValues(env:Env,ranges:string[],readPolicy?:ContinuousSheetsReadPolicy):Promise<unknown[][][]>{
-  if(readPolicy?.exactRanges)return batchGetExactSheetValues(env,ranges,'EFFECTIVE',readPolicy);
   if(!ranges.length)return[];const query=new URLSearchParams({valueRenderOption:'UNFORMATTED_VALUE',dateTimeRenderOption:'SERIAL_NUMBER'});for(const range of ranges)query.append('ranges',range);
   const data=await sheetsFetch(env,`/values:batchGet?${query.toString()}`,{method:'GET'},false,undefined,false,readPolicy).then(r=>r.json()) as {valueRanges?:Array<{values?:unknown[][]}>};return(data.valueRanges||[]).map(item=>item.values||[]);
 }
 export async function batchGetSheetFormulaValues(env:Env,ranges:string[],readPolicy?:ContinuousSheetsReadPolicy):Promise<unknown[][][]>{
-  if(readPolicy?.exactRanges)return batchGetExactSheetValues(env,ranges,'FORMULA',readPolicy);
   if(!ranges.length)return[];const query=new URLSearchParams({valueRenderOption:"FORMULA",dateTimeRenderOption:"FORMATTED_STRING"});for(const range of ranges)query.append("ranges",range);
   const data=await sheetsFetch(env,`/values:batchGet?${query.toString()}`,{method:"GET"},false,undefined,false,readPolicy).then(r=>r.json()) as{valueRanges?:Array<{values?:unknown[][]}>};return(data.valueRanges||[]).map(item=>item.values||[]);
 }

@@ -27,6 +27,7 @@ import {dailyPaddingStart,dailyPayloadDigest,dailySnapshotDigest,matchesCommitte
 import {capturePublicationBatchSnapshot,publicationSnapshotRange,type PublicationBatchSnapshot,type PublicationSnapshotSpec} from './publication-batch-snapshot';
 import {planPublicationSnapshot} from './publication-snapshot-plan';
 import {ReviewRequestBudget} from './review-request-budget';
+import {readEvidenceRange,type EvidenceRangeReadPolicy} from './exact-range-read';
 
 type Snapshot={formula:unknown[][];effective:unknown[][]};
 type Grid={sheetId:number;rowCount:number;columnCount:number};
@@ -67,8 +68,8 @@ async function verifyInsertedNumberFormats(env:Env,sheet:string,sheetId:number,r
 
 /** Formula cells in legacy X may evaluate to an ID even when their formula
  * text contains no ID. Return null for duplicates or unresolved values. */
-export async function readVerifiedLegacyDailyIds(env:Env,range:string,rowCount:number,entityKey:string,policy:ContinuousSheetsReadPolicy=continuousSheetsReadPolicy,captured?:{snapshot:PublicationBatchSnapshot;sheetId:number}):Promise<{formula:unknown[][];effective:unknown[][]}|null>{
- const [formula,effective]=captured?[[publicationSnapshotRange(captured.snapshot,captured.sheetId,1,rowCount,24,24,'FORMULA')],[publicationSnapshotRange(captured.snapshot,captured.sheetId,1,rowCount,24,24,'EFFECTIVE')]]:await Promise.all([batchGetSheetFormulaValues(env,[range],policy),batchGetSheetEffectiveSerialValues(env,[range],policy)]);
+export async function readVerifiedLegacyDailyIds(env:Env,range:string,rowCount:number,entityKey:string,policy:EvidenceRangeReadPolicy=continuousSheetsReadPolicy,captured?:{snapshot:PublicationBatchSnapshot;sheetId:number}):Promise<{formula:unknown[][];effective:unknown[][]}|null>{
+ const [formula,effective]=captured?[[publicationSnapshotRange(captured.snapshot,captured.sheetId,1,rowCount,24,24,'FORMULA')],[publicationSnapshotRange(captured.snapshot,captured.sheetId,1,rowCount,24,24,'EFFECTIVE')]]:await Promise.all([readEvidenceRange(env,[range],'FORMULA',policy),readEvidenceRange(env,[range],'EFFECTIVE',policy)]);
  const valid=(data:unknown[][][]):boolean=>Array.isArray(data)&&data.length===1&&Array.isArray(data[0])&&data[0]!.length<=rowCount&&data[0]!.every(r=>Array.isArray(r)&&r.length<=1&&(r[0]===undefined||r[0]===null||typeof r[0]==='string'||typeof r[0]==='boolean'||typeof r[0]==='number'&&Number.isFinite(r[0])));
  if(!Number.isSafeInteger(rowCount)||rowCount<1||!valid(formula)||!valid(effective))return null;
  const f=formula[0]!,e=effective[0]!,key=stableDailyExpenseKey(entityKey);

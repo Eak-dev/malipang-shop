@@ -73,7 +73,10 @@
   - [ ] Run the canonical canary lifecycle on the isolated workbook after release and provenance activation and before seeding A/B/C. Confirm and verify the synthetic expense, duplicate delivery and Undo through D1 and Sheets. Local reservation tests can model the prerequisite state, while the real UAT run must produce it from actual provider evidence.
   - [x] Implement and rehearse the isolated round-fence activation after the verified canary. Keep the canonical draft barrier closed by default. Install an activation path only with exact isolated prerequisites, and prove interrupted D1 activation by receipt.
   - [x] Bind B adoption, one DAILY dispatch, exact provider proof and paired Ready release to the sealed reservation. Rehearse losing both Google responses and recovering with a replacement Worker.
-  - [ ] Bind B to RAW, each DETAIL and FINAL. Verify the complete physical journal before C, with separate proofs for the attested PARKED path and result close.
+  - [x] Rehearse B through RAW, twelve distinct DETAIL items and FINAL. Keep one receipt per stage, and verify source, journal, provider projections, report and Ready before C.
+  - [x] Rehearse one reservation from completed B. Race four equivalent requests, drop acknowledgements and read the retained reservation from a replacement Worker.
+  - [x] Rehearse PARKED B while there is no lease or provider intent, and transfer the retained pause in the same D1 transaction that reserves C.
+  - [ ] Complete the scoped provider lifecycle for C from both reservation paths. Reconcile the four outcome classes and next operator command from independent live evidence.
   - [x] Set the `cross-month` fixture to one eligible Bangkok transaction month and specify a following readback month. For actual UAT, seal and reserve B in the original month, cross the boundary before readback and prove the read uses the reserved month. C is expected `NOT_STARTED` when it falls outside the current-month reservation gate. Test the timing and durable end-state on the real services.
   - [x] Wire and verify local `INSPECT_ORIGIN`, `PROBE_ORIGIN`, `SETTLE_ORIGIN` and `RECOVER_SETTLE`. Use the canonical provider proof and require an unrevoked approval for the exact Worker version, UAT binding and service principal. Check D1 UTC before provider reads and in the settlement batch. Resolve a lost settlement acknowledgement with a read pinned to the original round, fingerprint and preimage.
   - [x] Install the empty UAT-only Worker approval table on the exact isolated D1. Grant a real approval only after independent review of the deployed version, its bindings and the evidence of writer isolation. A read or operator-supplied boolean does not establish writer isolation.
@@ -127,3 +130,5 @@
 - [x] Rehearse v2 FINAL proof, paired Ready, atomic canary completion, and the isolated D1 round fence from the retained final-close receipt. Check report drift and lost acknowledgements.
 
 - [x] Install and read back the empty isolated schema through `0032`. Verify all 63 objects in this batch, both FINAL pause checks, no runtime evidence, all 17 serial barriers intact, no orphaned foreign keys and no deployed UAT Worker.
+
+- [x] Install and read back the empty isolated DAILY schema through `0036`. Verify no job, operation, receipt or grant was created and all 17 serial barriers remain closed.

@@ -1,6 +1,6 @@
 import {serialUatDigest,serialUatNamespace} from '../../scripts/issue348-serial-uat-plan.mjs';
 import {verifyReviewedDailyCancellation} from '../sheets/continuous-daily-cancel-positive-recovery';
-import {verifyReviewedLedgerProjection,type ScopedLedgerCancellationProof} from '../sheets/continuous-ledger-positive-recovery';
+import {verifyReviewedLedgerProjection,type ScopedLedgerProof} from '../sheets/continuous-ledger-positive-recovery';
 import {createGoogleOAuthLease} from '../sheets/google-auth';
 import {ReviewRequestBudget} from '../sheets/review-request-budget';
 import {stableNoticeStyleFingerprint} from '../sheets/stable-edit-notice';
@@ -162,7 +162,7 @@ export async function controlUatCanaryUndoProof(readOnly:boolean,env:UatCanaryUn
     if(!await authorize())return unknown;
     const oauthLease=await createGoogleOAuthLease(sheets,budget,60000);
     const policy={kind:'continuous-expense',budget,oauthLease,authorizeRead:authorize,authorizeOnceWithOAuthLease:true} as const;
-    const scoped:ScopedLedgerCancellationProof={
+    const scoped:ScopedLedgerProof={
         sourceRevision:target.source_revision,
         authorize,
         paused:async()=>await stableNoticeStyleFingerprint(sheets,target.notice_identity,'พักแก้ไฟล์',target.notice_stamp,

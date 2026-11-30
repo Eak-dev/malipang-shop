@@ -1,6 +1,6 @@
 import { pilotUuid } from '../admin/serial-pilot-identity';
 import { buildSerialUatFixture, serialUatDigest, serialUatNamespace } from '../../scripts/issue348-serial-uat-plan.mjs';
-import { seedSerialUatExpense } from './issue348-serial-seed';
+import { seedSerialUatExpense,serialUatExpenseIdentity } from './issue348-serial-seed';
 import { controlUatFixtureRound } from './issue348-serial-round';
 import { controlUatOrigin, type OriginAction } from './issue348-serial-origin';
 import { controlUatViews, viewsActions, type UatViewsEnv } from './issue348-serial-views';
@@ -15,9 +15,17 @@ import {adoptUatReservedBPause,readUatBAdoption,type UatAdoptionEnv} from './iss
 import {controlUatBDailySend,type UatBDailySendEnv} from './issue348-serial-b-daily-send';
 import {controlUatBDailyProof,type UatBDailyProofEnv} from './issue348-serial-b-daily-proof';
 import {controlUatBDailyReady,type UatBDailyReadyEnv} from './issue348-serial-b-daily-ready';
+import {controlUatBProjectionPause,type UatBProjectionPauseEnv} from './issue348-serial-b-projection-pause';
+import {controlUatBProjectionSend,type UatBProjectionSendEnv} from './issue348-serial-b-projection-send';
+import {controlUatBProjectionProof,type UatBProjectionProofEnv} from './issue348-serial-b-projection-proof';
+import {controlUatBProjectionReady,type UatBProjectionReadyEnv} from './issue348-serial-b-projection-ready';
+import {controlUatBFinal,type UatBFinalEnv} from './issue348-serial-b-final';
+import {controlUatBFinalClose,type UatBFinalCloseEnv} from './issue348-serial-b-final-close';
+import {controlUatReserveC,type UatReserveCEnv} from './issue348-serial-reserve-c';
+import {controlUatParkB,type UatParkBEnv} from './issue348-serial-park-b';
 import { controlUatCanarySetup,parseUatCanarySetupPath,type UatCanarySetupEnv } from './issue348-serial-canary-setup';
 
-interface IdentityEnv extends UatRoundFenceEnv, UatCutoverStartEnv, UatViewsEnv, UatReportStagesEnv, UatFinalizeEnv, UatProvenanceEnv, UatOriginDispatchEnv, UatReserveBEnv, UatCanarySetupEnv, UatAdoptionEnv, UatBDailySendEnv, UatBDailyProofEnv, UatBDailyReadyEnv {
+interface IdentityEnv extends UatRoundFenceEnv, UatCutoverStartEnv, UatViewsEnv, UatReportStagesEnv, UatFinalizeEnv, UatProvenanceEnv, UatOriginDispatchEnv, UatReserveBEnv, UatCanarySetupEnv, UatAdoptionEnv, UatBDailySendEnv, UatBDailyProofEnv, UatBDailyReadyEnv, UatBProjectionPauseEnv, UatBProjectionSendEnv, UatBProjectionProofEnv, UatBProjectionReadyEnv, UatBFinalEnv, UatBFinalCloseEnv, UatReserveCEnv, UatParkBEnv {
   ISSUE348_UAT_IDENTITY_ENABLED?: string;
   ISSUE348_UAT_IDENTITY_TOKEN?: string;
   ISSUE348_UAT_SEED_ENABLED?: string;
@@ -55,7 +63,7 @@ function identityResponse(row: IdentityRow, scope: string, state: 'FRESH' | 'EXI
   return reply(200, { state, roundId: row.round_id });
 }
 
-type FixtureAction = 'seed' | 'open' | 'read' | 'prepare' | 'prepared' | 'dispatch' | 'reserve-b' | 'read-b-reservation' | 'adopt-b' | 'read-b-adoption' | 'send-b-daily' | 'read-b-daily-send' | 'settle-b-daily' | 'read-b-daily-proof' | 'release-b-daily' | 'recover-b-daily-ready' | 'read-b-daily-ready' | OriginAction;
+type FixtureAction = 'seed' | 'open' | 'read' | 'prepare' | 'prepared' | 'dispatch' | 'reserve-b' | 'read-b-reservation' | 'adopt-b' | 'read-b-adoption' | 'send-b-daily' | 'read-b-daily-send' | 'settle-b-daily' | 'read-b-daily-proof' | 'release-b-daily' | 'recover-b-daily-ready' | 'read-b-daily-ready' | 'pause-b-projection' | 'read-b-projection-pause' | 'send-b-projection' | 'read-b-projection-send' | 'settle-b-projection' | 'read-b-projection-proof' | 'release-b-projection' | 'recover-b-projection-ready' | 'read-b-projection-ready' | 'verify-b-final' | 'read-b-final' | 'close-b-final' | 'recover-b-final-close' | 'read-b-final-close' | 'reserve-c' | 'read-c-reservation' | 'park-b-reserve-c' | 'read-parked-b-transfer' | OriginAction;
 const actions = new Map<string, FixtureAction>([
   ['/round-fixture/seed', 'seed'], ['/round-control/open', 'open'], ['/round-control/read', 'read'],
   ['/round-origin/inspect', 'inspect'], ['/round-origin/probe', 'probe'], ['/round-origin/settle', 'settle'],
@@ -66,6 +74,16 @@ const actions = new Map<string, FixtureAction>([
   ['/round-control/settle-b-daily','settle-b-daily'], ['/round-control/read-b-daily-proof','read-b-daily-proof'],
   ['/round-control/release-b-daily','release-b-daily'], ['/round-control/recover-b-daily-ready','recover-b-daily-ready'],
   ['/round-control/read-b-daily-ready','read-b-daily-ready'],
+  ['/round-control/pause-b-projection','pause-b-projection'], ['/round-control/read-b-projection-pause','read-b-projection-pause'],
+  ['/round-control/send-b-projection','send-b-projection'], ['/round-control/read-b-projection-send','read-b-projection-send'],
+  ['/round-control/settle-b-projection','settle-b-projection'], ['/round-control/read-b-projection-proof','read-b-projection-proof'],
+  ['/round-control/release-b-projection','release-b-projection'], ['/round-control/recover-b-projection-ready','recover-b-projection-ready'],
+  ['/round-control/read-b-projection-ready','read-b-projection-ready'],
+  ['/round-control/verify-b-final','verify-b-final'], ['/round-control/read-b-final','read-b-final'],
+  ['/round-control/close-b-final','close-b-final'], ['/round-control/recover-b-final-close','recover-b-final-close'],
+  ['/round-control/read-b-final-close','read-b-final-close'],
+  ['/round-control/reserve-c','reserve-c'], ['/round-control/read-c-reservation','read-c-reservation'],
+  ['/round-control/park-b-reserve-c','park-b-reserve-c'], ['/round-control/read-parked-b-transfer','read-parked-b-transfer'],
 ]);
 
 async function fixtureAction(action: FixtureAction, request: Request, env: IdentityEnv, runKey: string, scope: string,
@@ -154,12 +172,33 @@ async function fixtureAction(action: FixtureAction, request: Request, env: Ident
     if(action==='dispatch'&&(!('receipt'in result)||result.receipt?.state!=='IN_FLIGHT'))return reply(503,{error:'ORIGIN_DISPATCH_UNVERIFIED'});
     return 'receipt' in result ? reply(200, result.receipt) : failed(result.error);
   }
+  const parkB=action==='park-b-reserve-c'||action==='read-parked-b-transfer';
+  if(parkB||action==='reserve-c'||action==='read-c-reservation'){
+    const code=parkB?'PARK_B_TRANSFER':'C_RESERVATION';
+    const grantId=request.headers.get('x-uat-c-grant-id')??'',bJobId=request.headers.get('x-uat-b-job-id')??'';
+    const cJobId=request.headers.get('x-uat-c-job-id')??'';
+    if(![grantId,bJobId,cJobId].every(id=>pilotUuid.test(id)))return reply(400,{error:`${code}_INPUT_INVALID`});
+    const expense=fixture.plan.expenses.find(member=>member.role==='C');
+    if(!expense||parkB&&!['safe-hold','four-statuses'].includes(caseId))return failed(`${code}_NOT_READY`);
+    const {expenseId:cExpenseId}=await serialUatExpenseIdentity(saved.namespace,roundId,expense);
+    const pin={roundId,bJobId,cJobId,cExpenseId,grantId,binding,month,fingerprint};
+    const result=parkB?await controlUatParkB(action==='read-parked-b-transfer',env,pin):
+      await controlUatReserveC(action==='read-c-reservation',env,pin);
+    if(result.state==='NOT_READY')return failed(`${code}_NOT_READY`);
+    return result.state==='UNKNOWN'?reply(503,{error:`${code}_UNVERIFIED`}):reply(200,{...result,workerVersion:version});
+  }
   const readyAction=action==='release-b-daily'?'write':action==='recover-b-daily-ready'?'recover':action==='read-b-daily-ready'?'read':null;
-  if(readyAction||action==='adopt-b'||action==='read-b-adoption'||action==='send-b-daily'||action==='read-b-daily-send'||
+  const pausing=action==='pause-b-projection'||action==='read-b-projection-pause';
+  const ledgerSend=action==='send-b-projection'||action==='read-b-projection-send';
+  const ledgerProof=action==='settle-b-projection'||action==='read-b-projection-proof';
+  const ledgerReadyAction=action==='release-b-projection'?'write':action==='recover-b-projection-ready'?'recover':action==='read-b-projection-ready'?'read':null;
+  const finalProof=action==='verify-b-final'||action==='read-b-final';
+  const finalClose=action==='close-b-final'?'write':action==='recover-b-final-close'?'recover':action==='read-b-final-close'?'read':null;
+  if(finalClose||finalProof||ledgerReadyAction||ledgerProof||ledgerSend||pausing||readyAction||action==='adopt-b'||action==='read-b-adoption'||action==='send-b-daily'||action==='read-b-daily-send'||
      action==='settle-b-daily'||action==='read-b-daily-proof'){
     const adopting=action==='adopt-b'||action==='read-b-adoption';
     const proving=action==='settle-b-daily'||action==='read-b-daily-proof';
-    const code=readyAction?'B_DAILY_READY':adopting?'B_ADOPTION':proving?'B_DAILY_PROOF':'B_DAILY_SEND';
+    const code=finalClose?'B_FINAL_CLOSE':finalProof?'B_FINAL':ledgerReadyAction?'B_PROJECTION_READY':ledgerProof?'B_PROJECTION_PROOF':ledgerSend?'B_PROJECTION_SEND':pausing?'B_PROJECTION_PAUSE':readyAction?'B_DAILY_READY':adopting?'B_ADOPTION':proving?'B_DAILY_PROOF':'B_DAILY_SEND';
     const grantId=request.headers.get('x-uat-b-grant-id')??'',jobId=request.headers.get('x-uat-b-job-id')??'';
     if(!pilotUuid.test(grantId)||!pilotUuid.test(jobId))return reply(400,{error:`${code}_INPUT_INVALID`});
     const chosen=await db.prepare(`SELECT j.entity_key,j.trace_id FROM serial_pilot_round_items i
@@ -168,6 +207,36 @@ async function fixtureAction(action: FixtureAction, request: Request, env: Ident
       WHERE i.round_id=? AND i.ordinal=0 AND i.job_id=?`).bind(workbook,fingerprint,roundId,jobId).first<{entity_key:string;trace_id:string}>();
     if(!chosen)return failed(`${code}_NOT_READY`);
     const pin={roundId,jobId,grantId,binding};
+    if(finalClose){
+      const result=await controlUatBFinalClose(finalClose,env,{...pin,month});
+      if(result.state==='NOT_READY')return failed('B_FINAL_CLOSE_NOT_READY');
+      return result.state==='UNKNOWN'?reply(503,{error:'B_FINAL_CLOSE_UNVERIFIED'}):reply(200,{...result,workerVersion:version});
+    }
+    if(finalProof){
+      const result=await controlUatBFinal(action==='read-b-final',env,{...pin,month});
+      if(result.state==='NOT_READY')return failed('B_FINAL_NOT_READY');
+      return result.state==='UNKNOWN'?reply(503,{error:'B_FINAL_UNVERIFIED'}):reply(200,{...result,workerVersion:version});
+    }
+    if(ledgerReadyAction){
+      const result=await controlUatBProjectionReady(ledgerReadyAction,env,{...pin,month});
+      if(result.state==='NOT_READY')return failed('B_PROJECTION_READY_NOT_READY');
+      return result.state==='UNKNOWN'?reply(503,{error:'B_PROJECTION_READY_UNVERIFIED'}):reply(200,{...result,workerVersion:version});
+    }
+    if(ledgerProof){
+      const result=await controlUatBProjectionProof(action==='read-b-projection-proof',env,{...pin,month});
+      if(result.state==='NOT_READY')return failed('B_PROJECTION_PROOF_NOT_READY');
+      return result.state==='UNKNOWN'?reply(503,{error:'B_PROJECTION_PROOF_UNVERIFIED'}):reply(200,{...result,workerVersion:version});
+    }
+    if(ledgerSend){
+      const result=await controlUatBProjectionSend(action==='read-b-projection-send',env,{...pin,month});
+      if(result.state==='NOT_READY')return failed('B_PROJECTION_SEND_NOT_READY');
+      return result.state==='UNKNOWN'?reply(503,{error:'B_PROJECTION_SEND_UNVERIFIED'}):reply(200,{...result,workerVersion:version});
+    }
+    if(pausing){
+      const result=await controlUatBProjectionPause(action==='read-b-projection-pause',env,{...pin,month});
+      if(result.state==='NOT_READY')return failed('B_PROJECTION_PAUSE_NOT_READY');
+      return result.state==='UNKNOWN'?reply(503,{error:'B_PROJECTION_PAUSE_UNVERIFIED'}):reply(200,{...result,workerVersion:version});
+    }
     if(readyAction){
       const result=await controlUatBDailyReady(readyAction,env,{...pin,month});
       if(result.state==='NOT_READY')return failed('B_DAILY_READY_NOT_READY');
@@ -338,10 +407,18 @@ export default {
     } catch {
       const error = action === 'seed' ? 'SEED_UNVERIFIED' : action === 'open' || action === 'read' ? 'OPEN_UNVERIFIED' :
         action === 'dispatch' || action === 'prepare' || action === 'prepared' ? 'ORIGIN_DISPATCH_UNVERIFIED' :
+        action === 'park-b-reserve-c' || action === 'read-parked-b-transfer' ? 'PARK_B_TRANSFER_UNVERIFIED' :
+        action === 'reserve-c' || action === 'read-c-reservation' ? 'C_RESERVATION_UNVERIFIED' :
         action === 'reserve-b' || action === 'read-b-reservation' ? 'B_RESERVATION_UNVERIFIED' :
         action === 'adopt-b' || action === 'read-b-adoption' ? 'B_ADOPTION_UNVERIFIED' :
         action === 'send-b-daily' || action === 'read-b-daily-send' ? 'B_DAILY_SEND_UNVERIFIED' :
         action === 'settle-b-daily' || action === 'read-b-daily-proof' ? 'B_DAILY_PROOF_UNVERIFIED' :
+        action === 'close-b-final' || action === 'recover-b-final-close' || action === 'read-b-final-close' ? 'B_FINAL_CLOSE_UNVERIFIED' :
+        action === 'verify-b-final' || action === 'read-b-final' ? 'B_FINAL_UNVERIFIED' :
+        action === 'release-b-projection' || action === 'recover-b-projection-ready' || action === 'read-b-projection-ready' ? 'B_PROJECTION_READY_UNVERIFIED' :
+        action === 'settle-b-projection' || action === 'read-b-projection-proof' ? 'B_PROJECTION_PROOF_UNVERIFIED' :
+        action === 'send-b-projection' || action === 'read-b-projection-send' ? 'B_PROJECTION_SEND_UNVERIFIED' :
+        action === 'pause-b-projection' || action === 'read-b-projection-pause' ? 'B_PROJECTION_PAUSE_UNVERIFIED' :
         action === 'release-b-daily' || action === 'recover-b-daily-ready' || action === 'read-b-daily-ready' ? 'B_DAILY_READY_UNVERIFIED' :
         action === 'settle' ? 'SETTLEMENT_UNVERIFIED' : action ? 'ORIGIN_UNVERIFIED' : 'IDENTITY_UNVERIFIED';
       return reply(503, { error });

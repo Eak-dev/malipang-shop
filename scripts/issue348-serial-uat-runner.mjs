@@ -565,10 +565,41 @@ export async function runSerialUatIdentity(action, env, fetchImpl = fetch) {
   const viewOperation=viewActions.get(action);
   if(viewOperation)return runViews(viewOperation,env,fetchImpl);
   const originActions = ['DISPATCH_ORIGIN', 'RESUME_ORIGIN_DISPATCH', 'INSPECT_ORIGIN', 'PROBE_ORIGIN', 'SETTLE_ORIGIN', 'RECOVER_SETTLE'];
-  const bActions={ADOPT_B:'adopt-b',RECOVER_B_ADOPTION:'read-b-adoption',DISPATCH_B_DAILY:'send-b-daily',RECOVER_B_DAILY_SEND:'read-b-daily-send',
-    SETTLE_B_DAILY:'settle-b-daily',READ_B_DAILY_PROOF:'read-b-daily-proof',
-    RELEASE_B_DAILY:'release-b-daily',RECOVER_B_DAILY_READY:'recover-b-daily-ready',READ_B_DAILY_READY:'read-b-daily-ready'};
-  const fixtureActions = ['SEED_FIXTURE', 'OPEN_ROUND', 'RECOVER_OPEN', 'RESERVE_B', 'RECOVER_B_RESERVATION', ...Object.keys(bActions), ...originActions];
+  const bSteps=[
+    {code:'B_ADOPTION',receiptVersion:'adoptionWorkerVersion',states:['ADOPTION_RECORDED'],read:'read-b-adoption',
+      actions:{ADOPT_B:'adopt-b',RECOVER_B_ADOPTION:'read-b-adoption'}},
+    {code:'B_DAILY_SEND',receiptVersion:'sendWorkerVersion',states:['ACCEPTED','IN_FLIGHT'],read:'read-b-daily-send',
+      actions:{DISPATCH_B_DAILY:'send-b-daily',RECOVER_B_DAILY_SEND:'read-b-daily-send'}},
+    {code:'B_DAILY_PROOF',receiptVersion:'proofWorkerVersion',states:['VERIFIED'],read:'read-b-daily-proof',digest:'proofSha256',
+      actions:{SETTLE_B_DAILY:'settle-b-daily',READ_B_DAILY_PROOF:'read-b-daily-proof'}},
+    {code:'B_DAILY_READY',receiptVersion:'readyWorkerVersion',states:['RELEASED','IN_FLIGHT'],read:'read-b-daily-ready',
+      recovery:'recover-b-daily-ready',
+      actions:{RELEASE_B_DAILY:'release-b-daily',RECOVER_B_DAILY_READY:'recover-b-daily-ready',READ_B_DAILY_READY:'read-b-daily-ready'}},
+    {code:'B_PROJECTION_PAUSE',receiptVersion:'pauseWorkerVersion',states:['PAUSE_RECORDED','ADMITTED'],read:'read-b-projection-pause',
+      projections:['DETAIL','FINAL'],actions:{PAUSE_B_PROJECTION:'pause-b-projection',READ_B_PROJECTION_PAUSE:'read-b-projection-pause'}},
+    {code:'B_PROJECTION_SEND',receiptVersion:'sendWorkerVersion',states:['VERIFIED','IN_FLIGHT'],read:'read-b-projection-send',
+      projections:['DETAIL'],digest:'preimageSha256',
+      actions:{DISPATCH_B_PROJECTION:'send-b-projection',READ_B_PROJECTION_SEND:'read-b-projection-send'}},
+    {code:'B_PROJECTION_PROOF',receiptVersion:'proofWorkerVersion',states:['VERIFIED'],read:'read-b-projection-proof',
+      projections:['DETAIL'],digest:'preimageSha256',
+      actions:{SETTLE_B_PROJECTION:'settle-b-projection',READ_B_PROJECTION_PROOF:'read-b-projection-proof'}},
+    {code:'B_PROJECTION_READY',receiptVersion:'readyWorkerVersion',states:['RELEASED','IN_FLIGHT'],read:'read-b-projection-ready',
+      recovery:'recover-b-projection-ready',projections:['DETAIL'],
+      actions:{RELEASE_B_PROJECTION:'release-b-projection',RECOVER_B_PROJECTION_READY:'recover-b-projection-ready',
+        READ_B_PROJECTION_READY:'read-b-projection-ready'}},
+    {code:'B_FINAL',receiptVersion:'proofWorkerVersion',states:['VERIFIED'],read:'read-b-final',digest:'proofSha256',
+      actions:{VERIFY_B_FINAL:'verify-b-final',READ_B_FINAL:'read-b-final'}},
+    {code:'B_FINAL_CLOSE',receiptVersion:'closeWorkerVersion',states:['COMPLETED','IN_FLIGHT'],read:'read-b-final-close',
+      recovery:'recover-b-final-close',digest:'proofSha256',digestStates:['COMPLETED','IN_FLIGHT'],
+      actions:{CLOSE_B_FINAL:'close-b-final',RECOVER_B_FINAL_CLOSE:'recover-b-final-close',READ_B_FINAL_CLOSE:'read-b-final-close'}},
+    {code:'C_RESERVATION',receiptVersion:'reservationWorkerVersion',states:['RESERVED'],read:'read-c-reservation',successor:true,
+      actions:{RESERVE_C:'reserve-c',RECOVER_C_RESERVATION:'read-c-reservation'}},
+    {code:'PARK_B_TRANSFER',receiptVersion:'reservationWorkerVersion',states:['RESERVED'],read:'read-parked-b-transfer',successor:true,
+      predecessorState:'PARKED',actions:{PARK_B_AND_RESERVE_C:'park-b-reserve-c',RECOVER_C_AFTER_PARK_B:'read-parked-b-transfer'}},
+  ];
+  const bStep=bSteps.find(step=>Object.hasOwn(step.actions,action));
+  const fixtureActions=['SEED_FIXTURE','OPEN_ROUND','RECOVER_OPEN','RESERVE_B','RECOVER_B_RESERVATION',
+    ...bSteps.flatMap(step=>Object.keys(step.actions)),...originActions];
   if (!['CLAIM_IDENTITY', 'RECOVER_IDENTITY', ...fixtureActions].includes(action)) throw new IdentityError('INPUT_INVALID');
   const { origin, headers } = runnerIdentity(env);
 
@@ -671,37 +702,51 @@ export async function runSerialUatIdentity(action, env, fetchImpl = fetch) {
       }
     }
 
-    if(Object.hasOwn(bActions,action)){
-      const adopting=action==='ADOPT_B'||action==='RECOVER_B_ADOPTION';
-      const proving=action==='SETTLE_B_DAILY'||action==='READ_B_DAILY_PROOF';
-      const releasing=['RELEASE_B_DAILY','RECOVER_B_DAILY_READY','READ_B_DAILY_READY'].includes(action);
-      const code=releasing?'B_DAILY_READY':adopting?'B_ADOPTION':proving?'B_DAILY_PROOF':'B_DAILY_SEND';
-      const readOnly=bActions[action].startsWith('read'),grantId=env[`ISSUE348_UAT_${code}_GRANT_ID`];
-      const jobId=env.ISSUE348_UAT_B_JOB_ID,fingerprint=env.ISSUE348_UAT_ORIGIN_FINGERPRINT;
+    if(bStep){
+      const {code,states,receiptVersion,projections}=bStep;
+      const operation=bStep.actions[action],grantId=env[`ISSUE348_UAT_${code}_GRANT_ID`];
+      const bJobId=env.ISSUE348_UAT_B_JOB_ID,fingerprint=env.ISSUE348_UAT_ORIGIN_FINGERPRINT;
+      const jobId=bStep.successor?env.ISSUE348_UAT_C_JOB_ID:bJobId;
       const isolation=env.ISSUE348_UAT_B_ADOPTION_ISOLATION_SHA256,expiresAt=env.ISSUE348_UAT_B_ADOPTION_EXPIRES_AT;
-      if(!uuid.test(grantId??'')||!uuid.test(jobId??'')||!digest.test(fingerprint??'')||
+      if(!uuid.test(grantId??'')||!uuid.test(jobId??'')||!uuid.test(bJobId??'')||(bStep.successor&&jobId===bJobId)||!digest.test(fingerprint??'')||
         (action==='ADOPT_B'&&(!digest.test(isolation??'')||!Number.isFinite(Date.parse(expiresAt))||new Date(expiresAt).toISOString()!==expiresAt)))
         throw new IdentityError('INPUT_INVALID');
-      const read=async(operation)=>{
-        const authorizeAdoption=operation==='adopt-b';
-        const response=await fixtureRequest(`/round-control/${operation}`,{'x-uat-b-grant-id':grantId,'x-uat-b-job-id':jobId,
-          'x-uat-origin-fingerprint':fingerprint,...(authorizeAdoption?{'x-uat-b-isolation-sha256':isolation,'x-uat-b-grant-expires-at':expiresAt}:{})},
-          operation.startsWith('read')?15000:120000);
+      const request=async endpoint=>{
+        const adopting=endpoint==='adopt-b';
+        const subject=bStep.successor?{'x-uat-c-grant-id':grantId,'x-uat-c-job-id':jobId}:{'x-uat-b-grant-id':grantId};
+        const response=await fixtureRequest(`/round-control/${endpoint}`,{...subject,'x-uat-b-job-id':bJobId,
+          'x-uat-origin-fingerprint':fingerprint,...(adopting?{'x-uat-b-isolation-sha256':isolation,'x-uat-b-grant-expires-at':expiresAt}:{})},
+          endpoint===bStep.read?15000:120000);
         if(response.status===401||response.status===403)throw new IdentityError('AUTH_DENIED');
         const result=await response.json().catch(()=>null);
-        if(!response.ok){const allowed=['SCOPE_CONFLICT','BINDING_CONFLICT','WORKER_VERSION_MISMATCH',`${code}_INPUT_INVALID`,`${code}_NOT_READY`];
-          throw new IdentityError(allowed.includes(result?.error)?result.error:`${code}_UNVERIFIED`);}
-        const receiptVersion=releasing?'readyWorkerVersion':adopting?'adoptionWorkerVersion':proving?'proofWorkerVersion':'sendWorkerVersion';
+        if(!response.ok){
+          const allowed=['SCOPE_CONFLICT','BINDING_CONFLICT','WORKER_VERSION_MISMATCH',`${code}_INPUT_INVALID`,`${code}_NOT_READY`];
+          throw new IdentityError(allowed.includes(result?.error)?result.error:`${code}_UNVERIFIED`);
+        }
         const recorded=result?.[receiptVersion];
-        const states=releasing?['RELEASED','IN_FLIGHT']:adopting?['ADOPTION_RECORDED']:proving?['VERIFIED']:['ACCEPTED','IN_FLIGHT'];
+        const needsDigest=bStep.digest&&(bStep.digestStates??['VERIFIED']).includes(result?.state);
+        const proof=needsDigest?result?.[bStep.digest]:undefined;
         if(!states.includes(result?.state)||result.roundId!==roundId||result.jobId!==jobId||result.workerVersion!==version||
-          !uuid.test(recorded??'')||proving&&!digest.test(result.proofSha256??'')||
-          !operation.startsWith('read')&&operation!=='recover-b-daily-ready'&&recorded!==version)throw new IdentityError(`${code}_UNVERIFIED`);
-        return {state:result.state,roundId,jobId,[receiptVersion]:recorded,...(proving?{proofSha256:result.proofSha256}:{})};
+          !uuid.test(recorded??'')||(bStep.successor&&result.predecessorJobId!==bJobId)||
+          (bStep.predecessorState&&result.predecessorState!==bStep.predecessorState)||(needsDigest&&!digest.test(proof??''))||
+          (endpoint!==bStep.read&&endpoint!==bStep.recovery&&recorded!==version))throw new IdentityError(`${code}_UNVERIFIED`);
+        const details={};
+        if(projections){
+          const {projection,stageIndex}=result;
+          if(!Number.isSafeInteger(stageIndex)||stageIndex<0||stageIndex>501||
+            (stageIndex===0?projection!=='EXPENSE_RAW':!projections.includes(projection)))
+            throw new IdentityError(`${code}_UNVERIFIED`);
+          Object.assign(details,{projection,stageIndex});
+        }
+        return {state:result.state,roundId,jobId,[receiptVersion]:recorded,...details,...(proof?{[bStep.digest]:proof}:{}),
+          ...(bStep.successor?{predecessorJobId:bJobId}:{}),
+          ...(bStep.predecessorState?{predecessorState:bStep.predecessorState}:{})};
       };
-      if(!readOnly){try{return await read(bActions[action]);}
-        catch(error){if(error instanceof IdentityError&&error.code!==`${code}_UNVERIFIED`)throw error;}}
-      try{return await read(releasing?'read-b-daily-ready':adopting?'read-b-adoption':proving?'read-b-daily-proof':'read-b-daily-send');}
+      if(operation!==bStep.read){
+        try{return await request(operation);}
+        catch(error){if(error instanceof IdentityError&&error.code!==`${code}_UNVERIFIED`)throw error;}
+      }
+      try{return await request(bStep.read);}
       catch(error){if(error instanceof IdentityError&&error.code!==`${code}_UNVERIFIED`)throw error;throw new IdentityError(`${code}_UNKNOWN`);}
     }
 

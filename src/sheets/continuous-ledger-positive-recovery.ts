@@ -19,7 +19,8 @@ import {resolveCarrierLedgerTarget,verifyCarrierLedgerSnapshot} from './atomic-e
 import {authenticateCarrierLedgerSnapshot} from './atomic-expense-ledger-auth';
 
 type Evidence={sheet_id:number;sheet_name:string;source_version:number;operation_token:string;cancel_source_fingerprint:string|null;marker:string;target_row:number;before_rows:number;write_mode:'REPLACE'|'APPEND';before_digest:string;payload_digest:string;confirmed_version:number;source_digest:string;projection_state:string;cancel_state:string|null;cancel_previous_version:number|null;cancel_preimage_digest:string|null;expense_status:string;expense_version:number;expense_updated_at:string;revision:number;notice_stamp:string;notice_identity:string};
-export interface ScopedLedgerCancellationProof {
+export interface ScopedLedgerProof {
+ kind?:'CONFIRM'|'CANCEL';
  sourceRevision:number;
  authorize:()=>Promise<boolean>;
  paused:()=>Promise<boolean>;
@@ -32,11 +33,11 @@ const integrity="(SELECT count(*) FROM sqlite_master WHERE type='trigger' AND ((
  * marker, immutable pre-dispatch digest and exact full-grid readback. This
  * only changes the exact journal to VERIFIED; job, claim and epoch remain
  * fenced. It never resends a missing or uncertain provider request. */
-export async function verifyReviewedLedgerProjection(env:Env,job:SheetsSyncJob,operationToken:string,projection:CarrierLedger,kind:'CONFIRM'|'CANCEL',itemId?:string,noticeMode:ReviewedNoticeMode='PAUSED',policy:ContinuousSheetsReadPolicy=continuousSheetsReadPolicy,authority:NormalNoticeAuthority='REVIEW',scoped?:ScopedLedgerCancellationProof):Promise<boolean>{
+export async function verifyReviewedLedgerProjection(env:Env,job:SheetsSyncJob,operationToken:string,projection:CarrierLedger,kind:'CONFIRM'|'CANCEL',itemId?:string,noticeMode:ReviewedNoticeMode='PAUSED',policy:ContinuousSheetsReadPolicy=continuousSheetsReadPolicy,authority:NormalNoticeAuthority='REVIEW',scoped?:ScopedLedgerProof):Promise<boolean>{
  const db=env.DB,book=env.GOOGLE_SPREADSHEET_ID;
  const scope=()=>JSON.stringify([env.GOOGLE_SPREADSHEET_ID,env.GOOGLE_SERVICE_ACCOUNT_EMAIL,env.GOOGLE_PRIVATE_KEY_BASE64,env.STABLE_PHASE1_ENABLED,env.STABLE_CANCELLATION_PREIMAGE_ENABLED,env.STABLE_RECOVERY_GATE_ENABLED,env.CONTINUOUS_DAILY_ENABLED,env.CONTINUOUS_DAILY_SHEET,env.CONTINUOUS_DAILY_SHEET_ID,env.CONTINUOUS_RAW_SHEET,env.CONTINUOUS_RAW_SHEET_ID,env.CONTINUOUS_DETAIL_SHEET,env.CONTINUOUS_DETAIL_SHEET_ID,env.SHEET_EXPENSE_DAILY,env.SHEET_EXPENSE_RAW,env.SHEET_PURCHASE_DETAILS,env.APP_ENV,env.RUNTIME_MODE]);
  const initial=scope(),stable=()=>env.DB===db&&scope()===initial;
- if(scoped&&(env.APP_ENV!=='uat'||env.RUNTIME_MODE!=='shadow'||kind!=='CANCEL'||noticeMode!=='PAUSED'||authority!=='REVIEW'||
+ if(scoped&&(env.APP_ENV!=='uat'||env.RUNTIME_MODE!=='shadow'||kind!==(scoped.kind??'CANCEL')||noticeMode!=='PAUSED'||authority!=='REVIEW'||
    !Number.isSafeInteger(scoped.sourceRevision)||!policy.oauthLease||!policy.authorizeRead||!policy.authorizeOnceWithOAuthLease||
    !await scoped.authorize()||!stable()))throw Error('LEDGER_POSITIVE_SCOPE');
  const paused=async(evidence:Evidence)=>scoped
@@ -58,7 +59,7 @@ export async function verifyReviewedLedgerProjection(env:Env,job:SheetsSyncJob,o
   AND ${integrity} AND ${stableSourceIntegrity} AND ${continuousDailyCutoverIntegrity} AND ${continuousReportCutoverIntegrity} AND ${continuousAdmissionIntegrity}
   AND NOT EXISTS(SELECT 1 FROM stable_projection_writes other WHERE other.spreadsheet_id=w.spreadsheet_id AND other.entity_type='EXPENSE' AND (other.entity_id=e.expense_id OR substr(other.entity_id,1,length(e.expense_id)+1)=e.expense_id||'|') AND other.state<>'VERIFIED' AND NOT(w.operation_kind='CONFIRM' AND other.entity_id=w.entity_id AND other.projection=w.projection AND other.operation_token=w.operation_token))
   AND NOT EXISTS(SELECT 1 FROM stable_expense_cancellation_writes other WHERE other.spreadsheet_id=w.spreadsheet_id AND other.entity_type='EXPENSE' AND (other.entity_id=e.expense_id OR substr(other.entity_id,1,length(e.expense_id)+1)=e.expense_id||'|') AND other.state<>'VERIFIED' AND NOT(w.operation_kind='CANCEL' AND other.entity_id=w.entity_id AND other.projection=w.projection AND other.operation_token=w.operation_token))`).bind(job.entityKey,book,entity,projection,kind,job.entityVersion,operationToken).first<Evidence>();
- if(scoped&&(!evidence||evidence.revision!==scoped.sourceRevision||evidence.cancel_state!=='IN_FLIGHT'))throw Error('LEDGER_POSITIVE_SCOPE');
+ if(scoped&&(!evidence||evidence.revision!==scoped.sourceRevision||(kind==='CANCEL'?evidence.cancel_state!=='IN_FLIGHT':!['IN_FLIGHT','VERIFIED'].includes(evidence.projection_state))))throw Error('LEDGER_POSITIVE_SCOPE');
  if(!evidence||evidence.sheet_id!==target.sheetId||evidence.sheet_name!==target.sheet||!evidence.notice_stamp||!evidence.notice_identity||!Number.isSafeInteger(evidence.revision)||!stable())return false;
  const source=kind==='CONFIRM'?await readReviewedLedgerExpenseSource(env,job,operationToken,projection,entity,authority):null;
  if(kind==='CONFIRM'&&(!source||source.digest!==evidence.source_digest||source.revision!==evidence.revision)||!stable())return false;
@@ -80,19 +81,34 @@ export async function verifyReviewedLedgerProjection(env:Env,job:SheetsSyncJob,o
  const latest=kind==='CONFIRM'?await readReviewedLedgerExpenseSource(env,job,operationToken,projection,entity,authority):null;
  if(kind==='CONFIRM'&&(!latest||!source||latest.digest!==source.digest||latest.revision!==source.revision||latest.fingerprint!==source.fingerprint)||JSON.stringify(await take())!==JSON.stringify(snapshot)||!await paused(evidence)||!stable())return false;
  const guard=`${integrity} AND ${stableSourceIntegrity} AND ${continuousDailyCutoverIntegrity} AND ${continuousReportCutoverIntegrity} AND ${continuousAdmissionIntegrity} AND EXISTS(SELECT 1 FROM stable_source_revision revision WHERE revision.singleton=1 AND revision.revision=?) AND EXISTS(SELECT 1 FROM expense_events e JOIN sync_jobs j ON j.entity_type='EXPENSE' AND j.entity_key=e.expense_id AND j.entity_version=e.version WHERE e.expense_id=? AND e.version=? AND e.status=? AND e.updated_at IS ? AND ${reviewedJobState('j',authority)}) AND EXISTS(SELECT 1 FROM stable_workbook_claims c JOIN stable_recovery_epochs epoch ON epoch.spreadsheet_id=c.spreadsheet_id JOIN stable_recovery_operations op ON op.epoch_id=epoch.epoch_id AND op.operation_token=c.operation_token WHERE c.spreadsheet_id=? AND c.operation_token=? AND ${reviewedClaimState('c',authority)} AND c.notice_stamp=? AND c.notice_identity=? AND epoch.state IN ('ARMED','REVIEW') AND epoch.target_type='EXPENSE' AND epoch.target_key=? AND epoch.target_version=? AND op.state='ADMITTED') AND EXISTS(SELECT 1 FROM continuous_ledger_write_evidence w WHERE w.spreadsheet_id=? AND w.entity_id=? AND w.projection=? AND w.operation_kind=? AND w.source_version=? AND w.operation_token=? AND w.cancel_source_fingerprint IS ? AND w.marker=? AND w.before_digest=? AND w.payload_digest=?) AND NOT EXISTS(SELECT 1 FROM stable_projection_writes other WHERE other.spreadsheet_id=? AND other.entity_type='EXPENSE' AND (other.entity_id=? OR substr(other.entity_id,1,length(?)+1)=?||'|') AND other.state<>'VERIFIED' AND NOT(?='CONFIRM' AND other.entity_id=? AND other.projection=? AND other.operation_token=?)) AND NOT EXISTS(SELECT 1 FROM stable_expense_cancellation_writes other WHERE other.spreadsheet_id=? AND other.entity_type='EXPENSE' AND (other.entity_id=? OR substr(other.entity_id,1,length(?)+1)=?||'|') AND other.state<>'VERIFIED' AND NOT(?='CANCEL' AND other.entity_id=? AND other.projection=? AND other.operation_token=?))`;
+ const changed=()=>db.prepare("SELECT CASE WHEN changes()=1 THEN 1 ELSE json_extract('invalid-json','$') END AS ok");
  const args=[evidence.revision,job.entityKey,job.entityVersion,kind==='CONFIRM'?'CONFIRMED':'CANCELLED',evidence.expense_updated_at,book,operationToken,evidence.notice_stamp,evidence.notice_identity,job.entityKey,job.entityVersion,book,entity,projection,kind,job.entityVersion,operationToken,evidence.cancel_source_fingerprint,evidence.marker,evidence.before_digest,evidence.payload_digest,book,job.entityKey,job.entityKey,job.entityKey,kind,entity,projection,operationToken,book,job.entityKey,job.entityKey,job.entityKey,kind,entity,projection,operationToken];
  if(kind==='CONFIRM'&&evidence.projection_state==='VERIFIED'||kind==='CANCEL'&&evidence.cancel_state==='VERIFIED'){
   const exact=kind==='CONFIRM'
    ?`EXISTS(SELECT 1 FROM stable_projection_writes p JOIN stable_expense_projection_preimages i ON i.spreadsheet_id=p.spreadsheet_id AND i.entity_type=p.entity_type AND i.entity_id=p.entity_id AND i.projection=p.projection AND i.sheet_id=p.sheet_id AND i.sheet_name=p.sheet_name AND i.source_version=p.source_version AND i.source_digest=p.source_digest WHERE p.spreadsheet_id=? AND p.entity_type='EXPENSE' AND p.entity_id=? AND p.projection=? AND p.sheet_id=? AND p.sheet_name=? AND p.source_version=? AND p.source_digest=? AND p.operation_token=? AND p.state='VERIFIED' AND i.preimage_width=26)`
    :`EXISTS(SELECT 1 FROM stable_expense_cancellation_writes c WHERE c.spreadsheet_id=? AND c.entity_type='EXPENSE' AND c.entity_id=? AND c.projection=? AND c.cancellation_version=? AND c.previous_version=? AND c.preimage_digest=? AND c.operation_token=? AND c.state='VERIFIED')`;
   const exactArgs=kind==='CONFIRM'?[book,entity,projection,target.sheetId,target.sheet,job.entityVersion,evidence.source_digest,operationToken]:[book,entity,projection,job.entityVersion,evidence.cancel_previous_version,evidence.cancel_preimage_digest,operationToken];
+  if(scoped){
+   if(!await scoped.authorize()||!stable())throw Error('LEDGER_POSITIVE_SCOPE');
+   const statements=[...scoped.guards(),
+    db.prepare(`SELECT CASE WHEN ${guard} AND ${exact} THEN 1 ELSE json_extract('invalid-json','$') END AS ok`).bind(...args,...exactArgs),
+    ...scoped.receipt()];
+   const results=await db.batch(statements);
+   return stable()&&results.length===statements.length&&results.every(row=>row.success===true);
+  }
   const retained=await db.prepare(`SELECT 1 AS ok WHERE ${guard} AND ${exact}`).bind(...args,...exactArgs).first<{ok:number}>();
   return stable()&&retained?.ok===1;
  }
  if(kind==='CONFIRM'){
   const preimage=await stableExpensePreimageStatement(env,{book,entity,projection,sheetId:target.sheetId,sheetName:target.sheet,version:job.entityVersion,sourceDigest:evidence.source_digest,row:snapshot.formula[evidence.target_row-1]??[],width:26});if(!preimage||!stable())return false;
-  const results=await db.batch([db.prepare(`UPDATE stable_projection_writes SET state='VERIFIED',updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE spreadsheet_id=? AND entity_type='EXPENSE' AND entity_id=? AND projection=? AND sheet_id=? AND sheet_name=? AND source_version=? AND source_digest=? AND operation_token=? AND state='IN_FLIGHT' AND ${guard}`).bind(book,entity,projection,target.sheetId,target.sheet,job.entityVersion,evidence.source_digest,operationToken,...args),preimage,db.prepare("SELECT CASE WHEN changes()=1 THEN 1 ELSE json_extract('invalid-json','$') END AS ok")]);
-  if(!stable()||results.length!==3||results.some(r=>r.success!==true)||Number(results[0]!.meta?.changes)!==1||Number(results[1]!.meta?.changes)!==1)throw Error('LEDGER_POSITIVE_VERIFY_UNCERTAIN');
+  const verify=db.prepare(`UPDATE stable_projection_writes SET state='VERIFIED',updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE spreadsheet_id=? AND entity_type='EXPENSE' AND entity_id=? AND projection=? AND sheet_id=? AND sheet_name=? AND source_version=? AND source_digest=? AND operation_token=? AND state='IN_FLIGHT' AND ${guard}`).bind(book,entity,projection,target.sheetId,target.sheet,job.entityVersion,evidence.source_digest,operationToken,...args);
+  if(scoped&&(!await scoped.authorize()||!stable()))throw Error('LEDGER_POSITIVE_SCOPE');
+  const guards=scoped?.guards()??[];
+  const statements=[...guards,verify,...scoped?[changed()]:[],preimage,changed(),...(scoped?.receipt()??[])];
+  const results=await db.batch(statements);
+  if(!stable()||results.length!==statements.length||results.some(r=>r.success!==true)||
+    Number(results[guards.length]?.meta?.changes)!==1||Number(results[guards.length+(scoped?2:1)]?.meta?.changes)!==1)
+   throw Error('LEDGER_POSITIVE_VERIFY_UNCERTAIN');
  }else{
   const verify=db.prepare(`UPDATE stable_expense_cancellation_writes SET state='VERIFIED',updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE spreadsheet_id=? AND entity_type='EXPENSE' AND entity_id=? AND projection=? AND cancellation_version=? AND previous_version=? AND preimage_digest=? AND operation_token=? AND state='IN_FLIGHT' AND ${guard}`).bind(book,entity,projection,job.entityVersion,evidence.cancel_previous_version,evidence.cancel_preimage_digest,operationToken,...args);
   if(scoped){

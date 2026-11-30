@@ -74,6 +74,8 @@ export type ScopedUatLedgerWrite={
  authorizeRead:()=>Promise<boolean>;
  paused:()=>Promise<boolean>;
  guards:()=>readonly D1PreparedStatement[];
+ reserveIntent?:readonly D1PreparedStatement[];
+ authorizeDispatch?:()=>Promise<boolean>;
 };
 
 /** Gated new-helper-sheet writer. No plain old RAW/detail row is changed.
@@ -167,13 +169,13 @@ export async function writeCarrierLedgerUnderClaim(env:Env,job:SheetsSyncJob,lea
   return guards;
  };
  if(!await authorized())throw Error('LEDGER_UAT_AUTHORITY');
- const approval=scopeGuards();
+ const approval=[...scopeGuards(),...(scoped?.reserveIntent??[])];
  const results=await db.batch([...approval,db.prepare(`INSERT INTO atomic_daily_marker_reservations(spreadsheet_id,sheet_id,marker,entity_id,source_version,operation_token,created_at) SELECT ?,?,?,?,?,?,strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE ${guarded} AND NOT EXISTS(SELECT 1 FROM atomic_daily_marker_reservations WHERE spreadsheet_id=? AND sheet_id=? AND marker=?)`).bind(book,sheetId,expectedMarker,entity,job.entityVersion,claim,...args,book,sheetId,expectedMarker),db.prepare(`INSERT INTO stable_projection_writes(spreadsheet_id,entity_type,entity_id,projection,sheet_id,sheet_name,source_version,source_digest,operation_token,state,updated_at) SELECT ?,'EXPENSE',?,?,?,?,?,?,?,'IN_FLIGHT',strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE changes()=1 AND ${guarded}`).bind(book,entity,projection,sheetId,sheet,job.entityVersion,source.digest,claim,...args),db.prepare(`INSERT INTO continuous_ledger_write_evidence(spreadsheet_id,entity_id,projection,operation_kind,sheet_id,sheet_name,source_version,operation_token,marker,target_row,before_rows,write_mode,before_digest,payload_digest,created_at) SELECT ?,?,?,'CONFIRM',?,?,?,?,?,?,?,?,?,?,strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE changes()=1 AND ${guarded}`).bind(book,entity,projection,sheetId,sheet,job.entityVersion,claim,markerValue,row,grid.rowCount,coordinates.mode,beforeDigest,payloadDigest,...args),db.prepare("SELECT CASE WHEN changes()=1 THEN 1 ELSE json_extract('invalid-json','$') END AS ok")]);
  const reservations=results.slice(approval.length);
  if(!stable()||reservations.length!==4||results.some(r=>r.success!==true)||Number(reservations[0]!.meta?.changes)!==1||Number(reservations[1]!.meta?.changes)!==1||Number(reservations[2]!.meta?.changes)!==1)throw Error('LEDGER_CARRIER_RESERVATION_UNCERTAIN');
  const appendCells=appending?ledgerCarrierAppendRequest(projection,sheetId,payload):undefined;
  const conditional={findReplace:{range:{sheetId,startRowIndex:row-1,endRowIndex:row,startColumnIndex:25,endColumnIndex:26},find:expectedMarker,replacement:payload,matchCase:true,matchEntireCell:true,searchByRegex:false,includeFormulas:false}};
- const reply=await batchUpdateSpreadsheetWithReply(env,[appending?appendCells:conditional],async()=>{if(!await sourceMatches())throw Error('LEDGER_CARRIER_PRE_DISPATCH_CHANGED');const current=await snapshot();if(publication&&JSON.stringify(current.batch)!==JSON.stringify(beforeBatch)||JSON.stringify(current.ledger)!==JSON.stringify(before)||!await verifyPublication(current.batch)||!await sourceMatches()||publication&&budget!.postReserved!==12||!await paused()||!await authorized())throw Error('LEDGER_CARRIER_PRE_DISPATCH_CHANGED');},publication||scoped?budget:undefined);
+ const reply=await batchUpdateSpreadsheetWithReply(env,[appending?appendCells:conditional],async()=>{if(!await sourceMatches())throw Error('LEDGER_CARRIER_PRE_DISPATCH_CHANGED');const current=await snapshot();if(publication&&JSON.stringify(current.batch)!==JSON.stringify(beforeBatch)||JSON.stringify(current.ledger)!==JSON.stringify(before)||!await verifyPublication(current.batch)||!await sourceMatches()||publication&&budget!.postReserved!==12||!await paused()||!await authorized()||scoped?.authorizeDispatch&&!await scoped.authorizeDispatch())throw Error('LEDGER_CARRIER_PRE_DISPATCH_CHANGED');},publication||scoped?budget:undefined);
  if(heldPost){budget!.releasePost();heldPost=false;}
  const replies=reply&&typeof reply==='object'?(reply as {replies?:Array<{findReplace?:{valuesChanged?:unknown;occurrencesChanged?:unknown;formulasChanged?:unknown}}>}).replies:undefined,change=replies?.[0]?.findReplace;
  if(!Array.isArray(replies)||replies.length!==1||!appending&&(!change||change.valuesChanged!==1||change.occurrencesChanged!==1||Number(change.formulasChanged??0)!==0))throw Error('LEDGER_CARRIER_OUTCOME_UNKNOWN');

@@ -75,7 +75,7 @@ header{font:600 15px/1.4 -apple-system,'Thonburi',sans-serif;letter-spacing:.045
 <footer><span>หลักฐาน &nbsp; <a href="https://github.com/Eak-dev/malipang-shop/blob/05fd3ebd3a0b04ab62e2eee85cfa8f4179315537/src/router/process-event.ts">ตัวแยกเหตุการณ์</a> · <a href="https://github.com/Eak-dev/malipang-shop/blob/05fd3ebd3a0b04ab62e2eee85cfa8f4179315537/src/vision/service.ts">การอ่านรูป</a> · <a href="https://github.com/Eak-dev/malipang-shop/blob/05fd3ebd3a0b04ab62e2eee85cfa8f4179315537/src/attendance/service.ts">ตัวจัดลำดับลงเวลา</a> · <a href="https://github.com/Eak-dev/malipang-shop/blob/05fd3ebd3a0b04ab62e2eee85cfa8f4179315537/docs/02_SHEET_MAPPING_TH.md">ผังแท็บ</a></span><span>2 / 8</span></footer>
 </section>
 <section id="p3" class="page">
-<header><span>MaliPang Backend V5.2</span><span>22 พ.ย. 2569 &nbsp; / &nbsp; 03</span></header>
+<header><span>MaliPang Backend V5.2</span><span>30 พ.ย. 2569 &nbsp; / &nbsp; 03</span></header>
 <h1>ค่าใช้จ่ายหนึ่งรายการเดินทางอย่างไร</h1><p class="lead">ตัวส่งคิวปกติแบบ stable ทำทีละขั้น แล้วคืนงานเดิมเข้าคิวจนตรวจครบทุกแถวที่ต้องเขียน</p>
 <div class="flow">
 <div class="row"><article class="node ">
@@ -109,6 +109,7 @@ header{font:600 15px/1.4 -apple-system,'Thonburi',sans-serif;letter-spacing:.045
 <div>
 <h4>แท็บรายละเอียดซื้อ</h4><p>รายละเอียดการซื้อ_ต่อเนื่อง</p></div></div>
 <p class="micro">#296 · ถ้า Undo ก่อน cutover ถือ claim ค้างอยู่ ตัวกู้ตรวจ D1 และชีต ส่งป้ายหนึ่งครั้ง อ่านผลกลับ แล้วพักรุ่น 1 และปิด claim ใน D1 batch เดียว ดู sequence 10</p>
+<p class="micro">#296 · DAILY หยุดก่อนส่ง → ตรวจกริดเดิมและแถวข้างเคียง → ส่ง marker เดิมครั้งเดียว → อ่านแถวและป้ายกลับ → ปล่อย claim และคืนงานเดิมเข้าคิว</p>
 <footer><span>หลักฐาน &nbsp; <a href="https://github.com/Eak-dev/malipang-shop/blob/05fd3ebd3a0b04ab62e2eee85cfa8f4179315537/src/expense/confirm.ts">การยืนยันค่าใช้จ่าย</a> · <a href="https://github.com/Eak-dev/malipang-shop/blob/05fd3ebd3a0b04ab62e2eee85cfa8f4179315537/src/sheets/stable-expense-job.ts">ตัวส่งงาน</a> · <a href="https://github.com/Eak-dev/malipang-shop/blob/05fd3ebd3a0b04ab62e2eee85cfa8f4179315537/src/sheets/insert-daily-writer.ts">การเขียน DAILY</a></span><span>3 / 8</span></footer>
 </section>
 <section id="p4" class="page">

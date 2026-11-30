@@ -1,7 +1,7 @@
 import type {Env,SheetsSyncJob} from '../types';
-import type {ContinuousSheetsReadPolicy} from './client';
 import {withProviderReadAuthority} from './approved-sheet-read';
-import {batchGetSheetEffectiveSerialValues,batchGetSheetFormulaValues,getSheetCellNumberFormats,getSheetGridInfo} from './client';
+import {getSheetCellNumberFormats,getSheetGridInfo} from './client';
+import {readEvidenceRange,type EvidenceRangeReadPolicy} from './exact-range-read';
 import {columnName,legacySourceWallet} from './daily-expense';
 import {encodeAtomicDailyPayload} from './atomic-daily-template';
 import {matchesCommittedDailyInsert} from './continuous-daily-write-evidence';
@@ -20,14 +20,14 @@ type HistoricalDailyReadback=Readonly<{fingerprint:string;receipt:HistoricalDail
 /** Read-only formula/effective and scoped target-format proof, not full CellData.
  * Notes, validation, protection and comment anchors are outside this proof.
  * Caller authenticates source and notice; success never grants mutation authority. */
-export async function proveDailyProviderPostimage(env:Env,job:SheetsSyncJob,operationToken:string,row:Evidence,source:StableExpenseSource,target:{sheet:string;sheetId:number},policy:ContinuousSheetsReadPolicy,stable:()=>boolean,readSource:()=>Promise<StableExpenseSource|null>,verifyNotice:()=>Promise<boolean>,allowExtraBlankTail:boolean|'either',mark:(stage:string)=>void,repeatFormatAndReports=false,historical?:HistoricalDailyReadback):Promise<{snapshot:{formula:unknown[][];effective:unknown[][]}}|null>{
+export async function proveDailyProviderPostimage(env:Env,job:SheetsSyncJob,operationToken:string,row:Evidence,source:StableExpenseSource,target:{sheet:string;sheetId:number},policy:EvidenceRangeReadPolicy,stable:()=>boolean,readSource:()=>Promise<StableExpenseSource|null>,verifyNotice:()=>Promise<boolean>,allowExtraBlankTail:boolean|'either',mark:(stage:string)=>void,repeatFormatAndReports=false,historical?:HistoricalDailyReadback):Promise<{snapshot:{formula:unknown[][];effective:unknown[][]}}|null>{
  const book=env.GOOGLE_SPREADSHEET_ID,db=env.DB,pin=env.EXACT_DAILY_HISTORICAL_RECEIPT_SHA256;
  const sameScope=historical?()=>stable()&&env.GOOGLE_SPREADSHEET_ID===book&&env.DB===db&&env.EXACT_DAILY_HISTORICAL_RECEIPT_SHA256===pin:stable;
  if(historical&&(!pin||allowExtraBlankTail!==true||
   row.source_version!==job.entityVersion||row.source_digest!==source.digest||row.operation_token!==operationToken||
   row.sheet_id!==target.sheetId||row.sheet_name!==target.sheet||!sameScope()))return null;
  const record=planStableExpenseProjections(source).record,date=/^(\d{4})-(\d{2})-(\d{2})$/.exec(record.transactionDate);if(!date||!paymentOptionForPair(record.paymentKey,record.sourceWallet))return null;
- const read=<T>(operation:(policy:ContinuousSheetsReadPolicy)=>Promise<T>)=>withProviderReadAuthority(env,policy,operation);
+ const read=<T>(operation:(policy:EvidenceRangeReadPolicy)=>Promise<T>)=>withProviderReadAuthority(env,policy,operation);
  const readGrid=()=>read(p=>getSheetGridInfo(env,target.sheet,p));
  const readFormat=()=>read(p=>getSheetCellNumberFormats(env,target.sheet,row.sheet_id,row.target_row,p));
  mark('GRID');const grid=await readGrid(),coords={sheetId:row.sheet_id,row:row.target_row,rowCount:row.before_rows,columnCount:row.before_columns};
@@ -36,8 +36,8 @@ export async function proveDailyProviderPostimage(env:Env,job:SheetsSyncJob,oper
  if(grid.sheetId!==row.sheet_id||grid.columnCount!==row.before_columns||!validGrowth||!sameScope())return null;
  const range=`'${target.sheet.replace(/'/g,"''")}'!A1:${columnName(grid.columnCount)}${grid.rowCount}`;
  const take=async()=>{
-  const a=await readGrid(),f=await read(p=>batchGetSheetFormulaValues(env,[range],p)),
-   e=await read(p=>batchGetSheetEffectiveSerialValues(env,[range],p)),b=await readGrid();
+  const a=await readGrid(),f=await read(p=>readEvidenceRange(env,[range],'FORMULA',p)),
+   e=await read(p=>readEvidenceRange(env,[range],'EFFECTIVE',p)),b=await readGrid();
   if(!sameScope()||JSON.stringify(a)!==JSON.stringify(grid)||JSON.stringify(b)!==JSON.stringify(grid)||f.length!==1||e.length!==1||f[0]!.length>grid.rowCount||e[0]!.length>grid.rowCount)throw Error('DAILY_POSITIVE_READ_UNVERIFIED');
   return {formula:f[0]!,effective:e[0]!};
  };

@@ -1,0 +1,73 @@
+name: Production historical anchor RAW mirror
+on:
+  workflow_dispatch:
+    inputs:
+      action:
+        type: choice
+        options: [PROBE, MIRROR, VERIFY, INSPECT]
+        required: true
+      expected_sha:
+        description: Exact approved main commit
+        type: string
+        required: true
+      expected_worker_version_sha256:
+        description: SHA-256 of the recovery Worker receiving 100% traffic
+        type: string
+        required: true
+      proof_sha256:
+        description: Proof returned by PROBE for this exact operation
+        type: string
+        required: false
+      backup_run_id:
+        description: Approved private backup and restore run for MIRROR or VERIFY
+        type: string
+        required: false
+      external_writers_fenced:
+        description: External writers stopped and prior provider requests drained
+        type: boolean
+        default: false
+      owner_supervising:
+        description: Owner supervising the entire operation
+        type: boolean
+        default: false
+      confirmation:
+        description: OWNER APPROVES HISTORICAL ANCHOR RAW <action> <sha7>
+        type: string
+        required: true
+
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: malipang-release-control
+  cancel-in-progress: false
+jobs:
+  mirror:
+    if: github.ref == 'refs/heads/main' && github.sha == inputs.expected_sha
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    environment: production
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ inputs.expected_sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with: {node-version: 22}
+      - name: Run exact historical RAW action
+        shell: bash
+        env:
+          EXPECTED_SHA: ${{ inputs.expected_sha }}
+          EXPECTED_WORKER_VERSION_SHA256: ${{ inputs.expected_worker_version_sha256 }}
+          ANCHOR_RAW_ACTION: ${{ inputs.action }}
+          ANCHOR_RAW_PROOF_SHA256: ${{ inputs.proof_sha256 }}
+          EXTERNAL_WRITERS_FENCED: ${{ inputs.external_writers_fenced }}
+          OWNER_SUPERVISING: ${{ inputs.owner_supervising }}
+          BACKUP_RUN_ID: ${{ inputs.backup_run_id }}
+          CONFIRMATION: ${{ inputs.confirmation }}
+          GITHUB_TOKEN: ${{ github.token }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          MALIPANG_ADMIN_TOKEN: ${{ secrets.MALIPANG_ADMIN_TOKEN }}
+          MALIPANG_HISTORICAL_ANCHOR_RAW_PIN: ${{ secrets.MALIPANG_HISTORICAL_ANCHOR_RAW_PIN }}
+        run: node scripts/prod-historical-anchor-raw.mjs | tee -a "$GITHUB_STEP_SUMMARY"

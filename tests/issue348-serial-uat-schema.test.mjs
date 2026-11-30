@@ -69,7 +69,7 @@ test('UAT schema check validates the full order and closed barriers purely in me
   assert.deepEqual(JSON.parse(invocation.stdout), {
     releaseMigrations: migrationFiles({ draft: false }).length,
     draftMigrations: 12,
-    uatMigrations: 20,
+    uatMigrations: 21,
     closedBarriers: 17,
     integrity: 'ok',
     foreignKeyViolations: 0,

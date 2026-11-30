@@ -165,3 +165,69 @@ test('only a completed exact canary with verified provider output can invoke rea
  health.readContinuousReportHealth=async(_env,expected)=>{assert.deepEqual(expected,{expenseId:c.expense_id,absent:true});return 'OK'};
  await h.run('VERIFY');assert.equal(h.sqlite.prepare('SELECT state FROM continuous_canary_operator').get().state,'VERIFIED');
  }finally{client.getSheetGridInfo=old.grid;client.batchGetSheetFormulaValues=old.formula;client.batchGetSheetEffectiveSerialValues=old.effective;health.readContinuousReportHealth=old.health;h.close()}});
+
+test('scoped canary Undo atomically checks provider and D1 authority and arms only the retained cancellation',async()=>{
+ const h=fixture();
+ try{
+  h.env.APP_ENV='uat';
+  await h.run('PREPARE');
+  await h.run('CONFIRM');
+  await h.run('ARM_CONFIRM');
+  const c=h.sqlite.prepare('SELECT * FROM continuous_canary_operator').get();
+  h.sqlite.exec("UPDATE sync_jobs SET status='COMPLETED' WHERE entity_version=1; UPDATE stable_recovery_epochs SET state='COMPLETE' WHERE state='ARMED'");
+  for(const [id,projection,sheetId,sheet] of [[c.expense_id,'DAILY',8,'new'],[c.expense_id,'EXPENSE_RAW',9,'raw_new'],
+    [c.expense_id+'|'+c.item_id,'DETAIL',10,'detail_new']]){
+   h.sqlite.prepare(`INSERT INTO stable_projection_writes(spreadsheet_id,entity_type,entity_id,projection,sheet_id,sheet_name,
+     source_version,source_digest,operation_token,state,updated_at) VALUES('book','EXPENSE',?,?,?,?,1,?,?,'IN_FLIGHT','now')`)
+     .run(id,projection,sheetId,sheet,'a'.repeat(64),'fixture-'+projection);
+   h.sqlite.prepare("UPDATE stable_projection_writes SET state='VERIFIED' WHERE entity_id=? AND projection=?").run(id,projection);
+  }
+  const epoch='canary_duplicate_fixture_undo';
+  h.sqlite.prepare("INSERT INTO stable_recovery_epochs VALUES(?,'book','ARMED','EXPENSE',?,1,'now','now')").run(epoch,c.expense_id);
+  h.sqlite.prepare("UPDATE continuous_canary_operator SET state='DUPLICATE_ARMED',duplicate_epoch_id=?").run(epoch);
+  h.sqlite.prepare("UPDATE stable_recovery_epochs SET state='COMPLETE' WHERE epoch_id=?").run(epoch);
+  h.sqlite.exec("UPDATE continuous_canary_operator SET state='DUPLICATE_SEEN'; UPDATE continuous_canary_operator SET state='DUPLICATE_VERIFIED'; CREATE TABLE fixture_undo_grant (allowed INTEGER); INSERT INTO fixture_undo_grant VALUES(0); CREATE TABLE fixture_undo_receipt (audit_id TEXT, epoch TEXT)");
+  const allowed=value=>h.sqlite.prepare('UPDATE fixture_undo_grant SET allowed=?').run(value);
+  const state=()=>h.sqlite.prepare('SELECT state FROM continuous_canary_operator').get().state;
+  const versions=()=>h.sqlite.prepare('SELECT entity_version FROM sync_jobs ORDER BY entity_version').all().map(job=>job.entity_version);
+  let verify=false,checks=0;
+  const authority={
+   valid:()=>true,
+   transactionGuard:()=>h.DB.prepare("SELECT CASE WHEN (SELECT allowed FROM fixture_undo_grant)=1 THEN 1 ELSE json_extract('invalid','$') END"),
+   verifyProvider:async()=>{checks++;return verify;},
+   executionReceipt:auditId=>[h.DB.prepare("INSERT INTO fixture_undo_receipt(audit_id) VALUES(?)").bind(auditId)],
+   armReceipt:epochId=>[h.DB.prepare("UPDATE fixture_undo_receipt SET epoch=? WHERE epoch IS NULL").bind(epochId)],
+  };
+  const undo=require('../dist/admin/continuous-canary-operator.js').operateUatCanaryUndo;
+  assert.equal(typeof undo,'function');
+  const run=action=>undo(h.env,action,c.expense_id,c.trace_id,authority);
+  await assert.rejects(run('UNDO'),/CANARY_PROVIDER_UNVERIFIED/);
+  assert.equal(state(),'DUPLICATE_VERIFIED');
+  verify=true;
+  await assert.rejects(run('UNDO'),/malformed JSON/);
+  assert.equal(state(),'DUPLICATE_VERIFIED');
+  assert.deepEqual(versions(),[1]);
+  allowed(1);
+  h.DB.failAfterCommit=true;
+  await assert.rejects(run('UNDO'),/fixture crash after commit/);
+  h.DB.failAfterCommit=false;
+  assert.equal(state(),'UNDONE');
+  assert.deepEqual(versions(),[1,2]);
+  await assert.rejects(run('UNDO'),/CANARY_UAT_UNDO_NOT_READY/);
+  assert.equal(checks,3);
+  allowed(0);
+  await assert.rejects(run('ARM'),/malformed JSON/);
+  assert.equal(state(),'UNDONE');
+  allowed(1);
+  await run('ARM');
+  assert.equal(state(),'ARMED_UNDO');
+  assert.deepEqual(versions(),[1,2]);
+  assert.equal(h.sqlite.prepare("SELECT COUNT(*) AS n FROM expense_audit_log WHERE action='UNDO'").get().n,1);
+  assert.equal(h.sqlite.prepare("SELECT COUNT(*) AS n FROM stable_recovery_epochs WHERE target_version=2 AND state='ARMED'").get().n,1);
+  assert.equal(h.sqlite.prepare("SELECT audit_id FROM fixture_undo_receipt").get().audit_id,
+    h.sqlite.prepare("SELECT audit_id FROM expense_audit_log WHERE action='UNDO'").get().audit_id);
+  assert.equal(h.sqlite.prepare("SELECT epoch FROM fixture_undo_receipt").get().epoch,
+    h.sqlite.prepare("SELECT epoch_id FROM stable_recovery_epochs WHERE target_version=2 AND state='ARMED'").get().epoch_id);
+  assert.equal(h.queue.length,0);
+ }finally{h.close();}
+});

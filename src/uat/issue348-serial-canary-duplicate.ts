@@ -22,13 +22,7 @@ const integrity=`(SELECT count(*) FROM sqlite_schema WHERE type='trigger' AND tb
 const unavailable={status:409,body:{error:'CANARY_DUPLICATE_NOT_READY'}};
 const unknown={status:503,body:{error:'CANARY_DUPLICATE_UNVERIFIED'}};
 
-export async function controlUatCanaryDuplicate(action:Action,env:UatCanaryDuplicateEnv,context:UatCanaryCutoverContext,
-  preimage:string|null,finalProof:string|null,expectedEpoch:string|null){
-  if(!preimage||!sha.test(preimage)||!finalProof||!sha.test(finalProof)||
-    (expectedEpoch!==null&&!duplicateEpoch.test(expectedEpoch))||((action==='deliver'||action==='verify')&&!expectedEpoch))
-    return {status:400,body:{error:'CANARY_DUPLICATE_INPUT_INVALID'}};
-  const {db,book,binding,proof,version,stable,readySql,readyArgs}=context;
-  const cutover=()=>db.prepare(readySql).bind(...readyArgs);
+export function canaryV1DuplicateReceipt(context:UatCanaryCutoverContext,preimage:string,finalProof:string){
   const {scopeArgs,operationScope}=canaryFinalClosureReceipt(context,preimage);
   const scope=`WITH final_pause AS (${operationScope})
     SELECT f.operation_token,f.job_id,f.epoch_id,f.source_digest,c.expense_id,c.trace_id,c.state,c.duplicate_epoch_id,e.state AS duplicate_state,f.source_revision
@@ -44,7 +38,17 @@ export async function controlUatCanaryDuplicate(action:Action,env:UatCanaryDupli
     LEFT JOIN stable_recovery_epochs e ON e.epoch_id=c.duplicate_epoch_id AND e.spreadsheet_id=c.spreadsheet_id
       AND e.target_type=j.entity_type AND e.target_key=j.entity_key AND e.target_version=j.entity_version
     WHERE ${integrity} AND NOT EXISTS(SELECT 1 FROM stable_workbook_claims w WHERE w.operation_token=f.operation_token)`;
-  const bound=[...scopeArgs,finalProof];
+  return {scope,bound:[...scopeArgs,finalProof]};
+}
+
+export async function controlUatCanaryDuplicate(action:Action,env:UatCanaryDuplicateEnv,context:UatCanaryCutoverContext,
+  preimage:string|null,finalProof:string|null,expectedEpoch:string|null){
+  if(!preimage||!sha.test(preimage)||!finalProof||!sha.test(finalProof)||
+    (expectedEpoch!==null&&!duplicateEpoch.test(expectedEpoch))||((action==='deliver'||action==='verify')&&!expectedEpoch))
+    return {status:400,body:{error:'CANARY_DUPLICATE_INPUT_INVALID'}};
+  const {db,book,binding,proof,version,stable,readySql,readyArgs}=context;
+  const cutover=()=>db.prepare(readySql).bind(...readyArgs);
+  const {scope,bound}=canaryV1DuplicateReceipt(context,preimage,finalProof);
   type Row={operation_token:string;job_id:string;epoch_id:string;source_digest:string;expense_id:string;trace_id:string;state:string;duplicate_epoch_id:string|null;
     duplicate_state:string|null;source_revision:number};
   const read=async()=>{

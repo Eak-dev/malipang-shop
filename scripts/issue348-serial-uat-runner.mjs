@@ -431,36 +431,45 @@ async function runCanaryFinal(phase,env,fetchImpl){
 }
 
 const canaryDuplicateEpoch=/^canary_duplicate_[a-f0-9]{32}$/;
-const canaryDuplicateActions=new Map([
+const canaryUndoEpoch=/^canary_epoch_[a-f0-9]{32}$/;
+const canaryFollowupActions=new Map([
   ['ARM_CANARY_DUPLICATE',{phase:'arm',states:['DUPLICATE_ARMED','DUPLICATE_SEEN','DUPLICATE_VERIFIED']}],
   ['DELIVER_CANARY_DUPLICATE',{phase:'deliver',states:['DUPLICATE_SEEN','DUPLICATE_VERIFIED']}],
   ['VERIFY_CANARY_DUPLICATE',{phase:'verify',states:['DUPLICATE_VERIFIED']}],
   ['READ_CANARY_DUPLICATE',{phase:'read',states:['ARMED_CONFIRM','DUPLICATE_ARMED','DUPLICATE_SEEN','DUPLICATE_VERIFIED']}],
+  ['EXECUTE_CANARY_UNDO',{lifecycle:'undo',phase:'execute',states:['UNDONE','ARMED_UNDO']}],
+  ['ARM_CANARY_UNDO',{lifecycle:'undo',phase:'arm',states:['ARMED_UNDO']}],
+  ['READ_CANARY_UNDO',{lifecycle:'undo',phase:'read',states:['DUPLICATE_VERIFIED','UNDONE','ARMED_UNDO']}],
 ]);
 
-async function runCanaryDuplicate({phase,states},env,fetchImpl){
+async function runCanaryAfterFinal({lifecycle='duplicate',phase,states},env,fetchImpl){
   const {origin,version,headers}=cutoverScope(env);
   const proof=env.ISSUE348_UAT_CUTOVER_FINAL_PROOF_SHA256,preimage=env.ISSUE348_UAT_CANARY_DAILY_PREIMAGE_DIGEST;
   const finalProofDigest=env.ISSUE348_UAT_CANARY_FINAL_PROOF_SHA256,epoch=env.ISSUE348_UAT_CANARY_DUPLICATE_EPOCH;
+  const undo=lifecycle==='undo',expectedUndo=undo?env.ISSUE348_UAT_CANARY_UNDO_EPOCH:undefined;
   if(!digest.test(proof??'')||!digest.test(preimage??'')||!digest.test(finalProofDigest??'')||
-    ((epoch!==undefined||phase==='deliver'||phase==='verify')&&!canaryDuplicateEpoch.test(epoch??'')))throw new IdentityError('INPUT_INVALID');
-  const code='CANARY_DUPLICATE';
+    ((undo||epoch!==undefined||phase==='deliver'||phase==='verify')&&!canaryDuplicateEpoch.test(epoch??''))||
+    (expectedUndo!==undefined&&!canaryUndoEpoch.test(expectedUndo)))throw new IdentityError('INPUT_INVALID');
+  const code=undo?'CANARY_UNDO':'CANARY_DUPLICATE';
   const request=async operation=>{
-    const response=await fetchImpl(`${origin}/workbook-cutover/canary/duplicate/${operation}`,{method:'POST',redirect:'error',
-      signal:AbortSignal.timeout(operation==='read'||phase==='deliver'?15000:120000),
+    const response=await fetchImpl(`${origin}/workbook-cutover/canary/${lifecycle}/${operation}`,{method:'POST',redirect:'error',
+      signal:AbortSignal.timeout(operation==='read'||phase==='deliver'||(undo&&phase==='arm')?15000:120000),
       headers:{...headers,'x-uat-cutover-proof-sha256':proof,'x-uat-canary-daily-preimage':preimage,
-        'x-uat-canary-final-digest':finalProofDigest,...(epoch?{'x-uat-canary-duplicate-epoch':epoch}:{})}});
+        'x-uat-canary-final-digest':finalProofDigest,...(epoch?{'x-uat-canary-duplicate-epoch':epoch}:{}),
+        ...(expectedUndo?{'x-uat-canary-undo-epoch':expectedUndo}:{})}});
     if(response.status===401||response.status===403)throw new IdentityError('AUTH_DENIED');
     const result=await response.json().catch(()=>null);
     if(!response.ok){
       const known=['BINDING_CONFLICT','WORKER_VERSION_MISMATCH',`${code}_INPUT_INVALID`,`${code}_NOT_READY`];
       throw new IdentityError(known.includes(result?.error)?result.error:`${code}_UNVERIFIED`);
     }
-    const {state,duplicateEpoch}=result??{};
+    const {state,duplicateEpoch,undoEpoch}=result??{};
     if(result?.workerVersion!==version||result.proofSha256!==proof||result.finalProofDigest!==finalProofDigest||!states.includes(state)||
       (state==='ARMED_CONFIRM'?duplicateEpoch!==undefined||epoch!==undefined:
-        !canaryDuplicateEpoch.test(duplicateEpoch??'')||(epoch&&epoch!==duplicateEpoch)))throw new IdentityError(`${code}_UNVERIFIED`);
-    return {state,proofSha256:proof,finalProofDigest,...(duplicateEpoch?{duplicateEpoch}:{})};
+        !canaryDuplicateEpoch.test(duplicateEpoch??'')||(epoch&&epoch!==duplicateEpoch))||
+      (state==='ARMED_UNDO'?(!canaryUndoEpoch.test(undoEpoch??'')||(expectedUndo&&undoEpoch!==expectedUndo)):
+        undoEpoch!==undefined||expectedUndo!==undefined))throw new IdentityError(`${code}_UNVERIFIED`);
+    return {state,proofSha256:proof,finalProofDigest,...(duplicateEpoch?{duplicateEpoch}:{}),...(undoEpoch?{undoEpoch}:{})};
   };
   if(phase!=='read'){
     try{return await request(phase);}
@@ -474,8 +483,8 @@ async function runCanaryDuplicate({phase,states},env,fetchImpl){
 }
 
 export async function runSerialUatIdentity(action, env, fetchImpl = fetch) {
-  const duplicate=canaryDuplicateActions.get(action);
-  if(duplicate)return runCanaryDuplicate(duplicate,env,fetchImpl);
+  const afterFinal=canaryFollowupActions.get(action);
+  if(afterFinal)return runCanaryAfterFinal(afterFinal,env,fetchImpl);
   const final=canaryFinalActions.get(action);
   if(final)return runCanaryFinal(final,env,fetchImpl);
   const ledgerRelease=canaryLedgerReleaseActions.get(action);

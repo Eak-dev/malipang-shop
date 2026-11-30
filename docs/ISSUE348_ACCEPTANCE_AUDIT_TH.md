@@ -358,6 +358,18 @@ flowchart LR
 
 คง job รุ่น 1 และใบรับเดิมไว้เพื่อใช้ในขั้น Undo ต้องตรวจ Undo ครบก่อนเริ่ม seed A, B และ C
 
+วันที่ 30 พฤศจิกายน 2569 ติดตั้งเฉพาะ schema `0020` สำหรับ grant ส่งซ้ำบน D1 UAT ที่ยืนยันแล้ว ตัวกั้น serial ทั้ง 17 ตัวยังปิด grant ยังว่าง และการตรวจฐานผ่าน
+
+### บันทึก Undo และจองงานยกเลิกรุ่น 2 ของ canary
+
+เริ่มเมื่อ `READ_CANARY_DUPLICATE` คืน `DUPLICATE_VERIFIED` ใช้ digest ชุดเดิมและ duplicate epoch เดิม ผู้ตรวจอนุมัติ `EXECUTE` และ `ARM` แยกกันใน `issue348_uat_canary_undo_grants`
+
+1. `EXECUTE_CANARY_UNDO` ตรวจ projection และรายงานสดของรุ่น 1 แล้วใช้ธุรกรรม Undo มาตรฐาน D1 บันทึก audit, งานรุ่น 2, marker `UNDONE` และใบรับที่ผูกกับ revision หลังยกเลิกในธุรกรรมเดียว
+2. `ARM_CANARY_UNDO` ตรวจ audit, job และ revision ตามใบรับ แล้วบันทึก epoch ของงานรุ่น 2 ลงใบรับเดิมในธุรกรรมที่เปลี่ยน marker เป็น `ARMED_UNDO`
+3. เมื่อคำตอบขาด ใช้ `READ_CANARY_UNDO` อ่านใบรับเดิม คงสถานะให้ตรวจต่อเมื่อพบ revision เปลี่ยน งานอื่นแทรก หรือ epoch ในใบรับใช้ต่อไม่ได้
+
+ขั้นนี้จบที่ `ARMED_UNDO` งานรุ่น 2 ยัง `PENDING` การยกเลิกแถวชีตและการพิสูจน์ canary `VERIFIED` เป็นขั้นที่ต้องครบก่อน seed
+
 ### จอง B จากรอบ UAT ที่เปิดแล้ว
 
 ในการรันบริการจริง ให้เก็บผล canary ของสมุด UAT ที่ `VERIFIED` หลังเปิด provenance และก่อน seed งาน A, B และ C ระบบจองงานตามปกติใช้หลักฐาน canary นี้และยังคงตรวจเงื่อนไขเดิมใน D1 ขั้นตอนให้ Worker UAT เขียนและยืนยัน canary ครบวงจรยังอยู่ระหว่างเตรียม

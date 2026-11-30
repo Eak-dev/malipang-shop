@@ -46,3 +46,31 @@ test('duplicate delivery sends the exact retained epoch and never retries a diff
   }),{code:'CANARY_DUPLICATE_UNKNOWN'});
   assert.deepEqual(calls,[base+'deliver',base+'read']);
 });
+
+test('a lost Undo acknowledgement is recovered by reading the exact cancellation scope',async()=>{
+  const calls=[];
+  const undoPath='/workbook-cutover/canary/undo/';
+  const result=await runSerialUatIdentity('EXECUTE_CANARY_UNDO',env,async(url,options)=>{
+    const path=new URL(url).pathname,headers=new Request(url,options).headers;
+    calls.push(path);
+    assert.equal(headers.get('x-uat-canary-duplicate-epoch'),epoch);
+    assert.equal(headers.get('x-uat-canary-final-digest'),finalProofDigest);
+    if(path===undoPath+'execute')throw Error('lost Undo acknowledgement');
+    return Response.json(body('UNDONE'));
+  });
+  assert.deepEqual(calls,[undoPath+'execute',undoPath+'read']);
+  assert.deepEqual(result,{state:'UNDONE',duplicateEpoch:epoch,proofSha256,finalProofDigest});
+});
+
+test('Undo requires the exact duplicate epoch and retrieves only a pinned v2 arm result',async()=>{
+  const missing={...env};delete missing.ISSUE348_UAT_CANARY_DUPLICATE_EPOCH;
+  await assert.rejects(runSerialUatIdentity('ARM_CANARY_UNDO',missing,()=>assert.fail('unexpected request')),{code:'INPUT_INVALID'});
+  const undoEpoch='canary_epoch_'+'2'.repeat(32),paths=[];
+  const armed=await runSerialUatIdentity('ARM_CANARY_UNDO',env,async(url)=>{
+    const path=new URL(url).pathname;
+    paths.push(path);
+    return Response.json({...body('ARMED_UNDO'),undoEpoch:path.endsWith('/read')?undoEpoch:'wrong'});
+  });
+  assert.deepEqual(paths,['/workbook-cutover/canary/undo/arm','/workbook-cutover/canary/undo/read']);
+  assert.deepEqual(armed,{state:'ARMED_UNDO',duplicateEpoch:epoch,undoEpoch,proofSha256,finalProofDigest});
+});

@@ -167,14 +167,16 @@ async function reconcileConfirm(env:CanaryEnv,r:Canary,authority?:UatCanarySetup
  }
  if(env.DB!==db||env.GOOGLE_SPREADSHEET_ID!==book||env.CONTINUOUS_CANARY_OPERATOR_ENABLED!=='true'||env.STABLE_RECOVERY_GATE_ENABLED!=='true'||result.length!==4||result.some(x=>x.success!==true)||[0,1,2].some(i=>Number(result[i]!.meta?.changes)!==1))throw Error('CANARY_CONFIRM_RECONCILE_UNCERTAIN');
 }
-async function arm(env:CanaryEnv,r:Canary,version:1|2,authority?:UatCanarySetupAuthority):Promise<void>{
+async function arm(env:CanaryEnv,r:Canary,version:1|2,authority?:UatCanarySetupAuthority,receipt?:(epoch:string)=>D1PreparedStatement[]):Promise<void>{
  await noActive(env);const expected=version===1?'CONFIRMED':'UNDONE',next=version===1?'ARMED_CONFIRM':'ARMED_UNDO',state=version===1?'CONFIRMED':'CANCELLED',now=stamp(),epoch=token('canary_epoch');
+ const recorded=receipt?.(epoch)??[];
  const results=await canarySetupBatch(env.DB,[
   env.DB.prepare(`INSERT INTO stable_recovery_epochs(epoch_id,spreadsheet_id,state,target_type,target_key,target_version,created_at,updated_at) SELECT ?,?,'ARMED','EXPENSE',?,?,?,? WHERE ${integrity} AND ${recoveryIntegrity} AND EXISTS(SELECT 1 FROM continuous_canary_operator c JOIN expense_events e ON e.expense_id=c.expense_id JOIN sync_jobs j ON j.entity_type='EXPENSE' AND j.entity_key=e.expense_id AND j.entity_version=e.version WHERE c.spreadsheet_id=? AND c.expense_id=? AND c.state=? AND e.status=? AND e.version=? AND j.status='PENDING' AND j.attempt_count=0 AND j.lease_token IS NULL AND j.lease_until IS NULL) AND NOT EXISTS(SELECT 1 FROM stable_workbook_claims WHERE spreadsheet_id=?) AND NOT EXISTS(SELECT 1 FROM stable_recovery_epochs WHERE spreadsheet_id=? AND state IN ('ARMED','REVIEW')) AND EXISTS(SELECT 1 FROM continuous_daily_cutovers WHERE spreadsheet_id=? AND state='ACTIVE') AND NOT EXISTS(SELECT 1 FROM failed_jobs WHERE queue_name='malipang-jobs' AND job_key='EXPENSE:'||?||':'||? AND status='OPEN')`).bind(epoch,r.spreadsheet_id,r.expense_id,version,now,now,r.spreadsheet_id,r.expense_id,expected,state,version,r.spreadsheet_id,r.spreadsheet_id,r.spreadsheet_id,r.expense_id,version),
   env.DB.prepare(`UPDATE continuous_canary_operator SET state=?,updated_at=? WHERE spreadsheet_id=? AND expense_id=? AND state=? AND EXISTS(SELECT 1 FROM stable_recovery_epochs WHERE epoch_id=? AND spreadsheet_id=? AND state='ARMED' AND target_type='EXPENSE' AND target_key=? AND target_version=?)`).bind(next,now,r.spreadsheet_id,r.expense_id,expected,epoch,r.spreadsheet_id,r.expense_id,version),
-  env.DB.prepare("SELECT CASE WHEN changes()=1 THEN 1 ELSE json_extract('invalid-json','$') END AS ok")
+  env.DB.prepare("SELECT CASE WHEN changes()=1 THEN 1 ELSE json_extract('invalid-json','$') END AS ok"),
+  ...recorded,
  ],authority);
- if(results.length!==3||results.some(x=>x.success!==true)||Number(results[0]!.meta?.changes)!==1||Number(results[1]!.meta?.changes)!==1)throw Error('CANARY_ARM_UNCERTAIN');
+ if(results.length!==3+recorded.length||results.some(x=>x.success!==true)||Number(results[0]!.meta?.changes)!==1||Number(results[1]!.meta?.changes)!==1)throw Error('CANARY_ARM_UNCERTAIN');
 }
 async function completed(env:CanaryEnv,r:Canary,version:1|2):Promise<void>{
  await noActive(env);
@@ -268,6 +270,61 @@ export async function operateUatCanaryDuplicate(env:CanaryEnv,action:'ARM'|'VERI
  if(!r||r.expense_id!==expenseId||r.trace_id!==traceId||!authority.valid())throw Error('CANARY_UAT_DUPLICATE_NOT_READY');
  if(action==='ARM')await armDuplicate(env,r,authority);
  else await verifyDuplicate(env,r,authority);
+}
+
+type UatCanaryUndoAuthority=UatCanarySetupAuthority&{
+ verifyProvider:()=>Promise<boolean>;
+ executionReceipt:(auditId:string)=>D1PreparedStatement[];
+ armReceipt:(epoch:string)=>D1PreparedStatement[];
+};
+
+/** Start or arm the exact isolated cancellation. The v2 outbox and Undo marker share the normal Undo transaction. */
+export async function operateUatCanaryUndo(env:CanaryEnv,action:'UNDO'|'ARM',expenseId:string,traceId:string,
+ authority:UatCanaryUndoAuthority):Promise<void>{
+ if(env.APP_ENV!=='uat'||env.RUNTIME_MODE!=='shadow'||!authority.valid())throw Error('CANARY_UAT_UNDO_NOT_READY');
+ await ready(env);
+ const r=await row(env);
+ if(!r||r.expense_id!==expenseId||r.trace_id!==traceId||!r.duplicate_epoch_id||
+   r.state!==(action==='UNDO'?'DUPLICATE_VERIFIED':'UNDONE')||!authority.valid())throw Error('CANARY_UAT_UNDO_NOT_READY');
+ if(action==='ARM'){await arm(env,r,2,authority,authority.armReceipt);return;}
+ await completed(env,r,1);
+ if(!await authority.verifyProvider())throw Error('CANARY_PROVIDER_UNVERIFIED');
+ const db=env.DB,book=r.spreadsheet_id,auditId=token('canary_undo');
+ const requireChange=()=>db.prepare("SELECT CASE WHEN changes()=1 THEN 1 ELSE json_extract('invalid','$') END AS ok");
+ const version=await undoConfirmedExpense(env,{expenseId:r.expense_id,lineUserId:r.line_user_id,traceId:r.trace_id,actorEmployeeId:null,branchId:null},{
+  auditId,expectedVersion:1,uatAuthority:{
+   valid:()=>authority.valid()&&env.DB===db&&env.GOOGLE_SPREADSHEET_ID===book,
+   before:()=>[
+    canarySetupGuard(authority),
+    ...(authority.additionalGuards?.()??[]),
+    db.prepare(`UPDATE continuous_canary_operator AS c SET state='UNDOING',updated_at=? WHERE c.spreadsheet_id=?
+     AND c.expense_id=? AND c.trace_id=? AND c.state='DUPLICATE_VERIFIED' AND c.duplicate_epoch_id=?
+     AND ${integrity} AND ${recoveryIntegrity}
+     AND EXISTS(SELECT 1 FROM stable_recovery_epochs e WHERE e.epoch_id=c.duplicate_epoch_id AND e.spreadsheet_id=c.spreadsheet_id
+       AND e.state='COMPLETE' AND e.target_type='EXPENSE' AND e.target_key=c.expense_id AND e.target_version=1
+       AND NOT EXISTS(SELECT 1 FROM stable_recovery_operations o WHERE o.epoch_id=e.epoch_id))
+     AND NOT EXISTS(SELECT 1 FROM stable_workbook_claims WHERE spreadsheet_id=c.spreadsheet_id)
+     AND NOT EXISTS(SELECT 1 FROM stable_recovery_epochs e WHERE e.spreadsheet_id=c.spreadsheet_id AND e.state IN ('ARMED','REVIEW'))
+     AND NOT EXISTS(SELECT 1 FROM expense_audit_log a WHERE a.expense_id=c.expense_id AND a.action='UNDO')`)
+      .bind(stamp(),book,expenseId,traceId,r.duplicate_epoch_id),
+    requireChange(),
+   ],
+   after:()=>[
+    db.prepare(`UPDATE continuous_canary_operator AS c SET state='UNDONE',updated_at=? WHERE c.spreadsheet_id=?
+     AND c.expense_id=? AND c.trace_id=? AND c.state='UNDOING' AND c.duplicate_epoch_id=?
+     AND EXISTS(SELECT 1 FROM expense_audit_log a JOIN expense_events e ON e.expense_id=a.expense_id
+       JOIN expense_documents d ON d.document_id=c.document_id AND d.expense_id=e.expense_id
+       JOIN sync_jobs j ON j.entity_type='EXPENSE' AND j.entity_key=e.expense_id AND j.entity_version=2
+       WHERE a.audit_id=? AND a.expense_id=c.expense_id AND a.action='UNDO' AND e.status='CANCELLED' AND e.version=2
+       AND d.status='CANCELLED' AND d.updated_at=e.updated_at AND j.trace_id=c.trace_id AND j.status='PENDING'
+       AND j.attempt_count=0 AND j.lease_token IS NULL AND j.lease_until IS NULL)`)
+      .bind(stamp(),book,expenseId,traceId,r.duplicate_epoch_id,auditId),
+    requireChange(),
+    ...authority.executionReceipt(auditId),
+   ],
+  },
+ });
+ if(version!==2)throw Error('CANARY_UNDO_UNCERTAIN');
 }
 
 export async function operateContinuousCanary(env:CanaryEnv,action:unknown,authority?:UatCanarySetupAuthority):Promise<{ok:true;action:Action}>{

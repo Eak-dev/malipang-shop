@@ -2,7 +2,7 @@ import type {Env,SheetsSyncJob} from '../types';
 import {stableSourceIntegrity} from './stable-source-cutover';
 
 export type ContinuousDailyCutoverChoice =
- | {status:'CONTINUOUS';sheet:string;sheetId:number}
+ | {status:'CONTINUOUS';sheet:string;sheetId:number;historicalAdmission?:true}
  | {status:'LEGACY';sheet:string;sheetId:number}
  | {status:'HOLD';reason:string};
 
@@ -42,9 +42,12 @@ export async function chooseContinuousDailyCutover(env:Env,job:SheetsSyncJob,sou
   EXISTS(SELECT 1 FROM continuous_daily_pre_cutover_expenses b WHERE b.spreadsheet_id=c.spreadsheet_id AND b.expense_id=?) AS pre_cutover,
   EXISTS(SELECT 1 FROM continuous_daily_post_cutover_expenses b WHERE b.spreadsheet_id=c.spreadsheet_id AND b.expense_id=?) AS post_cutover,
   EXISTS(SELECT 1 FROM continuous_daily_source_admissions a WHERE a.spreadsheet_id=c.spreadsheet_id AND a.expense_id=? AND a.source_version=? AND a.source_digest=?) AS admitted,
+  EXISTS(SELECT 1 FROM continuous_daily_source_admissions a JOIN admin_audit audit ON audit.entity_key=a.expense_id
+   AND audit.action='HISTORICAL_EXPENSE_ADMISSION' AND json_extract(audit.after_json,'$.proof')=a.provider_digest
+   WHERE a.spreadsheet_id=c.spreadsheet_id AND a.expense_id=? AND a.source_version=? AND a.source_digest=?) AS historical,
   e.version AS expense_version,e.status AS expense_status,p.sheet_id AS journal_sheet_id,p.sheet_name AS journal_sheet_name,p.state AS journal_state,p.source_version AS journal_source_version
   FROM continuous_daily_cutovers c LEFT JOIN expense_events e ON e.expense_id=? LEFT JOIN stable_projection_writes p ON p.spreadsheet_id=c.spreadsheet_id AND p.entity_type='EXPENSE' AND p.entity_id=? AND p.projection='DAILY'
-  WHERE c.spreadsheet_id=? AND ${stableSourceIntegrity} AND ${continuousDailyCutoverIntegrity} AND ${continuousReportCutoverIntegrity} AND ${continuousAdmissionIntegrity} AND (SELECT count(*) FROM continuous_report_cutover_attempts a WHERE a.spreadsheet_id=c.spreadsheet_id AND a.stage IN ('VIEWS','DAILY_J','REPORTS') AND a.state='VERIFIED')=3`).bind(job.entityKey,job.entityKey,job.entityKey,job.entityVersion,sourceDigest??'',job.entityKey,job.entityKey,book).first<{state:string;legacy_sheet_id:number;legacy_sheet_name:string;continuous_sheet_id:number;continuous_sheet_name:string;pre_cutover:number;post_cutover:number;admitted:number;expense_version:number|null;expense_status:string|null;journal_sheet_id:number|null;journal_sheet_name:string|null;journal_state:string|null;journal_source_version:number|null}>();
+  WHERE c.spreadsheet_id=? AND ${stableSourceIntegrity} AND ${continuousDailyCutoverIntegrity} AND ${continuousReportCutoverIntegrity} AND ${continuousAdmissionIntegrity} AND (SELECT count(*) FROM continuous_report_cutover_attempts a WHERE a.spreadsheet_id=c.spreadsheet_id AND a.stage IN ('VIEWS','DAILY_J','REPORTS') AND a.state='VERIFIED')=3`).bind(job.entityKey,job.entityKey,job.entityKey,job.entityVersion,sourceDigest??'',job.entityKey,job.entityVersion,sourceDigest??'',job.entityKey,job.entityKey,book).first<{state:string;legacy_sheet_id:number;legacy_sheet_name:string;continuous_sheet_id:number;continuous_sheet_name:string;pre_cutover:number;post_cutover:number;admitted:number;historical:number;expense_version:number|null;expense_status:string|null;journal_sheet_id:number|null;journal_sheet_name:string|null;journal_state:string|null;journal_source_version:number|null}>();
  if(env.DB!==db||env.GOOGLE_SPREADSHEET_ID!==book||identity!==JSON.stringify([job.kind,job.entityType,job.entityKey,job.entityVersion]))return hold('SCOPE_CHANGED');
  if(!result||result.state!=='ACTIVE')return hold('CUTOVER_NOT_ACTIVE');
  if(result.expense_version!==job.entityVersion||result.expense_status!=='CONFIRMED')return hold('SOURCE_UNVERIFIED');
@@ -57,7 +60,8 @@ export async function chooseContinuousDailyCutover(env:Env,job:SheetsSyncJob,sou
   return hold('JOURNAL_TARGET_CONFLICT');
  }
  if(Number(result.pre_cutover)===1&&Number(result.admitted)!==1)return hold('PRE_CUTOVER_UNJOURNALED');
- if(Number(result.admitted)===1)return{status:'CONTINUOUS',sheet:result.continuous_sheet_name,sheetId:result.continuous_sheet_id};
+ if(Number(result.admitted)===1)return{status:'CONTINUOUS',sheet:result.continuous_sheet_name,sheetId:result.continuous_sheet_id,
+  ...(Number(result.historical)===1?{historicalAdmission:true as const}:{})};
  if(Number(result.post_cutover)===1)return{status:'CONTINUOUS',sheet:result.continuous_sheet_name,sheetId:result.continuous_sheet_id};
  return hold('SOURCE_ORIGIN_UNPROVEN');
 }

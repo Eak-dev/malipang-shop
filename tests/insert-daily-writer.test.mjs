@@ -33,7 +33,7 @@ const simulatedReadiness=require('../dist/sheets/continuous-notice-readiness.js'
 simulatedReadiness.noticeReadinessFingerprint=async()=> 'f'.repeat(64);
 simulatedReadiness.noticeReadinessReady=async()=>true;
 simulatedReadiness.noticeReadinessSql='(? IS NOT NULL AND ? IS NOT NULL AND ? IS NOT NULL AND ? IS NOT NULL)';
-async function fixture(preCutover=false,createAdmission=true,claim='claim',includeItem=false,dailySheet='draft',postingDate='2026-11-15',includePreCutoverUndo=false){
+async function fixture(preCutover=false,createAdmission=true,claim='claim',includeItem=false,dailySheet='draft',postingDate='2026-11-15',includePreCutoverUndo=false,{includeLegacyNeighbor=false,ledgerRows=6}={}){
  const [year,month,day]=postingDate.split('-').map(Number);
  const h=expenseSqlite(),names=['getSheetGridInfo','getSpreadsheetSheetProperties','getSheetCellNumberFormats','batchGetSheetFormulaValues','batchGetSheetEffectiveSerialValues','batchUpdateSpreadsheetWithReply'],saved=Object.fromEntries(names.map(k=>[k,client[k]])),originalRoute=route.continuousDailyTarget,originalOwned=claimApi.stableWorkbookClaimOwned,originalCoverage=coverage.readLegacyDailyCoverage,prepare=h.DB.prepare,batch=h.DB.batch;
  h.DB.prepare=function(sql){const stmt=prepare.call(this,sql),run=stmt.run,all=stmt.all;stmt.run=async function(){return{...await run.call(this),success:true};};stmt.all=async function(){return{...await all.call(this),success:true};};return stmt;};h.DB.batch=async function(stmts){return(await batch.call(this,stmts)).map(x=>({...x,success:true}));};
@@ -47,6 +47,22 @@ async function fixture(preCutover=false,createAdmission=true,claim='claim',inclu
   h.sqlite.exec("INSERT INTO sync_jobs(job_id,entity_type,entity_key,entity_version,trace_id,status,attempt_count,updated_at,lease_until,lease_token) VALUES('job','EXPENSE','exp_test',1,'fixture','PROCESSING',1,'now','2099-01-01T00:00:00.000Z','lease')");
  };
  if(preCutover){createSource();h.sqlite.exec("UPDATE sync_jobs SET status='PENDING',lease_token=NULL,lease_until=NULL WHERE job_id='job'");}
+ let legacyNeighbor;
+ if(includeLegacyNeighbor){
+  h.sqlite.exec(`
+   INSERT INTO expense_events(expense_id,message_id,line_user_id,description,amount_satang,payment_key,source_wallet,category,transaction_date,status,created_at,version)
+   VALUES('exp_neighbor','neighbor-msg','fixture-user','neighbor',456,'transfer','SHOP_BANK','ingredients','2026-11-15','CONFIRMED','now',1);
+   INSERT INTO sync_jobs(job_id,entity_type,entity_key,entity_version,trace_id,status,attempt_count,last_error,updated_at)
+   VALUES('neighbor','EXPENSE','exp_neighbor',1,'fixture-neighbor','REVIEW',1,'CONTINUOUS_PRE_CUTOVER_UNRECONCILED','now');
+  `);
+  const {readHeldPreCutoverExpenseSource}=require('../dist/sheets/stable-expense-source.js');
+  legacyNeighbor=await readHeldPreCutoverExpenseSource(h.env,{kind:'SHEETS_SYNC',entityType:'EXPENSE',entityKey:'exp_neighbor',entityVersion:1,traceId:'fixture-neighbor'},'neighbor');
+  assert.ok(legacyNeighbor);
+  const insert=h.sqlite.prepare("INSERT INTO stable_projection_writes(spreadsheet_id,entity_type,entity_id,projection,sheet_id,sheet_name,source_version,source_digest,operation_token,state,updated_at) VALUES('book','EXPENSE','exp_neighbor',?,?,?,1,?,'old','IN_FLIGHT','now')");
+  insert.run('DAILY',1,'รายวัน',legacyNeighbor.digest);
+  insert.run('EXPENSE_RAW',10,'V52_EXPENSE_RAW',legacyNeighbor.digest);
+  h.sqlite.exec("UPDATE stable_projection_writes SET state='VERIFIED' WHERE entity_id='exp_neighbor'; UPDATE sync_jobs SET status='COMPLETED',last_error=NULL WHERE job_id='neighbor'");
+ }
  if(includePreCutoverUndo)h.sqlite.exec(`
    INSERT INTO expense_events(expense_id,message_id,line_user_id,description,amount_satang,payment_key,source_wallet,category,transaction_date,status,created_at,updated_at,version)
    VALUES('exp_old_cancel','old-message','fixture-user','old-cancel',123,'transfer','SHOP_BANK','ingredients','2020-01-01','CANCELLED','2020-01-01T00:00:00.000Z','2020-01-01T00:00:01.000Z',2);
@@ -61,13 +77,13 @@ async function fixture(preCutover=false,createAdmission=true,claim='claim',inclu
  const job={kind:'SHEETS_SYNC',entityType:'EXPENSE',entityKey:'exp_test',entityVersion:1,traceId:'fixture'},source=await readStableExpenseSource(h.env,job,'lease',claim);assert.ok(source);
  if(preCutover&&createAdmission)h.sqlite.prepare("INSERT INTO continuous_daily_source_admissions(spreadsheet_id,expense_id,source_version,source_digest,provider_digest,source_revision,claim_token,admitted_at) VALUES('book','exp_test',1,?,?,?,?, 'now')").run(source.digest,'b'.repeat(64),source.revision,claim);
  let f=Array.from({length:8},()=>Array(29).fill(null)),e=Array.from({length:8},()=>Array(29).fill(null)),mode='ok',writes=0;
- const rawF=Array.from({length:6},()=>Array(26).fill(null)),rawE=Array.from({length:6},()=>Array(26).fill(null));
- const detailF=Array.from({length:6},()=>Array(26).fill(null)),detailE=Array.from({length:6},()=>Array(26).fill(null));
+ const rawF=Array.from({length:ledgerRows},()=>Array(26).fill(null)),rawE=Array.from({length:ledgerRows},()=>Array(26).fill(null));
+ const detailF=Array.from({length:ledgerRows},()=>Array(26).fill(null)),detailE=Array.from({length:ledgerRows},()=>Array(26).fill(null));
  [...rawCarrierHeaders,'Sales_Addback_Basis'].forEach((v,i)=>{rawF[0][i]=rawE[0][i]=v;});
  detailCarrierHeaders.forEach((v,i)=>{detailF[0][i]=detailE[0][i]=v;});
- for(let n=2;n<=6;n++){Object.assign(rawF[n-1],ledgerCarrierFormulas('EXPENSE_RAW',n));rawF[n-1][25]=rawE[n-1][25]=ledgerCarrierMarker(n);}
- for(let n=2;n<=6;n++){Object.assign(detailF[n-1],ledgerCarrierFormulas('DETAIL',n));detailF[n-1][25]=detailE[n-1][25]=ledgerCarrierMarker(n);}
- const reportFormulas=(await import('../scripts/combined-ledger-report-formulas.mjs')).combinedLedgerSpillFormulas({rawNew:'raw_new',detailNew:'detail_new',rawCombined:'V52_EXPENSE_RAW_ALL',detailCombined:'V52_PURCHASE_DETAIL_ALL',rawOldRows:1000,rawNewRows:6,detailOldRows:1000,detailNewRows:6});
+ for(let n=2;n<=ledgerRows;n++){Object.assign(rawF[n-1],ledgerCarrierFormulas('EXPENSE_RAW',n));rawF[n-1][25]=rawE[n-1][25]=ledgerCarrierMarker(n);}
+ for(let n=2;n<=ledgerRows;n++){Object.assign(detailF[n-1],ledgerCarrierFormulas('DETAIL',n));detailF[n-1][25]=detailE[n-1][25]=ledgerCarrierMarker(n);}
+ const reportFormulas=(await import('../scripts/combined-ledger-report-formulas.mjs')).combinedLedgerSpillFormulas({rawNew:'raw_new',detailNew:'detail_new',rawCombined:'V52_EXPENSE_RAW_ALL',detailCombined:'V52_PURCHASE_DETAIL_ALL',rawOldRows:1000,rawNewRows:ledgerRows,detailOldRows:1000,detailNewRows:ledgerRows});
  f[2][7]='เงินโอน';e[2][7]='เงินโอน';for(let n=4;n<=8;n++)Object.assign(f[n-1],continuousDailyHelperFormulas(n));
  for(const rows of [f,e])Object.assign(rows[3],{26:year,27:month,28:1000});
  const legacy={grid:{sheetId:1,rowCount:10,columnCount:25},formula:[],effective:[],coverage:{status:'VERIFIED',legacyDebitSatang:0,openingSatang:100000,checkedRows:0,year,month}};
@@ -109,7 +125,7 @@ async function fixture(preCutover=false,createAdmission=true,claim='claim',inclu
   }
   if(mode==='timeout')throw Error('synthetic lost response');if(mode==='tamper')f[6][9]='=0';if(mode==='tail-tamper')f.at(-1)[28]='=1';if(mode==='tail-effective')e.at(-1)[27]=1;return{replies:requests.map(()=>({}))};
  };
- return {...h,job,source,legacy,claim,realBatchUpdate:saved.batchUpdateSpreadsheetWithReply,formula:()=>f,effective:()=>e,rawFormula:()=>rawF,rawEffective:()=>rawE,detailFormula:()=>detailF,detailEffective:()=>detailE,writes:()=>writes,setMode:x=>{mode=x;},async run(){return insertDailyExpenseUnderClaim(h.env,job,'lease',claim,source,dailySheet,2);},close(){Object.assign(client,saved);route.continuousDailyTarget=originalRoute;claimApi.stableWorkbookClaimOwned=originalOwned;coverage.readLegacyDailyCoverage=originalCoverage;h.close();}};
+ return {...h,job,source,legacy,legacyNeighbor,claim,realBatchUpdate:saved.batchUpdateSpreadsheetWithReply,formula:()=>f,effective:()=>e,rawFormula:()=>rawF,rawEffective:()=>rawE,detailFormula:()=>detailF,detailEffective:()=>detailE,writes:()=>writes,setMode:x=>{mode=x;},async run(){return insertDailyExpenseUnderClaim(h.env,job,'lease',claim,source,dailySheet,2);},close(){Object.assign(client,saved);route.continuousDailyTarget=originalRoute;claimApi.stableWorkbookClaimOwned=originalOwned;coverage.readLegacyDailyCoverage=originalCoverage;h.close();}};
 }
 
 test('scoped UAT origin retains the original DAILY evidence when the accepted response is held before readback',async t=>{
@@ -961,6 +977,120 @@ for(const lost of [false,true])test(`exact pre-dispatch DAILY resumes the origin
  }finally{
   Date.now=originalTime;exact.batchGetExactSheetValues=originalExact;exact.readEvidenceRange=originalEvidenceRange;client.batchUpdateSpreadsheetWithReply=originalPost;
   notice.stableNoticeStyleFingerprint=originalStyle;notice.beginStableNotice=originalBegin;notice.endStableNotice=originalEnd;h.close();
+ }
+});
+
+for(const mode of ['complete','report-changed','detail-changed','legacy-neighbor'])test(`historical admission on the normal queue: ${mode}`,async()=>{
+ const h=await fixture(true,false,'claim',true,'draft','2026-11-15',false,{
+  includeLegacyNeighbor:mode==='legacy-neighbor',ledgerRows:mode==='complete'?1000:6
+ });
+ const exact=require('../dist/sheets/exact-range-read.js');
+ const {operateHistoricalExpenseRecovery,historicalExpenseScopeDigest}=require('../dist/admin/historical-expense-recovery.js');
+ const savedExact=exact.batchGetExactSheetValues,savedProps=client.getSpreadsheetSheetProperties,savedEffective=client.batchGetSheetEffectiveSerialValues;
+ const savedBegin=notice.beginStableNotice,savedEnd=notice.endStableNotice,realTime=Date.now;
+ const served='8bcb87a2-fe7b-47d0-ad16-f589cf1a377f',scope=[h.job.entityKey];
+ const request={action:'PROBE',expenseId:h.job.entityKey,scope,externalWritersFenced:true,ownerSupervising:true};
+ const legacyF=Array.from({length:10},()=>[]),legacyE=Array.from({length:10},()=>[]);
+ const legacyRaw=[],legacyDetail=[];
+ try{
+  Object.assign(h.env,{APP_ENV:'production',RUNTIME_MODE:'production',CF_VERSION_METADATA:{id:served},
+   STABLE_RECOVERY_GATE_ENABLED:'true',STABLE_SHEETS_PACING_ENABLED:'true',STABLE_SCOPED_REVIEW_ENABLED:'true',
+   STABLE_REDRIVE_HOLD_ENABLED:'true',MONTHLY_REPORT_OPERATOR_ENABLED:'false',UNWRITTEN_EXPENSE_AUTO_CANCEL_ENABLED:'true',
+   HISTORICAL_EXPENSE_RECOVERY_SHA256:await historicalExpenseScopeDigest('book',scope),JOB_QUEUE:{async send(){}}});
+  h.sqlite.exec("UPDATE sync_jobs SET status='REVIEW',last_error='CONTINUOUS_PRE_CUTOVER_UNRECONCILED',lease_token=NULL,lease_until=NULL; DELETE FROM stable_workbook_claims");
+  if(mode==='detail-changed')h.sqlite.exec(`
+   INSERT INTO expense_documents(document_id,message_id,line_user_id,document_type,status,created_at)
+    VALUES('doc_support','support-doc-msg','fixture-user','RECEIPT','CONFIRMED','now');
+   INSERT INTO expense_document_links(link_id,expense_id,document_id,relation_type,match_method,created_at)
+    VALUES('link_support','exp_test','doc_support','SUPPORTING_DOCUMENT','MANUAL','now');
+   INSERT INTO expense_document_items(item_id,document_id,description,created_at,updated_at)
+    VALUES('item_support','doc_support','supporting line','now','now');
+  `);
+  for(const rows of [legacyF,legacyE]){
+   rows[4][0]=2026;
+   Object.assign(rows[5],{1:11,3:'รายรับทั้งหมดในบัญชี',4:1000});
+   Object.assign(rows[7],{0:'รวม',1:11,8:0});
+  }
+  client.getSpreadsheetSheetProperties=async(env,policy)=>[
+   ...await savedProps(env,policy),
+   {sheetId:1,title:'รายวัน',rowCount:10,columnCount:25},
+   {sheetId:2,title:'draft',rowCount:h.formula().length,columnCount:29}
+  ];
+  exact.batchGetExactSheetValues=async(env,ranges,render,policy)=>Promise.all(ranges.map(async range=>{
+   if(range.startsWith("'รายวัน'!"))return render==='FORMULA'?legacyF:legacyE;
+   if(range.startsWith("'V52_EXPENSE_RAW'!"))return legacyRaw;
+   if(range.startsWith("'รายละเอียดการซื้อ'!"))return legacyDetail;
+   const reader=render==='FORMULA'?client.batchGetSheetFormulaValues:client.batchGetSheetEffectiveSerialValues;
+   return (await reader(env,[range],policy))[0];
+  }));
+  assert.deepEqual(await operateHistoricalExpenseRecovery(h.env,request,served),{outcome:'HELD'});
+  legacyF[7][8]='=SUM(I7:I7)';
+  if(mode==='legacy-neighbor'){
+   const {planStableExpenseProjections}=require('../dist/sheets/stable-expense-projection-plan.js');
+   const {expectedHelperFormulae}=require('../dist/sheets/daily-stable-row-writes.js');
+   const neighborRow={1:11,2:15,3:'neighbor',7:4.56,21:'ingredients',22:'บัญชีร้าน',23:'MALIPANG_EXPENSE:exp_neighbor'};
+   Object.assign(legacyF[6],neighborRow);
+   Object.assign(legacyE[6],neighborRow,{8:4.56,9:995.44,17:0,18:995.44,20:(Date.UTC(2026,10,15)-Date.UTC(1899,11,30))/86400000});
+   const helpers=expectedHelperFormulae(6,7);
+   for(const [c,f] of Object.entries(helpers))legacyF[6][c.charCodeAt(0)-65]=f;
+   legacyE[5][9]=1000;
+   for(const c of ['E','F','G','H','K','L','M','N','O','P','Q']){
+    legacyF[7][c.charCodeAt(0)-65]=`=SUM(${c}7:${c}7)`;legacyE[7][c.charCodeAt(0)-65]=c==='H'?4.56:0;
+   }
+   Object.assign(legacyF[7],{9:'=$E$6-I8',17:'=SUM(K8:Q8)',18:'=J8-R8'});
+   Object.assign(legacyE[7],{8:4.56,9:995.44,17:0,18:995.44});
+   legacyRaw.push(['Expense_ID'],planStableExpenseProjections(h.legacyNeighbor).raw);
+   assert.equal((await operateHistoricalExpenseRecovery(h.env,request,served)).outcome,'READY');
+   legacyF[6][10]=legacyE[6][10]=1;
+   assert.deepEqual(await operateHistoricalExpenseRecovery(h.env,request,served),{outcome:'HELD'});
+   assert.equal(h.writes(),0);
+   return;
+  }
+  if(mode==='detail-changed'){
+   legacyDetail.push(['Purchase_Item_ID'],['item_support','exp_unrelated','','2026-11-13']);
+   assert.deepEqual(await operateHistoricalExpenseRecovery(h.env,request,served),{outcome:'HELD'});
+   legacyDetail.length=0;
+  }
+  h.legacy.formula=legacyF;h.legacy.effective=legacyE;
+  const probe=await operateHistoricalExpenseRecovery(h.env,request,served);
+  assert.equal(probe.outcome,'READY');
+  assert.deepEqual(await operateHistoricalExpenseRecovery(h.env,{...request,action:'ADMIT',proofDigest:probe.proofDigest},served),{outcome:'ADMITTED'});
+  assert.equal(h.writes(),0);
+  const queue=async()=>await queueWorker.queue({queue:'malipang-jobs',messages:[{
+   body:h.job,attempts:1,ack(){},retry(){assert.fail('unexpected queue retry');}
+  }]},h.env,{});
+  await queue();
+  assert.equal(h.writes(),0);
+  Object.assign(h.env,{STABLE_RECOVERY_GATE_ENABLED:'false',MONTHLY_REPORT_OPERATOR_ENABLED:'true',HISTORICAL_EXPENSE_RECOVERY_SHA256:undefined});
+  notice.beginStableNotice=async(_env,_claim,_bounded,before)=>before();
+  notice.endStableNotice=async(_env,_claim,_bounded,before)=>before?.();
+  if(mode==='report-changed'||mode==='detail-changed'){
+   client.batchGetSheetEffectiveSerialValues=async(env,ranges,policy)=>{
+    const values=await savedEffective(env,ranges,policy);
+    for(const [i,r] of ranges.entries()){
+     if(mode==='report-changed'&&r.includes("'V52_EXPENSE_RAW_ALL'!"))values[i].push([h.job.entityKey]);
+     if(mode==='detail-changed'&&r.includes("'V52_PURCHASE_DETAIL_ALL'!"))values[i].push(['item_support','exp_unrelated']);
+    }
+    return values;
+   };
+  }
+  const stages=mode==='complete'?['PENDING','PENDING','PENDING','COMPLETED']:['REVIEW'];
+  for(const [i,expected] of stages.entries()){
+   Date.now=()=>realTime()+(i+1)*90_000;
+   await queue();
+   const state=h.sqlite.prepare("SELECT status,last_error FROM sync_jobs WHERE job_id='job'").get();
+   assert.equal(state.status,expected,JSON.stringify(state));
+  }
+  const stagesWritten=h.sqlite.prepare("SELECT projection,state FROM stable_projection_writes ORDER BY projection").all().map(x=>[x.projection,x.state]);
+  assert.deepEqual(stagesWritten,mode==='complete'?[['DAILY','VERIFIED'],['DETAIL','VERIFIED'],['EXPENSE_RAW','VERIFIED']]:[]);
+  assert.equal(h.writes(),mode==='complete'?3:0);
+  await queue();
+  assert.equal(h.writes(),mode==='complete'?3:0);
+  assert.deepEqual({...h.sqlite.prepare("SELECT status,version FROM expense_events WHERE expense_id='exp_test'").get()},{status:'CONFIRMED',version:1});
+  assert.equal(h.sqlite.prepare("SELECT count(*) n FROM stable_workbook_claims").get().n,0);
+ }finally{
+  Date.now=realTime;exact.batchGetExactSheetValues=savedExact;client.getSpreadsheetSheetProperties=savedProps;
+  client.batchGetSheetEffectiveSerialValues=savedEffective;notice.beginStableNotice=savedBegin;notice.endStableNotice=savedEnd;h.close();
  }
 });
 

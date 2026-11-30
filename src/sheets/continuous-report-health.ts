@@ -62,7 +62,7 @@ export async function verifyInstalledReportFormulas(env:Env,allSheets:SheetPrope
  if(env.DB!==db||env.GOOGLE_SPREADSHEET_ID!==book)throw Error('REPORT_HEALTH_READ');return grouped.map(g=>g.sheet);
 }
 export type ReportRows={clean:unknown[][];rawIds:unknown[][];detailIds:unknown[][]};
-export type ReportExpectation={expenseId:string;transactionDate:string;amountSatang:number;wallet:string;category:string;itemIds:string[]}|{expenseId:string;absent:true;absentFromViews?:boolean};
+export type ReportExpectation={expenseId:string;transactionDate:string;amountSatang:number;wallet:string;category:string;itemIds:string[]}|{expenseId:string;absent:true;absentFromViews?:boolean;itemIds?:string[]};
 
 /** Verify normalized report contents without guessing identity from amount. */
 export function verifyContinuousReportRows(rows:ReportRows,expected?:ReportExpectation):'OK'|'CAPACITY'|'INVALID'{
@@ -77,7 +77,8 @@ export function verifyContinuousReportRows(rows:ReportRows,expected?:ReportExpec
  if(!expected)return 'OK';
  const target=rows.clean.filter((row,i)=>i>0&&row[1]===expected.expenseId);
  if('absent' in expected){
-  if(expected.absentFromViews&&(rows.rawIds.some((r,i)=>!Array.isArray(r)||r.length>1||i>0&&(r.some(error)||r[0]===expected.expenseId))||rows.detailIds.some((r,i)=>!Array.isArray(r)||r.length>2||i>0&&(r.some(error)||r[1]===expected.expenseId))))return 'INVALID';
+  const items=new Set(expected.itemIds);
+  if(expected.absentFromViews&&(rows.rawIds.some((r,i)=>!Array.isArray(r)||r.length>1||i>0&&(r.some(error)||r[0]===expected.expenseId))||rows.detailIds.some((r,i)=>!Array.isArray(r)||r.length>2||i>0&&(r.some(error)||r[1]===expected.expenseId||typeof r[0]==='string'&&items.has(r[0].trim())))))return 'INVALID';
   return target.length===0?'OK':'INVALID';
  }
  const m=/^(\d{4})-(\d{2})-(\d{2})$/.exec(expected.transactionDate);if(target.length!==1||!m||!Number.isSafeInteger(expected.amountSatang))return 'INVALID';

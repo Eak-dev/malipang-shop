@@ -5,7 +5,7 @@ on:
       recovery_scope:
         description: Exact expense recovery scenario
         type: choice
-        options: [DAILY, NORMAL_NOTICE_429, NORMAL_RAW_TIMEOUT, NORMAL_RAW_PREFLIGHT_429]
+        options: [DAILY, NORMAL_NOTICE_429, NORMAL_RAW_TIMEOUT, NORMAL_RAW_PREFLIGHT_429, NORMAL_EXPIRED_DETAIL]
         default: DAILY
       action:
         type: choice

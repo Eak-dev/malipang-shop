@@ -1209,6 +1209,92 @@ test('paced normal RAW retries only its passive read once after a confirmed POST
  }finally{client.getSheetGridInfo=grid;h.close();}
 });
 
+test('expired normal DETAIL verifies the original row and releases without repeating the provider write',async()=>{
+ const h=await fixture(true,true,'claim',true),exact=require('../dist/sheets/exact-range-read.js');
+ const recovery=require('../dist/admin/normal-notice-429-recovery.js');
+ const {writeCarrierLedgerUnderClaim}=require('../dist/sheets/atomic-expense-ledger-writer.js');
+ const {OperationTimeoutError}=require('../dist/shared/async.js');
+ const grid=client.getSheetGridInfo,post=client.batchUpdateSpreadsheetWithReply,styleFn=notice.stableNoticeStyleFingerprint;
+ const exactFn=exact.batchGetExactSheetValues,readFn=exact.readEvidenceRange;
+ const begin=notice.beginStableNotice,close=notice.endStableNotice,realTime=Date.now;
+ const worker='5841310a-5f67-4d5e-89a8-9198bccecf7b',style='c'.repeat(64),claim='expired-detail';
+ let status='พักแก้ไฟล์',stamp='2026-12-01 05:39:30',notices=0,legacyDuplicate=false;
+ try{
+  await h.run();
+  await writeCarrierLedgerUnderClaim(h.env,h.job,'lease','claim',h.source,'EXPENSE_RAW');
+  await new Promise(resolve=>setTimeout(resolve,5));
+  const claimStart=realTime(),started=new Date(claimStart).toISOString();
+  h.sqlite.exec('DELETE FROM stable_workbook_claims');
+  h.sqlite.prepare(`INSERT INTO stable_workbook_claims(spreadsheet_id,operation_token,state,notice_stamp,notice_identity,created_at,updated_at)
+   VALUES('book',?,'HELD',?,'detail-notice',?,?)`).run(claim,stamp,started,started);
+  h.sqlite.prepare(`INSERT INTO admin_audit(id,action,entity_key,reason,after_json,created_at)
+   VALUES('historical-expense-admission:job','HISTORICAL_EXPENSE_ADMISSION','exp_test','CONTINUOUS_PRE_CUTOVER_UNRECONCILED',?,'now')`)
+   .run(JSON.stringify({scope:'d'.repeat(64),source:h.source.digest,proof:'b'.repeat(64)}));
+  client.batchUpdateSpreadsheetWithReply=async(...args)=>{
+   await post(...args);
+   throw new OperationTimeoutError('fixture after DETAIL ACK',45000);
+  };
+  await assert.rejects(writeCarrierLedgerUnderClaim(h.env,h.job,'lease',claim,h.source,'DETAIL','item_1'),OperationTimeoutError);
+  client.batchUpdateSpreadsheetWithReply=post;
+  assert.equal(h.writes(),3);
+  assert.equal(await recovery.readNormalExpiredDetailEvidence(h.env),null);
+  h.sqlite.prepare("UPDATE sync_jobs SET status='REVIEW',last_error='STABLE_REDRIVE_UNCERTAIN',attempt_count=8,updated_at=?,lease_token=NULL,lease_until=NULL")
+   .run(new Date(claimStart+16*60_000).toISOString());
+  const e=await recovery.readNormalExpiredDetailEvidence(h.env);assert.ok(e);
+  const pin=await recovery.normalExpiredDetailFingerprint(e);
+  Object.assign(h.env,{APP_ENV:'production',RUNTIME_MODE:'production',CF_VERSION_METADATA:{id:worker},
+   NORMAL_EXPIRED_DETAIL_RECOVERY_SHA256:pin,STABLE_SHEETS_PACING_ENABLED:'true',STABLE_REDRIVE_HOLD_ENABLED:'true',STABLE_RECOVERY_GATE_ENABLED:'false'});
+  const run=action=>recovery.operateNormalExpiredDetailRecovery(h.env,{action,fingerprint:pin,ownerSupervising:true,externalWritersFenced:true},worker);
+  exact.batchGetExactSheetValues=async(env,ranges,mode,policy)=>{
+   const reader=mode==='FORMULA'?client.batchGetSheetFormulaValues:client.batchGetSheetEffectiveSerialValues;
+   const rows=await reader(env,ranges,policy);
+   const combined=ranges.findIndex(range=>range.includes("'V52_PURCHASE_DETAIL_ALL'!"));
+   if(legacyDuplicate&&mode==='EFFECTIVE'&&combined>=0)rows[combined].push(['item_1','exp_other']);
+   return rows;
+  };
+  exact.readEvidenceRange=exact.batchGetExactSheetValues;
+  notice.stableNoticeStyleFingerprint=async(_env,i,s,t)=>i==='detail-notice'&&s===status&&t===stamp?style:null;
+  client.batchUpdateSpreadsheetWithReply=async(_env,requests,before)=>{
+   await before();notices++;
+   status=requests[0].findReplace.replacement;stamp=requests[1].findReplace.replacement;
+   throw Error('synthetic lost notice reply');
+  };
+  assert.equal(await run('FINALIZE'),'HELD');
+  const detail=h.detailEffective(),original=detail[e.target_row-1][1];
+  detail[e.target_row-1][1]='wrong';
+  assert.equal(await run('PROBE'),'HELD');
+  detail[e.target_row-1][1]=original;
+  const raw=h.rawEffective(),rawDescription=raw[1][2];
+  raw[1][2]='changed outside the combined ID and amount checks';
+  assert.equal(await run('PROBE'),'HELD');
+  raw[1][2]=rawDescription;
+  legacyDuplicate=true;
+  assert.equal(await run('PROBE'),'HELD');
+  legacyDuplicate=false;
+  assert.equal(await run('PROBE'),'READY');
+  assert.equal(await run('WRITE_NOTICE'),'NOTICE_UNKNOWN');
+  assert.equal(await run('INSPECT'),'NOTICE_MATCHED');
+  assert.equal(await run('FINALIZE'),'RELEASED');
+  assert.equal(await run('INSPECT'),'RELEASED');
+  assert.equal(notices,1);assert.equal(h.writes(),3);
+  assert.equal(h.sqlite.prepare("SELECT state FROM stable_projection_writes WHERE projection='DETAIL'").get().state,'VERIFIED');
+  assert.equal(h.sqlite.prepare("SELECT count(*) n FROM stable_expense_projection_preimages WHERE projection='DETAIL' AND preimage_width=26").get().n,1);
+  assert.deepEqual({...h.sqlite.prepare('SELECT status,attempt_count,trace_id FROM sync_jobs').get()},{status:'PENDING',attempt_count:8,trace_id:h.job.traceId});
+  assert.equal(h.sqlite.prepare('SELECT count(*) n FROM stable_workbook_claims').get().n,0);
+  client.batchUpdateSpreadsheetWithReply=post;
+  notice.beginStableNotice=async(_env,_token,_wait,before)=>before();
+  notice.endStableNotice=async(_env,_token,_bounded,before)=>before?.();
+  Date.now=()=>realTime()+180_000;
+  h.env.JOB_QUEUE={async send(){}};
+  await queueWorker.queue({queue:'malipang-jobs',messages:[{body:h.job,attempts:1,ack(){},retry(){assert.fail('unexpected final retry');}}]},h.env,{});
+  assert.equal(h.sqlite.prepare('SELECT status FROM sync_jobs').get().status,'COMPLETED');
+  assert.equal(h.writes(),3);
+ }finally{
+  client.getSheetGridInfo=grid;client.batchUpdateSpreadsheetWithReply=post;notice.stableNoticeStyleFingerprint=styleFn;
+  exact.batchGetExactSheetValues=exactFn;exact.readEvidenceRange=readFn;notice.beginStableNotice=begin;notice.endStableNotice=close;Date.now=realTime;h.close();
+ }
+});
+
 for(const mode of ['complete','report-changed','detail-changed','legacy-neighbor'])test(`historical admission on the normal queue: ${mode}`,async()=>{
  const h=await fixture(true,false,'claim',true,'draft','2026-11-15',false,{
   includeLegacyNeighbor:mode==='legacy-neighbor',ledgerRows:mode==='complete'?1000:6

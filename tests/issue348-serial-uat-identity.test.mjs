@@ -67,7 +67,7 @@ test('the UAT Worker profile has no public routes and only a placeholder UAT bin
     ISSUE348_UAT_PROVENANCE_ENABLED:'false', ISSUE348_UAT_ORIGIN_DISPATCH_ENABLED:'false',
     ISSUE348_UAT_B_RESERVATION_ENABLED:'false', ISSUE348_UAT_CANARY_SETUP_ENABLED:'false',
     ISSUE348_UAT_CANARY_DAILY_ENABLED:'false', ISSUE348_UAT_CANARY_DAILY_SEND_ENABLED:'false',
-    ISSUE348_UAT_CANARY_DAILY_PROOF_ENABLED:'false' });
+    ISSUE348_UAT_CANARY_DAILY_PROOF_ENABLED:'false', ISSUE348_UAT_CANARY_DAILY_RELEASE_ENABLED:'false' });
   assert.deepEqual(config.version_metadata, { binding: 'CF_VERSION_METADATA' });
 });
 

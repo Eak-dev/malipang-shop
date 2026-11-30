@@ -5,14 +5,16 @@ import {parseUatCutoverTabs,uatWorkbookCutoverEnv} from './issue348-serial-cutov
 import {uatCutoverFinalReceiptSql} from './issue348-serial-cutover-finalize';
 import {controlUatCanaryDaily,type UatCanaryCutoverContext} from './issue348-serial-canary-daily';
 import {controlUatCanaryDailySend} from './issue348-serial-canary-send';
-import {controlUatCanaryDailyProof,type UatCanaryDailyProofEnv} from './issue348-serial-canary-proof';
+import {controlUatCanaryDailyProof} from './issue348-serial-canary-proof';
+import {controlUatCanaryDailyRelease,type UatCanaryDailyReleaseEnv} from './issue348-serial-canary-release';
 
 type Phase='PREPARE'|'CONFIRM'|'RECONCILE_CONFIRM'|'ARM_CONFIRM';
-type Operation=Phase|'read'|'daily/prepare'|'daily/read'|'daily/send'|'daily/read-send'|'daily/probe'|'daily/settle'|'daily/read-proof';
-export interface UatCanarySetupEnv extends UatCanaryDailyProofEnv {
+type Operation=Phase|'read'|'daily/prepare'|'daily/read'|'daily/send'|'daily/read-send'|'daily/probe'|'daily/settle'|'daily/read-proof'|
+  'daily/release'|'daily/read-release'|'daily/recover-release';
+export interface UatCanarySetupEnv extends UatCanaryDailyReleaseEnv {
   ISSUE348_UAT_CANARY_SETUP_ENABLED?:string;
 }
-const path=/^\/workbook-cutover\/canary\/(read|PREPARE|CONFIRM|RECONCILE_CONFIRM|ARM_CONFIRM|daily\/(?:prepare|read|send|read-send|probe|settle|read-proof))$/;
+const path=/^\/workbook-cutover\/canary\/(read|PREPARE|CONFIRM|RECONCILE_CONFIRM|ARM_CONFIRM|daily\/(?:prepare|read|send|read-send|probe|settle|read-proof|release|read-release|recover-release))$/;
 const sha=/^[0-9a-f]{64}$/;
 const integrity=`(SELECT count(*) FROM sqlite_master WHERE type='trigger' AND tbl_name='issue348_uat_canary_setup_grants'
   AND name IN ('issue348_uat_canary_setup_grant_insert','issue348_uat_canary_setup_grant_revoke','issue348_uat_canary_setup_grant_no_delete'))=3`;
@@ -56,6 +58,10 @@ export async function controlUatCanarySetup(phase:Operation,env:UatCanarySetupEn
   if(phase==='daily/probe'||phase==='daily/settle'||phase==='daily/read-proof'){
     const action=phase==='daily/probe'?'probe':phase==='daily/settle'?'settle':'read-proof';
     return controlUatCanaryDailyProof(action,env,context,request.headers.get('x-uat-canary-daily-preimage'));
+  }
+  if(phase==='daily/release'||phase==='daily/read-release'||phase==='daily/recover-release'){
+    const action=phase==='daily/release'?'release':phase==='daily/read-release'?'read-release':'recover-release';
+    return controlUatCanaryDailyRelease(action,env,context,request.headers.get('x-uat-canary-daily-preimage'));
   }
   const observe=()=>db.prepare(`SELECT COALESCE(w.state,'UNPREPARED') AS state,
     (w.state='DRAFT' AND EXISTS(SELECT 1 FROM continuous_canary_confirm_attempts x

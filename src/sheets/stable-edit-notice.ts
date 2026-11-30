@@ -54,6 +54,17 @@ async function snapshot(env:Env,budget?:ReviewRequestBudget,oauthLease?:GoogleOA
 const syncingReady=(value:string|null):boolean=>typeof value==='string'&&/^พร้อมแก้ไข • กำลังซิงก์(?: • มีรายการรอตรวจ)? • รหัส [a-f0-9]{32}$/u.test(value);
 function text(cell:Cell):string|null{if(cell.value===null)return null;const value=cell.value as {stringValue?:unknown};if(typeof value!=='object'||Array.isArray(value)||Object.keys(value).length!==1||typeof value.stringValue!=='string')throw Error('STABLE_NOTICE_CELL');return value.stringValue;}
 function stamp():string{const parts=new Intl.DateTimeFormat('en-GB',{timeZone:'Asia/Bangkok',year:'numeric',month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',second:'2-digit',hourCycle:'h23'}).formatToParts(new Date()),value=(type:string)=>parts.find(p=>p.type===type)?.value;return `${value('year')}-${value('month')}-${value('day')} ${value('hour')}:${value('minute')}:${value('second')}`;}
+export {stamp as stableNoticeTimestamp};
+
+export function stableNoticeCompareAndSwapRequests(sheetId:number,previous:readonly [string,string],next:readonly [string,string]){
+ return [1,2].map((column,index)=>({findReplace:{range:{sheetId,startRowIndex:0,endRowIndex:1,startColumnIndex:column,endColumnIndex:column+1},
+  find:previous[index]!,replacement:next[index]!,matchCase:true,matchEntireCell:true,searchByRegex:false,includeFormulas:false}}));
+}
+
+export function stableNoticeCompareAndSwapAcknowledged(reply:unknown):boolean{
+ const replies=reply&&typeof reply==='object'?(reply as {replies?:Array<{findReplace?:{valuesChanged?:unknown;occurrencesChanged?:unknown}}>}).replies:undefined;
+ return Array.isArray(replies)&&replies.length===2&&replies.every(row=>row?.findReplace?.valuesChanged===1&&row.findReplace.occurrencesChanged===1);
+}
 const unchanged=(a:Snapshot,b:Snapshot)=>encode(a.ranges)===encode(b.ranges)&&a.cells.every((c,i)=>encode(c.format)===encode(b.cells[i]!.format)&&c.note===b.cells[i]!.note&&c.validation===b.cells[i]!.validation&&encode(c.textRuns)===encode(b.cells[i]!.textRuns)&&encode(c.chips)===encode(b.cells[i]!.chips));
 const identity=(x:Snapshot)=>encode([x.ranges[0].sheetId,x.ranges[0].namedRangeId,x.ranges[1].namedRangeId]);
 async function claim(env:Env,token:string):Promise<{notice_stamp:string|null;notice_identity:string|null}|null>{return env.DB.prepare("SELECT notice_stamp,notice_identity FROM stable_workbook_claims WHERE spreadsheet_id=? AND operation_token=? AND state='HELD'").bind(env.GOOGLE_SPREADSHEET_ID,token).first<{notice_stamp:string|null;notice_identity:string|null}>();}

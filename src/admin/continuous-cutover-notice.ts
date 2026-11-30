@@ -2,7 +2,7 @@ import {continuousSheetsReadPolicy,type ContinuousSheetsReadPolicy} from '../she
 import type {Env} from '../types';
 import {batchUpdateSpreadsheetWithReply,getSheetGridInfo,getSpreadsheetSheetProperties} from '../sheets/client';
 import {withProviderReadAuthority} from '../sheets/approved-sheet-read';
-import {stableNoticeStyleFingerprint} from '../sheets/stable-edit-notice';
+import {stableNoticeCompareAndSwapAcknowledged,stableNoticeCompareAndSwapRequests,stableNoticeStyleFingerprint} from '../sheets/stable-edit-notice';
 import {stableWorkbookClaimOwned} from '../sheets/stable-workbook-claim';
 
 const bookSheetId=1815870717;
@@ -49,17 +49,15 @@ export async function releaseContinuousCutoverNotice(env:Env,token:string,restri
   SELECT ?,?,?,?,?,?,?,'IN_FLIGHT',strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE ${integrity}
   AND EXISTS(SELECT 1 FROM continuous_cutover_operator o JOIN stable_workbook_claims c ON c.spreadsheet_id=o.spreadsheet_id AND c.operation_token=o.operation_token WHERE o.spreadsheet_id=? AND o.operation_token=? AND o.state='RELEASING' AND c.state='HELD' AND c.notice_stamp=? AND c.notice_identity=?)`).bind(book,token,sheetId,oldStamp,newStamp,ready,style,book,token,oldStamp,claim.notice_identity);
  if(!stable()||!await writeNoticeReceipt(db,intent,restricted?.intentGuard,restricted?.beforeIntent))throw Error('CUTOVER_NOTICE_INTENT_UNCERTAIN');
- const request=(column:number,find:string,replacement:string)=>({findReplace:{range:{sheetId,startRowIndex:0,endRowIndex:1,startColumnIndex:column,endColumnIndex:column+1},find,replacement,matchCase:true,matchEntireCell:true,searchByRegex:false,includeFormulas:false}});
  let reply:unknown;
  try{
   if(budget&&(!budget.reservePost(3)||!budget.reserveMutation()))throw Error('CUTOVER_NOTICE_PRE_DISPATCH_CHANGED');
-  reply=await batchUpdateSpreadsheetWithReply(env,[request(1,paused,ready),request(2,oldStamp,newStamp)],async()=>{
+  reply=await batchUpdateSpreadsheetWithReply(env,stableNoticeCompareAndSwapRequests(sheetId,[paused,oldStamp],[ready,newStamp]),async()=>{
    const [before,still]=await Promise.all([readStyle(claim.notice_identity,paused,oldStamp),db.prepare("SELECT 1 AS ok FROM continuous_cutover_notice_release WHERE spreadsheet_id=? AND operation_token=? AND state='IN_FLIGHT'").bind(book,token).first<{ok:number}>()]);
    if(!stable()||before!==style||still?.ok!==1||!await eligible()||!stable())throw Error('CUTOVER_NOTICE_PRE_DISPATCH_CHANGED');
   },budget);
  }finally{budget?.releaseMutation();budget?.releasePost();}
- const replies=reply&&typeof reply==='object'?(reply as {replies?:Array<{findReplace?:{valuesChanged?:unknown;occurrencesChanged?:unknown}}>}).replies:undefined;
- if(!Array.isArray(replies)||replies.length!==2||replies.some(r=>r.findReplace?.valuesChanged!==1||r.findReplace.occurrencesChanged!==1))throw Error('CUTOVER_NOTICE_PARTIAL_OR_UNKNOWN');
+ if(!stableNoticeCompareAndSwapAcknowledged(reply))throw Error('CUTOVER_NOTICE_PARTIAL_OR_UNKNOWN');
  const after=await readStyle(claim.notice_identity,ready,newStamp);
  if(!stable()||after!==style||authorize&&!await authorize()||!stable())throw Error('CUTOVER_NOTICE_READBACK_UNVERIFIED');
  const verified=db.prepare(`UPDATE continuous_cutover_notice_release SET state='VERIFIED',verified_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE spreadsheet_id=? AND operation_token=? AND state='IN_FLIGHT' AND ${integrity}`).bind(book,token);

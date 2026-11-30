@@ -107,11 +107,11 @@
       "scope": "remote",
       "source": "canonical-github",
       "branch": "codex/fix-issue296-historical-anchor-raw",
-      "source_sha": "fe5146cee93acd0d026167f92bf5f015ebd3dc42",
+      "source_sha": "8d607e880aab0a4d9d5bed02f9db754ae660aeb0",
       "issues": [296],
-      "pull_requests": [],
+      "pull_requests": [395],
       "status": "ACTIVE",
-      "observed_at": "2026-11-30T17:15:31Z",
+      "observed_at": "2026-11-30T17:50:36Z",
       "reason": "Code observed on the canonical remote before registration. The exact historical anchor repair runs separately from the normal queue and from the admitted cohort."
     },
     {

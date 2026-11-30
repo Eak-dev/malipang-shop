@@ -45,3 +45,17 @@ test('Undo pause requires the sealed epoch before contacting the Worker',async()
     ...response,projection:'DETAIL',workerVersion:env.ISSUE348_UAT_WORKER_VERSION,
   })),{code:'CANARY_UNDO_PAUSE_UNKNOWN'});
 });
+
+test('the Undo DAILY send reads its own receipt after a missing response',async()=>{
+  const seen=[];
+  const result=await runSerialUatIdentity('DISPATCH_CANARY_UNDO_PROJECTION',env,async(url,options)=>{
+    const route=new URL(url).pathname,headers=new Request(url,options).headers;
+    seen.push(route);
+    assert.equal(headers.get('x-uat-canary-undo-epoch'),undoEpoch);
+    assert.equal(headers.get('x-uat-canary-projection'),'DAILY');
+    if(route===path+'send')throw Error('lost cancellation acknowledgement');
+    return Response.json({...response,state:'IN_FLIGHT',workerVersion:env.ISSUE348_UAT_WORKER_VERSION});
+  });
+  assert.deepEqual(seen,[path+'send',path+'read-send']);
+  assert.deepEqual(result,{...response,state:'IN_FLIGHT'});
+});

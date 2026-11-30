@@ -101,9 +101,9 @@ export async function readOriginalPauseInWindow(env:Env,earliest:string,latest:s
 }
 
 /** Sanitized read-only G6b evidence. Never returns sheet values or identifiers. */
-export async function stableNoticeStyleFingerprint(env:Env,identityValue:string,expectedStatus:string,expectedTime:string,budget?:ReviewRequestBudget,strict=false,noticeSheetId?:number,authorizeRead?:()=>Promise<boolean>):Promise<string|null>{
+export async function stableNoticeStyleFingerprint(env:Env,identityValue:string,expectedStatus:string,expectedTime:string,budget?:ReviewRequestBudget,strict=false,noticeSheetId?:number,authorizeRead?:()=>Promise<boolean>,oauthLease?:GoogleOAuthLease):Promise<string|null>{
  try{
-  const db=env.DB,initial=scope(env),x=await snapshot(env,budget,undefined,authorizeRead);
+  const db=env.DB,initial=scope(env),x=await snapshot(env,budget,oauthLease,authorizeRead);
   // The G6b operator writes the existing รายวัน B1:C1 explicitly.  A named
   // range may move while retaining its ID; do not attest a different location.
   if(env.DB!==db||scope(env)!==initial||identity(x)!==identityValue||!originalNoticeCells(x,noticeSheetId)||text(x.cells[0])!==expectedStatus||text(x.cells[1])!==expectedTime)return null;

@@ -26,7 +26,8 @@ const integrity=`(SELECT count(*) FROM sqlite_schema WHERE type='trigger' AND
 type Identity={preimage:string;finalProof:string;duplicateEpoch:string;undoEpoch:string};
 type Observation='PAUSED'|'IN_FLIGHT';
 
-function armedUndo(context:UatCanaryCutoverContext,identity:Identity,ids:NonNullable<ReturnType<typeof parseUatCutoverTabs>>){
+export function armedUndo(context:UatCanaryCutoverContext,identity:Identity,ids:NonNullable<ReturnType<typeof parseUatCutoverTabs>>,
+ dailySend=false){
   const {book}=context;
   const v1=canaryV1DuplicateReceipt(context,identity.preimage,identity.finalProof);
   const sql=`WITH confirmed AS (${v1.scope})
@@ -51,7 +52,10 @@ function armedUndo(context:UatCanaryCutoverContext,identity:Identity,ids:NonNull
       AND NOT EXISTS(SELECT 1 FROM serial_pilot_rounds)
       AND NOT EXISTS(SELECT 1 FROM expense_events z WHERE z.expense_id<>x.expense_id)
       AND NOT EXISTS(SELECT 1 FROM sync_jobs z WHERE z.job_id IS NOT c.job_id AND z.job_id IS NOT r.undo_job_id)
-      AND NOT EXISTS(SELECT 1 FROM stable_expense_cancellation_writes)
+      AND NOT EXISTS(SELECT 1 FROM stable_expense_cancellation_writes w
+        ${dailySend?`WHERE NOT (w.spreadsheet_id=cut.spreadsheet_id AND w.entity_type='EXPENSE' AND w.entity_id=c.expense_id
+          AND w.projection='DAILY' AND w.cancellation_version=2 AND w.previous_version=1 AND EXISTS(
+            SELECT 1 FROM issue348_uat_canary_undo_pauses p WHERE p.undo_epoch_id=r.undo_epoch_id AND p.operation_token=w.operation_token))`:''})
       AND NOT EXISTS(SELECT 1 FROM failed_jobs f WHERE f.queue_name='malipang-jobs'
         AND f.job_key IN ('EXPENSE:'||c.expense_id||':1','EXPENSE:'||c.expense_id||':2')
         AND f.status='OPEN' AND f.error='DEAD_LETTER_MAX_RETRIES')`;

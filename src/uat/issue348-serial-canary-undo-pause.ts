@@ -32,7 +32,7 @@ export function armedUndo(context:UatCanaryCutoverContext,identity:Identity,ids:
   const v1=canaryV1DuplicateReceipt(context,identity.preimage,identity.finalProof);
   const sql=`WITH confirmed AS (${v1.scope})
     SELECT r.undo_epoch_id,r.undo_job_id,r.source_revision,c.expense_id,c.trace_id,j.status,j.attempt_count,
-      j.lease_token,j.lease_until,ready.ready_stamp,ready.style_sha256,prior.notice_identity AS ready_identity
+      j.lease_token,j.lease_until,j.last_error,ready.ready_stamp,ready.style_sha256,prior.notice_identity AS ready_identity
     FROM confirmed c
     JOIN issue348_uat_canary_final_closes ready ON ready.operation_token=c.operation_token AND ready.verified_at IS NOT NULL
     JOIN issue348_uat_canary_projection_pauses prior ON prior.operation_token=ready.operation_token AND prior.projection='FINAL' JOIN issue348_uat_canary_undo_receipts r ON r.final_operation=c.operation_token

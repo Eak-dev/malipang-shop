@@ -446,9 +446,13 @@ const canaryFollowupActions=new Map([
     failureCode:'CANARY_UNDO_SEND',states:['ACCEPTED','IN_FLIGHT']}],
   ['READ_CANARY_UNDO_PROJECTION_SEND',{lifecycle:'undo-projection',phase:'read-send',readPhase:'read-send',
     failureCode:'CANARY_UNDO_SEND',states:['ACCEPTED','IN_FLIGHT']}],
+  ['SETTLE_CANARY_UNDO_DAILY',{lifecycle:'undo-projection',phase:'settle',readPhase:'read-proof',
+    failureCode:'CANARY_UNDO_PROOF',states:['VERIFIED'],withCancellationProof:true}],
+  ['READ_CANARY_UNDO_DAILY_PROOF',{lifecycle:'undo-projection',phase:'read-proof',readPhase:'read-proof',
+    failureCode:'CANARY_UNDO_PROOF',states:['VERIFIED'],withCancellationProof:true}],
 ]);
 
-async function runCanaryAfterFinal({lifecycle='duplicate',phase,states,readPhase='read',failureCode},env,fetchImpl){
+async function runCanaryAfterFinal({lifecycle='duplicate',phase,states,readPhase='read',failureCode,withCancellationProof=false},env,fetchImpl){
   const {origin,version,headers}=cutoverScope(env);
   const proof=env.ISSUE348_UAT_CUTOVER_FINAL_PROOF_SHA256,preimage=env.ISSUE348_UAT_CANARY_DAILY_PREIMAGE_DIGEST;
   const finalProofDigest=env.ISSUE348_UAT_CANARY_FINAL_PROOF_SHA256,epoch=env.ISSUE348_UAT_CANARY_DUPLICATE_EPOCH;
@@ -472,14 +476,15 @@ async function runCanaryAfterFinal({lifecycle='duplicate',phase,states,readPhase
       const known=['BINDING_CONFLICT','WORKER_VERSION_MISMATCH',`${code}_INPUT_INVALID`,`${code}_NOT_READY`];
       throw new IdentityError(known.includes(result?.error)?result.error:`${code}_UNVERIFIED`);
     }
-    const {state,duplicateEpoch,undoEpoch}=result??{};
+    const {state,duplicateEpoch,undoEpoch,cancellationProofDigest}=result??{};
     if(result?.workerVersion!==version||result.proofSha256!==proof||result.finalProofDigest!==finalProofDigest||!states.includes(state)||
       (state==='ARMED_CONFIRM'?duplicateEpoch!==undefined||epoch!==undefined:
         !canaryDuplicateEpoch.test(duplicateEpoch??'')||(epoch&&epoch!==duplicateEpoch))||
       (stage||state==='ARMED_UNDO'?(!canaryUndoEpoch.test(undoEpoch??'')||(expectedUndo&&undoEpoch!==expectedUndo)):
-        undoEpoch!==undefined||expectedUndo!==undefined)||(stage&&result.projection!==projection))throw new IdentityError(`${code}_UNVERIFIED`);
+        undoEpoch!==undefined||expectedUndo!==undefined)||(stage&&result.projection!==projection)||
+      (withCancellationProof&&!digest.test(cancellationProofDigest??'')))throw new IdentityError(`${code}_UNVERIFIED`);
     return {state,proofSha256:proof,finalProofDigest,...(duplicateEpoch?{duplicateEpoch}:{}),...(undoEpoch?{undoEpoch}:{}),
-      ...(projection?{projection}:{})};
+      ...(projection?{projection}:{}),...(withCancellationProof?{cancellationProofDigest}:{})};
   };
   if(phase!==readPhase){
     try{return await request(phase);}

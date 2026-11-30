@@ -59,3 +59,18 @@ test('the Undo DAILY send reads its own receipt after a missing response',async(
   assert.deepEqual(seen,[path+'send',path+'read-send']);
   assert.deepEqual(result,{...response,state:'IN_FLIGHT'});
 });
+
+test('Undo DAILY proof resolves a missing settlement reply from the same durable digest',async()=>{
+  const calls=[];
+  const cancellationProofDigest='a'.repeat(64);
+  const reached={...response,state:'VERIFIED',cancellationProofDigest};
+  const result=await runSerialUatIdentity('SETTLE_CANARY_UNDO_DAILY',env,async(url,options)=>{
+    const route=new URL(url).pathname;
+    calls.push(route);
+    assert.equal(new Request(url,options).headers.get('x-uat-canary-undo-epoch'),undoEpoch);
+    if(route===path+'settle')throw Error('lost proof response');
+    return Response.json({...reached,workerVersion:env.ISSUE348_UAT_WORKER_VERSION});
+  });
+  assert.deepEqual(calls,[path+'settle',path+'read-proof']);
+  assert.deepEqual(result,reached);
+});

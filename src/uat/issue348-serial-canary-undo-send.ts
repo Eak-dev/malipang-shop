@@ -22,6 +22,21 @@ const integrity=`(SELECT count(*) FROM sqlite_schema WHERE type='trigger' AND
   name IN ('issue348_uat_canary_undo_send_grant_insert','issue348_uat_canary_undo_send_grant_revoke','issue348_uat_canary_undo_send_grant_no_delete',
     'issue348_uat_canary_undo_daily_send_insert','issue348_uat_canary_undo_daily_send_accept','issue348_uat_canary_undo_daily_send_no_delete'))=6`;
 
+export function undoDailyPauseScope(context:UatCanaryCutoverContext,
+  identity:{preimage:string;finalProof:string;duplicateEpoch:string;undoEpoch:string},
+  ids:NonNullable<ReturnType<typeof parseUatCutoverTabs>>){
+  const {version,binding}=context;
+  const {preimage,finalProof,duplicateEpoch,undoEpoch}=identity;
+  const stage=armedUndo(context,{preimage,finalProof,duplicateEpoch,undoEpoch},ids,true);
+  const pause=`SELECT j.*,p.operation_token,p.lease_token AS pause_lease,p.notice_stamp,p.notice_identity,
+    grant.expires_at AS pause_expiry,grant.revoked_at AS pause_revoked,grant.writer_sha256 AS pause_writer
+    FROM (${stage.sql}) j JOIN issue348_uat_canary_undo_pauses p ON p.undo_epoch_id=j.undo_epoch_id
+    JOIN issue348_uat_canary_undo_pause_grants grant ON grant.undo_epoch_id=p.undo_epoch_id AND grant.projection=p.projection
+      AND grant.worker_version=p.worker_version AND grant.isolation_sha256=p.isolation_sha256
+    WHERE p.worker_version=? AND p.projection='DAILY' AND p.prepared_at IS NOT NULL AND grant.binding_sha256=? AND ${integrity}`;
+  return {pause,bound:[...stage.args,version,binding]};
+}
+
 export async function controlUatCanaryUndoSend(readOnly:boolean,env:UatCanaryUndoSendEnv,context:UatCanaryCutoverContext,
   projection:string|null,preimage:string|null,finalProof:string|null,duplicateEpoch:string|null,undoEpoch:string|null){
   if(projection!=='DAILY'||!preimage||!sha.test(preimage)||!finalProof||!sha.test(finalProof)||!duplicateEpoch||
@@ -35,14 +50,7 @@ export async function controlUatCanaryUndoSend(readOnly:boolean,env:UatCanaryUnd
   const cutover=()=>db.prepare(readySql).bind(...readyArgs);
   const guard=(sql:string,args:unknown[])=>db.prepare(`SELECT CASE WHEN EXISTS(${sql}) THEN 1 ELSE json_extract('invalid','$') END AS ok`).bind(...args);
   const cutoverGuard=()=>guard(readySql,readyArgs);
-  const stage=armedUndo(context,{preimage,finalProof,duplicateEpoch,undoEpoch},ids,true);
-  const pause=`SELECT j.*,p.operation_token,p.lease_token AS pause_lease,p.notice_stamp,p.notice_identity,
-    grant.expires_at AS pause_expiry,grant.revoked_at AS pause_revoked,grant.writer_sha256 AS pause_writer
-    FROM (${stage.sql}) j JOIN issue348_uat_canary_undo_pauses p ON p.undo_epoch_id=j.undo_epoch_id
-    JOIN issue348_uat_canary_undo_pause_grants grant ON grant.undo_epoch_id=p.undo_epoch_id AND grant.projection=p.projection
-      AND grant.worker_version=p.worker_version AND grant.isolation_sha256=p.isolation_sha256
-    WHERE p.worker_version=? AND p.projection='DAILY' AND p.prepared_at IS NOT NULL AND grant.binding_sha256=? AND ${integrity}`;
-  const bound=[...stage.args,version,binding];
+  const {pause,bound}=undoDailyPauseScope(context,{preimage,finalProof,duplicateEpoch,undoEpoch},ids);
   const read=async()=>{
     if(!sameScope())return null;
     const stored=db.prepare(`WITH active AS (${pause})

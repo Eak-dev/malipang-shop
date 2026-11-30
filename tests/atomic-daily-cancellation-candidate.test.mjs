@@ -200,3 +200,59 @@ test('isolated DAILY cancellation refuses dispatch when its canonical intent has
   assert.equal(h.sqlite.prepare('SELECT state FROM stable_expense_cancellation_writes').get().state,'REVIEW');
  }finally{h.close();}
 });
+
+test('isolated cancellation proof refuses a different source revision from the recorded Undo',async()=>{
+ const h=await reviewedLostUndo();
+ try{
+  h.env.APP_ENV='uat';
+  const revision=h.sqlite.prepare('SELECT revision FROM stable_source_revision').get().revision;
+  addOtherExpense(h);
+  const budget=new ReviewRequestBudget(48,'invocation');
+  const policy={kind:'continuous-expense',budget,oauthLease:{},authorizeRead:async()=>true,authorizeOnceWithOAuthLease:true};
+  const scoped={sourceRevision:revision,authorize:async()=>true,paused:async()=>true,guards:()=>[h.DB.prepare('SELECT 1')]};
+  assert.equal(await verifyReviewedDailyCancellation(h.env,h.job,'claim-token-123','PAUSED',policy,'REVIEW',scoped),false);
+  assert.equal(h.sqlite.prepare('SELECT state FROM stable_expense_cancellation_writes').get().state,'IN_FLIGHT');
+  assert.equal(h.writes(),1);
+ }finally{h.close();}
+});
+
+test('isolated cancellation proof applies the scoped transaction guard with its final journal mutation',async()=>{
+ const h=await reviewedLostUndo();
+ try{
+  h.env.APP_ENV='uat';
+  const revision=h.sqlite.prepare('SELECT revision FROM stable_source_revision').get().revision;
+  const budget=new ReviewRequestBudget(48,'invocation');
+  let readApprovals=0;
+  const policy={kind:'continuous-expense',budget,oauthLease:{},authorizeRead:async()=>{readApprovals++;return true;},authorizeOnceWithOAuthLease:true};
+  const scoped={sourceRevision:revision,authorize:async()=>true,paused:async()=>true,
+    guards:()=>[h.DB.prepare("SELECT json_extract('invalid','$')")]};
+  await assert.rejects(verifyReviewedDailyCancellation(h.env,h.job,'claim-token-123','PAUSED',policy,'REVIEW',scoped),/malformed JSON/);
+  assert.ok(readApprovals>=8);
+  assert.equal(h.sqlite.prepare('SELECT state FROM stable_expense_cancellation_writes').get().state,'IN_FLIGHT');
+  scoped.guards=()=>[h.DB.prepare('SELECT 1')];
+  assert.equal(await verifyReviewedDailyCancellation(h.env,h.job,'claim-token-123','PAUSED',policy,'REVIEW',scoped),true);
+  assert.equal(h.sqlite.prepare('SELECT state FROM stable_expense_cancellation_writes').get().state,'VERIFIED');
+  assert.equal(h.writes(),1);
+ }finally{h.close();}
+});
+
+test('isolated cancellation proof rolls the verified journal back if its receipt fails',async()=>{
+ const h=await reviewedLostUndo();
+ try{
+  h.env.APP_ENV='uat';
+  const revision=h.sqlite.prepare('SELECT revision FROM stable_source_revision').get().revision;
+  const budget=new ReviewRequestBudget(48,'invocation');
+  const policy={kind:'continuous-expense',budget,oauthLease:{},authorizeRead:async()=>true,authorizeOnceWithOAuthLease:true};
+  const scoped={sourceRevision:revision,authorize:async()=>true,paused:async()=>true,
+    guards:()=>[h.DB.prepare('SELECT 1')],
+    receipt:()=>[h.DB.prepare("SELECT json_extract('invalid','$')")]};
+  await assert.rejects(verifyReviewedDailyCancellation(h.env,h.job,'claim-token-123','PAUSED',policy,'REVIEW',scoped),/malformed JSON/);
+  assert.equal(h.sqlite.prepare('SELECT state FROM stable_expense_cancellation_writes').get().state,'IN_FLIGHT');
+  h.sqlite.exec('CREATE TABLE fixture_undo_proof (operation_token TEXT PRIMARY KEY)');
+  scoped.receipt=()=>[h.DB.prepare(`INSERT INTO fixture_undo_proof
+    SELECT operation_token FROM stable_expense_cancellation_writes WHERE state='VERIFIED' AND entity_id='exp_test'`)];
+  assert.equal(await verifyReviewedDailyCancellation(h.env,h.job,'claim-token-123','PAUSED',policy,'REVIEW',scoped),true);
+  assert.equal(h.sqlite.prepare('SELECT operation_token FROM fixture_undo_proof').get().operation_token,'claim-token-123');
+  assert.equal(h.writes(),1);
+ }finally{h.close();}
+});

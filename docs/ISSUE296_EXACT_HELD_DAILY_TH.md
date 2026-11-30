@@ -77,3 +77,7 @@ Preflight ต้องพบ ledger ตรงถึง `0068`, trigger audit ค
 การเปิด operator, การส่ง SETTLE และการเปิด pilot ใช้คำอนุมัติแยกใน #296. ทดสอบ UAT ด้วย Miniflare ที่ลงเฉพาะ release schema `0068` เพื่อให้ได้ `MATCHED` → `VERIFIED` แม้คำตอบหาย จากนั้นตรวจว่า A ยังเป็น REVIEW และ audit ครบ. หากต้องย้อน Worker ก่อนส่งต่อ ให้ใช้รุ่นหลัง cutover ที่ระบุใน release record และคง audit/trigger. หลังจอง B ต้องกระทบยอด claim, epoch และ journal ของ B ก่อนเลือกรุ่นที่จะย้อน.
 
 เมื่ออ่านกลับยืนยันไม่ได้ log ของ `HISTORICAL_SETTLEMENT_UNKNOWN_NO_RETRY` แสดง HTTP status หรือ `NO_RESPONSE` ของ SETTLE และ INSPECT. สำหรับ SETTLE ที่ตอบ HTTP 409 จะเพิ่ม `HELD` หรือ `UNCERTAIN` และรหัสขั้นจากรายการที่อนุญาตเมื่อ Worker ส่งค่าดังกล่าว. ใช้รหัสนี้เพื่อหาจุดที่ต้องตรวจด้วยการอ่านกลับ. การยืนยันผลยังต้องใช้หลักฐานจาก INSPECT ครบตามเกณฑ์เดิม.
+
+## เติม RAW ของรายการ DAILY ที่ยืนยันแล้ว
+
+กรณีรายการวันที่ 21 พ.ย. 2569 มี DAILY และใบรับเดิมครบ แต่ขาด RAW ใช้ [ตัวดำเนินการเติม RAW](ISSUE296_HISTORICAL_ANCHOR_RAW_TH.md) ที่ตรึงสิทธิ์แยกและเก็บงานกับ failed job เดิมสำหรับตรวจสายการส่งต่อ

@@ -39,6 +39,8 @@
 
 หน้า 5–6 และ [sequence 7](serial-sequence.md#7-กู้-daily-ย้อนหลังแล้วจอง-b-หนึ่งรายการ) ระบุการกู้เฉพาะเหตุ #296. หลัง PROBE สดตอบ `MATCHED` ตัวรันรอ 65 วินาที แล้วตรวจ canonical `main`, Worker ที่รับทราฟฟิกทั้งหมด และอายุ backup/restore ซ้ำก่อนส่ง `SETTLE_HISTORICAL` หนึ่งครั้ง. Worker ตรวจหลักฐานเต็มอีกครั้งก่อนเขียน D1 และตัวรันอ่าน `INSPECT_HISTORICAL` แม้คำตอบหาย. [ขั้นปฏิบัติ](../ISSUE296_EXACT_HELD_DAILY_TH.md#การบันทึกผลย้อนหลังใน-d1)
 
+หน้า 5 แสดงทางเติม RAW ของ A เมื่อ DAILY ยืนยันแล้ว ตรวจต้นทางกับแถวจริงด้วย `PROBE` ส่ง `MIRROR` หนึ่งครั้ง และใช้ `VERIFY` อ่านผลพร้อมปล่อย claim หากยังไม่มีการส่ง RAW ให้สิ้นสุดด้วย `ABORTED` และเก็บหลักฐานงานเดิม [ขั้นปฏิบัติ](../ISSUE296_HISTORICAL_ANCHOR_RAW_TH.md)
+
 ก่อนจอง B ต้องยืนยัน A เป็น `VERIFIED` พร้อม preimage และ audit ที่ตรงใบรับ และตรวจว่า claim A ยังอยู่ใน REVIEW. เปิด profile pilot ด้วยการเปลี่ยนสอง flag ตามที่อนุมัติ แล้วส่งต่อหนึ่งรายการ. เมื่อ B ปิดงาน ให้ใช้ `FULL_READBACK` บน Worker รุ่นเดียวกันอ่าน DAILY, RAW และ DETAIL เทียบ D1. ผล `PILOT_HISTORICAL_PROJECTIONS_MATCHED` เป็นหลักฐานก่อนผู้ดูแลอนุมัติขยายคิว. ก่อนจองสามารถย้อน Worker ได้ตามบันทึก release หากจองแล้วให้คงรุ่นที่อนุมัติและอ่านหลักฐานเดิมเพื่อกระทบยอด. [ขั้นส่งต่องานแรก](../ISSUE296_NORMAL_QUEUE_PILOT_TH.md#ส่งต่องานแรกจากหลักฐานย้อนหลัง)
 
 หน้า 5 และ sequence 7 แสดง `CHECK_HISTORICAL_SETTLEMENT` สำหรับการอ่านก่อนเปิดสิทธิ์บันทึก ตรวจกริดและเงื่อนไข D1 แล้วจบที่ `READY_BEFORE_BATCH` หรือ `HELD` โดยไม่เขียน D1 หรือ Sheets. [ขั้นตอนตรวจ](../ISSUE296_EXACT_HELD_DAILY_TH.md#ตรวจความพร้อมก่อน-batch-แบบอ่านอย่างเดียว)

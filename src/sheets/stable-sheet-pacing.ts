@@ -49,23 +49,33 @@ export async function pacingPreflightBlocked(env:Env):Promise<boolean>{
  }catch{return true;}
 }
 
+/** Same paced reservation used by queue and report-only claims. The second
+ * statement must change one row before a caller may write to Sheets. */
+export function preparePacedWorkbookReservation(env:Env,token:string,nowMs=Date.now()):[D1PreparedStatement,D1PreparedStatement]{
+ const minute=Math.floor(nowMs/60_000);
+ const budget=limit(env);
+ const book=env.GOOGLE_SPREADSHEET_ID;
+ return [
+  env.DB.prepare("INSERT OR IGNORE INTO stable_sheet_pacing(spreadsheet_id,window_minute,reserved_units,last_admission_ms,total_admissions) VALUES(?,0,0,0,0)").bind(book),
+  env.DB.prepare(`UPDATE stable_sheet_pacing
+   SET window_minute=?,reserved_units=CASE WHEN window_minute=? THEN reserved_units+? ELSE ? END,
+       last_admission_ms=?,total_admissions=total_admissions+1
+   WHERE spreadsheet_id=?
+     AND (? - last_admission_ms >= ?)
+     AND (CASE WHEN window_minute=? THEN reserved_units ELSE 0 END)+? <= ?
+     AND EXISTS(SELECT 1 FROM stable_workbook_claims c WHERE c.spreadsheet_id=? AND c.state='HELD' AND c.operation_token=? AND c.notice_stamp IS NULL)`)
+  .bind(minute,minute,DEFAULT_UNITS,DEFAULT_UNITS,nowMs,book,nowMs,DEFAULT_GAP_MS,minute,DEFAULT_UNITS,budget,book,token)
+ ];
+}
+
 /** One atomic reserve before B1/C1 and all projection writes; a full minute
  * of request budget and 75s spacing. No credit refund after uncertainty. */
 export async function admitPacedWorkbookOperation(env:Env,identity:RecoveryIdentity|undefined,token:string,nowMs=Date.now()):Promise<boolean>{
  if(!stablePacingConfigured(env))return true;
  if(!stablePacingValid(env)||!identity||!token)return false;
- const minute=Math.floor(nowMs/60_000);
- const budget=limit(env);
- const book=env.GOOGLE_SPREADSHEET_ID;
- await env.DB.prepare("INSERT OR IGNORE INTO stable_sheet_pacing(spreadsheet_id,window_minute,reserved_units,last_admission_ms,total_admissions) VALUES(?,0,0,0,0)").bind(book).run();
- const result=await env.DB.prepare(`UPDATE stable_sheet_pacing
-  SET window_minute=?,reserved_units=CASE WHEN window_minute=? THEN reserved_units+? ELSE ? END,
-      last_admission_ms=?,total_admissions=total_admissions+1
-  WHERE spreadsheet_id=?
-    AND (? - last_admission_ms >= ?)
-    AND (CASE WHEN window_minute=? THEN reserved_units ELSE 0 END)+? <= ?
-    AND EXISTS(SELECT 1 FROM stable_workbook_claims c WHERE c.spreadsheet_id=? AND c.state='HELD' AND c.operation_token=? AND c.notice_stamp IS NULL)`)
- .bind(minute,minute,DEFAULT_UNITS,DEFAULT_UNITS,nowMs,book,nowMs,DEFAULT_GAP_MS,minute,DEFAULT_UNITS,budget,book,token).run();
+ const [initialize,reserve]=preparePacedWorkbookReservation(env,token,nowMs);
+ await initialize.run();
+ const result=await reserve.run();
  if(result.success!==true||!Number.isSafeInteger(result.meta?.changes))throw Error('STABLE_SHEETS_PACING_OUTCOME_UNKNOWN');
  return result.meta.changes===1;
 }

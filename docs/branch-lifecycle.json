@@ -69,12 +69,12 @@
     },
     {
       "issue": 296,
-      "title": "Recover the reserved DAILY write stopped before dispatch",
+      "title": "Recover confirmed historical expense report jobs after the continuous cutover",
       "mode": "MANAGED",
-      "primary_branch": "codex/fix-issue296-before-dispatch-daily-recovery",
+      "primary_branch": "codex/fix-issue296-historical-report-recovery",
       "target_branch": "main",
       "coordination_chat": "[ผู้ประสานงาน] MaliPang ทีม Dev/QA",
-      "reason": "Scoped #296 AUTO_RELEASE for the exact 30 November Production DAILY claim. PR #391 covers historical admissions and waits until this claim is resolved and the workbook is idle."
+      "reason": "DEV_OWNED branch coordination for the exact confirmed historical report cohort in PR #391. Production activation requires the exact #392 claim to be reconciled and the workbook to be idle."
     },
     {
       "issue": 299,
@@ -107,11 +107,12 @@
       "scope": "remote",
       "source": "canonical-github",
       "branch": "codex/fix-issue296-before-dispatch-daily-recovery",
-      "source_sha": "f19d090cd851058dcab1c485e62a0d39ddb6c7fb",
+      "source_sha": "90cddec2894eb1e528225cc8e9f484801ac89ca5",
       "issues": [296],
-      "status": "ACTIVE",
-      "observed_at": "2026-11-30T12:09:00Z",
-      "reason": "Observed implementation commit on canonical GitHub before this registry commit. Task base is 5e29c8c2e03b6489ca0ae1b803dae532b5277edf and target is main. Production recovery requires CI, backup/restore, exact claim proof and an active writer fence."
+      "pull_requests": [392],
+      "status": "INTEGRATED",
+      "observed_at": "2026-11-30T12:35:00Z",
+      "reason": "PR #392 merged to canonical fd24a198340632aa96a5d21c250ef2068909b0de and HEAD trees matched. Live claim completion is a separate condition before historical activation."
     },
     {
       "scope": "remote",
@@ -142,6 +143,32 @@
     {
       "scope": "remote",
       "source": "canonical-github",
+      "branch": "codex/fix-issue296-historical-report-recovery",
+      "source_sha": "fd0b0493c1faed4199da1a43d58bc960473dd75b",
+      "issues": [
+        296
+      ],
+      "pull_requests": [391],
+      "status": "ACTIVE",
+      "observed_at": "2026-11-30T12:35:00Z",
+      "reason": "Observed PR #391 at the existing review head before integrating canonical main fd24a198340632aa96a5d21c250ef2068909b0de. This snapshot records no Production activation."
+    },
+    {
+      "scope": "local",
+      "source": "issue348-sealed-advance-receipt",
+      "branch": "codex/fix-issue296-historical-report-recovery",
+      "source_sha": "052fc69e92fae97b4b3450af8e97a247d4ca5e51",
+      "issues": [
+        296
+      ],
+      "pull_requests": [],
+      "status": "ACTIVE",
+      "observed_at": "2026-11-30T10:57:13Z",
+      "reason": "Code commit observed on the canonical remote and in the coordination worktree before this registration. Integrate through a dedicated PR to main after CI and owner review."
+    },
+    {
+      "scope": "remote",
+      "source": "canonical-github",
       "branch": "codex/fix-issue296-exact-undo-claim-recovery",
       "source_sha": "840690c70e0e830fd78ad097eae018f27f35a079",
       "issues": [
@@ -158,16 +185,16 @@
       "scope": "local",
       "source": "issue348-sealed-advance-receipt",
       "branch": "codex/fix-issue296-exact-undo-claim-recovery",
-      "source_sha": "f75c9debf390eeb1754d28a86606df10bb72cedf",
+      "source_sha": "840690c70e0e830fd78ad097eae018f27f35a079",
       "issues": [
         296
       ],
       "pull_requests": [
         383
       ],
-      "status": "ACTIVE",
-      "observed_at": "2026-11-29T21:49:49Z",
-      "reason": "Observed PR #383 for the retained Undo claim from canonical main e3fe230510c654f77d7183dc9d36843cf5c265f3; for this SHA release still needs CI, UAT gates and a current owner fence."
+      "status": "INTEGRATED",
+      "observed_at": "2026-11-30T10:57:13Z",
+      "reason": "Observed exact PR #383 head integrated by 9c79d9077c0d60e7d068836be1a7a0c93cbc6493. The branch retains its source commit."
     },
     {
       "scope": "remote",

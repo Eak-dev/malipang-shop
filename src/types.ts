@@ -62,6 +62,8 @@ export interface Env {
   /** Temporary pin for one release-schema serial job held before its RAW stage. */
   SERIAL_HELD_RAW_RECOVERY_SHA256?: string;
   PRE_CUTOVER_UNDO_RECOVERY_SHA256?: string;
+  HISTORICAL_EXPENSE_RECOVERY_SHA256?: string;
+  CONTINUOUS_NORMAL_EXPENSE_RECOVERY_ENABLED?: string;
   /** Temporary, default-off one-item monthly report operator. */
   MONTHLY_REPORT_OPERATOR_ENABLED?: string;
   CONTINUOUS_NORMAL_QUEUE_PILOT_ENABLED?: string;

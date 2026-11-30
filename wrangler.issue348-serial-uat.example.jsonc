@@ -15,6 +15,7 @@
   }],
   "vars": {
     "ISSUE348_UAT_IDENTITY_ENABLED": "false",
-    "ISSUE348_UAT_SEED_ENABLED": "false"
+    "ISSUE348_UAT_SEED_ENABLED": "false",
+    "ISSUE348_UAT_OPEN_ENABLED": "false"
   }
 }

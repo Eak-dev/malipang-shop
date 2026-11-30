@@ -57,6 +57,32 @@ sequenceDiagram
 
 ชุด regression ที่รวมการยืนยันค่าใช้จ่ายและ provenance ผ่าน 83 กรณี `npm run check` ผ่าน 2,861 กรณี ข้าม 6 และไม่มีผลล้มเหลว Wrangler dry-run ผ่านทั้งโปรไฟล์หลักและโปรไฟล์ UAT แยก
 
+### เปิดรอบ UAT จากหลักฐานของ A
+
+`OPEN_ROUND` ใช้ round identity เดิมและตรึงรุ่น Worker ที่รับคำขอ รับ fingerprint กับ preimage digest จากผล `SETTLE` ของ A ผ่าน `ISSUE348_UAT_ORIGIN_FINGERPRINT` และ `ISSUE348_UAT_ORIGIN_PREIMAGE_DIGEST` Worker ผูกรหัส A กับ fixture จาก D1 และต้องพบ DAILY ที่ `VERIFIED` คู่กับ claim ที่ `REVIEW` และ preimage เดิม ใน D1 batch เดียวกัน Worker ตรวจค่าใช้จ่าย เอกสาร และ DETAIL กับ fixture แล้วเทียบงานทั้งหมดที่เข้าเกณฑ์ตามลำดับกับ B เป็นต้นไปก่อนบันทึกสมาชิก `SEED_FIXTURE` ใช้ลำดับของงานก่อนหน้าจาก D1 เพื่อรักษาลำดับตามกติกาคิวแม้เวลาเขียนตรงกัน ผล `OPEN` ยืนยันการบันทึกชุดงาน การจองสิทธิ์ต้องผ่านขั้นถัดไป
+
+```mermaid
+sequenceDiagram
+    participant R as ตัวรัน UAT
+    participant W as Worker แยก
+    participant D as D1 UAT
+    R->>W: OPEN_ROUND ด้วย identity เดิมและหลักฐาน A
+    W->>D: ตรวจ A ที่ REVIEW และหลักฐาน DAILY
+    W->>D: ตรวจ binding, fence, หลักฐาน A และชุดงานตามลำดับใน batch เปิดรอบ
+    D-->>W: snapshot สมาชิกจาก B เป็นต้นไป
+    alt ได้คำตอบ
+        W-->>R: OPEN พร้อมสมาชิกของ round เดิม
+    else คำตอบหาย
+        R->>W: อ่านคืนด้วย round, fingerprint และ preimage digest เดิม
+        W->>D: อ่าน snapshot เดิมโดยไม่มีคำสั่งเปิดรอบ
+        D-->>W: ผลที่บันทึกแล้วหรือยังยืนยันไม่ได้
+    end
+```
+
+หากยังไม่พบ snapshot ให้เก็บ `OPEN_UNKNOWN` และตรวจรอบเดิมต่อ เนื่องจากคำขอก่อนหน้าอาจยังอยู่ระหว่างทำงาน การอ่านคืนอัตโนมัติตรวจ preimage digest เดิมด้วย ส่วนคำสั่งอ่านอย่างเดียว `RECOVER_OPEN` ใช้รุ่น Worker ปัจจุบันที่ตรวจแล้วและ fingerprint เดิม จึงอ่านได้หลังเปลี่ยนรุ่นหรือปิด flag สำหรับเปิดรอบ ผลจากการอ่านนี้ระบุชุดเดิม การตรวจสิทธิ์ของ B หรือ C ต้องอ่าน audit และหลักฐานการจองเพิ่มเติม
+
+ผลในเครื่องรอบเปิดงานและชุด regression ที่เกี่ยวข้องผ่าน 104 กรณี รวมเปิดรอบแข่งบน Workerd/D1 ปฏิเสธรายการและ DETAIL ที่ถูกแก้ และอ่านคืนเมื่อคำตอบหาย `npm run check` ผ่าน 2,870 กรณี ข้าม 6 และไม่มีผลล้มเหลว Wrangler dry-run ผ่านทั้งสองโปรไฟล์
+
 ตรวจบริการทดสอบวันที่ 30 พฤศจิกายน 2569 เวลา 09:08 ICT เปิดตาราง identity และ trigger ป้องกันการแก้ไขสามตัวใน D1 UAT แล้ว การอ่านกลับพบ identity เป็นศูนย์ และยังมี release schema 65 migration ถึง `0068` รวมทั้งจำนวนค่าใช้จ่าย งานซิงก์ และ inbound เป็นศูนย์ ตาราง serial draft ยังไม่มีใน D1 UAT ชีตทดสอบใช้เขตเวลา `Asia/Bangkok` มีสูตร DAILY และยอดเปิดเดือนสมมติสำหรับ พ.ย.–ธ.ค. 2569 กับ ม.ค. 2570 ส่วน RAW และ DETAIL มีสูตรและ marker ว่างที่ไม่ซ้ำแท็บละ 999 แถว อ่านกลับผ่าน Sheets API และพบสิทธิ์เฉพาะเจ้าของ ผลนี้ยืนยันการเตรียมทรัพยากร ผล UAT ยังต้องรันกับ Worker แยกและบัญชีบริการของชีต UAT
 
 รอบตรวจถัดไปพบ marker ของคู่ D1/ชีตหนึ่งแถวและ identity เป็นศูนย์ เพิ่มแท็บต้นทางสมมติ `รายวัน`, `V52_EXPENSE_RAW` และ `รายละเอียดการซื้อ` พร้อมแท็บรวมและรายงาน `97_EXPENSE_CLEAN` ในไฟล์ UAT ผู้ตรวจอ่านสูตรและค่าจริงผ่าน Sheets API และใช้ `verifyLegacyMonthCoverage` ตรวจ พ.ย. 2569, ธ.ค. 2569 และ ม.ค. 2570 ได้ `VERIFIED` ทั้งสามเดือนโดยยอดค่าใช้จ่ายเดิมเป็นศูนย์ ส่วน manifest รับรองรายงานและการทดสอบเขียนจริงยังต้องทำผ่าน Worker UAT การตรวจหน้าตาผ่านเบราว์เซอร์ไม่ได้รับสิทธิ์เปิด Drive จึงยืนยันสูตรและรูปแบบเซลล์จาก API
@@ -64,6 +90,10 @@ sequenceDiagram
 ทดสอบการคำนวณของ Sheets ด้วยข้อมูลสมมติหนึ่งรายการใน RAW และ DETAIL จากนั้นตรวจแท็บรวมกับ `97_EXPENSE_CLEAN` พบวันที่ ยอด 12.34 บาท แหล่งเงิน หมวด และรหัสตรงกัน คืน marker เดิมทั้งสองช่องและอ่านกลับยืนยันว่ารายงานว่างแล้ว หลักฐานนี้ครอบคลุมสูตรในชีต UAT เท่านั้น การเขียนโดย Worker และผลเกณฑ์ #348 ยังอยู่ระหว่างเตรียม
 
 เวลา 09:52 ICT ติดตั้ง serial draft ทั้ง 12 migration จาก canonical `9c79d90` บน D1 `malipang-issue348-serial-uat` หลังตรวจ marker ของคู่ D1/ชีตและเก็บจุดย้อนกลับ Time Travel การอ่านกลับแยกคำขอยืนยัน schema ใหม่ 143 รายการ คอลัมน์ provenance 3 ช่อง ตัวกั้นทั้ง 17 ตัวยังทำงาน และตาราง activation/หลักฐานที่ตรวจ 12 ตารางยังว่าง การตรวจความสมบูรณ์และ foreign key ผ่าน release ledger ยังมี 65 รายการถึง `0068` และค่าใช้จ่าย inbound งานคิวกับ round identity ยังเป็นศูนย์ การติดตั้งครั้งนี้เป็นเฉพาะ schema ใน D1 UAT การตรวจ Worker ชื่อแยกยังได้ 404 และชีตยังให้สิทธิ์เฉพาะเจ้าของ
+
+เวลา 10:13 ICT อ่านกลับหลังปรับชื่อแท็บ `DAILY` ของไฟล์ UAT เป็น `รายวันต่อเนื่อง_แบบร่าง` เพื่อให้ตัวเขียน ตัวอ่านผล และ report cutover ใช้ชื่อที่ตรวจอยู่แล้ว รหัสแท็บและโครงแท็บทั้ง 10 ตรงเดิม ตัวอย่าง 8 ช่วงเทียบสูตร 145 เซลล์ ค่าที่คำนวณ และรูปแบบตัวเลขได้ตรงกัน named ranges `MLP_DAILY_STATUS` และ `MLP_DAILY_STATUS_TIME` ยังชี้ B1 และ C1 ในแท็บเดิม `รายวัน` ตามลำดับ หลักฐานนี้มาจากบัญชีเจ้าของชีตและครอบคลุมการเตรียมเทมเพลต ผู้เขียน UAT ยังต้องยืนยันแยก [Sheets API สำหรับแก้คุณสมบัติแท็บ](https://developers.google.com/workspace/sheets/api/reference/rest/v4/spreadsheets/request#updatesheetpropertiesrequest)
+
+เพิ่มแท็บรายงานสังเคราะห์ `04_OWNER_MONTH_CLOSE`, `98_FORMULA_REVIEW`, `34_OWNER_DAILY_CASH`, `35_EXPENSE_FLOW_CHECK` และ `30_RECON_DAILY` เพื่อเตรียม preimage สำหรับตัวตรวจ report cutover สูตร 250 เซลล์ผ่านตัววางแผน canonical ในเครื่องและอ่านตรงทุกเซลล์จาก Sheets API โดยค่าที่คำนวณไม่มี error Workbook มี 15 แท็บ และการอ่าน `97_EXPENSE_CLEAN` ยังได้ตัวอย่างเดิม ขั้น `VIEWS`, `DAILY_J` และ `REPORTS` ที่จะให้ D1 ยืนยันยังรอ Worker UAT โดยเฉพาะต้องเตรียม preimage ของ `97_EXPENSE_CLEAN` ให้ผ่านตัววางแผน ซึ่งสูตรสังเคราะห์ปัจจุบันอ่านรวมจาก `V52_EXPENSE_RAW_ALL` โดยตรง [ตัวตรวจ report cutover](../src/sheets/report-cutover-controller.ts)
 
 ### ข้อมูลสมมติและหลักฐานที่ผู้ตรวจต้องเก็บ
 
@@ -74,7 +104,7 @@ sequenceDiagram
 | B สำเร็จหรือพักอย่างปลอดภัย | `success`, `safe-hold` | A ยังมีหลักฐานเดิม B มี job/epoch และแถวที่ยืนยัน หรือมีเหตุพักก่อนส่งคำขอ C จองและปิดรายการตามหลักฐาน |
 | Google ตอบไม่ถึงผู้รัน | `google-ack-lost`, `google-ack-stays-unknown` | ระบุจุดตัดคำตอบหลังส่งถึง Sheets ตรวจ claim, intent และแถวเดิม ระหว่างผลไม่ชัดมี C ที่จองแล้วเป็นศูนย์ การรับช่วงภายหลังใช้หลักฐานใหม่และเก็บคำขอเดิม |
 | หยุดหลังจอง B/C หรือจองแข่ง | `runner-stops-after-b`, `runner-stops-after-c`, `successor-race` | ใช้ roundId เดิมหลังรีสตาร์ต อ่าน audit และหลักฐาน job/epoch ของการจอง C พบผู้สืบทอดจาก B ได้มากสุดหนึ่ง |
-| ข้ามเดือน เปลี่ยนรุ่น และหลาย DETAIL | `cross-month`, `worker-replaced`, `worker-replaced-unreadable`, `many-detail` | เทียบเดือนที่ผูกกับรายการและรุ่นที่สร้างหลักฐาน ตรวจผลทีละ DETAIL เคสที่อ่านข้ามรุ่นไม่ได้มีเหตุให้กระทบยอดและขั้นรับช่วง |
+| ข้ามเดือน เปลี่ยนรุ่น และหลาย DETAIL | `cross-month`, `worker-replaced`, `worker-replaced-unreadable`, `many-detail` | เปิดรอบและจอง B ในเดือนของค่าใช้จ่ายทั้งชุด แล้วอ่าน B หลังเข้า `readbackMonth` ตามเดือนที่ผูกไว้ C ยังไม่เริ่มเมื่อพ้นเกณฑ์เดือนปัจจุบัน ตรวจรุ่นที่สร้างหลักฐานและผลทีละ DETAIL แยกกรณี |
 | ทวนยอดและคำสั่งถัดไปโดยผู้ตรวจอิสระ | `four-statuses` | อ่านตัวเลือกและผลปิดรอบจาก D1 เทียบกับแถวจริงของงานที่ยืนยัน ตรวจสถานะ claim การจอง C และขั้นถัดไปตามคู่มือ |
 
 ผู้ตรวจใช้ `roundId` จากใบรับ identity ที่ยืนยันไว้แล้วเป็นตัวอ้างอิง ดึง `round` จาก `serial_pilot_rounds`, `items` จาก `serial_pilot_round_items` และ `results` จาก `serial_pilot_round_results` โดยตรึงรอบเดียวกัน ดึง `audit` จาก `admin_audit` เฉพาะ `ISSUE296_SERIAL_EXPENSE_HANDOVER` ของรอบเดียวกัน ใช้ `after_json.roundId`, `before_json.predecessorJobId` และ `entity_key` เป็น `round_id`, `predecessor_job_id` และ `successor_job_id` ตามลำดับ ใส่ `predecessorJobId`, `expectedSuccessorJobId` และ `expectedByJob` จากการจับคู่รหัสงานกับ fixture เรียก `node scripts/issue348-serial-uat-results.mjs <round-uuid> <expected-successor-count> <snapshot.json>` โดยใช้ `expectedSuccessorReservations` จาก fixture ตัวตรวจนี้ทวนยอดและ audit ที่บันทึกแล้ว การตัดสินผลคำขอที่ยังอาจค้างต้องอ่านหลักฐาน Sheets และ journal เพิ่ม

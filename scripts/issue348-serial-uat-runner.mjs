@@ -54,7 +54,8 @@ function runnerIdentity(env) {
 }
 
 export async function runSerialUatIdentity(action, env, fetchImpl = fetch) {
-  if (!['CLAIM_IDENTITY', 'RECOVER_IDENTITY', 'SEED_FIXTURE'].includes(action)) throw new IdentityError('INPUT_INVALID');
+  const fixtureActions = ['SEED_FIXTURE', 'OPEN_ROUND', 'RECOVER_OPEN'];
+  if (!['CLAIM_IDENTITY', 'RECOVER_IDENTITY', ...fixtureActions].includes(action)) throw new IdentityError('INPUT_INVALID');
   const { origin, headers } = runnerIdentity(env);
 
   const request = async operation => {
@@ -82,7 +83,7 @@ export async function runSerialUatIdentity(action, env, fetchImpl = fetch) {
     return { state: result.state, roundId: result.roundId };
   };
 
-  if (action === 'SEED_FIXTURE') {
+  if (fixtureActions.includes(action)) {
     const { ISSUE348_UAT_RUN_ID: runId, ISSUE348_UAT_CASE: caseId, ISSUE348_UAT_MONTH: month,
       ISSUE348_UAT_PLAN_SHA256: planDigest, ISSUE348_UAT_WORKER_VERSION: version } = env;
     let fixture;
@@ -90,15 +91,62 @@ export async function runSerialUatIdentity(action, env, fetchImpl = fetch) {
     catch { throw new IdentityError('INPUT_INVALID'); }
     if (!uuid.test(version ?? '') || fixture.planSha256 !== planDigest) throw new IdentityError('INPUT_INVALID');
     const { roundId } = await request('read');
+    const requestHeaders = { ...headers, 'x-uat-worker-version': version, 'x-uat-round-id': roundId,
+      'x-uat-run-id': runId, 'x-uat-case': caseId, 'x-uat-month': month };
+    const fixtureRequest = (path, extra) => fetchImpl(`${origin}${path}`, {
+      method: 'POST', redirect: 'error', signal: AbortSignal.timeout(15000), headers: { ...requestHeaders, ...extra },
+    });
+    const validMember = (member, role) => member?.role === role && uuid.test(member?.jobId ?? '') &&
+      /^exp_[a-f0-9]{32}_[a-f0-9-]{36}$/.test(member?.expenseId ?? '');
+
+    if (action !== 'SEED_FIXTURE') {
+      const { ISSUE348_UAT_ORIGIN_FINGERPRINT: fingerprint, ISSUE348_UAT_ORIGIN_PREIMAGE_DIGEST: preimage } = env;
+      if (!digest.test(fingerprint ?? '') || (action === 'OPEN_ROUND' && !digest.test(preimage ?? ''))) {
+        throw new IdentityError('INPUT_INVALID');
+      }
+      const openRequest = async operation => {
+        const extra = { 'x-uat-origin-fingerprint': fingerprint,
+          ...(action === 'OPEN_ROUND' ? { 'x-uat-origin-preimage': preimage } : {}) };
+        const response = await fixtureRequest(`/round-control/${operation}`, extra);
+        if (response.status === 401 || response.status === 403) throw new IdentityError('AUTH_DENIED');
+        const result = await response.json();
+        if (!response.ok) {
+          const code = result?.error;
+          const rejected = ['OPEN_NOT_READY', 'FIXTURE_UNVERIFIED', 'ORIGIN_UNVERIFIED', 'WORKER_VERSION_MISMATCH',
+            'SCOPE_CONFLICT', 'BINDING_CONFLICT'];
+          throw new IdentityError(rejected.includes(code) ? code : 'OPEN_UNVERIFIED');
+        }
+        const { members, state } = result ?? {};
+        const roles = fixture.plan.selectedRoles;
+        if (result?.roundId !== roundId || result?.workerVersion !== version || !['OPEN', 'CLOSED'].includes(state) ||
+            !Array.isArray(members) || members.length !== roles.length ||
+            members.some((member, i) => !validMember(member, roles[i])) ||
+            new Set(members.map(member => member.jobId)).size !== members.length ||
+            new Set(members.map(member => member.expenseId)).size !== members.length) {
+          throw new IdentityError('OPEN_UNVERIFIED');
+        }
+        return { state, roundId, members };
+      };
+      if (action === 'OPEN_ROUND') {
+        try { return await openRequest('open'); }
+        catch (error) {
+          if (error instanceof IdentityError && error.code !== 'OPEN_UNVERIFIED') throw error;
+        }
+      }
+      // A request may still be in flight. A missing snapshot never causes
+      // another mutating request, even from the explicit recovery command.
+      try { return await openRequest('read'); }
+      catch (error) {
+        if (error instanceof IdentityError && error.code !== 'OPEN_UNVERIFIED') throw error;
+        throw new IdentityError('OPEN_UNKNOWN');
+      }
+    }
+
     const members = [];
     for (const { role } of fixture.plan.expenses) {
       let result, response;
       try {
-        response = await fetchImpl(`${origin}/round-fixture/seed`, {
-          method: 'POST', redirect: 'error', signal: AbortSignal.timeout(15000),
-          headers: { ...headers, 'x-uat-worker-version': version, 'x-uat-round-id': roundId,
-            'x-uat-run-id': runId, 'x-uat-case': caseId, 'x-uat-month': month, 'x-uat-role': role },
-        });
+        response = await fixtureRequest('/round-fixture/seed', { 'x-uat-role': role });
         result = await response.json();
       } catch { throw new IdentityError('SEED_UNVERIFIED'); }
       if (!response.ok) {
@@ -106,8 +154,7 @@ export async function runSerialUatIdentity(action, env, fetchImpl = fetch) {
         throw new IdentityError(['SEED_NOT_READY', 'WORKER_VERSION_MISMATCH', 'SCOPE_CONFLICT', 'BINDING_CONFLICT'].includes(code) ? code : 'SEED_UNVERIFIED');
       }
       const member = result?.member;
-      if (result?.roundId !== roundId || result?.workerVersion !== version || member?.role !== role || !uuid.test(member?.jobId ?? '') ||
-          !/^exp_[a-f0-9]{32}_[a-f0-9-]{36}$/.test(member?.expenseId ?? '') ||
+      if (result?.roundId !== roundId || result?.workerVersion !== version || !validMember(member, role) ||
           members.some(earlier => earlier.expenseId === member.expenseId || earlier.jobId === member.jobId)) {
         throw new IdentityError('SEED_UNVERIFIED');
       }

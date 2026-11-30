@@ -33,7 +33,10 @@ test('each UAT case has a stable fingerprint and excludes A from its selected jo
 test('rollover spans two months, multiple DETAIL totals balance, and all four categories have one expected job', async () => {
   const build = await loadFixture();
   const cross = (await build({ caseId: 'cross-month', runId, month: '2026-12' })).plan;
-  assert.deepEqual(cross.expenses.map(x => x.transactionDate), ['2026-12-31', '2026-12-31', '2027-01-01']);
+  assert.deepEqual(cross.expenses.map(x => x.transactionDate), ['2026-12-31', '2026-12-31', '2026-12-31']);
+  assert.equal(cross.readbackMonth, '2027-01');
+  assert.deepEqual(cross.expectedCategories, { B: 'VERIFIED', C: 'NOT_STARTED' });
+  assert.equal(cross.expectedSuccessorReservations, 0);
   const many = (await build({ caseId: 'many-detail', runId, month: '2026-11' })).plan;
   const b = many.expenses.find(x => x.role === 'B');
   assert.equal(b.details.length, 12);

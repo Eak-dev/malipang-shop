@@ -22,7 +22,7 @@ const version = '79bed332-7366-4bb1-ab2b-041145673eb1';
 const sourceNamespace = '4'.repeat(32);
 const binding = createHash('sha256').update(JSON.stringify(['malipang-issue348-serial-uat-v1', database, workbook])).digest('hex');
 
-async function scenario(t, caseId, ready = false) {
+async function scenario(t, caseId, ready = false, month = '2026-11') {
   const h = expenseSqlite();
   t.after(() => h.close());
   for (const file of ['0001_issue348_serial_uat_round_identity.sql', '0002_issue348_serial_uat_binding_guard.sql']) {
@@ -37,16 +37,18 @@ async function scenario(t, caseId, ready = false) {
         if (!release.has(name)) h.sqlite.exec(readFileSync(url, 'utf8'));
       }
     }
+    const cutoverTrigger = h.sqlite.prepare("SELECT sql FROM sqlite_master WHERE name='continuous_daily_cutover_prepared'").get().sql;
     h.sqlite.exec('DROP TRIGGER continuous_daily_cutover_prepared; DROP TRIGGER serial_job_provenance_not_ready; DROP TRIGGER serial_source_provenance_not_ready');
     h.sqlite.prepare("INSERT INTO continuous_daily_cutovers VALUES(?,1,'legacy',2,'daily',3,'raw',4,'detail','claim',0,'ACTIVE','now','now')").run(workbook);
     h.sqlite.prepare("INSERT INTO serial_source_provenance_activation VALUES(1,?,?,'now')").run(workbook, sourceNamespace);
     h.sqlite.prepare("INSERT INTO serial_job_provenance_activation VALUES(1,?,'now')").run(workbook);
+    h.sqlite.exec(cutoverTrigger);
   }
-  const { planSha256 } = await buildSerialUatFixture({ runId, caseId, month: '2026-11' });
+  const { planSha256 } = await buildSerialUatFixture({ runId, caseId, month });
   const runnerEnv = {
     ISSUE348_UAT_WORKER_ORIGIN: 'http://127.0.0.1', ISSUE348_UAT_IDENTITY_TOKEN: token,
     ISSUE348_UAT_D1_ID: database, ISSUE348_UAT_SPREADSHEET_ID: workbook, ISSUE348_UAT_RUN_ID: runId,
-    ISSUE348_UAT_CASE: caseId, ISSUE348_UAT_MONTH: '2026-11', ISSUE348_UAT_PLAN_SHA256: planSha256,
+    ISSUE348_UAT_CASE: caseId, ISSUE348_UAT_MONTH: month, ISSUE348_UAT_PLAN_SHA256: planSha256,
     ISSUE348_UAT_WORKER_VERSION: version,
   };
   const workerEnv = { ...runnerEnv, UAT_DB: h.DB, CF_VERSION_METADATA: { id: version },
@@ -55,6 +57,168 @@ async function scenario(t, caseId, ready = false) {
   await runSerialUatIdentity('CLAIM_IDENTITY', runnerEnv, fetch);
   return { ...h, runnerEnv, workerEnv, fetch };
 }
+
+async function withOriginEvidence(t, { openEnabled = true, settledRole = 'A', extraSource = false, caseId = 'success', beforeProof } = {}) {
+  const month = new Date(Date.now() + 7 * 60 * 60_000).toISOString().slice(0, 7);
+  const h = await scenario(t, caseId, true, month);
+  const { members, roundId } = await runSerialUatIdentity('SEED_FIXTURE', h.runnerEnv, h.fetch);
+  if (extraSource) {
+    h.sqlite.prepare(`INSERT INTO expense_events(expense_id,message_id,line_user_id,description,amount_satang,payment_key,source_wallet,
+      category,transaction_date,status,created_at) VALUES('extra','extra-msg','synthetic','extra',123,'transfer','SHOP_BANK','ingredients',?,'CONFIRMED','now')`)
+      .run(`${month}-15`);
+  }
+  beforeProof?.(h.sqlite, members);
+  const { expenseId, jobId } = members.find(row => row.role === settledRole);
+  const { trace_id: traceId } = h.sqlite.prepare('SELECT trace_id FROM sync_jobs WHERE job_id=?').get(jobId);
+  const time = '2000-01-01T00:01:00.000Z', claim = 'synthetic-uat-origin', sourceDigest = 'a'.repeat(64);
+  const preimageDigest = 'b'.repeat(64), marker = `INSERT_${'1'.repeat(32)}`;
+  h.sqlite.prepare(`INSERT INTO stable_workbook_claims(spreadsheet_id,operation_token,state,notice_stamp,notice_identity,created_at,updated_at,phase,review_reason)
+    VALUES(?,?,'REVIEW','stamp','identity',?,?,'OPERATION','INSERT_DAILY_SNAPSHOT_UNVERIFIED')`).run(workbook, claim, time, time);
+  h.sqlite.prepare("INSERT INTO stable_projection_writes VALUES(?, 'EXPENSE',?,'DAILY',2,'daily',1,?,?,'IN_FLIGHT',?)")
+    .run(workbook, expenseId, sourceDigest, claim, time);
+  h.sqlite.prepare('INSERT INTO atomic_daily_marker_reservations VALUES(?,2,?,?,1,?,?)').run(workbook, marker, expenseId, claim, time);
+  h.sqlite.prepare(`INSERT INTO continuous_daily_write_evidence VALUES(?,?,2,'daily',1,?,?,?,5,8,29,?,?,?)`)
+    .run(workbook, expenseId, sourceDigest, claim, marker, 'c'.repeat(64), 'd'.repeat(64), time);
+  h.sqlite.prepare("UPDATE stable_projection_writes SET state='VERIFIED' WHERE operation_token=?").run(claim);
+  h.sqlite.prepare("INSERT INTO stable_expense_projection_preimages VALUES(?, 'EXPENSE',?,'DAILY',2,'daily',1,?,29,?,?)")
+    .run(workbook, expenseId, sourceDigest, preimageDigest, time);
+  const { updated_at: updatedAt } = h.sqlite.prepare(`UPDATE sync_jobs SET status='REVIEW',attempt_count=1,last_error='STABLE_SYNC_REVIEW',
+    updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE job_id=? RETURNING updated_at`).get(jobId);
+  h.sqlite.prepare(`INSERT INTO failed_jobs(id,queue_name,trace_id,job_key,payload_json,error,status,attempt_count,created_at,updated_at)
+    VALUES('synthetic-origin','malipang-jobs',?,?,?,'Error: STABLE_JOB_HOLD_UNCERTAIN','OPEN',1,?,?)`)
+    .run(traceId, `EXPENSE:${expenseId}:1`, JSON.stringify({ kind: 'SHEETS_SYNC', entityType: 'EXPENSE', entityKey: expenseId, entityVersion: 1, traceId }), updatedAt, updatedAt);
+  h.sqlite.exec("DROP TRIGGER serial_pilot_fence_not_ready; INSERT INTO serial_pilot_round_fence_activation VALUES(1,'2000-01-01T00:00:00.000Z')");
+  const { readFailedDailyIncidentEvidence, failedDailyIncidentFingerprint } = require('../dist/admin/exact-daily-proof-evidence.js');
+  const evidence = await readFailedDailyIncidentEvidence({ DB: h.DB, GOOGLE_SPREADSHEET_ID: workbook });
+  assert.equal(evidence?.job_id, jobId);
+  const fingerprint = await failedDailyIncidentFingerprint(evidence);
+  Object.assign(h.runnerEnv, { ISSUE348_UAT_ORIGIN_FINGERPRINT: fingerprint, ISSUE348_UAT_ORIGIN_PREIMAGE_DIGEST: preimageDigest });
+  h.workerEnv.ISSUE348_UAT_OPEN_ENABLED = String(openEnabled);
+  return { ...h, roundId, members, fingerprint };
+}
+
+test('opening a UAT round seals exactly the eligible B and C against the verified held A', async t => {
+  const h = await withOriginEvidence(t);
+  const result = await runSerialUatIdentity('OPEN_ROUND', h.runnerEnv, h.fetch);
+  assert.deepEqual(result, { state: 'OPEN', roundId: h.roundId, members: h.members.slice(1) });
+  assert.deepEqual(h.sqlite.prepare('SELECT job_id FROM serial_pilot_round_items ORDER BY ordinal').all().map(row => row.job_id),
+    h.members.slice(1).map(row => row.jobId));
+  assert.equal(h.sqlite.prepare('SELECT COUNT(*) AS n FROM admin_audit').get().n, 0);
+  assert.equal(h.sqlite.prepare('SELECT state FROM stable_workbook_claims').get().state, 'REVIEW');
+});
+
+test('opening refuses disabled mutations, a wrong preimage, or an incident from B', async t => {
+  const h = await withOriginEvidence(t, { openEnabled: false });
+  await assert.rejects(runSerialUatIdentity('OPEN_ROUND', h.runnerEnv, h.fetch), /OPEN_NOT_READY/);
+  h.workerEnv.ISSUE348_UAT_OPEN_ENABLED = 'true';
+  const wrong = { ...h.runnerEnv, ISSUE348_UAT_ORIGIN_PREIMAGE_DIGEST: '0'.repeat(64) };
+  await assert.rejects(runSerialUatIdentity('OPEN_ROUND', wrong, h.fetch), /ORIGIN_UNVERIFIED/);
+  assert.equal(h.sqlite.prepare('SELECT COUNT(*) AS n FROM serial_pilot_rounds').get().n, 0);
+  const other = await withOriginEvidence(t, { settledRole: 'B' });
+  await assert.rejects(runSerialUatIdentity('OPEN_ROUND', other.runnerEnv, other.fetch), /ORIGIN_UNVERIFIED/);
+  assert.equal(other.sqlite.prepare('SELECT COUNT(*) AS n FROM serial_pilot_rounds').get().n, 0);
+});
+
+test('opening refuses an edited source or DETAIL even with a current verified fingerprint for A', async t => {
+  const driftCases = [
+    (db, expenseId) => db.prepare('UPDATE expense_events SET amount_satang=77777 WHERE expense_id=?').run(expenseId),
+    (db, expenseId) => db.prepare('UPDATE expense_document_items SET discount_satang=100 WHERE expense_id=?').run(expenseId),
+  ];
+  for (const change of driftCases) {
+    const h = await withOriginEvidence(t, { caseId: 'many-detail', beforeProof: (db, members) => change(db, members[1].expenseId) });
+    await assert.rejects(runSerialUatIdentity('OPEN_ROUND', h.runnerEnv, h.fetch), /OPEN_UNKNOWN/);
+    assert.equal(h.sqlite.prepare('SELECT count(*) AS n FROM serial_pilot_rounds').get().n, 0);
+  }
+});
+
+test('a repeated OPEN cannot accept a different preimage while recovery still reads the sealed snapshot', async t => {
+  const h = await withOriginEvidence(t);
+  const receipt = await runSerialUatIdentity('OPEN_ROUND', h.runnerEnv, h.fetch);
+  const wrong = { ...h.runnerEnv, ISSUE348_UAT_ORIGIN_PREIMAGE_DIGEST: '0'.repeat(64) };
+  const paths = [];
+  await assert.rejects(runSerialUatIdentity('OPEN_ROUND', wrong, (url, options) => {
+    paths.push(new URL(url).pathname);
+    return h.fetch(url, options);
+  }), /ORIGIN_UNVERIFIED/);
+  assert.deepEqual(paths, ['/round-identity/read', '/round-control/open']);
+  await assert.rejects(runSerialUatIdentity('OPEN_ROUND', wrong, async (url, options) => {
+    const response = await h.fetch(url, options);
+    if (url.endsWith('/round-control/open')) {
+      assert.equal(response.status, 409);
+      throw Error('synthetic loss of the rejection response');
+    }
+    return response;
+  }), /ORIGIN_UNVERIFIED/);
+  assert.deepEqual(await runSerialUatIdentity('RECOVER_OPEN', wrong, h.fetch), receipt);
+});
+
+test('seed preserves A/B/C queue order when all three requests see the same clock instant', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: new Date('2026-11-01T00:00:01.000Z') });
+  const h = await scenario(t, 'success', true);
+  const result = await runSerialUatIdentity('SEED_FIXTURE', h.runnerEnv, h.fetch);
+  const jobs = h.sqlite.prepare('SELECT job_id,updated_at FROM sync_jobs ORDER BY updated_at,entity_key').all();
+  assert.deepEqual(jobs.map(row => row.job_id), result.members.map(member => member.jobId));
+  assert.equal(new Set(jobs.map(row => row.updated_at)).size, jobs.length);
+});
+
+test('opening aborts if another fixture adds an eligible job after the Worker has read A', async t => {
+  const h = await withOriginEvidence(t, { extraSource: true });
+  const batch = h.DB.batch.bind(h.DB);
+  const revision = h.sqlite.prepare('SELECT revision FROM stable_source_revision').get().revision;
+  let raced = false;
+  h.DB.batch = statements => {
+    if (!raced && statements.some(statement => statement.sql.includes('INSERT INTO serial_pilot_rounds'))) {
+      raced = true;
+      h.sqlite.prepare(`INSERT INTO sync_jobs(job_id,entity_type,entity_key,entity_version,trace_id,status,updated_at)
+        VALUES('aaaaaaaa-0000-4000-8000-000000000000','EXPENSE','extra',1,'extra-trace','PENDING','now')`).run();
+    }
+    return batch(statements);
+  };
+  await assert.rejects(runSerialUatIdentity('OPEN_ROUND', h.runnerEnv, h.fetch), /OPEN_UNKNOWN/);
+  assert.equal(raced, true);
+  assert.equal(h.sqlite.prepare("SELECT count(*) AS n FROM sync_jobs WHERE entity_key='extra'").get().n, 1);
+  assert.equal(h.sqlite.prepare('SELECT revision FROM stable_source_revision').get().revision, revision);
+  assert.equal(h.sqlite.prepare('SELECT COUNT(*) AS n FROM serial_pilot_rounds').get().n, 0);
+  assert.equal(h.sqlite.prepare('SELECT COUNT(*) AS n FROM serial_pilot_round_items').get().n, 0);
+});
+
+test('an empty read while the original OPEN is in flight does not dispatch another OPEN', async t => {
+  const h = await withOriginEvidence(t);
+  const paths = [];
+  let finish;
+  const interrupted = async (url, options) => {
+    const path = new URL(url).pathname;
+    paths.push(path);
+    if (path !== '/round-control/open') return h.fetch(url, options);
+    finish = () => h.fetch(url, options);
+    throw Error('synthetic lost response before the opening batch was committed');
+  };
+  await assert.rejects(runSerialUatIdentity('OPEN_ROUND', h.runnerEnv, interrupted), /OPEN_UNKNOWN/);
+  assert.deepEqual(paths, ['/round-identity/read', '/round-control/open', '/round-control/read']);
+  await assert.rejects(runSerialUatIdentity('RECOVER_OPEN', h.runnerEnv, h.fetch), /OPEN_UNKNOWN/);
+  assert.equal(h.sqlite.prepare('SELECT COUNT(*) AS n FROM serial_pilot_rounds').get().n, 0);
+  assert.equal((await finish()).status, 200);
+  assert.equal((await runSerialUatIdentity('RECOVER_OPEN', h.runnerEnv, h.fetch)).roundId, h.roundId);
+});
+
+test('a lost OPEN response reads only the original round, even when the Worker version changes', async t => {
+  const h = await withOriginEvidence(t);
+  let attempts = 0;
+  const loseResponse = async (url, options) => {
+    if (!url.endsWith('/round-control/open')) return h.fetch(url, options);
+    attempts++;
+    assert.equal((await h.fetch(url, options)).status, 200);
+    throw Error('synthetic lost response after the opening batch');
+  };
+  const result = await runSerialUatIdentity('OPEN_ROUND', h.runnerEnv, loseResponse);
+  assert.equal(result.roundId, h.roundId);
+  assert.equal(attempts, 1);
+  h.workerEnv.ISSUE348_UAT_OPEN_ENABLED = 'false';
+  h.workerEnv.CF_VERSION_METADATA.id = database;
+  const changedVersion = { ...h.runnerEnv, ISSUE348_UAT_WORKER_VERSION: database };
+  delete changedVersion.ISSUE348_UAT_ORIGIN_PREIMAGE_DIGEST;
+  assert.deepEqual(await runSerialUatIdentity('RECOVER_OPEN', changedVersion, h.fetch), result);
+});
 
 test('seed creates the canonical expense, detail and positively tagged outbox once per role', async t => {
   const h = await scenario(t, 'many-detail', true);
@@ -201,8 +365,7 @@ test('seed refuses an incorrect D1 pin or disabled seed flag before any expense 
   assert.equal(h.sqlite.prepare('SELECT COUNT(*) AS n FROM expense_events').get().n, 0);
 });
 
-test('the actual Worker bundle seeds a many-detail case using the Workerd D1 binding', async t => {
-  const h = await scenario(t, 'many-detail', true);
+async function workerdFixture(t, h) {
   const directory = mkdtempSync(join(tmpdir(), 'issue348-seed-d1-'));
   const fixture = join(directory, 'fixture.sqlite');
   const { UAT_DB: ignored, ...bindings } = h.workerEnv;
@@ -223,9 +386,26 @@ test('the actual Worker bundle seeds a many-detail case using the Workerd D1 bin
   copyFileSync(fixture, join(storage, dbFile));
   miniflare = new Miniflare(options);
   const dispatch = (url, request) => miniflare.dispatchFetch(url, request);
+  return { dispatch, db: await miniflare.getD1Database('UAT_DB') };
+}
+
+test('the actual Worker bundle seeds a many-detail case using the Workerd D1 binding', async t => {
+  const h = await scenario(t, 'many-detail', true);
+  const { dispatch, db } = await workerdFixture(t, h);
   const seeded = await runSerialUatIdentity('SEED_FIXTURE', h.runnerEnv, dispatch);
   assert.deepEqual(await runSerialUatIdentity('SEED_FIXTURE', h.runnerEnv, dispatch), seeded);
-  const db = await miniflare.getD1Database('UAT_DB');
   assert.equal((await db.prepare('SELECT COUNT(*) AS n FROM expense_document_items').first()).n, 14);
   assert.equal((await db.prepare('SELECT COUNT(*) AS n FROM sync_jobs WHERE serial_provenance_version=1').first()).n, 3);
+});
+
+test('the Workerd D1 transaction opens once under two coordinators and leaves A held', async t => {
+  const h = await withOriginEvidence(t);
+  const { dispatch, db } = await workerdFixture(t, h);
+  const receipts = await Promise.all([1, 2].map(() => runSerialUatIdentity('OPEN_ROUND', h.runnerEnv, dispatch)));
+  assert.deepEqual(receipts[0], receipts[1]);
+  assert.equal(receipts[0].roundId, h.roundId);
+  assert.deepEqual(receipts[0].members, h.members.slice(1));
+  assert.equal((await db.prepare('SELECT COUNT(*) AS n FROM serial_pilot_rounds').first()).n, 1);
+  assert.equal((await db.prepare('SELECT COUNT(*) AS n FROM admin_audit').first()).n, 0);
+  assert.equal((await db.prepare('SELECT state FROM stable_workbook_claims').first()).state, 'REVIEW');
 });

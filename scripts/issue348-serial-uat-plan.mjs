@@ -10,7 +10,7 @@ const cases = new Map([
   ['runner-stops-after-b', verified],
   ['runner-stops-after-c', verified],
   ['successor-race', verified],
-  ['cross-month', verified],
+  ['cross-month', { B: 'VERIFIED', C: 'NOT_STARTED' }],
   ['worker-replaced', verified],
   ['worker-replaced-unreadable', held],
   ['many-detail', verified],
@@ -40,7 +40,7 @@ export async function buildSerialUatFixture({ caseId, runId, month }) {
   const selectedRoles = Object.keys(categories);
   const expenses = await Promise.all(['A', ...selectedRoles].map(async (role, index) => {
     const fixtureKey = `issue348_${(await serialUatDigest([schema, runId, caseId, month, role])).slice(0, 24)}`;
-    const transactionDate = rollover ? (role === 'C' ? firstNextMonth : closingDay) : `${month}-15`;
+    const transactionDate = rollover ? closingDay : `${month}-15`;
     const detailCount = caseId === 'many-detail' ? ({ B: 12, C: 2 }[role] ?? 0) : 0;
     const details = Array.from({ length: detailCount }, (_, detailIndex) => {
       const amount = 1000 + 25 * detailIndex;
@@ -68,6 +68,7 @@ export async function buildSerialUatFixture({ caseId, runId, month }) {
   const plan = {
     schema, runId, caseId, month, selectedRoles, expenses, expectedCategories: { ...categories },
     expectedSuccessorReservations: categories.C === 'VERIFIED' ? 1 : 0,
+    ...(rollover ? { readbackMonth: firstNextMonth.slice(0, 7) } : {}),
   };
   return { planSha256: await serialUatDigest(plan), plan };
 }

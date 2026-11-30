@@ -1,12 +1,14 @@
 import { pilotUuid } from '../admin/serial-pilot-identity';
 import { buildSerialUatFixture, serialUatDigest, serialUatNamespace } from '../../scripts/issue348-serial-uat-plan.mjs';
 import { seedSerialUatExpense } from './issue348-serial-seed';
+import { controlUatFixtureRound } from './issue348-serial-round';
 
 interface IdentityEnv {
   UAT_DB: D1Database;
   ISSUE348_UAT_IDENTITY_ENABLED?: string;
   ISSUE348_UAT_IDENTITY_TOKEN?: string;
   ISSUE348_UAT_SEED_ENABLED?: string;
+  ISSUE348_UAT_OPEN_ENABLED?: string;
   ISSUE348_UAT_D1_ID?: string;
   ISSUE348_UAT_SPREADSHEET_ID?: string;
   CF_VERSION_METADATA?: { id: string };
@@ -43,8 +45,12 @@ function identityResponse(row: IdentityRow, scope: string, state: 'FRESH' | 'EXI
   return reply(200, { state, roundId: row.round_id });
 }
 
-async function seed(request: Request, env: IdentityEnv, runKey: string, scope: string, binding: string): Promise<Response> {
-  if (env.ISSUE348_UAT_SEED_ENABLED !== 'true') return reply(503, { error: 'SEED_NOT_READY' });
+type FixtureAction = 'seed' | 'open' | 'read';
+
+async function fixtureAction(action: FixtureAction, request: Request, env: IdentityEnv, runKey: string, scope: string,
+  binding: string): Promise<Response> {
+  if (action === 'seed' && env.ISSUE348_UAT_SEED_ENABLED !== 'true') return reply(503, { error: 'SEED_NOT_READY' });
+  if (action === 'open' && env.ISSUE348_UAT_OPEN_ENABLED !== 'true') return reply(503, { error: 'OPEN_NOT_READY' });
   const version = env.CF_VERSION_METADATA?.id;
   if (!version || !pilotUuid.test(version) || request.headers.get('x-uat-worker-version') !== version) {
     return reply(409, { error: 'WORKER_VERSION_MISMATCH' });
@@ -57,23 +63,23 @@ async function seed(request: Request, env: IdentityEnv, runKey: string, scope: s
   const runId = request.headers.get('x-uat-run-id') ?? '';
   const caseId = request.headers.get('x-uat-case') ?? '';
   const month = request.headers.get('x-uat-month') ?? '';
-  const role = request.headers.get('x-uat-role');
   const roundId = request.headers.get('x-uat-round-id') ?? '';
   let fixture;
   try { fixture = await buildSerialUatFixture({ runId, caseId, month }); }
-  catch { return reply(400, { error: 'SEED_INPUT_INVALID' }); }
-  const expense = fixture.plan.expenses.find(entry => entry.role === role);
-  if (!expense || !pilotUuid.test(roundId) || await serialUatDigest([serialUatNamespace, runId]) !== runKey ||
+  catch { return reply(400, { error: 'FIXTURE_INPUT_INVALID' }); }
+  if (!pilotUuid.test(roundId) || await serialUatDigest([serialUatNamespace, runId]) !== runKey ||
       await serialUatDigest([serialUatNamespace, database, workbook, caseId, fixture.planSha256]) !== scope) {
     return reply(409, { error: 'SCOPE_CONFLICT' });
   }
 
   const db = env.UAT_DB;
-  const readySql = `SELECT s.namespace FROM issue348_uat_round_identity r JOIN issue348_uat_binding_guard b
-    ON b.singleton=1 AND b.binding_sha256=? JOIN continuous_daily_cutovers c ON c.spreadsheet_id=? AND c.state='ACTIVE'
-    JOIN serial_source_provenance_activation s ON s.singleton=1 AND s.spreadsheet_id=c.spreadsheet_id
-    JOIN serial_job_provenance_activation j ON j.singleton=1 AND j.spreadsheet_id=c.spreadsheet_id
-    WHERE r.run_key=? AND r.scope_sha256=? AND r.round_id=?
+  const fixtureSql = `SELECT s.namespace FROM issue348_uat_round_identity r JOIN issue348_uat_binding_guard b
+    ON b.singleton=1 AND b.binding_sha256=?
+    JOIN serial_source_provenance_activation s ON s.singleton=1 AND s.spreadsheet_id=?
+    WHERE r.run_key=? AND r.scope_sha256=? AND r.round_id=?`;
+  const readySql = `${fixtureSql}
+      AND EXISTS (SELECT 1 FROM continuous_daily_cutovers c JOIN serial_job_provenance_activation j
+        ON j.singleton=1 AND j.spreadsheet_id=c.spreadsheet_id WHERE c.spreadsheet_id=s.spreadsheet_id AND c.state='ACTIVE')
       AND NOT EXISTS (SELECT 1 FROM sqlite_master WHERE type='trigger' AND name IN ('serial_source_provenance_not_ready','serial_job_provenance_not_ready'))
       AND (SELECT count(*) FROM sqlite_master WHERE type='trigger' AND name IN (
         'serial_source_provenance_no_update','serial_source_provenance_no_delete','serial_source_provenance_no_replace',
@@ -84,19 +90,46 @@ async function seed(request: Request, env: IdentityEnv, runKey: string, scope: s
         'continuous_daily_post_no_delete','continuous_daily_post_no_update','continuous_daily_post_no_replace','continuous_daily_record_post_cutover'))=18
       AND NOT EXISTS (SELECT 1 FROM serial_pilot_rounds x WHERE x.round_id=r.round_id OR x.state IN ('PREPARING','OPEN'))`;
   const readiness = [binding, workbook, runKey, scope, roundId];
-  const ready = await db.prepare(readySql).bind(...readiness)
-    .first<{ namespace: string }>().catch(() => null);
-  if (!ready || !/^[0-9a-f]{32}$/.test(ready.namespace)) return reply(409, { error: 'SEED_NOT_READY' });
-  const guard = db.prepare(`SELECT CASE WHEN (${readySql})=? THEN 1 ELSE json_extract('invalid','$') END AS ok`)
-    .bind(...readiness, ready.namespace);
-  const member = await seedSerialUatExpense(db, workbook, ready.namespace, roundId, expense, guard);
-  return reply(200, { roundId, workerVersion: version, member });
+  const failed = (error: string) => reply(409, { error });
+  const guard = (sql: string, namespace: string) => db.prepare(`SELECT CASE WHEN (${sql})=?
+    THEN 1 ELSE json_extract('invalid','$') END AS ok`).bind(...readiness, namespace);
+  if (action === 'seed') {
+    const role = request.headers.get('x-uat-role');
+    const position = fixture.plan.expenses.findIndex(entry => entry.role === role);
+    const expense = fixture.plan.expenses[position];
+    if (!expense) return failed('SCOPE_CONFLICT');
+    const ready = await db.prepare(readySql).bind(...readiness).first<{ namespace: string }>().catch(() => null);
+    if (!ready || !/^[0-9a-f]{32}$/.test(ready.namespace)) return failed('SEED_NOT_READY');
+    const member = await seedSerialUatExpense(db, workbook, ready.namespace, roundId, expense,
+      fixture.plan.expenses[position - 1], guard(readySql, ready.namespace));
+    return reply(200, { roundId, workerVersion: version, member });
+  }
+
+  const fingerprint = request.headers.get('x-uat-origin-fingerprint') ?? '';
+  const preimageDigest = request.headers.get('x-uat-origin-preimage');
+  if (!digest.test(fingerprint) || ((action === 'open' || preimageDigest !== null) && !digest.test(preimageDigest ?? ''))) {
+    return reply(400, { error: 'FIXTURE_INPUT_INVALID' });
+  }
+  const saved = await db.prepare(fixtureSql).bind(...readiness).first<{ namespace: string }>();
+  if (!saved || !/^[0-9a-f]{32}$/.test(saved.namespace)) return failed('SCOPE_CONFLICT');
+  const openReadySql = `${readySql}
+    AND EXISTS (SELECT 1 FROM serial_pilot_round_fence_activation WHERE singleton=1)
+    AND NOT EXISTS (SELECT 1 FROM sqlite_master WHERE type='trigger' AND name='serial_pilot_fence_not_ready')
+    AND (SELECT count(*) FROM sqlite_master WHERE type='trigger' AND name IN ('serial_pilot_fence_open',
+      'serial_pilot_fence_reservation','serial_pilot_round_insert','serial_pilot_round_transition','serial_pilot_items_insert',
+      'serial_pilot_items_no_update','serial_pilot_items_no_delete','serial_pilot_bindings_insert',
+      'serial_pilot_bindings_no_update','serial_pilot_bindings_no_delete'))=10`;
+  const result = await controlUatFixtureRound({ db, workbook, namespace: saved.namespace, roundId,
+    expenses: fixture.plan.expenses, fingerprint, preimageDigest }, action === 'open' ? guard(openReadySql, saved.namespace) : undefined);
+  return 'receipt' in result ? reply(200, { ...result.receipt, workerVersion: version }) : failed(result.error);
 }
 
 export default {
   async fetch(request: Request, env: IdentityEnv): Promise<Response> {
     const path = new URL(request.url).pathname;
-    if (!['/round-identity/claim', '/round-identity/read', '/round-fixture/seed'].includes(path)) {
+    const action = path === '/round-fixture/seed' ? 'seed' : path === '/round-control/open' ? 'open' :
+      path === '/round-control/read' ? 'read' : null;
+    if (!action && !['/round-identity/claim', '/round-identity/read'].includes(path)) {
       return reply(404, { error: 'NOT_FOUND' });
     }
     if (request.method !== 'POST') return reply(405, { error: 'METHOD_NOT_ALLOWED' });
@@ -114,7 +147,7 @@ export default {
     }
 
     try {
-      if (path === '/round-fixture/seed') return await seed(request, env, runKey, scope, binding);
+      if (action) return await fixtureAction(action, request, env, runKey, scope, binding);
       const db = env.UAT_DB;
       const lookup = db.prepare(`
         SELECT i.scope_sha256, i.round_id FROM issue348_uat_binding_guard b
@@ -147,7 +180,7 @@ export default {
       }
       return identityResponse(row, scope, changes === 1 ? 'FRESH' : 'EXISTING');
     } catch {
-      return reply(503, { error: path === '/round-fixture/seed' ? 'SEED_UNVERIFIED' : 'IDENTITY_UNVERIFIED' });
+      return reply(503, { error: action === 'seed' ? 'SEED_UNVERIFIED' : action ? 'OPEN_UNVERIFIED' : 'IDENTITY_UNVERIFIED' });
     }
   },
 };

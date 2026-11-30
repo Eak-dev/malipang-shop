@@ -69,12 +69,12 @@
     },
     {
       "issue": 296,
-      "title": "Resume the exact admitted historical expense held before writing",
+      "title": "Release the exact historical RAW preflight 429 hold",
       "mode": "MANAGED",
-      "primary_branch": "codex/fix-issue296-resume-historical-preflight",
+      "primary_branch": "codex/fix-issue296-raw-preflight-429-recovery",
       "target_branch": "main",
       "coordination_chat": "[ผู้ประสานงาน] MaliPang ทีม Dev/QA",
-      "reason": "Owner-authorized #296 follow-up for one admitted historical job held without a projection on its first normal pass. The integrated Nov 21 RAW repair is a release dependency for the same reconciliation."
+      "reason": "Owner-authorized #296 follow-up for the exact RAW preflight 429 workbook claim. Integrated anchor RAW and unwritten preflight resume remain release dependencies."
     },
     {
       "issue": 299,
@@ -106,13 +106,24 @@
     {
       "scope": "remote",
       "source": "canonical-github",
+      "branch": "codex/fix-issue296-raw-preflight-429-recovery",
+      "source_sha": "6f0b1a6ed9cb0a54e80872f06c7f5d036a8ef366",
+      "issues": [296],
+      "pull_requests": [397],
+      "status": "ACTIVE",
+      "observed_at": "2026-11-30T21:40:30Z",
+      "reason": "Exact pushed revision for the pinned pre-write RAW hold. The preceding DAILY stays the reporting authority."
+    },
+    {
+      "scope": "remote",
+      "source": "canonical-github",
       "branch": "codex/fix-issue296-resume-historical-preflight",
-      "source_sha": "27529b4c8c8233ae301a204d28d1d7e180f99497",
+      "source_sha": "4b7839a84f2ffe2051c385023861f79d95359012",
       "issues": [296],
       "pull_requests": [396],
-      "status": "ACTIVE",
-      "observed_at": "2026-11-30T20:26:24Z",
-      "reason": "Exact pushed revision for the scoped preflight resume and durable readback. The original job and admission remain the production authority."
+      "status": "INTEGRATED",
+      "observed_at": "2026-11-30T20:42:10Z",
+      "reason": "PR 396 merged into canonical main at fbcdd660ec4e8b7eaf0d8fcd8c04e92dc0fb4268 with the verified tree. Awaiting protected Production release and exact receipt."
     },
     {
       "scope": "remote",

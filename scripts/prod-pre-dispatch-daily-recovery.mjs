@@ -38,6 +38,7 @@ export async function runPreDispatchDailyRecovery(env=process.env,send=fetch,{
   ['DAILY',['PRE_DISPATCH_DAILY_INCIDENT_SHA256','PRE-DISPATCH DAILY']],
   ['NORMAL_NOTICE_429',['NORMAL_NOTICE_429_RECOVERY_SHA256','NORMAL NOTICE 429']],
   ['NORMAL_RAW_TIMEOUT',['NORMAL_RAW_TIMEOUT_RECOVERY_SHA256','NORMAL RAW TIMEOUT']],
+  ['NORMAL_RAW_PREFLIGHT_429',['NORMAL_RAW_PREFLIGHT_429_RECOVERY_SHA256','NORMAL RAW PREFLIGHT 429']],
  ]);
  const selected=scopes.get(scope);
  if(!selected||scope!=='DAILY'&&(action==='RESUME'||action==='SETTLE'))stop('INPUT_INVALID');

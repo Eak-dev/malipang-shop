@@ -129,6 +129,35 @@ sequenceDiagram
 
 ติดตั้ง migration `0003_issue348_uat_origin_approval.sql` บน D1 UAT แยกแล้ว การอ่านกลับพบ approval เป็นศูนย์ ตัวกั้น serial ยังครบ 17 ตัว release ledger ยังเป็น 65 migration และจำนวนงานกับ cutover เป็นศูนย์ การตรวจ D1 ผ่าน `quick_check` ขั้นนี้ติดตั้งโครงสำหรับบันทึกการอนุมัติเท่านั้น รอสิทธิ์ Worker Scripts Write และบัญชีบริการที่เขียนได้เฉพาะชีตทดสอบก่อนใช้บริการจริง
 
+### รับรอง RAW, DETAIL และ VIEWS ใน D1 UAT
+
+Worker ใช้ `PROBE_VIEWS` เพื่ออ่านกริดครบสี่แท็บและป้ายพักจากชีต UAT ภายใต้ claim ของ cutover ผู้ตรวจอิสระเตรียม digest จากสูตรและ marker ที่เห็นในชีต และบันทึกใน approval รุ่น Worker สำหรับ claim นั้น ผู้รันส่ง `ADOPT_VIEWS` ด้วย digest ที่ตรวจแล้ว Worker อ่านซ้ำ ตรวจรุ่น binding บัญชีบริการ เวลา UTC ของ D1 และ claim ก่อนบันทึก `VIEWS` กับ audit ในธุรกรรมเดียว ขั้นนี้ส่งเฉพาะคำขออ่านไป Sheets การตั้ง freeze แถวและรูปแบบเซลล์อยู่นอกหลักฐานสูตรของขั้นนี้
+
+เมื่อคำตอบ `ADOPT_VIEWS` หาย ตัวรันใช้ `RECOVER_VIEWS` อ่าน D1 ด้วย claim และ digest เดิมหนึ่งครั้ง ถ้ายังอ่านยืนยันไม่ได้จะจบที่ `VIEWS_ADOPTION_UNKNOWN` หลักฐานเดิมอ่านคืนได้หลังเปลี่ยนรุ่น Worker หรือปิด flag เมื่อระบุรุ่นที่รับคำขอในขณะนั้น การเริ่ม claim และขั้น `DAILY_J` กับ `REPORTS` ยังต้องมีเส้นทาง UAT ที่ตรวจสิทธิ์ตามขอบเขตของแต่ละขั้น
+
+ติดตั้ง migration `0004_issue348_uat_view_approval.sql` ใน D1 UAT แยกหลังเก็บ Time Travel bookmark การอ่านกลับยืนยัน trigger 6 ตัวและตัวกั้น serial 17 ตัว `quick_check` ผ่านและไม่พบ foreign key violation จำนวน approval, claim, round identity, งานคิวและใบรับ `VIEWS` ยังเป็นศูนย์ ส่วน Worker UAT ยังรอสิทธิ์อัปโหลดและบัญชีบริการชีต UAT
+
+ชุดตรวจในเครื่องรอบ VIEWS ผ่าน 2,893 กรณี ข้าม 6 หลังเพิ่มการป้องกันการแทนที่ audit ด้วย `UPDATE OR REPLACE` ชุด regression ที่เกี่ยวข้องผ่าน 71 กรณี และเทสต์ VIEWS บน release schema ผ่าน 10 กรณี Wrangler dry-run ผ่านทั้งสองโปรไฟล์
+
+```mermaid
+sequenceDiagram
+    participant R as ตัวรัน UAT
+    participant W as Worker แยก
+    participant D as D1 UAT
+    participant S as Google Sheets UAT
+    R->>W: PROBE_VIEWS ด้วย claim ของ cutover
+    W->>D: ตรวจรุ่นและสิทธิ์อ่านตาม claim
+    W->>S: อ่านป้ายพัก สูตร และค่าครบสี่แท็บ
+    W-->>R: MATCHED พร้อม digest ที่ตรงกับหลักฐานอิสระ
+    R->>W: ADOPT_VIEWS ด้วย claim และ digest เดิม
+    W->>S: อ่านยืนยันสูตร แถวว่าง และป้ายพักอีกครั้ง
+    W->>D: ตรวจสิทธิ์และบันทึก VIEWS กับ audit ใน batch เดียว
+    opt คำตอบขาดหาย
+        R->>W: RECOVER_VIEWS ด้วย claim และ digest เดิม
+        W->>D: อ่าน receipt และ audit โดยไม่ส่งคำขอ Sheets
+    end
+```
+
 ### ข้อมูลสมมติและหลักฐานที่ผู้ตรวจต้องเก็บ
 
 สร้างข้อมูลตั้งต้นด้วย `node scripts/issue348-serial-uat-fixture.mjs <run-uuid> <case> <YYYY-MM>` ใช้ `planSha256` เดิมเมื่อรับช่วงรอบเดิม ข้อมูล A เป็นงานตั้งต้นนอกชุดที่เลือก ผลที่ระบุใน fixture คือค่าคาดหวังสำหรับให้ผู้ตรวจเทียบ ผลจริงต้องอ่านจาก D1 กับ Sheets ของรอบนั้น

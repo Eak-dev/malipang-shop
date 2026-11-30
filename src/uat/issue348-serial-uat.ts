@@ -2,16 +2,14 @@ import { pilotUuid } from '../admin/serial-pilot-identity';
 import { buildSerialUatFixture, serialUatDigest, serialUatNamespace } from '../../scripts/issue348-serial-uat-plan.mjs';
 import { seedSerialUatExpense } from './issue348-serial-seed';
 import { controlUatFixtureRound } from './issue348-serial-round';
-import { controlUatOrigin, type OriginAction, type UatOriginAuthorityEnv } from './issue348-serial-origin';
+import { controlUatOrigin, type OriginAction } from './issue348-serial-origin';
+import { controlUatViews, viewsActions, type UatViewsEnv } from './issue348-serial-views';
 
-interface IdentityEnv extends UatOriginAuthorityEnv {
-  UAT_DB: D1Database;
+interface IdentityEnv extends UatViewsEnv {
   ISSUE348_UAT_IDENTITY_ENABLED?: string;
   ISSUE348_UAT_IDENTITY_TOKEN?: string;
   ISSUE348_UAT_SEED_ENABLED?: string;
   ISSUE348_UAT_OPEN_ENABLED?: string;
-  ISSUE348_UAT_D1_ID?: string;
-  ISSUE348_UAT_SPREADSHEET_ID?: string;
 }
 
 interface IdentityRow {
@@ -141,8 +139,8 @@ async function fixtureAction(action: FixtureAction, request: Request, env: Ident
 export default {
   async fetch(request: Request, env: IdentityEnv): Promise<Response> {
     const path = new URL(request.url).pathname;
-    const action = actions.get(path);
-    if (!action && !['/round-identity/claim', '/round-identity/read'].includes(path)) {
+    const action = actions.get(path),viewsAction=viewsActions.get(path);
+    if (!action && !viewsAction && !['/round-identity/claim', '/round-identity/read'].includes(path)) {
       return reply(404, { error: 'NOT_FOUND' });
     }
     if (request.method !== 'POST') return reply(405, { error: 'METHOD_NOT_ALLOWED' });
@@ -152,9 +150,18 @@ export default {
     }
     if (!authorized(request, token)) return reply(401, { error: 'UNAUTHORIZED' });
 
+    const binding = request.headers.get('x-uat-binding-sha256') ?? '';
+    if (viewsAction) {
+      if (!digest.test(binding)) return reply(400, { error: 'VIEWS_INPUT_INVALID' });
+      try {
+        const result=await controlUatViews(viewsAction,env,request,binding);
+        return reply(result.status,result.body);
+      } catch {
+        return reply(503, { error: 'VIEWS_UNVERIFIED' });
+      }
+    }
     const runKey = request.headers.get('x-uat-run-key') ?? '';
     const scope = request.headers.get('x-uat-scope-sha256') ?? '';
-    const binding = request.headers.get('x-uat-binding-sha256') ?? '';
     if (!digest.test(runKey) || !digest.test(scope) || !digest.test(binding)) {
       return reply(400, { error: 'INVALID_IDENTITY_REQUEST' });
     }

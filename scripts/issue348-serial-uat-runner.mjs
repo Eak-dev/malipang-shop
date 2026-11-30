@@ -16,15 +16,12 @@ function hash(parts) {
   return createHash('sha256').update(JSON.stringify(parts)).digest('hex');
 }
 
-function runnerIdentity(env) {
+function runnerBinding(env) {
   const {
     ISSUE348_UAT_WORKER_ORIGIN: workerOrigin,
     ISSUE348_UAT_IDENTITY_TOKEN: token,
     ISSUE348_UAT_D1_ID: databaseId,
     ISSUE348_UAT_SPREADSHEET_ID: spreadsheetId,
-    ISSUE348_UAT_RUN_ID: runId,
-    ISSUE348_UAT_CASE: caseId,
-    ISSUE348_UAT_PLAN_SHA256: planDigest,
   } = env;
 
   let target;
@@ -34,26 +31,74 @@ function runnerIdentity(env) {
   const local = ['localhost', '127.0.0.1', '[::1]'].includes(target.hostname);
   if (!(target.protocol === 'https:' || (local && target.protocol === 'http:')) ||
       target.username || target.password || target.pathname !== '/' || target.search || target.hash ||
-      !/^[A-Za-z0-9_-]{43,128}$/.test(token ?? '') || !uuid.test(databaseId ?? '') || !uuid.test(runId ?? '') ||
-      !/^[A-Za-z0-9_-]{20,128}$/.test(spreadsheetId ?? '') || !/^[a-z0-9][a-z0-9-]{0,63}$/.test(caseId ?? '') ||
-      !digest.test(planDigest ?? '')) {
+      !/^[A-Za-z0-9_-]{43,128}$/.test(token ?? '') || !uuid.test(databaseId ?? '') ||
+      !/^[A-Za-z0-9_-]{20,128}$/.test(spreadsheetId ?? '')) {
+    throw new IdentityError('INPUT_INVALID');
+  }
+  return {origin:target.origin, databaseId, spreadsheetId, headers:{Authorization:`Bearer ${token}`,
+    'x-uat-binding-sha256':hash([serialUatNamespace,databaseId,spreadsheetId])}};
+}
+
+function runnerIdentity(env) {
+  const { origin, databaseId, spreadsheetId, headers } = runnerBinding(env);
+  const { ISSUE348_UAT_RUN_ID: runId, ISSUE348_UAT_CASE: caseId, ISSUE348_UAT_PLAN_SHA256: planDigest } = env;
+  if (!uuid.test(runId ?? '') || !/^[a-z0-9][a-z0-9-]{0,63}$/.test(caseId ?? '') || !digest.test(planDigest ?? '')) {
     throw new IdentityError('INPUT_INVALID');
   }
 
   // Worker endpoint/version and credentials can change during a run. The
   // identity remains tied to the same D1, workbook and selected test inputs.
   return {
-    origin: target.origin,
+    origin,
     headers: {
-      Authorization: `Bearer ${token}`,
+      ...headers,
       'x-uat-run-key': hash([serialUatNamespace, runId]),
       'x-uat-scope-sha256': hash([serialUatNamespace, databaseId, spreadsheetId, caseId, planDigest]),
-      'x-uat-binding-sha256': hash([serialUatNamespace, databaseId, spreadsheetId]),
     },
   };
 }
 
+const viewActions = new Map([['PROBE_VIEWS','probe'],['ADOPT_VIEWS','adopt'],['RECOVER_VIEWS','read']]);
+
+async function runViews(operation, env, fetchImpl) {
+  const {origin,headers}=runnerBinding(env);
+  const {ISSUE348_UAT_WORKER_VERSION:version, ISSUE348_UAT_CUTOVER_OPERATION:claim,
+    ISSUE348_UAT_VIEWS_MANIFEST_SHA256:manifest}=env;
+  if(!uuid.test(version??'')||!uuid.test(claim??'')||((operation!=='probe'||manifest)&&!digest.test(manifest??''))) {
+    throw new IdentityError('INPUT_INVALID');
+  }
+  const scopedHeaders={...headers,'x-uat-worker-version':version,'x-uat-cutover-operation':claim,
+    ...(manifest?{'x-uat-manifest-sha256':manifest}:{})};
+  const request=async path=>{
+    const response=await fetchImpl(`${origin}/workbook-cutover/views/${path}`,{method:'POST',redirect:'error',
+      signal:AbortSignal.timeout(path==='read'?15000:240000),headers:scopedHeaders});
+    if(response.status===401||response.status===403)throw new IdentityError('AUTH_DENIED');
+    const result=await response.json();
+    if(!response.ok){
+      const rejected=['BINDING_CONFLICT','WORKER_VERSION_MISMATCH','VIEWS_NOT_READY','VIEWS_INPUT_INVALID','VIEWS_READBACK_UNVERIFIED'];
+      throw new IdentityError(rejected.includes(result?.error)?result.error:'VIEWS_UNVERIFIED');
+    }
+    if(result?.state!==(path==='probe'?'MATCHED':'VERIFIED')||result?.workerVersion!==version||
+      !digest.test(result?.manifestSha256??'')||(manifest&&result.manifestSha256!==manifest))throw new IdentityError('VIEWS_UNVERIFIED');
+    return {state:result.state,manifestSha256:result.manifestSha256};
+  };
+  const read=async()=>{
+    try{return await request('read');}
+    catch(error){if(error instanceof IdentityError&&error.code!=='VIEWS_UNVERIFIED')throw error;throw new IdentityError('VIEWS_ADOPTION_UNKNOWN');}
+  };
+  if(operation==='read')return read();
+  try{return await request(operation);}
+  catch(error){
+    if(error instanceof IdentityError&&error.code!=='VIEWS_UNVERIFIED')throw error;
+    if(operation==='probe')throw new IdentityError('VIEWS_UNVERIFIED');
+  }
+  // A mutating request can only be followed by observation of the same claim.
+  return read();
+}
+
 export async function runSerialUatIdentity(action, env, fetchImpl = fetch) {
+  const viewOperation=viewActions.get(action);
+  if(viewOperation)return runViews(viewOperation,env,fetchImpl);
   const originActions = ['INSPECT_ORIGIN', 'PROBE_ORIGIN', 'SETTLE_ORIGIN', 'RECOVER_SETTLE'];
   const fixtureActions = ['SEED_FIXTURE', 'OPEN_ROUND', 'RECOVER_OPEN', ...originActions];
   if (!['CLAIM_IDENTITY', 'RECOVER_IDENTITY', ...fixtureActions].includes(action)) throw new IdentityError('INPUT_INVALID');

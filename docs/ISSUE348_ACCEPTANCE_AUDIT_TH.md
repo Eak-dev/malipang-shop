@@ -271,6 +271,26 @@ flowchart LR
   O -->|IN_FLIGHT| H[เก็บ claim และตรวจหลักฐาน]
 ```
 
+Schema `0015` ติดตั้งใน D1 UAT แล้ว ตรวจกลับพบสองตาราง trigger หกตัว และ grant กับใบรับศูนย์ Gate เดิมทั้ง 17 ตัวยังปิดอยู่
+
+### ส่ง RAW และ DETAIL ของ canary ภายใต้ claim เดิม
+
+`DISPATCH_CANARY_PROJECTION` ใช้ขั้น `EXPENSE_RAW` หรือ `DETAIL` เดิมและ preimage ของ DAILY ที่ใช้พักชีต Worker ตรวจ journal ขั้นก่อนหน้า เลข revision ของต้นทาง grant และป้ายพัก แล้วเก็บ intent ถาวรก่อนส่งไปเขียน ledger ด้วยกลไกเดิมของระบบ เมื่ออ่านแถวและบันทึก preimage สำเร็จจะคืน `VERIFIED` พร้อม digest ของ projection นั้นและคง claim เพื่อรอตรวจและปล่อยป้าย
+
+ถ้าคำตอบของ Worker หาย ให้เรียก `READ_CANARY_PROJECTION_SEND` ด้วยขั้นเดิม ถ้าได้ `IN_FLIGHT` ให้เก็บ claim ไว้เพื่อตรวจหลักฐานการเขียน หาก Google เขียนไปแล้วแต่คำตอบขาด คำขออ่านเดิมจะไม่ส่งข้อมูลซ้ำ
+
+```mermaid
+flowchart LR
+  P[พักชีตและได้ PAUSED] --> I[ตรวจหลักฐานเดิมและเก็บ intent]
+  I --> W[ส่ง RAW หรือ DETAIL ครั้งเดียว]
+  W --> V[อ่านกลับและบันทึก VERIFIED]
+  W -. คำตอบ Google ขาด .-> H[คง claim REVIEW และ journal IN_FLIGHT]
+  I -. คำตอบ Worker ขาด .-> R[อ่านใบรับเดิมจาก D1]
+  H --> R
+```
+
+Workerd กับ Google จำลองในขั้น RAW พบการเขียน ledger ครั้งเดียวทั้งกรณีปกติและกรณีที่คำตอบ Google ขาด การอ่านใบรับใช้ D1 หนึ่งครั้ง เมื่อจำลองการเพิกถอน grant ระหว่าง OAuth หรือระหว่างอ่าน Google ระบบหยุดก่อนส่งคำขอเขียน เมื่อ D1 บันทึกผลแล้วคำตอบขาด ตัวรันอ่านหลักฐานเดิมกลับได้
+
 ### จอง B จากรอบ UAT ที่เปิดแล้ว
 
 ในการรันบริการจริง ให้เก็บผล canary ของสมุด UAT ที่ `VERIFIED` หลังเปิด provenance และก่อน seed งาน A, B และ C ระบบจองงานตามปกติใช้หลักฐาน canary นี้และยังคงตรวจเงื่อนไขเดิมใน D1 ขั้นตอนให้ Worker UAT เขียนและยืนยัน canary ครบวงจรยังอยู่ระหว่างเตรียม

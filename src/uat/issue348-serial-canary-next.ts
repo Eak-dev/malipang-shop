@@ -11,11 +11,20 @@ export type CanaryNextRow={job_id:string;entity_key:string;trace_id:string;item_
   epoch_id:string;attempt_count:number;last_admission_ms:number;source_digest:string;source_revision:number};
 
 export function canaryNextQuery(context:UatCanaryCutoverContext,ids:NonNullable<ReturnType<typeof parseUatCutoverTabs>>,preimage:string,
-  active?:{lease:string;operation:string}){
+  active?:{lease:string;operation:string;ledger?:'EXPENSE_RAW'|'DETAIL';sourceDigest?:string}){
   const {book,binding,claim,proof}=context;
-  const sql=`WITH stage AS (SELECT ? AS lease_token,? AS active_operation), scope AS (
+  // Before dispatch the previous chain is the whole workbook journal. While the
+  // canonical writer owns the stage, exactly its expected journal may be added.
+  const excludeActiveLedger=active?.ledger?`WHERE w.projection IS NOT scope.active_ledger
+    OR w.operation_token IS NOT scope.active_operation OR w.spreadsheet_id<>?
+    OR w.entity_type<>'EXPENSE' OR w.source_version<>1
+    OR w.entity_id<>CASE scope.active_ledger WHEN 'DETAIL' THEN scope.entity_key||'|'||scope.item_id ELSE scope.entity_key END
+    OR w.sheet_id<>CASE scope.active_ledger WHEN 'DETAIL' THEN scope.detail_sheet_id ELSE scope.raw_sheet_id END
+    OR w.sheet_name<>CASE scope.active_ledger WHEN 'DETAIL' THEN scope.detail_sheet_name ELSE scope.raw_sheet_name END
+    OR w.source_digest IS NOT ? OR w.state NOT IN ('IN_FLIGHT','VERIFIED')`:'';
+  const sql=`WITH stage AS (SELECT ? AS lease_token,? AS active_operation,? AS active_ledger), scope AS (
     SELECT j.job_id,j.entity_key,j.trace_id,c.item_id,j.attempt_count-(stage.lease_token IS NOT NULL) AS attempt_count,
-      e.epoch_id,m.last_admission_ms,p.operation_token,stage.active_operation,v.revision AS source_revision,
+      e.epoch_id,m.last_admission_ms,p.operation_token,stage.active_operation,stage.active_ledger,v.revision AS source_revision,
       d.continuous_sheet_id,d.continuous_sheet_name,d.raw_sheet_id,d.raw_sheet_name,d.detail_sheet_id,d.detail_sheet_name
     FROM issue348_uat_canary_daily_pauses p CROSS JOIN stage
     JOIN stable_source_revision v ON v.singleton=1
@@ -74,7 +83,7 @@ export function canaryNextQuery(context:UatCanaryCutoverContext,ids:NonNullable<
   SELECT job_id,entity_key,trace_id,item_id,epoch_id,attempt_count,last_admission_ms,source_revision,
     (SELECT source_digest FROM projection_proof WHERE projection='DAILY') AS source_digest
   FROM scope
-  WHERE (SELECT count(*) FROM stable_projection_writes)=attempt_count
+  WHERE (SELECT count(*) FROM stable_projection_writes w ${excludeActiveLedger})=attempt_count
     AND (SELECT count(*) FROM stable_recovery_operations o WHERE o.epoch_id=scope.epoch_id
       AND o.operation_token IS NOT scope.active_operation)=attempt_count
     AND (SELECT count(*) FROM projection_proof)=attempt_count
@@ -83,7 +92,7 @@ export function canaryNextQuery(context:UatCanaryCutoverContext,ids:NonNullable<
     AND EXISTS(SELECT 1 FROM projection_proof WHERE projection='DAILY')
     AND ((attempt_count=1 AND NOT EXISTS(SELECT 1 FROM projection_proof WHERE projection='EXPENSE_RAW'))
       OR (attempt_count IN (2,3) AND EXISTS(SELECT 1 FROM projection_proof WHERE projection='EXPENSE_RAW')))`;
-  return {sql,args:[active?.lease??null,active?.operation??null,preimage,binding,proof,book,ids.legacyDailyId,ids.dailyId,ids.rawId,ids.detailId,claim,book,preimage]};
+  return {sql,args:[active?.lease??null,active?.operation??null,active?.ledger??null,preimage,binding,proof,book,ids.legacyDailyId,ids.dailyId,ids.rawId,ids.detailId,claim,book,preimage,...(active?.ledger?[book,active.sourceDigest??null]:[])]};
 }
 
 export async function readUatCanaryNext(context:UatCanaryCutoverContext,tabs:string|undefined,preimage:string|null){

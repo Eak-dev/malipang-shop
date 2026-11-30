@@ -312,16 +312,17 @@ async function readCanaryNext(env,fetchImpl){
   return {state,projection,lastAdmissionMs,preimageDigest:preimage,proofSha256:proof};
 }
 
-async function runCanaryProjectionPause(readOnly,env,fetchImpl){
+async function runCanaryProjection(send,readOnly,env,fetchImpl){
   const {origin,version,headers}=cutoverScope(env);
   const proof=env.ISSUE348_UAT_CUTOVER_FINAL_PROOF_SHA256,preimage=env.ISSUE348_UAT_CANARY_DAILY_PREIMAGE_DIGEST;
   const projection=env.ISSUE348_UAT_CANARY_PROJECTION;
-  if(!digest.test(proof??'')||!digest.test(preimage??'')||!['EXPENSE_RAW','DETAIL','FINAL'].includes(projection))
+  if(!digest.test(proof??'')||!digest.test(preimage??'')||!(send?['EXPENSE_RAW','DETAIL']:['EXPENSE_RAW','DETAIL','FINAL']).includes(projection))
     throw new IdentityError('INPUT_INVALID');
-  const code='CANARY_PROJECTION_PAUSE';
+  const code=send?'CANARY_PROJECTION_SEND':'CANARY_PROJECTION_PAUSE';
+  const read=send?'read-send':'read-pause',write=send?'send':'prepare';
   const request=async phase=>{
     const response=await fetchImpl(`${origin}/workbook-cutover/canary/projection/${phase}`,{method:'POST',redirect:'error',
-      signal:AbortSignal.timeout(phase==='prepare'?60000:15000),
+      signal:AbortSignal.timeout(phase===read?15000:send?240000:60000),
       headers:{...headers,'x-uat-cutover-proof-sha256':proof,'x-uat-canary-daily-preimage':preimage,'x-uat-canary-projection':projection}});
     if(response.status===401||response.status===403)throw new IdentityError('AUTH_DENIED');
     const result=await response.json().catch(()=>null);
@@ -329,15 +330,19 @@ async function runCanaryProjectionPause(readOnly,env,fetchImpl){
       const known=['BINDING_CONFLICT','WORKER_VERSION_MISMATCH',`${code}_INPUT_INVALID`,`${code}_NOT_READY`];
       throw new IdentityError(known.includes(result?.error)?result.error:`${code}_UNVERIFIED`);
     }
-    if(result?.workerVersion!==version||result.proofSha256!==proof||result.preimageDigest!==preimage||
-      result.projection!==projection||!['PAUSED','IN_FLIGHT'].includes(result.state))throw new IdentityError(`${code}_UNVERIFIED`);
-    return {state:result.state,projection,preimageDigest:preimage,proofSha256:proof};
+    const projectionDigest=result?.projectionPreimageDigest;
+    const state=send?'VERIFIED':'PAUSED';
+    if(result?.workerVersion!==version||result.proofSha256!==proof||result.preimageDigest!==preimage||result.projection!==projection||
+      ![state,'IN_FLIGHT'].includes(result.state)||(send&&result.state==='VERIFIED'?!digest.test(projectionDigest??''):projectionDigest!==undefined))
+      throw new IdentityError(`${code}_UNVERIFIED`);
+    return {state:result.state,projection,preimageDigest:preimage,proofSha256:proof,
+      ...(projectionDigest?{projectionPreimageDigest:projectionDigest}:{})};
   };
   if(!readOnly){
-    try{return await request('prepare');}
+    try{return await request(write);}
     catch(error){if(error instanceof IdentityError&&error.code!==`${code}_UNVERIFIED`)throw error;}
   }
-  try{return await request('read-pause');}
+  try{return await request(read);}
   catch(error){
     if(error instanceof IdentityError&&error.code!==`${code}_UNVERIFIED`)throw error;
     throw new IdentityError(`${code}_UNKNOWN`);
@@ -347,7 +352,9 @@ async function runCanaryProjectionPause(readOnly,env,fetchImpl){
 export async function runSerialUatIdentity(action, env, fetchImpl = fetch) {
   if(action==='READ_CANARY_NEXT')return readCanaryNext(env,fetchImpl);
   if(action==='PREPARE_CANARY_PROJECTION'||action==='READ_CANARY_PROJECTION_PAUSE')
-    return runCanaryProjectionPause(action==='READ_CANARY_PROJECTION_PAUSE',env,fetchImpl);
+    return runCanaryProjection(false,action==='READ_CANARY_PROJECTION_PAUSE',env,fetchImpl);
+  if(action==='DISPATCH_CANARY_PROJECTION'||action==='READ_CANARY_PROJECTION_SEND')
+    return runCanaryProjection(true,action==='READ_CANARY_PROJECTION_SEND',env,fetchImpl);
   if(action==='START_CUTOVER'||action==='RECOVER_CUTOVER_START')return runCutoverStart(action==='RECOVER_CUTOVER_START',env,fetchImpl);
   const canaryProof=canaryProofActions.get(action);
   if(canaryProof)return runCanaryProof(canaryProof,env,fetchImpl);

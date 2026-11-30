@@ -15,7 +15,7 @@ export interface UatCanaryProjectionEnv extends UatCanaryDailyEnv {
 const sha=/^[a-f0-9]{64}$/;
 const unavailable={status:409,body:{error:'CANARY_PROJECTION_PAUSE_NOT_READY'}};
 const unknown={status:503,body:{error:'CANARY_PROJECTION_PAUSE_UNVERIFIED'}};
-const integrity=`(SELECT count(*) FROM sqlite_schema WHERE type='trigger'
+export const canaryProjectionPauseIntegrity=`(SELECT count(*) FROM sqlite_schema WHERE type='trigger'
     AND name IN ('issue348_uat_canary_projection_grant_insert','issue348_uat_canary_projection_grant_revoke',
       'issue348_uat_canary_projection_grant_no_delete','issue348_uat_canary_projection_pause_insert',
       'issue348_uat_canary_projection_pause_confirm','issue348_uat_canary_projection_pause_no_delete'))=6`;
@@ -37,7 +37,7 @@ export async function controlUatCanaryProjectionPause(readOnly:boolean,env:UatCa
     JOIN stable_recovery_epochs e ON e.epoch_id=p.epoch_id AND e.spreadsheet_id=? AND e.target_type='EXPENSE' AND e.target_version=1
     JOIN sync_jobs j ON j.job_id=p.job_id AND j.entity_type=e.target_type AND j.entity_key=e.target_key AND j.entity_version=e.target_version`;
   const pinned=`p.claim_token=? AND p.projection=? AND p.worker_version=? AND p.daily_preimage_sha256=?
-    AND g.binding_sha256=? AND g.proof_sha256=? AND ${integrity}`;
+    AND g.binding_sha256=? AND g.proof_sha256=? AND ${canaryProjectionPauseIntegrity}`;
   const observe=async()=>{
     if(!stable())return null;
     const receipt=db.prepare(`SELECT CASE WHEN p.prepared_at IS NOT NULL AND e.state='ARMED'
@@ -65,7 +65,7 @@ export async function controlUatCanaryProjectionPause(readOnly:boolean,env:UatCa
     JOIN issue348_uat_canary_projection_grants g ON g.job_id=p.job_id
     WHERE (SELECT count(*) FROM pending)=1 AND p.attempt_count=? AND p.last_admission_ms BETWEEN 1 AND ?
       AND g.claim_token=? AND g.projection=? AND g.worker_version=? AND g.binding_sha256=? AND g.proof_sha256=?
-      AND g.writer_sha256=? AND g.revoked_at IS NULL AND g.expires_at>strftime('%Y-%m-%dT%H:%M:%fZ','now') AND ${integrity}`;
+      AND g.writer_sha256=? AND g.revoked_at IS NULL AND g.expires_at>strftime('%Y-%m-%dT%H:%M:%fZ','now') AND ${canaryProjectionPauseIntegrity}`;
   const attempt=index+1,now=Date.now();
   const scoped=[...args,attempt,now-STABLE_SHEETS_ADMISSION_GAP_MS,claim,projection,version,binding,proof,writerHash];
   type Grant=CanaryNextRow&{isolation_sha256:string;expires_at:string};

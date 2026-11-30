@@ -4,7 +4,7 @@ on:
     inputs:
       action:
         type: choice
-        options: [PROBE, ADMIT, INSPECT]
+        options: [PROBE, ADMIT, INSPECT, REPROBE, RESUME, RESUME_STATUS]
         required: true
       expected_sha:
         description: Exact approved main commit
@@ -19,11 +19,11 @@ on:
         type: number
         required: true
       proof_sha256:
-        description: Exact proof from PROBE for ADMIT or INSPECT
+        description: Exact proof from PROBE or REPROBE for the corresponding write or receipt readback
         type: string
         required: false
       backup_run_id:
-        description: Approved private backup and restore run for ADMIT
+        description: Approved private backup and restore run for ADMIT or RESUME
         type: string
         required: false
       external_writers_fenced:

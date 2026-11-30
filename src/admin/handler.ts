@@ -282,7 +282,7 @@ export async function handleAdmin(request:Request,env:Env,_ctx:ExecutionContext)
     }
     if(request.method==='POST'&&url.pathname===historicalExpenseRecoveryPath){
       const result=await operateHistoricalExpenseRecovery(env,await request.json().catch(()=>null),served!);
-      const ok=result.outcome==='READY'||result.outcome==='ADMITTED';
+      const ok=result.outcome==='READY'||result.outcome==='ADMITTED'||result.outcome==='RESUMED';
       return Response.json({ok,...result,servedVersion:served},{status:ok?200:result.outcome==='ADMISSION_UNKNOWN'?503:409,headers:{'cache-control':'no-store'}});
     }
     if(request.method==='POST'&&url.pathname===exactUndoRecoveryPath){

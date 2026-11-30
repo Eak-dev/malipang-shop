@@ -10,6 +10,7 @@ const {operateHistoricalExpenseRecovery,historicalExpenseScopeDigest,commitHisto
 const {readHeldPreCutoverExpenseSource}=require('../dist/sheets/stable-expense-source.js');
 const {chooseContinuousDailyCutover}=require('../dist/sheets/continuous-daily-cutover.js');
 const evidence=require('../dist/sheets/historical-expense-evidence.js');
+const notice=require('../dist/sheets/stable-edit-notice.js');
 const path='/admin/stable-sync/historical-expense-recovery';
 const served='7bcb87a2-fe7b-47d0-ad16-f589cf1a377f';
 const job={kind:'SHEETS_SYNC',entityType:'EXPENSE',entityKey:'exp_candidate',entityVersion:1,traceId:'fixture-trace'};
@@ -104,6 +105,97 @@ test('one authorized admission preserves the attempt and is safe to inspect and 
   assert.deepEqual(await chooseContinuousDailyCutover(h.env,job,source.digest),{status:'CONTINUOUS',sheet:'new',sheetId:2,historicalAdmission:true});
   assert.deepEqual(await chooseContinuousDailyCutover(h.env,job,'3'.repeat(64)),{status:'HOLD',reason:'PRE_CUTOVER_UNJOURNALED'});
  }finally{evidence.historicalExpenseEvidenceDigest=old;h.close();}
+});
+
+test('a newly proved unwritten historical hold resumes the original job only once',async()=>{
+ const h=await fixture(),old=evidence.historicalExpenseEvidenceDigest,oldReady=notice.stableNoticeReady;
+ try{
+  let observed='1'.repeat(64);
+  evidence.historicalExpenseEvidenceDigest=async()=>observed;
+  notice.stableNoticeReady=async()=>true;
+  const initial=await operateHistoricalExpenseRecovery(h.env,body,served);
+  const admit={...body,action:'ADMIT',proofDigest:initial.proofDigest};
+  assert.deepEqual(await operateHistoricalExpenseRecovery(h.env,admit,served),{outcome:'ADMITTED'});
+  const admission={...h.sqlite.prepare('SELECT * FROM continuous_daily_source_admissions').get()};
+  const originalAudit={...h.sqlite.prepare("SELECT * FROM admin_audit WHERE action='HISTORICAL_EXPENSE_ADMISSION'").get()};
+  const source={...h.sqlite.prepare('SELECT * FROM expense_events').get()};
+  h.sqlite.exec("UPDATE sync_jobs SET status='REVIEW',last_error='HISTORICAL_EXPENSE_PREFLIGHT_UNVERIFIED',attempt_count=2,updated_at='later'");
+  const held=readJob(h);
+  assert.deepEqual(await operateHistoricalExpenseRecovery(h.env,body,served),{outcome:'ADMITTED'});
+  const proof=await operateHistoricalExpenseRecovery(h.env,{...body,action:'REPROBE'},served);
+  assert.equal(proof.outcome,'READY');
+  assert.match(proof.proofDigest,/^[0-9a-f]{64}$/);
+  assert.notEqual(proof.proofDigest,initial.proofDigest);
+  assert.deepEqual(readJob(h),held);
+  const resume={...body,action:'RESUME',proofDigest:proof.proofDigest};
+  observed='2'.repeat(64);
+  assert.deepEqual(await operateHistoricalExpenseRecovery(h.env,resume,served),{outcome:'HELD'});
+  assert.deepEqual(readJob(h),held);
+  observed='1'.repeat(64);
+  assert.deepEqual(await operateHistoricalExpenseRecovery(h.env,{...resume,action:'RESUME_STATUS'},served),{outcome:'ADMISSION_UNKNOWN'});
+  const batch=h.DB.batch;
+  h.DB.batch=async function(statements){
+   const result=await batch.call(this,statements);
+   if(statements.some(s=>s.sql.startsWith("UPDATE sync_jobs AS j SET status='PENDING'")))
+    throw Error('Synthetic lost resume acknowledgement');
+   return result;
+  };
+  assert.deepEqual(await operateHistoricalExpenseRecovery(h.env,resume,served),{outcome:'RESUMED'});
+  h.DB.batch=batch;
+  assert.deepEqual(await operateHistoricalExpenseRecovery(h.env,{...resume,action:'RESUME_STATUS'},served),{outcome:'RESUMED'});
+  assert.deepEqual(await operateHistoricalExpenseRecovery(h.env,{...resume,action:'RESUME_STATUS',proofDigest:'2'.repeat(64)},served),{outcome:'ADMISSION_UNKNOWN'});
+  assert.deepEqual(await operateHistoricalExpenseRecovery(h.env,resume,served),{outcome:'RESUMED'});
+  assert.deepEqual(readJob(h),{status:'PENDING',last_error:null,attempt_count:2,lease_token:null});
+  assert.deepEqual({...h.sqlite.prepare('SELECT * FROM continuous_daily_source_admissions').get()},admission);
+  assert.deepEqual({...h.sqlite.prepare("SELECT * FROM admin_audit WHERE action='HISTORICAL_EXPENSE_ADMISSION'").get()},originalAudit);
+  assert.deepEqual({...h.sqlite.prepare('SELECT * FROM expense_events').get()},source);
+  assert.equal(count(h,'stable_workbook_claims'),0);
+  assert.equal(count(h,'stable_projection_writes'),0);
+  assert.equal(count(h,'admin_audit'),2);
+  assert.deepEqual(h.queue,[]);
+  assert.throws(()=>h.sqlite.exec("DELETE FROM admin_audit WHERE action='HISTORICAL_EXPENSE_PREFLIGHT_RESUMED'"),/immutable/);
+ }finally{evidence.historicalExpenseEvidenceDigest=old;notice.stableNoticeReady=oldReady;h.close();}
+});
+
+test('a paused notice keeps a historical resume held even without a D1 claim',async()=>{
+ const h=await fixture(),old=evidence.historicalExpenseEvidenceDigest,oldReady=notice.stableNoticeReady;
+ try{
+  evidence.historicalExpenseEvidenceDigest=async()=> '1'.repeat(64);
+  const initial=await operateHistoricalExpenseRecovery(h.env,body,served);
+  assert.deepEqual(await operateHistoricalExpenseRecovery(h.env,{...body,action:'ADMIT',proofDigest:initial.proofDigest},served),{outcome:'ADMITTED'});
+  h.sqlite.exec("UPDATE sync_jobs SET status='REVIEW',last_error='HISTORICAL_EXPENSE_PREFLIGHT_UNVERIFIED',attempt_count=2");
+  notice.stableNoticeReady=async()=>false;
+  assert.deepEqual(await operateHistoricalExpenseRecovery(h.env,{...body,action:'REPROBE'},served),{outcome:'HELD'});
+  notice.stableNoticeReady=async()=>true;
+  const probe=await operateHistoricalExpenseRecovery(h.env,{...body,action:'REPROBE'},served);
+  assert.equal(probe.outcome,'READY');
+  let reads=0;
+  notice.stableNoticeReady=async()=>++reads===1;
+  assert.deepEqual(await operateHistoricalExpenseRecovery(h.env,{...body,action:'RESUME',proofDigest:probe.proofDigest},served),{outcome:'HELD'});
+  assert.equal(reads,2);
+  assert.equal(readJob(h).status,'REVIEW');
+  assert.equal(count(h,'stable_workbook_claims'),0);
+  assert.equal(count(h,'admin_audit'),1);
+ }finally{evidence.historicalExpenseEvidenceDigest=old;notice.stableNoticeReady=oldReady;h.close();}
+});
+
+test('an orphan detail reservation blocks a historical re-probe before reading Sheets',async()=>{
+ const h=await fixture(),old=evidence.historicalExpenseEvidenceDigest,oldReady=notice.stableNoticeReady;
+ try{
+  evidence.historicalExpenseEvidenceDigest=async()=> '1'.repeat(64);
+  notice.stableNoticeReady=async()=>true;
+  const initial=await operateHistoricalExpenseRecovery(h.env,body,served);
+  assert.deepEqual(await operateHistoricalExpenseRecovery(h.env,{...body,action:'ADMIT',proofDigest:initial.proofDigest},served),{outcome:'ADMITTED'});
+  h.sqlite.exec(`UPDATE sync_jobs SET status='REVIEW',last_error='HISTORICAL_EXPENSE_PREFLIGHT_UNVERIFIED',attempt_count=2;
+    INSERT INTO atomic_daily_marker_reservations(spreadsheet_id,sheet_id,marker,entity_id,source_version,operation_token,created_at)
+    VALUES('book',4,'LWC_${'b'.repeat(32)}','exp_candidate|item_fixture',1,'earlier-claim','now')`);
+  let reads=0;
+  evidence.historicalExpenseEvidenceDigest=async()=>{reads++;return '1'.repeat(64);};
+  assert.deepEqual(await operateHistoricalExpenseRecovery(h.env,{...body,action:'REPROBE'},served),{outcome:'HELD'});
+  assert.equal(reads,0);
+  assert.equal(readJob(h).status,'REVIEW');
+  assert.equal(count(h,'admin_audit'),1);
+ }finally{evidence.historicalExpenseEvidenceDigest=old;notice.stableNoticeReady=oldReady;h.close();}
 });
 
 test('D1 transaction failure restores every guard and a lost commit ACK leaves an inspectable receipt',async()=>{

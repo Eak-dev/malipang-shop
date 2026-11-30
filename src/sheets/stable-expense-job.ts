@@ -197,9 +197,10 @@ export async function runStableExpenseJob(env:Env,job:SheetsSyncJob,lease:string
   if(heldRaw&&(missing?.projection!=='EXPENSE_RAW'||journals.length!==1||projections.details.length!==0||
     dailyChoice?.status!=='CONTINUOUS'||publicationTarget))throw Error('SERIAL_HELD_RAW_STAGE_CHANGED');
   if(publication&&missing&&publication.expected.state!=='STAGED')throw Error('PUBLICATION_MARKER_UNVERIFIED');
+  const historicalAdmission=dailyChoice?.status==='CONTINUOUS'&&dailyChoice.historicalAdmission===true;
   try{
    if(missing?.projection==='DAILY'){
-    if(target&&dailyChoice?.status==='CONTINUOUS')await insertDailyExpenseUnderClaim(env,job,lease,claim,source,target.sheet,target.sheetId,publication,publicationBudget);
+    if(target&&dailyChoice?.status==='CONTINUOUS')await insertDailyExpenseUnderClaim(env,job,lease,claim,source,target.sheet,target.sheetId,publication,publicationBudget,historicalAdmission);
     else await writeNewDailyUnderClaim(env,job,lease,claim,source);
    }
    else if(missing?.projection==='EXPENSE_RAW'){
@@ -210,6 +211,10 @@ export async function runStableExpenseJob(env:Env,job:SheetsSyncJob,lease:string
     else await writeNewExpenseLedgerUnderClaim(env,job,lease,claim,source,'DETAIL',missing.id.slice(job.entityKey.length+1));
    }
   }catch(error){
+   if(historicalAdmission){
+    if(await holdUnwrittenExpenseReview(env,job,lease,claim,'HISTORICAL_EXPENSE_PREFLIGHT_UNVERIFIED','PREFLIGHT',source.revision))return 'JOB_REVIEW';
+    throw error;
+   }
    if(error instanceof InsertDailyPreflightReviewError){
     if(recoveryGateConfigured(env)&&recoveryGateValid(env)&&(/^(REPORT_HEALTH_|LEGACY_COVERAGE_)[A-Z_]+$/.test(error.reason)||/^(?:(?:SHEETS_READ|GOOGLE_OAUTH)_(?:HTTP_[45][0-9]{2}|TIMEOUT)|GOOGLE_OAUTH_(?:CREDENTIAL_INVALID|NETWORK|RESPONSE_INVALID)|SHEETS_READ_(?:NETWORK|RESPONSE_TOO_LARGE))$/.test(error.reason))&&await executeUnwrittenExpenseCancellation(env,{job,lease,claim,sourceRevision:source.revision,sourceDigest:source.digest,description:String(source.expense.description??''),amountSatang:Number(source.expense.amount_satang),reason:error.reason.startsWith('REPORT_HEALTH_')?'REPORT_UNVERIFIED':/^(?:SHEETS_READ|GOOGLE_OAUTH)_/.test(error.reason)?'SHEETS_READ':'LEGACY_READ',errorCode:error.reason},invocationBudget))return 'COMPLETED';
     if(await holdUnwrittenExpenseReview(env,job,lease,claim,error.message,'PREFLIGHT',source.revision))return 'JOB_REVIEW';
@@ -295,6 +300,9 @@ export async function runStableExpenseJob(env:Env,job:SheetsSyncJob,lease:string
   if(!errorCode||targetScope!==scope())return null;
   const source=await readStableExpenseSource(env,job,lease,claim);
   if(!source||targetScope!==scope())return null;
+  const choice=await chooseContinuousDailyCutover(env,job,source.digest);
+  if(choice.status==='CONTINUOUS'&&choice.historicalAdmission)return null;
+  if(targetScope!==scope())return null;
   // If anything after durable admission is uncertain, throw so the claim
   // and epoch remain fenced; never treat an unknown D1 result as a no-op.
   if(!await admitStableRecovery(env,job,claim))return null;

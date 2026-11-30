@@ -1,0 +1,78 @@
+name: Production historical expense admission
+on:
+  workflow_dispatch:
+    inputs:
+      action:
+        type: choice
+        options: [PROBE, ADMIT, INSPECT]
+        required: true
+      expected_sha:
+        description: Exact approved main commit
+        type: string
+        required: true
+      expected_worker_version_sha256:
+        description: SHA-256 of the recovery Worker receiving 100% traffic
+        type: string
+        required: true
+      position:
+        description: One-based position in the private cohort sorted by expense ID
+        type: number
+        required: true
+      proof_sha256:
+        description: Exact proof from PROBE for ADMIT or INSPECT
+        type: string
+        required: false
+      backup_run_id:
+        description: Approved private backup and restore run for ADMIT
+        type: string
+        required: false
+      external_writers_fenced:
+        description: External writers stopped and prior provider requests drained
+        type: boolean
+        default: false
+      owner_supervising:
+        description: Owner supervising the entire operation
+        type: boolean
+        default: false
+      confirmation:
+        description: OWNER APPROVES HISTORICAL EXPENSE <action> <sha7>
+        type: string
+        required: true
+
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: malipang-release-control
+  cancel-in-progress: false
+jobs:
+  recover:
+    if: github.ref == 'refs/heads/main' && github.sha == inputs.expected_sha
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    environment: production
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ inputs.expected_sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with: {node-version: 22}
+      - name: Run exact admission operation
+        shell: bash
+        env:
+          EXPECTED_SHA: ${{ inputs.expected_sha }}
+          EXPECTED_WORKER_VERSION_SHA256: ${{ inputs.expected_worker_version_sha256 }}
+          HISTORICAL_EXPENSE_ACTION: ${{ inputs.action }}
+          HISTORICAL_EXPENSE_POSITION: ${{ inputs.position }}
+          HISTORICAL_EXPENSE_PROOF_SHA256: ${{ inputs.proof_sha256 }}
+          EXTERNAL_WRITERS_FENCED: ${{ inputs.external_writers_fenced }}
+          OWNER_SUPERVISING: ${{ inputs.owner_supervising }}
+          BACKUP_RUN_ID: ${{ inputs.backup_run_id }}
+          CONFIRMATION: ${{ inputs.confirmation }}
+          GITHUB_TOKEN: ${{ github.token }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          MALIPANG_ADMIN_TOKEN: ${{ secrets.MALIPANG_ADMIN_TOKEN }}
+          MALIPANG_HISTORICAL_EXPENSE_SCOPE: ${{ secrets.MALIPANG_HISTORICAL_EXPENSE_SCOPE }}
+        run: node scripts/prod-historical-expense-recovery.mjs | tee -a "$GITHUB_STEP_SUMMARY"

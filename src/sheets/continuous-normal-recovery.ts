@@ -27,6 +27,7 @@ export async function holdContinuousHistoricalExpenses(env:NormalEnv):Promise<nu
  const result=await db.prepare(`UPDATE sync_jobs SET status='REVIEW',last_error='CONTINUOUS_PRE_CUTOVER_UNRECONCILED',updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now'),next_attempt_at=NULL
   WHERE job_id IN (SELECT j.job_id FROM sync_jobs j JOIN expense_events e ON e.expense_id=j.entity_key JOIN continuous_daily_pre_cutover_expenses p ON p.expense_id=e.expense_id AND p.spreadsheet_id=? JOIN continuous_daily_cutovers c ON c.spreadsheet_id=p.spreadsheet_id AND c.state='ACTIVE'
    WHERE j.entity_type='EXPENSE' AND j.entity_version=e.version AND e.status='CONFIRMED' AND j.status='PENDING' AND j.lease_token IS NULL AND j.lease_until IS NULL
+   AND NOT EXISTS(SELECT 1 FROM continuous_daily_source_admissions a WHERE a.spreadsheet_id=c.spreadsheet_id AND a.expense_id=e.expense_id AND a.source_version=e.version)
    AND EXISTS(SELECT 1 FROM continuous_canary_operator t WHERE t.spreadsheet_id=c.spreadsheet_id AND t.state='VERIFIED' AND t.expense_id<>e.expense_id)
    AND EXISTS(SELECT 1 FROM continuous_cutover_operator o WHERE o.spreadsheet_id=c.spreadsheet_id AND o.state='COMPLETE')
    AND NOT EXISTS(SELECT 1 FROM stable_workbook_claims w WHERE w.spreadsheet_id=c.spreadsheet_id)

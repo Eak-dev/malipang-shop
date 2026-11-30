@@ -32,6 +32,8 @@ Worker ที่รองรับ `CHECK_HISTORICAL_SETTLEMENT` ใช้ได
 
 [โปรไฟล์ pilot หลัง SETTLE](ISSUE296_NORMAL_QUEUE_PILOT_TH.md#ส่งต่องานแรกจากหลักฐานย้อนหลัง) ตรวจผล A, claim เดิมและ ledger ก่อนเปลี่ยนเฉพาะสองค่าเปิด pilot และปิด normal expense recovery. เมื่อ B จบ `FULL_READBACK` ตรวจ DAILY, RAW และ DETAIL กับ D1 บน Worker รุ่นที่จองไว้. ต้องมีผลที่ตรงกันก่อนขยายคิวทีละรายการ.
 
+การกู้การจอง DAILY ที่หยุดก่อนส่งของ #296 ใช้ journal และ marker เดิม จำกัดการส่งด้วยใบรับใน D1 อ่านแถวกับป้ายกลับ แล้วคืนงานเดิมเข้าคิวปกติในขั้นปล่อย claim ผล Production อ้างตามรันและเวลาที่ตรวจจริง [คู่มือกู้ DAILY](ISSUE296_PRE_DISPATCH_DAILY_RECOVERY_TH.md)
+
 ## ภาพรวมระบบ
 
 ตัวรันคิวค่าใช้จ่ายมีโหมด [RUN_SERIAL](ISSUE296_NORMAL_QUEUE_PILOT_TH.md#run_serial) สำหรับส่งงานหลัง cutover ทีละรายการโดยตรวจแถวเดิมและหลักฐาน D1 ก่อนจองงานถัดไป ดู [แผนผัง](system-flow/serial-expense.svg)

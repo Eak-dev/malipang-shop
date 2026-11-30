@@ -28,7 +28,7 @@ export function parseExactUndoRecovery(value:unknown):Input|null{
  return input as Input;
 }
 
-function stampedNonce():string{
+export function stampedNonce():string{
  const parts=new Intl.DateTimeFormat('en-GB',{
   timeZone:'Asia/Bangkok',year:'numeric',month:'2-digit',day:'2-digit',
   hour:'2-digit',minute:'2-digit',second:'2-digit',hourCycle:'h23',
@@ -38,12 +38,12 @@ function stampedNonce():string{
  return `${value('year')}-${value('month')}-${value('day')} ${value('hour')}:${value('minute')}:${value('second')} • ${nonce}`;
 }
 
-function noticeReplace(column:1|2,find:string,replacement:string){
+export function noticeReplace(column:1|2,find:string,replacement:string){
  return {findReplace:{range:{sheetId:originalNoticeSheetId,startRowIndex:0,endRowIndex:1,startColumnIndex:column,endColumnIndex:column+1},
   find,replacement,matchCase:true,matchEntireCell:true,searchByRegex:false,includeFormulas:false}};
 }
 
-function noticeWasAccepted(result:unknown):boolean{
+export function noticeWasAccepted(result:unknown):boolean{
  const reply=(result as {replies?:Array<{findReplace?:{valuesChanged?:number;occurrencesChanged?:number;formulasChanged?:number}}>}|null)?.replies;
  return Array.isArray(reply)&&reply.length===2&&reply.every(item=>item.findReplace?.valuesChanged===1&&
   item.findReplace.occurrencesChanged===1&&(item.findReplace.formulasChanged??0)===0);

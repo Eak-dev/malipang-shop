@@ -48,10 +48,48 @@ export async function readCompletedPilotExpenseSource(env:Env,job:SheetsSyncJob,
  return readSource(env,job,null,{kind:'completed-pilot',jobId,epochId});
 }
 
-async function readSource(env:Env,job:SheetsSyncJob,claim:string|null,mode:{kind:'leased';lease:string}|{kind:'review';authority:NormalNoticeAuthority}|{kind:'ledger-review';projection:'EXPENSE_RAW'|'DETAIL';entity:string;authority:NormalNoticeAuthority}|{kind:'final-handoff'}|{kind:'publication-handoff';transitionId:string}|{kind:'observed-incident';sourceDigest:string;marker:string;state:'IN_FLIGHT'|'VERIFIED';reason:ObservedDailyReason}|{kind:'completed-pilot';jobId:string;epochId:string}):Promise<StableExpenseSource|null>{
+/** Read a held v1 source without acquiring a lease or granting write authority. */
+export function readHeldPreCutoverExpenseSource(env:Env,job:SheetsSyncJob,jobId:string):Promise<StableExpenseSource|null>{
+ if(job.entityVersion!==1||!jobId)return Promise.resolve(null);
+ return readSource(env,job,null,{kind:'held-pre-cutover',jobId});
+}
+
+/** Read the current confirmed source behind an exact verified expense digest. */
+export async function readVerifiedExpenseNeighbor(env:Env,job:SheetsSyncJob,sourceDigest:string):Promise<StableExpenseSource|null>{
+ const source=await readSource(env,job,null,{kind:'verified-neighbor',sourceDigest});
+ return source?.digest===sourceDigest?source:null;
+}
+
+/** Absence must also cover item IDs owned by linked documents. Those items
+ * are only evidence here and are outside the expense projection plan. */
+export async function readHistoricalExpenseItemIds(env:Env,source:StableExpenseSource):Promise<string[]>{
  const db=env.DB,book=env.GOOGLE_SPREADSHEET_ID;
- if(job.kind!=='SHEETS_SYNC'||job.entityType!=='EXPENSE'||!/^exp_[A-Za-z0-9_-]{1,128}$/.test(job.entityKey)||!Number.isSafeInteger(job.entityVersion)||job.entityVersion<1||!book||(mode.kind!=='completed-pilot'&&!claim)||(mode.kind==='leased'&&!mode.lease))return null;
- const authority=mode.kind==='leased'
+ const documentIds=source.documents.map(d=>d.document_id);
+ const rows=await db.prepare(`SELECT i.item_id FROM stable_source_revision r
+  LEFT JOIN expense_document_items i ON i.expense_id=? OR i.document_id IN (SELECT value FROM json_each(?))
+  WHERE r.singleton=1 AND r.revision=? ORDER BY i.item_id LIMIT 501`)
+  .bind(source.expense.expense_id,JSON.stringify(documentIds),source.revision).all<{item_id:string|null}>();
+ if(env.DB!==db||env.GOOGLE_SPREADSHEET_ID!==book||rows.success!==true||!Array.isArray(rows.results)||
+    rows.results.length<1||rows.results.length>500)throw Error('HISTORICAL_EXPENSE_ITEM_IDS_UNVERIFIED');
+ if(rows.results.length===1&&rows.results[0]!.item_id===null)return [];
+ return rows.results.map(({item_id})=>{
+  if(typeof item_id!=='string'||!/^item_[A-Za-z0-9_-]{1,128}$/.test(item_id))throw Error('HISTORICAL_EXPENSE_ITEM_IDS_UNVERIFIED');
+  return item_id;
+ });
+}
+
+async function readSource(env:Env,job:SheetsSyncJob,claim:string|null,mode:{kind:'leased';lease:string}|{kind:'review';authority:NormalNoticeAuthority}|{kind:'ledger-review';projection:'EXPENSE_RAW'|'DETAIL';entity:string;authority:NormalNoticeAuthority}|{kind:'final-handoff'}|{kind:'publication-handoff';transitionId:string}|{kind:'observed-incident';sourceDigest:string;marker:string;state:'IN_FLIGHT'|'VERIFIED';reason:ObservedDailyReason}|{kind:'completed-pilot';jobId:string;epochId:string}|{kind:'held-pre-cutover';jobId:string}|{kind:'verified-neighbor';sourceDigest:string}):Promise<StableExpenseSource|null>{
+ const db=env.DB,book=env.GOOGLE_SPREADSHEET_ID;
+ if(job.kind!=='SHEETS_SYNC'||job.entityType!=='EXPENSE'||!/^exp_[A-Za-z0-9_-]{1,128}$/.test(job.entityKey)||!Number.isSafeInteger(job.entityVersion)||job.entityVersion<1||!book||
+   (mode.kind!=='completed-pilot'&&mode.kind!=='held-pre-cutover'&&mode.kind!=='verified-neighbor'&&!claim)||(mode.kind==='leased'&&!mode.lease))return null;
+ const authority=mode.kind==='held-pre-cutover'
+  ?`EXISTS(SELECT 1 FROM sync_jobs j WHERE j.entity_type='EXPENSE' AND j.entity_key=e.expense_id AND j.entity_version=e.version
+    AND j.job_id=? AND j.status='REVIEW' AND j.last_error='CONTINUOUS_PRE_CUTOVER_UNRECONCILED'
+    AND j.attempt_count=1 AND j.lease_token IS NULL AND j.lease_until IS NULL)`
+  :mode.kind==='verified-neighbor'
+  ?`EXISTS(SELECT 1 FROM stable_projection_writes p WHERE p.spreadsheet_id=? AND p.entity_type='EXPENSE' AND p.entity_id=e.expense_id
+    AND p.source_version=e.version AND p.source_digest=? AND p.projection='DAILY' AND p.state='VERIFIED')`
+  :mode.kind==='leased'
   ?`EXISTS(SELECT 1 FROM sync_jobs j WHERE j.entity_type='EXPENSE' AND j.entity_key=e.expense_id AND j.entity_version=e.version AND j.status='PROCESSING' AND j.lease_token=? AND j.lease_until>strftime('%Y-%m-%dT%H:%M:%fZ','now')) AND EXISTS(SELECT 1 FROM stable_workbook_claims c WHERE c.spreadsheet_id=? AND c.operation_token=? AND c.state='HELD')`
   :mode.kind==='completed-pilot'
   ?`EXISTS(SELECT 1 FROM sync_jobs j JOIN stable_recovery_epochs ep ON ep.spreadsheet_id=? AND ep.epoch_id=?
@@ -69,7 +107,7 @@ async function readSource(env:Env,job:SheetsSyncJob,claim:string|null,mode:{kind
   :mode.kind==='ledger-review'
   ?`EXISTS(SELECT 1 FROM sync_jobs j WHERE j.entity_type='EXPENSE' AND j.entity_key=e.expense_id AND j.entity_version=e.version AND ${reviewedJobState('j',mode.authority)}) AND EXISTS(SELECT 1 FROM stable_workbook_claims c JOIN stable_recovery_epochs epoch ON epoch.spreadsheet_id=c.spreadsheet_id JOIN stable_recovery_operations op ON op.epoch_id=epoch.epoch_id AND op.operation_token=c.operation_token JOIN stable_projection_writes p ON p.spreadsheet_id=c.spreadsheet_id AND p.entity_type='EXPENSE' AND p.entity_id=? AND p.projection=? AND p.source_version=e.version AND p.operation_token=c.operation_token JOIN continuous_ledger_write_evidence proof ON proof.spreadsheet_id=p.spreadsheet_id AND proof.entity_id=p.entity_id AND proof.projection=p.projection AND proof.operation_kind='CONFIRM' AND proof.source_version=p.source_version AND proof.operation_token=p.operation_token WHERE c.spreadsheet_id=? AND c.operation_token=? AND ${reviewedClaimState('c',mode.authority)} AND epoch.state IN ('ARMED','REVIEW') AND epoch.target_type='EXPENSE' AND epoch.target_key=e.expense_id AND epoch.target_version=e.version AND op.state='ADMITTED' AND p.state IN ('IN_FLIGHT','VERIFIED'))`
   :`EXISTS(SELECT 1 FROM sync_jobs j WHERE j.entity_type='EXPENSE' AND j.entity_key=e.expense_id AND j.entity_version=e.version AND ${reviewedJobState('j',mode.authority)}) AND EXISTS(SELECT 1 FROM stable_workbook_claims c JOIN stable_recovery_epochs epoch ON epoch.spreadsheet_id=c.spreadsheet_id JOIN stable_recovery_operations op ON op.epoch_id=epoch.epoch_id AND op.operation_token=c.operation_token JOIN stable_projection_writes p ON p.spreadsheet_id=c.spreadsheet_id AND p.entity_type='EXPENSE' AND p.entity_id=e.expense_id AND p.projection='DAILY' AND p.source_version=e.version AND p.operation_token=c.operation_token JOIN continuous_daily_write_evidence proof ON proof.spreadsheet_id=p.spreadsheet_id AND proof.entity_id=p.entity_id AND proof.source_version=p.source_version AND proof.operation_token=p.operation_token WHERE c.spreadsheet_id=? AND c.operation_token=? AND ${reviewedClaimState('c',mode.authority)} AND epoch.state IN ('ARMED','REVIEW') AND epoch.target_type='EXPENSE' AND epoch.target_key=e.expense_id AND epoch.target_version=e.version AND op.state='ADMITTED' AND p.state IN ('IN_FLIGHT','VERIFIED'))`;
- const args=mode.kind==='leased'?[job.entityKey,job.entityVersion,job.entityKey,mode.lease,book,claim]:mode.kind==='completed-pilot'?[job.entityKey,job.entityVersion,job.entityKey,book,mode.epochId,mode.jobId,job.traceId]:mode.kind==='observed-incident'?[job.entityKey,job.entityVersion,job.entityKey,mode.state,mode.sourceDigest,mode.marker,book,claim,mode.reason,book]:mode.kind==='ledger-review'?[job.entityKey,job.entityVersion,job.entityKey,mode.entity,mode.projection,book,claim]:mode.kind==='publication-handoff'?[job.entityKey,job.entityVersion,job.entityKey,mode.transitionId,book,claim]:[job.entityKey,job.entityVersion,job.entityKey,book,claim];
+ const args=mode.kind==='verified-neighbor'?[job.entityKey,job.entityVersion,job.entityKey,book,mode.sourceDigest]:mode.kind==='held-pre-cutover'?[job.entityKey,job.entityVersion,job.entityKey,mode.jobId]:mode.kind==='leased'?[job.entityKey,job.entityVersion,job.entityKey,mode.lease,book,claim]:mode.kind==='completed-pilot'?[job.entityKey,job.entityVersion,job.entityKey,book,mode.epochId,mode.jobId,job.traceId]:mode.kind==='observed-incident'?[job.entityKey,job.entityVersion,job.entityKey,mode.state,mode.sourceDigest,mode.marker,book,claim,mode.reason,book]:mode.kind==='ledger-review'?[job.entityKey,job.entityVersion,job.entityKey,mode.entity,mode.projection,book,claim]:mode.kind==='publication-handoff'?[job.entityKey,job.entityVersion,job.entityKey,mode.transitionId,book,claim]:[job.entityKey,job.entityVersion,job.entityKey,book,claim];
  const statements=[
   db.prepare(`SELECT e.*,r.revision AS __stable_revision FROM expense_events e CROSS JOIN stable_source_revision r WHERE r.singleton=1 AND ${stableSourceIntegrity} AND e.expense_id=? AND e.version=? AND e.status='CONFIRMED' AND ${newStableSourcePredicate('EXPENSE')} AND ${authority}`).bind(...args),
   db.prepare('SELECT * FROM expense_document_links WHERE expense_id=? ORDER BY link_id').bind(job.entityKey),

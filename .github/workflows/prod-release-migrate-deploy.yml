@@ -72,6 +72,14 @@ on:
         description: Confirm current owner supervision and the external writer fence for the Undo recovery
         type: boolean
         default: false
+      historical_expense_recovery_sha256:
+        description: "#296 approved historical expense cohort digest (preflight and deploy only)"
+        type: string
+        required: false
+      historical_expense_owner_and_fence:
+        description: Confirm owner supervision, external writer fence and drained prior provider requests
+        type: boolean
+        default: false
       expected_worker_version_sha256:
         description: "Protected profiles: SHA-256 of the current Worker version serving 100%"
         type: string
@@ -112,6 +120,8 @@ jobs:
           SERIAL_HELD_RAW_OWNER_AND_FENCE: ${{ inputs.serial_held_raw_owner_and_fence }}
           PRE_CUTOVER_UNDO_RECOVERY_SHA256: ${{ inputs.pre_cutover_undo_recovery_sha256 }}
           PRE_CUTOVER_UNDO_OWNER_AND_FENCE: ${{ inputs.pre_cutover_undo_owner_and_fence }}
+          HISTORICAL_EXPENSE_RECOVERY_SHA256: ${{ inputs.historical_expense_recovery_sha256 }}
+          HISTORICAL_EXPENSE_OWNER_AND_FENCE: ${{ inputs.historical_expense_owner_and_fence }}
           EXPECTED_WORKER_VERSION_SHA256: ${{ inputs.expected_worker_version_sha256 }}
           BACKUP_RUN_ID: ${{ inputs.backup_run_id }}
         run: |
@@ -130,9 +140,15 @@ jobs:
             [[ "${PRE_CUTOVER_UNDO_OWNER_AND_FENCE:-false}" = true && "$GITHUB_REF" = refs/heads/main ]] || exit 1
             undo=true
           fi
+          historical_expense=false
+          if [[ -n "${HISTORICAL_EXPENSE_RECOVERY_SHA256:-}" || "${HISTORICAL_EXPENSE_OWNER_AND_FENCE:-false}" = true ]]; then
+            [[ "${HISTORICAL_EXPENSE_RECOVERY_SHA256:-}" =~ ^[0-9a-f]{64}$ ]] || exit 1
+            [[ "${HISTORICAL_EXPENSE_OWNER_AND_FENCE:-false}" = true && "$GITHUB_REF" = refs/heads/main ]] || exit 1
+            historical_expense=true
+          fi
           profiles=0
           for profile in "${HISTORICAL_DAILY_PROBE:-false}" "${HISTORICAL_DAILY_SETTLEMENT:-false}" \
-            "${HISTORICAL_DAILY_PILOT:-false}" "${HISTORICAL_DAILY_SERIAL_BRIDGE:-false}" "$held_raw" "$undo"; do
+            "${HISTORICAL_DAILY_PILOT:-false}" "${HISTORICAL_DAILY_SERIAL_BRIDGE:-false}" "$held_raw" "$undo" "$historical_expense"; do
             if [ "$profile" = true ]; then profiles=$((profiles + 1)); fi
           done
           [ "$profiles" -le 1 ] || exit 1
@@ -156,6 +172,9 @@ jobs:
           if [[ "$undo" = true && "$OPERATION" = deploy ]]; then
             [[ "$CONFIRMATION" = "DEPLOY $s CHANGES MONTHLY_REPORT_OPERATOR_ENABLED,PRE_CUTOVER_UNDO_RECOVERY_SHA256,STABLE_RECOVERY_GATE_ENABLED" ]] || exit 1
           fi
+          if [[ "$historical_expense" = true && "$OPERATION" = deploy ]]; then
+            [[ "$CONFIRMATION" = "DEPLOY $s CHANGES HISTORICAL_EXPENSE_RECOVERY_SHA256,MONTHLY_REPORT_OPERATOR_ENABLED,STABLE_RECOVERY_GATE_ENABLED" ]] || exit 1
+          fi
           case "$OPERATION" in
             preflight) [[ "$CONFIRMATION" =~ ^PREFLIGHT\ $s$ ]] ;;
             review_fingerprint) [[ "$CONFIRMATION" =~ ^FINGERPRINT\ $s$ ]] ;;
@@ -177,7 +196,7 @@ jobs:
         if: inputs.pre_cutover_undo_recovery_sha256 != ''
         run: npm run build:test
       - name: Verify current main for historical activation
-        if: inputs.historical_daily_settlement || inputs.historical_daily_pilot || inputs.historical_daily_serial_bridge || inputs.serial_held_raw_recovery_sha256 != '' || inputs.pre_cutover_undo_recovery_sha256 != ''
+        if: inputs.historical_daily_settlement || inputs.historical_daily_pilot || inputs.historical_daily_serial_bridge || inputs.serial_held_raw_recovery_sha256 != '' || inputs.pre_cutover_undo_recovery_sha256 != '' || inputs.historical_expense_recovery_sha256 != ''
         shell: bash
         run: test "$(git ls-remote origin refs/heads/main | cut -f1)" = "$GITHUB_SHA"
       - name: Release operation
@@ -198,9 +217,11 @@ jobs:
           SERIAL_HELD_RAW_OWNER_AND_FENCE: ${{ inputs.serial_held_raw_owner_and_fence }}
           PRE_CUTOVER_UNDO_RECOVERY_SHA256: ${{ inputs.pre_cutover_undo_recovery_sha256 }}
           PRE_CUTOVER_UNDO_OWNER_AND_FENCE: ${{ inputs.pre_cutover_undo_owner_and_fence }}
+          HISTORICAL_EXPENSE_RECOVERY_SHA256: ${{ inputs.historical_expense_recovery_sha256 }}
+          HISTORICAL_EXPENSE_OWNER_AND_FENCE: ${{ inputs.historical_expense_owner_and_fence }}
           EXPECTED_WORKER_VERSION_SHA256: ${{ inputs.expected_worker_version_sha256 }}
           BACKUP_RUN_ID: ${{ inputs.backup_run_id }}
-          GITHUB_TOKEN: ${{ (inputs.historical_daily_settlement || inputs.historical_daily_pilot || inputs.historical_daily_serial_bridge || inputs.serial_held_raw_recovery_sha256 != '' || inputs.pre_cutover_undo_recovery_sha256 != '') && inputs.operation == 'deploy' && github.token || '' }}
+          GITHUB_TOKEN: ${{ (inputs.historical_daily_settlement || inputs.historical_daily_pilot || inputs.historical_daily_serial_bridge || inputs.serial_held_raw_recovery_sha256 != '' || inputs.pre_cutover_undo_recovery_sha256 != '' || inputs.historical_expense_recovery_sha256 != '') && inputs.operation == 'deploy' && github.token || '' }}
           MALIPANG_HISTORICAL_DAILY_PROBE: ${{ (inputs.historical_daily_probe || inputs.historical_daily_settlement || inputs.historical_daily_pilot || inputs.historical_daily_serial_bridge) && secrets.MALIPANG_HISTORICAL_DAILY_PROBE || '' }}
           MALIPANG_ADMIN_TOKEN: ${{ (inputs.historical_daily_pilot || inputs.historical_daily_serial_bridge) && secrets.MALIPANG_ADMIN_TOKEN || '' }}
           MALIPANG_WORKER_URL: ${{ (inputs.historical_daily_pilot || inputs.historical_daily_serial_bridge) && vars.MALIPANG_WORKER_URL || '' }}

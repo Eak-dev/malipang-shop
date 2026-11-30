@@ -9,17 +9,19 @@ import {controlUatCanaryDailyProof} from './issue348-serial-canary-proof';
 import {controlUatCanaryProjectionPause} from './issue348-serial-canary-projection';
 import {controlUatCanaryLedgerSend} from './issue348-serial-canary-ledger-send';
 import {controlUatCanaryLedgerRelease} from './issue348-serial-canary-ledger-release';
-import {canaryFinalClosureReceipt,controlUatCanaryFinal,type UatCanaryFinalEnv} from './issue348-serial-canary-final';
+import {canaryFinalClosureReceipt,controlUatCanaryFinal} from './issue348-serial-canary-final';
 import {readUatCanaryNext} from './issue348-serial-canary-next';
 import {controlUatCanaryDailyRelease,type UatCanaryDailyReleaseEnv} from './issue348-serial-canary-release';
 
+import {controlUatCanaryDuplicate,type UatCanaryDuplicateEnv} from './issue348-serial-canary-duplicate';
+
 type Phase='PREPARE'|'CONFIRM'|'RECONCILE_CONFIRM'|'ARM_CONFIRM';
 type Operation=Phase|'read'|'daily/prepare'|'daily/read'|'daily/send'|'daily/read-send'|'daily/probe'|'daily/settle'|'daily/read-proof'|
-  'daily/release'|'daily/read-release'|'daily/recover-release'|'projection/next'|'projection/prepare'|'projection/read-pause'|'projection/send'|'projection/read-send'|'projection/release'|'projection/read-release'|'projection/recover-release'|'final/probe'|'final/settle'|'final/read-proof'|'final/close'|'final/read-close'|'final/recover-close';
-export interface UatCanarySetupEnv extends UatCanaryDailyReleaseEnv,UatCanaryFinalEnv {
+  'daily/release'|'daily/read-release'|'daily/recover-release'|'projection/next'|'projection/prepare'|'projection/read-pause'|'projection/send'|'projection/read-send'|'projection/release'|'projection/read-release'|'projection/recover-release'|'final/probe'|'final/settle'|'final/read-proof'|'final/close'|'final/read-close'|'final/recover-close'|'duplicate/arm'|'duplicate/deliver'|'duplicate/verify'|'duplicate/read';
+export interface UatCanarySetupEnv extends UatCanaryDailyReleaseEnv,UatCanaryDuplicateEnv {
   ISSUE348_UAT_CANARY_SETUP_ENABLED?:string;
 }
-const path=/^\/workbook-cutover\/canary\/(read|PREPARE|CONFIRM|RECONCILE_CONFIRM|ARM_CONFIRM|final\/(?:probe|settle|read-proof|close|read-close|recover-close)|projection\/(?:next|prepare|read-pause|send|read-send|release|read-release|recover-release)|daily\/(?:prepare|read|send|read-send|probe|settle|read-proof|release|read-release|recover-release))$/;
+const path=/^\/workbook-cutover\/canary\/(read|PREPARE|CONFIRM|RECONCILE_CONFIRM|ARM_CONFIRM|duplicate\/(?:arm|deliver|verify|read)|final\/(?:probe|settle|read-proof|close|read-close|recover-close)|projection\/(?:next|prepare|read-pause|send|read-send|release|read-release|recover-release)|daily\/(?:prepare|read|send|read-send|probe|settle|read-proof|release|read-release|recover-release))$/;
 const sha=/^[0-9a-f]{64}$/;
 const integrity=`(SELECT count(*) FROM sqlite_master WHERE type='trigger' AND tbl_name='issue348_uat_canary_setup_grants'
   AND name IN ('issue348_uat_canary_setup_grant_insert','issue348_uat_canary_setup_grant_revoke','issue348_uat_canary_setup_grant_no_delete'))=3`;
@@ -96,6 +98,11 @@ export async function controlUatCanarySetup(phase:Operation,env:UatCanarySetupEn
     const preimage=request.headers.get('x-uat-canary-daily-preimage');
     return controlUatCanaryLedgerRelease(action,env,context,'FINAL',preimage,request.headers.get('x-uat-canary-final-digest'),
       canaryFinalClosureReceipt(context,preimage??''));
+  }
+  if(phase==='duplicate/arm'||phase==='duplicate/deliver'||phase==='duplicate/verify'||phase==='duplicate/read'){
+    const action=phase==='duplicate/arm'?'arm':phase==='duplicate/deliver'?'deliver':phase==='duplicate/verify'?'verify':'read';
+    return controlUatCanaryDuplicate(action,env,context,request.headers.get('x-uat-canary-daily-preimage'),
+      request.headers.get('x-uat-canary-final-digest'),request.headers.get('x-uat-canary-duplicate-epoch'));
   }
   const observe=()=>db.prepare(`SELECT COALESCE(w.state,'UNPREPARED') AS state,
     (w.state='DRAFT' AND EXISTS(SELECT 1 FROM continuous_canary_confirm_attempts x

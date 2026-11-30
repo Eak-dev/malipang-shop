@@ -2,15 +2,17 @@ import {serialUatDigest,serialUatNamespace} from '../../scripts/issue348-serial-
 import {createGoogleOAuthLease} from '../sheets/google-auth';
 import type {ReviewRequestBudget} from '../sheets/review-request-budget';
 import {verifyStableExpenseProjections} from '../sheets/stable-expense-final-check';
-import {readStableExpenseSource} from '../sheets/stable-expense-source';
+import {readCompletedCanaryExpenseSource,readStableExpenseSource} from '../sheets/stable-expense-source';
 import type {Env,SheetsSyncJob} from '../types';
 
 type FinalJournal=Parameters<typeof verifyStableExpenseProjections>[3][number]&{preimage_digest:string};
-type FinalSource={operation:string;lease:string;sourceDigest:string;sourceRevision:number;binding:string};
+type FinalSource={operation:string;sourceDigest:string;sourceRevision:number;binding:string}&
+  ({lease:string}|{jobId:string;epochId:string});
 
 export async function readCanaryFinalJournalProof(env:Env,job:SheetsSyncJob,target:FinalSource){
-  const {operation,lease,sourceRevision,sourceDigest,binding}=target;
-  const source=await readStableExpenseSource(env,job,lease,operation);
+  const {operation,sourceRevision,sourceDigest,binding}=target;
+  const source=await ('lease' in target?readStableExpenseSource(env,job,target.lease,operation):
+    readCompletedCanaryExpenseSource(env,job,target.jobId,target.epochId,operation));
   if(!source||source.digest!==sourceDigest||source.revision!==sourceRevision)return null;
   const journals=await env.DB.prepare(`SELECT w.entity_id,w.projection,w.sheet_id,w.sheet_name,w.source_version,w.source_digest,w.state,w.operation_token,i.preimage_digest
     FROM stable_projection_writes w JOIN stable_expense_projection_preimages i ON i.spreadsheet_id=w.spreadsheet_id

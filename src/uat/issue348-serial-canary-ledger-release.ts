@@ -19,7 +19,7 @@ const sha=/^[a-f0-9]{64}$/;
 export const canaryLedgerReleaseIntegrity=`(SELECT count(*) FROM sqlite_schema WHERE type='trigger' AND tbl_name='issue348_uat_canary_projection_releases'
   AND name IN ('issue348_uat_canary_projection_release_insert','issue348_uat_canary_projection_release_verify',
     'issue348_uat_canary_projection_release_no_delete'))=3`;
-const finalCloseIntegrity=`(SELECT count(*) FROM sqlite_schema WHERE type='trigger' AND tbl_name='issue348_uat_canary_final_closes'
+export const canaryFinalCloseIntegrity=`(SELECT count(*) FROM sqlite_schema WHERE type='trigger' AND tbl_name='issue348_uat_canary_final_closes'
   AND name IN ('issue348_uat_canary_final_close_insert','issue348_uat_canary_final_close_verify',
     'issue348_uat_canary_final_close_no_delete'))=3`;
 const requireChange="SELECT CASE WHEN changes()=1 THEN 1 ELSE json_extract('invalid','$') END AS ok";
@@ -42,7 +42,7 @@ export async function controlUatCanaryLedgerRelease(action:Action,env:UatCanaryL
   const {scopeArgs,operationScope,receiptSql}=finalReceipt??canaryLedgerReceipt(context,projection as 'EXPENSE_RAW'|'DETAIL',preimage);
   const table=closingFinal?'issue348_uat_canary_final_closes':'issue348_uat_canary_projection_releases';
   const proofColumn=closingFinal?'final_proof_sha256':'projection_preimage_sha256';
-  const schema=closingFinal?finalCloseIntegrity:canaryLedgerReleaseIntegrity;
+  const schema=closingFinal?canaryFinalCloseIntegrity:canaryLedgerReleaseIntegrity;
   const terminalJob=closingFinal?`AND EXISTS(SELECT 1 FROM issue348_uat_canary_projection_pauses p
     JOIN stable_recovery_epochs e ON e.epoch_id=p.epoch_id AND e.epoch_id=o.epoch_id AND e.state IN ('COMPLETE','CLOSED')
     JOIN sync_jobs j ON j.job_id=p.job_id AND j.entity_type=e.target_type AND j.entity_key=e.target_key AND j.entity_version=e.target_version

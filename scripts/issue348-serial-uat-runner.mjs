@@ -430,7 +430,52 @@ async function runCanaryFinal(phase,env,fetchImpl){
   }
 }
 
+const canaryDuplicateEpoch=/^canary_duplicate_[a-f0-9]{32}$/;
+const canaryDuplicateActions=new Map([
+  ['ARM_CANARY_DUPLICATE',{phase:'arm',states:['DUPLICATE_ARMED','DUPLICATE_SEEN','DUPLICATE_VERIFIED']}],
+  ['DELIVER_CANARY_DUPLICATE',{phase:'deliver',states:['DUPLICATE_SEEN','DUPLICATE_VERIFIED']}],
+  ['VERIFY_CANARY_DUPLICATE',{phase:'verify',states:['DUPLICATE_VERIFIED']}],
+  ['READ_CANARY_DUPLICATE',{phase:'read',states:['ARMED_CONFIRM','DUPLICATE_ARMED','DUPLICATE_SEEN','DUPLICATE_VERIFIED']}],
+]);
+
+async function runCanaryDuplicate({phase,states},env,fetchImpl){
+  const {origin,version,headers}=cutoverScope(env);
+  const proof=env.ISSUE348_UAT_CUTOVER_FINAL_PROOF_SHA256,preimage=env.ISSUE348_UAT_CANARY_DAILY_PREIMAGE_DIGEST;
+  const finalProofDigest=env.ISSUE348_UAT_CANARY_FINAL_PROOF_SHA256,epoch=env.ISSUE348_UAT_CANARY_DUPLICATE_EPOCH;
+  if(!digest.test(proof??'')||!digest.test(preimage??'')||!digest.test(finalProofDigest??'')||
+    ((epoch!==undefined||phase==='deliver'||phase==='verify')&&!canaryDuplicateEpoch.test(epoch??'')))throw new IdentityError('INPUT_INVALID');
+  const code='CANARY_DUPLICATE';
+  const request=async operation=>{
+    const response=await fetchImpl(`${origin}/workbook-cutover/canary/duplicate/${operation}`,{method:'POST',redirect:'error',
+      signal:AbortSignal.timeout(operation==='read'||phase==='deliver'?15000:120000),
+      headers:{...headers,'x-uat-cutover-proof-sha256':proof,'x-uat-canary-daily-preimage':preimage,
+        'x-uat-canary-final-digest':finalProofDigest,...(epoch?{'x-uat-canary-duplicate-epoch':epoch}:{})}});
+    if(response.status===401||response.status===403)throw new IdentityError('AUTH_DENIED');
+    const result=await response.json().catch(()=>null);
+    if(!response.ok){
+      const known=['BINDING_CONFLICT','WORKER_VERSION_MISMATCH',`${code}_INPUT_INVALID`,`${code}_NOT_READY`];
+      throw new IdentityError(known.includes(result?.error)?result.error:`${code}_UNVERIFIED`);
+    }
+    const {state,duplicateEpoch}=result??{};
+    if(result?.workerVersion!==version||result.proofSha256!==proof||result.finalProofDigest!==finalProofDigest||!states.includes(state)||
+      (state==='ARMED_CONFIRM'?duplicateEpoch!==undefined||epoch!==undefined:
+        !canaryDuplicateEpoch.test(duplicateEpoch??'')||(epoch&&epoch!==duplicateEpoch)))throw new IdentityError(`${code}_UNVERIFIED`);
+    return {state,proofSha256:proof,finalProofDigest,...(duplicateEpoch?{duplicateEpoch}:{})};
+  };
+  if(phase!=='read'){
+    try{return await request(phase);}
+    catch(error){if(error instanceof IdentityError&&error.code!==`${code}_UNVERIFIED`)throw error;}
+  }
+  try{return await request('read');}
+  catch(error){
+    if(error instanceof IdentityError&&error.code!==`${code}_UNVERIFIED`)throw error;
+    throw new IdentityError(`${code}_UNKNOWN`);
+  }
+}
+
 export async function runSerialUatIdentity(action, env, fetchImpl = fetch) {
+  const duplicate=canaryDuplicateActions.get(action);
+  if(duplicate)return runCanaryDuplicate(duplicate,env,fetchImpl);
   const final=canaryFinalActions.get(action);
   if(final)return runCanaryFinal(final,env,fetchImpl);
   const ledgerRelease=canaryLedgerReleaseActions.get(action);

@@ -1,3 +1,4 @@
+import {withProviderReadAuthority} from '../sheets/approved-sheet-read';
 import {continuousSheetsReadPolicy,type ContinuousSheetsReadPolicy} from '../sheets/client';
 import type {Env} from '../types';
 import {confirmExpenseAtomically} from '../expense/confirm';
@@ -35,22 +36,27 @@ const stamp=()=>new Date().toISOString();
 const token=(p:string)=>`${p}_${crypto.randomUUID().replace(/-/g,'')}`;
 const today=()=>new Intl.DateTimeFormat('en-CA',{timeZone:'Asia/Bangkok',year:'numeric',month:'2-digit',day:'2-digit'}).format(new Date());
 
-export type UatCanarySetupAuthority={valid:()=>boolean;transactionGuard:()=>D1PreparedStatement};
+export type UatCanarySetupAuthority={valid:()=>boolean;transactionGuard:()=>D1PreparedStatement;additionalGuards?:()=>D1PreparedStatement[]};
+type UatCanaryDuplicateAuthority=UatCanarySetupAuthority&{verifyProvider:()=>Promise<boolean>};
 function canarySetupGuard(authority:UatCanarySetupAuthority):D1PreparedStatement{
  if(!authority.valid())throw Error('CANARY_UAT_SETUP_NOT_READY');
  return authority.transactionGuard();
 }
 async function canarySetupBatch(db:D1Database,statements:D1PreparedStatement[],authority?:UatCanarySetupAuthority){
  if(!authority)return db.batch(statements);
- const [guard,...result]=await db.batch([canarySetupGuard(authority),...statements]);
- if(guard?.success!==true||!authority.valid())throw Error('CANARY_UAT_SETUP_UNVERIFIED');
- return result;
+ const guards=[canarySetupGuard(authority),...(authority.additionalGuards?.()??[])];
+ const results=await db.batch([...guards,...statements]);
+ if(results.length!==guards.length+statements.length||results.slice(0,guards.length).some(row=>row.success!==true)||
+   !authority.valid())throw Error('CANARY_UAT_SETUP_UNVERIFIED');
+ return results.slice(guards.length);
 }
 
 async function row(env:CanaryEnv):Promise<Canary|null>{return env.DB.prepare(`SELECT * FROM continuous_canary_operator WHERE spreadsheet_id=? AND ${integrity}`).bind(env.GOOGLE_SPREADSHEET_ID).first<Canary>();}
-async function move(env:CanaryEnv,r:Canary,from:string,to:string):Promise<void>{
- const result=await env.DB.prepare(`UPDATE continuous_canary_operator SET state=?,updated_at=? WHERE spreadsheet_id=? AND expense_id=? AND state=? AND ${integrity}`).bind(to,stamp(),r.spreadsheet_id,r.expense_id,from).run();
- if(result.success!==true||result.meta?.changes!==1)throw Error('CANARY_STATE_UNCERTAIN');
+async function move(env:CanaryEnv,r:Canary,from:string,to:string,authority?:UatCanarySetupAuthority):Promise<void>{
+ const statement=env.DB.prepare(`UPDATE continuous_canary_operator SET state=?,updated_at=? WHERE spreadsheet_id=? AND expense_id=? AND state=? AND ${integrity}`)
+  .bind(to,stamp(),r.spreadsheet_id,r.expense_id,from);
+ const result=authority?(await canarySetupBatch(env.DB,[statement],authority))[0]:await statement.run();
+ if(result?.success!==true||result.meta?.changes!==1)throw Error('CANARY_STATE_UNCERTAIN');
 }
 async function ready(env:CanaryEnv):Promise<void>{
  if(env.CONTINUOUS_CANARY_OPERATOR_ENABLED!=='true'||env.STABLE_RECOVERY_GATE_ENABLED!=='true'||env.STABLE_SHEETS_PACING_ENABLED!=='true'||env.SHEETS_SYNC_ENABLED!=='true'||!env.GOOGLE_SPREADSHEET_ID||!await assertContinuousDailyActivated(env))throw Error('CANARY_DISABLED');
@@ -178,26 +184,33 @@ async function completed(env:CanaryEnv,r:Canary,version:1|2):Promise<void>{
 /** Atomically reserve an exact second delivery of the already completed v1.
  * The durable epoch/marker precede Queue.send, and an unknown send result is
  * never retried. Only the real consumer can record DUPLICATE_SEEN. */
-async function armDuplicate(env:CanaryEnv,r:Canary):Promise<void>{
+async function armDuplicate(env:CanaryEnv,r:Canary,authority?:UatCanaryDuplicateAuthority):Promise<void>{
  if(r.state!=='ARMED_CONFIRM'||r.duplicate_epoch_id!==null)throw Error('CANARY_STATE_UNVERIFIED');
- await completed(env,r,1);await provider(env,r,1);await noActive(env);
+ await completed(env,r,1);
+ if(authority){if(!await authority.verifyProvider())throw Error('CANARY_PROVIDER_UNVERIFIED');}
+ else await provider(env,r,1);
+ await noActive(env);
  const epoch=token('canary_duplicate'),now=stamp();
- const result=await env.DB.batch([
+ const result=await canarySetupBatch(env.DB,[
   env.DB.prepare(`INSERT INTO stable_recovery_epochs(epoch_id,spreadsheet_id,state,target_type,target_key,target_version,created_at,updated_at) SELECT ?,?,'ARMED','EXPENSE',?,1,?,? WHERE ${integrity} AND ${recoveryIntegrity} AND EXISTS(SELECT 1 FROM continuous_canary_operator c JOIN expense_events e ON e.expense_id=c.expense_id JOIN sync_jobs j ON j.entity_type='EXPENSE' AND j.entity_key=e.expense_id AND j.entity_version=1 WHERE c.spreadsheet_id=? AND c.expense_id=? AND c.state='ARMED_CONFIRM' AND c.duplicate_epoch_id IS NULL AND e.status='CONFIRMED' AND e.version=1 AND j.status='COMPLETED') AND NOT EXISTS(SELECT 1 FROM stable_workbook_claims WHERE spreadsheet_id=?) AND NOT EXISTS(SELECT 1 FROM stable_recovery_epochs WHERE spreadsheet_id=? AND state IN ('ARMED','REVIEW')) AND NOT EXISTS(SELECT 1 FROM stable_projection_writes p WHERE p.spreadsheet_id=? AND p.entity_type='EXPENSE' AND (p.entity_id=? OR substr(p.entity_id,1,length(?)+1)=?||'|') AND p.state<>'VERIFIED')`).bind(epoch,r.spreadsheet_id,r.expense_id,now,now,r.spreadsheet_id,r.expense_id,r.spreadsheet_id,r.spreadsheet_id,r.spreadsheet_id,r.expense_id,r.expense_id,r.expense_id),
   env.DB.prepare(`UPDATE continuous_canary_operator SET state='DUPLICATE_ARMED',duplicate_epoch_id=?,updated_at=? WHERE spreadsheet_id=? AND expense_id=? AND state='ARMED_CONFIRM' AND duplicate_epoch_id IS NULL AND changes()=1 AND EXISTS(SELECT 1 FROM stable_recovery_epochs e WHERE e.epoch_id=? AND e.spreadsheet_id=? AND e.state='ARMED' AND e.target_type='EXPENSE' AND e.target_key=? AND e.target_version=1)`).bind(epoch,now,r.spreadsheet_id,r.expense_id,epoch,r.spreadsheet_id,r.expense_id),
   env.DB.prepare("SELECT CASE WHEN changes()=1 THEN 1 ELSE json_extract('invalid-json','$') END AS ok")
- ]);
+ ],authority);
  if(result.length!==3||result.some(x=>x.success!==true)||Number(result[0]!.meta?.changes)!==1||Number(result[1]!.meta?.changes)!==1)throw Error('CANARY_DUPLICATE_ARM_UNCERTAIN');
  // Failure can mean the Queue accepted the message but its ACK was lost.
  // Keep the epoch armed; an actual delivery records its own evidence.
- await env.JOB_QUEUE.send({kind:'SHEETS_SYNC',entityType:'EXPENSE',entityKey:r.expense_id,entityVersion:1,traceId:r.trace_id});
+ // The isolated Worker accepts the same sealed job through its protected
+ // delivery endpoint. A UAT invocation has no production Queue binding.
+ if(!authority)await env.JOB_QUEUE.send({kind:'SHEETS_SYNC',entityType:'EXPENSE',entityKey:r.expense_id,entityVersion:1,traceId:r.trace_id});
 }
-async function verifyDuplicate(env:CanaryEnv,r:Canary):Promise<void>{
+async function verifyDuplicate(env:CanaryEnv,r:Canary,authority?:UatCanaryDuplicateAuthority):Promise<void>{
  if(r.state!=='DUPLICATE_SEEN'||!r.duplicate_epoch_id)throw Error('CANARY_DUPLICATE_NOT_SEEN');
  await completed(env,r,1);
  const evidence=await env.DB.prepare("SELECT 1 AS ok FROM stable_recovery_epochs WHERE epoch_id=? AND spreadsheet_id=? AND state='COMPLETE' AND target_type='EXPENSE' AND target_key=? AND target_version=1 AND NOT EXISTS(SELECT 1 FROM stable_recovery_operations WHERE epoch_id=stable_recovery_epochs.epoch_id)").bind(r.duplicate_epoch_id,r.spreadsheet_id,r.expense_id).first<{ok:number}>();
  if(evidence?.ok!==1)throw Error('CANARY_DUPLICATE_NOT_SEEN');
- await provider(env,r,1);await move(env,r,'DUPLICATE_SEEN','DUPLICATE_VERIFIED');
+ if(authority){if(!await authority.verifyProvider())throw Error('CANARY_PROVIDER_UNVERIFIED');}
+ else await provider(env,r,1);
+ await move(env,r,'DUPLICATE_SEEN','DUPLICATE_VERIFIED',authority);
 }
 
 /** Resolve only a lost acknowledgement of the synthetic Undo. The business
@@ -230,9 +243,10 @@ async function reconcileUndo(env:CanaryEnv,r:Canary):Promise<void>{
 }
 async function provider(env:CanaryEnv,r:Canary,version:1|2,policy:ContinuousSheetsReadPolicy=continuousSheetsReadPolicy):Promise<void>{
  const names=[env.CONTINUOUS_DAILY_SHEET,env.CONTINUOUS_RAW_SHEET,env.CONTINUOUS_DETAIL_SHEET];if(names.some(n=>!n)||new Set(names).size!==3)throw Error('CANARY_PROVIDER_SCOPE');
- const grids=await Promise.all(names.map(n=>getSheetGridInfo(env,n!,policy)));if(grids.some(g=>g.rowCount>5000)||grids[0]!.sheetId!==Number(env.CONTINUOUS_DAILY_SHEET_ID)||grids[1]!.sheetId!==Number(env.CONTINUOUS_RAW_SHEET_ID)||grids[2]!.sheetId!==Number(env.CONTINUOUS_DETAIL_SHEET_ID))throw Error('CANARY_PROVIDER_SCOPE');
+ const read=<T>(operation:(approved:ContinuousSheetsReadPolicy)=>Promise<T>)=>withProviderReadAuthority(env,policy,operation);
+ const grids=await Promise.all(names.map(n=>read(approved=>getSheetGridInfo(env,n!,approved))));if(grids.some(g=>g.rowCount>5000)||grids[0]!.sheetId!==Number(env.CONTINUOUS_DAILY_SHEET_ID)||grids[1]!.sheetId!==Number(env.CONTINUOUS_RAW_SHEET_ID)||grids[2]!.sheetId!==Number(env.CONTINUOUS_DETAIL_SHEET_ID))throw Error('CANARY_PROVIDER_SCOPE');
  const ranges=names.map((n,i)=>`${q(n!)}!A1:${i===0?'Y':'Z'}${grids[i]!.rowCount}`);
- const [f,e]=await Promise.all([batchGetSheetFormulaValues(env,ranges,policy),batchGetSheetEffectiveSerialValues(env,ranges,policy)]);if(f.length!==3||e.length!==3)throw Error('CANARY_PROVIDER_READ');
+ const [f,e]=await Promise.all([read(approved=>batchGetSheetFormulaValues(env,ranges,approved)),read(approved=>batchGetSheetEffectiveSerialValues(env,ranges,approved))]);if(f.length!==3||e.length!==3)throw Error('CANARY_PROVIDER_READ');
  const daily=f[0]!.flatMap((row,i)=>{const payload=decodeAtomicDailyPayload(row[24]);return payload?.expenseId===r.expense_id?[{payload,row:e[0]![i]??[]}]:[];});
  const raw=f[1]!.flatMap(row=>{const p=decodeLedgerCarrier(row[25]);return p?.expenseId===r.expense_id?[p]:[];});
  const detail=f[2]!.flatMap(row=>{const p=decodeLedgerCarrier(row[25]);return p?.expenseId===r.expense_id&&p.itemId===r.item_id?[p]:[];});
@@ -246,6 +260,16 @@ export async function verifyCompletedCanaryProvider(env:CanaryEnv,expectedExpens
  const db=env.DB,book=env.GOOGLE_SPREADSHEET_ID;
  try{await ready(env);const r=await row(env);if(!r||r.expense_id!==expectedExpense||r.state!=='ARMED_CONFIRM')return false;await provider(env,r,1,policy);return env.DB===db&&env.GOOGLE_SPREADSHEET_ID===book&&env.CONTINUOUS_CANARY_OPERATOR_ENABLED==='true'&&env.STABLE_RECOVERY_GATE_ENABLED==='true';}catch{return false;}
 }
+export async function operateUatCanaryDuplicate(env:CanaryEnv,action:'ARM'|'VERIFY',expenseId:string,traceId:string,
+ authority:UatCanaryDuplicateAuthority):Promise<void>{
+ if(env.APP_ENV!=='uat'||env.RUNTIME_MODE!=='shadow'||!authority.valid())throw Error('CANARY_UAT_DUPLICATE_NOT_READY');
+ await ready(env);
+ const r=await row(env);
+ if(!r||r.expense_id!==expenseId||r.trace_id!==traceId||!authority.valid())throw Error('CANARY_UAT_DUPLICATE_NOT_READY');
+ if(action==='ARM')await armDuplicate(env,r,authority);
+ else await verifyDuplicate(env,r,authority);
+}
+
 export async function operateContinuousCanary(env:CanaryEnv,action:unknown,authority?:UatCanarySetupAuthority):Promise<{ok:true;action:Action}>{
  if(authority&&(env.APP_ENV!=='uat'||env.RUNTIME_MODE!=='shadow'||!authority.valid()||
   !['PREPARE','CONFIRM','RECONCILE_CONFIRM','ARM_CONFIRM'].includes(String(action))))throw Error('CANARY_UAT_SETUP_NOT_READY');

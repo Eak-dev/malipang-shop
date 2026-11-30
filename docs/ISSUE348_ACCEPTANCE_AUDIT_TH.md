@@ -344,7 +344,19 @@ flowchart LR
   O -->|ตรงทั้งคู่| P
 ```
 
+วันที่ 30 พฤศจิกายน 2569 ติดตั้งเฉพาะ schema `0018` และ `0019` บน D1 UAT ที่ยืนยันชื่อและ binding แล้ว พบสองตาราง หก trigger และใบรับศูนย์รายการ ตัวกั้น serial ทั้ง 17 ตัวยังปิด ผล `quick_check` ผ่านและไม่พบ foreign key violation
+
 สถานะ canary หลังปิด job รุ่น 1 ยังเป็น `ARMED_CONFIRM` การส่งซ้ำและ Undo ต้องเก็บหลักฐานแยกก่อนให้ canary เป็น `VERIFIED` และก่อน seed งาน A, B และ C
+
+### ส่งงาน canary รุ่น 1 ซ้ำและตรวจหลักฐาน
+
+หลังปิด FINAL ให้อ่าน `READ_CANARY_DUPLICATE` ด้วย digest ของ cutover, DAILY และ FINAL ชุดเดิม ผู้ตรวจยืนยันการแยกผู้เขียนแล้วอนุมัติทีละขั้นใน `issue348_uat_canary_duplicate_grants` โดยผูกหลักฐานกับ FINAL operation รุ่น Worker คู่ D1/ชีต ผู้เขียน และเวลาหมดอายุ ให้มี grant ที่ใช้ได้เพียงหนึ่งใบในแต่ละขั้น
+
+1. `ARM_CANARY_DUPLICATE` อ่านแถวจริงและรายงานซ้ำ แล้วจอง duplicate epoch เดียวใน D1 เก็บค่า `duplicateEpoch` ที่ได้ไว้ใช้ในสองขั้นถัดไป ถ้าคำตอบขาด ให้อ่าน `READ_CANARY_DUPLICATE` จากหลักฐาน FINAL เดิม
+2. `DELIVER_CANARY_DUPLICATE` ใช้ epoch เดิมผ่าน endpoint ที่จำกัดผู้เรียกของ Worker UAT ขั้นบันทึกใบรับเดียวกับตัวรับงานปกติบันทึก `DUPLICATE_SEEN` และปิด epoch ซ้ำใน D1 โดยไม่เรียก Google Sheets ตัวรันอ่านสถานะเดิมเมื่อคำตอบขาด
+3. `VERIFY_CANARY_DUPLICATE` อ่าน Google Sheets และรายงานอีกครั้งก่อนบันทึก `DUPLICATE_VERIFIED` ตรวจ grant ใหม่ทุกครั้งที่อ่าน provider และในธุรกรรมบันทึก เมื่อพบ terminal dead letter ระบบหยุดรับซ้ำ เมื่อ projection หรือรายงานอ่านกลับไม่ตรงกับหลักฐาน FINAL หรือ grant ถูกเพิกถอน ให้คง `DUPLICATE_SEEN` และตรวจหลักฐานก่อนดำเนินการต่อ
+
+คง job รุ่น 1 และใบรับเดิมไว้เพื่อใช้ในขั้น Undo ต้องตรวจ Undo ครบก่อนเริ่ม seed A, B และ C
 
 ### จอง B จากรอบ UAT ที่เปิดแล้ว
 

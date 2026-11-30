@@ -25,7 +25,7 @@
     {
       "issue": 348,
       "mode": "MIGRATION_PENDING",
-      "primary_branch": "codex/issue348-serial-uat-585d3a4",
+      "primary_branch": "codex/issue348-serial-uat-5e29c8c",
       "target_branch": "main",
       "coordination_chat": "MaliPang #348 ส่งสิทธิ์ B ไป C และ UAT แยก",
       "reason": "PRs #365 and #369 are integrated. The new local primary prepares isolated synthetic UAT from canonical main under DEV_OWNED. Production authority remains separate."
@@ -105,14 +105,14 @@
   "branches": [
     {
       "scope": "local",
-      "source": "issue348-work-585d3a4",
-      "branch": "codex/issue348-serial-uat-585d3a4",
-      "source_sha": "585d3a40d909481eb4f751d134db88ea2c159be3",
+      "source": "issue348-work-5e29c8c",
+      "branch": "codex/issue348-serial-uat-5e29c8c",
+      "source_sha": "5e29c8c2e03b6489ca0ae1b803dae532b5277edf",
       "issues": [348],
       "pull_requests": [],
       "status": "PENDING_INTEGRATION",
-      "observed_at": "2026-11-30T08:47:00Z",
-      "reason": "Verified canonical base and replayed the isolated UAT branch after PR #387. Earlier worktrees retain the prior commits and evidence."
+      "observed_at": "2026-11-30T09:47:23Z",
+      "reason": "Verified canonical base and replayed the isolated UAT branch after PR #390. Earlier worktrees retain the prior commits and evidence."
     },
     {
       "scope": "remote",

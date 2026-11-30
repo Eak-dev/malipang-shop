@@ -18,7 +18,7 @@ export const STABLE_NOTICE_READ_DEFERRED='STABLE_NOTICE_READ_DEFERRED';
 export const STABLE_NONFINANCIAL_JOB_CLOSED='STABLE_NONFINANCIAL_JOB_CLOSED';
 type SheetIdentity=Extract<RecoveryIdentity,{entityType:string}>;
 export const UAT_PAUSE_PREPARED='UAT_PAUSE_PREPARED' as const;
-export type ScopedUatPreparedClaim={operationToken:string;admitGuards:readonly D1PreparedStatement[];notice:ScopedNoticeAuthority};
+export type ScopedUatPreparedClaim={operationToken:string;admitGuards:readonly D1PreparedStatement[];authorizeAdmission?:()=>Promise<boolean>;notice:ScopedNoticeAuthority};
 async function nonfinancialJobClosed(db:D1Database,job:SheetIdentity):Promise<boolean>{
  const row=await db.prepare("SELECT status FROM sync_jobs WHERE entity_type=? AND entity_key=? AND entity_version=?").bind(job.entityType,job.entityKey,job.entityVersion).first<{status:string}>();
  return row?.status==='REVIEW'||row?.status==='COMPLETED';
@@ -125,7 +125,7 @@ export async function withStableWorkbookClaim<T>(env:Env,operation:(token:string
   if(uatPause&&(env.APP_ENV!=='uat'||env.RUNTIME_MODE!=='shadow'||flag!=='true'||pacingSetting!=='true'||
     !boundedNotice||!invocationBudget||!expenseInvocation||expenseInvocation.job!==sheetJob||heldRaw||onUntouchedNoticeFailure||
     mockEnabled||handoffFlag==='true'||env.CONTINUOUS_NORMAL_QUEUE_PILOT_ENABLED==='true'||!pilotUuid.test(token)||uatPause.admitGuards.length===0||
-    !await uatPause.notice.authorize()))throw Error('UAT_ORIGIN_CLAIM_NOT_READY');
+    !await (uatPause.authorizeAdmission??uatPause.notice.authorize)()))throw Error('UAT_ORIGIN_CLAIM_NOT_READY');
   // The normal notice handoff has a different release protocol. A serial
   // mock invocation must never enter it, including before notice dispatch.
   if(mockEnabled&&handoffFlag==='true')throw Error('SERIAL_MOCK_HANDOFF_INCOMPATIBLE');

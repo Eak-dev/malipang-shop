@@ -111,7 +111,7 @@ export async function stableNoticeStyleFingerprint(env:Env,identityValue:string,
   return env.DB===db&&scope(env)===initial?digest:null;
  }catch(error){if(strict)throw error;return null;}
 }
-export type ScopedNoticeAuthority={sheetId:number;authorize:()=>Promise<boolean>};
+export type ScopedNoticeAuthority={sheetId:number;authorize:()=>Promise<boolean>;authorizeMutation?:()=>Promise<boolean>};
 export type VerifiedPause={stamp:string;identity:string};
 export async function beginStableNotice(env:Env,token:string,wait:(ms:number)=>Promise<void>=ms=>new Promise(resolve=>setTimeout(resolve,ms)),onMutationAuthorized:()=>void|Promise<void>=()=>{},boundedMutation=false,budget?:ReviewRequestBudget,authority?:ScopedNoticeAuthority):Promise<VerifiedPause|void>{
  // The pre-image is read inside the dispatch fence, after authentication, so
@@ -119,8 +119,10 @@ export async function beginStableNotice(env:Env,token:string,wait:(ms:number)=>P
  const db=env.DB,initial=scope(env),stable=()=>env.DB===db&&scope(env)===initial,seen:{before?:Snapshot}={},time=stamp();
  const scoped=()=>stable()&&env.STABLE_SHEETS_PACING_ENABLED==='true';
  const allowed=async()=>scoped()&&await (authority?.authorize()??false)&&scoped();
- const verifyAuthority=async()=>{
-  if(authority&&(!boundedMutation||env.STABLE_SHEETS_PACING_ENABLED!=='true'||!integer(authority.sheetId)||!await allowed()))throw Error('STABLE_NOTICE_AUTHORITY_EXPIRED');
+ const verifyAuthority=async(mutation=false)=>{
+  const permit=mutation?authority?.authorizeMutation:undefined;
+  if(authority&&(!boundedMutation||env.STABLE_SHEETS_PACING_ENABLED!=='true'||!integer(authority.sheetId)||
+    !(permit?scoped()&&await permit()&&scoped():await allowed())))throw Error('STABLE_NOTICE_AUTHORITY_EXPIRED');
  };
  const read=async()=>{
   if(authority)await verifyAuthority();
@@ -129,7 +131,7 @@ export async function beginStableNotice(env:Env,token:string,wait:(ms:number)=>P
  if(authority)await verifyAuthority();
  if(budget&&(!boundedMutation||budget.remaining<9||!budget.reservePost(5)))throw Error('STABLE_NOTICE_BUDGET');
  if(budget&&!budget.reserveMutation()){budget.releasePost();throw Error('STABLE_NOTICE_BUDGET');}
- const beforeDispatch=async()=>{const latest=await read(),prior=text(latest.cells[0]),priorTime=text(latest.cells[1]);if(!stable()||!await claim(env,token)||!stable()||authority&&!originalNoticeCells(latest,authority.sheetId)||!(prior===null||prior==='พร้อมแก้ไข'||prior==='พร้อมแก้ไข • มีรายการรอตรวจ'||prior==='พร้อมแก้ไข • กำลังซิงก์'||prior==='พร้อมแก้ไข • กำลังซิงก์ • มีรายการรอตรวจ'||syncingReady(prior))||prior===null&&priorTime!==null)throw Error('STABLE_NOTICE_PREIMAGE');seen.before=latest;await onMutationAuthorized();if(authority)await verifyAuthority();};
+ const beforeDispatch=async()=>{const latest=await read(),prior=text(latest.cells[0]),priorTime=text(latest.cells[1]);if(!stable()||!await claim(env,token)||!stable()||authority&&!originalNoticeCells(latest,authority.sheetId)||!(prior===null||prior==='พร้อมแก้ไข'||prior==='พร้อมแก้ไข • มีรายการรอตรวจ'||prior==='พร้อมแก้ไข • กำลังซิงก์'||prior==='พร้อมแก้ไข • กำลังซิงก์ • มีรายการรอตรวจ'||syncingReady(prior))||prior===null&&priorTime!==null)throw Error('STABLE_NOTICE_PREIMAGE');seen.before=latest;await onMutationAuthorized();if(authority)await verifyAuthority(true);};
  try{
   if(authority){
    // The provider resolves named ranges when executing a request. Give this

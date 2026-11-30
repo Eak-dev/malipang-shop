@@ -162,7 +162,7 @@ sequenceDiagram
 
 Worker ใช้ `PROBE_VIEWS` เพื่ออ่านกริดครบสี่แท็บและป้ายพักจากชีต UAT หลังเทียบ claim กับคู่ป้าย `HELD` ที่เก็บจาก START ผู้ตรวจอิสระเตรียม digest จากสูตรและ marker ที่เห็นในชีต และบันทึกใน approval รุ่น Worker สำหรับ claim นั้น ผู้รันส่ง `ADOPT_VIEWS` ด้วย digest ที่ตรวจแล้ว Worker อ่านซ้ำ ตรวจรุ่น binding บัญชีบริการ เวลา UTC ของ D1 และ claim ก่อนบันทึก `VIEWS` กับ audit ในธุรกรรมเดียว ขั้นนี้ส่งเฉพาะคำขออ่านไป Sheets การตั้ง freeze แถวและรูปแบบเซลล์อยู่นอกหลักฐานสูตรของขั้นนี้
 
-เมื่อคำตอบ `ADOPT_VIEWS` หาย ตัวรันใช้ `RECOVER_VIEWS` อ่าน D1 ด้วย claim และ digest เดิมหนึ่งครั้ง ถ้ายังอ่านยืนยันไม่ได้จะจบที่ `VIEWS_ADOPTION_UNKNOWN` หลักฐานเดิมอ่านคืนได้หลังเปลี่ยนรุ่น Worker หรือปิด flag เมื่อระบุรุ่นที่รับคำขอในขณะนั้น ขั้น `DAILY_J` กับ `REPORTS` ยังต้องมีเส้นทาง UAT ที่ตรวจสิทธิ์ตามขอบเขตของแต่ละขั้น
+เมื่อคำตอบ `ADOPT_VIEWS` หาย ตัวรันใช้ `RECOVER_VIEWS` อ่าน D1 ด้วย claim และ digest เดิมหนึ่งครั้ง ถ้ายังอ่านยืนยันไม่ได้จะจบที่ `VIEWS_ADOPTION_UNKNOWN` หลักฐานเดิมอ่านคืนได้หลังเปลี่ยนรุ่น Worker หรือปิด flag เมื่อระบุรุ่นที่รับคำขอในขณะนั้น
 
 ติดตั้ง migration `0004_issue348_uat_view_approval.sql` ใน D1 UAT แยกหลังเก็บ Time Travel bookmark การอ่านกลับยืนยัน trigger 6 ตัวและตัวกั้น serial 17 ตัว `quick_check` ผ่านและไม่พบ foreign key violation จำนวน approval, claim, round identity, งานคิวและใบรับ `VIEWS` ยังเป็นศูนย์ ส่วน Worker UAT ยังรอสิทธิ์อัปโหลดและบัญชีบริการชีต UAT
 
@@ -184,6 +184,36 @@ sequenceDiagram
     opt คำตอบขาดหาย
         R->>W: RECOVER_VIEWS ด้วย claim และ digest เดิม
         W->>D: อ่าน receipt และ audit โดยไม่ส่งคำขอ Sheets
+    end
+```
+
+### ปรับสูตร DAILY_J และ REPORTS ในชีต UAT
+
+หลัง D1 ยืนยัน `VIEWS` ให้ใช้ `PROBE_REPORT_STAGE` ตรวจ `DAILY_J` ก่อน เมื่อได้ `MATCHED` ตรง digest ที่ผู้ตรวจอนุมัติจึงใช้ `APPLY_REPORT_STAGE` พร้อม manifest เดิม ขั้น `REPORTS` เริ่มได้เมื่อ `DAILY_J` มีใบรับ `VERIFIED` ของ claim เดียวกัน ตั้ง `ISSUE348_UAT_REPORT_STAGE` และ `ISSUE348_UAT_REPORT_MANIFEST_SHA256` แยกตามขั้น ผู้ตรวจออก approval ตามรุ่น Worker และ digest ของแต่ละขั้น
+
+Worker ตรวจคู่ป้ายพัก สิทธิ์ และสูตรตั้งต้นก่อนบันทึก `IN_FLIGHT` แล้วส่ง `findReplace` แบบตรงทั้งเซลล์ตามตำแหน่งที่อยู่ในแผน อ่านกลับครบก่อนเปลี่ยนเป็น `VERIFIED` และคืนสถานะผู้ดำเนินการเป็น `HELD` ใน D1 batch เดียว ถ้าคำตอบจาก Sheets หรือ Worker ขาดหาย `RECOVER_REPORT_STAGE` อ่าน D1 ด้วยขั้น claim และ digest เดิม ผล `IN_FLIGHT` ให้คงหลักฐานเดิมและตรวจเหตุค้างก่อนส่งคำขอเพิ่มเติม ผล `VERIFIED` ใช้ตรวจสิทธิ์ของขั้นถัดไป ขั้น `ACTIVATE` และ `RELEASE` ยังรอเส้นทาง UAT แยก
+
+ซ้อม bundle จริงใน Workerd ด้วย D1 ในเครื่องและตัวจำลอง OAuth/Sheets ผ่านตั้งแต่ `START` ถึง `REPORTS` ตัวจำลองรับคำขอตั้งป้ายหนึ่งครั้งและ batch สูตรสองครั้ง ขนาด 997 และ 252 เซลล์ตามลำดับ เมื่อตัดคำตอบของ `ADOPT_VIEWS` และ `APPLY_REPORT_STAGE` สำหรับ `REPORTS` ตัวรันอ่านใบรับเดิมได้ ผลนี้เป็นหลักฐานในเครื่อง ผล UAT ต้องอ่านจาก Worker และชีตทดสอบจริง
+
+ชุดตรวจในเครื่องล่าสุดผ่าน 2,910 กรณี ข้าม 6 ชุดเฉพาะผ่าน 95 กรณี และชุดที่ใช้ release schema ผ่าน 21 กรณี Wrangler dry-run ผ่านสองโปรไฟล์ ติดตั้งโครง `0006_issue348_uat_report_stages.sql` บน D1 UAT หลังเก็บ Time Travel bookmark การอ่านกลับพบสองตาราง หก trigger ตัวกั้น serial 17 ตัว และจำนวน approval, claim, งานคิว คราวทดสอบและใบรับยังเป็นศูนย์ การตรวจ D1 ผ่านและไม่พบ foreign key violation
+
+```mermaid
+sequenceDiagram
+    participant R as ตัวรัน UAT
+    participant W as Worker แยก
+    participant D as D1 UAT
+    participant S as Google Sheets UAT
+    R->>W: PROBE_REPORT_STAGE ด้วย stage และ claim เดิม
+    W->>D: ตรวจ approval และใบรับขั้นก่อนหน้า
+    W->>S: อ่านป้ายพักและสูตรเป้าหมาย
+    W-->>R: MATCHED พร้อม digest ที่ได้รับอนุมัติ
+    R->>W: APPLY_REPORT_STAGE ด้วย digest เดิม
+    W->>D: บันทึก intent IN_FLIGHT
+    W->>S: เปลี่ยนเฉพาะเซลล์ที่สูตรตั้งต้นตรง จากนั้นอ่านกลับ
+    W->>D: บันทึก VERIFIED และคืน HELD ใน batch เดียว
+    opt คำตอบขาดหาย
+        R->>W: RECOVER_REPORT_STAGE
+        W->>D: อ่านสถานะของ stage และ digest เดิม
     end
 ```
 

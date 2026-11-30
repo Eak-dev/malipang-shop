@@ -6,6 +6,7 @@ import {createRequire} from 'node:module';
 import {combinedLedgerSpillFormulas} from '../scripts/combined-ledger-report-formulas.mjs';
 import {runSerialUatIdentity} from '../scripts/issue348-serial-uat-runner.mjs';
 import {expenseSqlite} from './helpers/expense-sqlite.mjs';
+import {preparedReportSnapshots} from './helpers/report-cutover-preimages.mjs';
 
 const require=createRequire(import.meta.url);
 const bootstrap=require('../dist/sheets/report-view-bootstrap.js');
@@ -15,6 +16,9 @@ const googleAuth=require('../dist/sheets/google-auth.js');
 const {ReviewRequestBudget}=require('../dist/sheets/review-request-budget.js');
 const notice=require('../dist/sheets/stable-edit-notice.js');
 const worker=require('../dist/uat/issue348-serial-uat.js').default;
+const cutoverController=require('../dist/sheets/report-cutover-controller.js');
+const {planReportCutover}=require('../dist/sheets/report-cutover-executor.js');
+const {continuousDailyHelperFormulas}=require('../dist/sheets/continuous-daily-plan.js');
 const {ledgerCarrierBootstrapRequests,ledgerCarrierFormulas,rawCarrierHeaders,detailCarrierHeaders}=
   require('../dist/sheets/atomic-expense-ledger-template.js');
 const sha=value=>createHash('sha256').update(JSON.stringify(value)).digest('hex');
@@ -121,7 +125,8 @@ test('UAT VIEWS reads exact whole-tab ranges under authority and checks metadata
 
 function adoption(t){
   const h=expenseSqlite();t.after(()=>h.close());
-  for(const name of ['0002_issue348_serial_uat_binding_guard.sql','0004_issue348_uat_view_approval.sql','0005_issue348_uat_cutover_start.sql']){
+  for(const name of ['0002_issue348_serial_uat_binding_guard.sql','0004_issue348_uat_view_approval.sql',
+    '0005_issue348_uat_cutover_start.sql','0006_issue348_uat_report_stages.sql']){
     const migration=new URL(`../migrations-uat/${name}`,import.meta.url);
     h.sqlite.exec(readFileSync(migration,'utf8'));
   }
@@ -179,6 +184,123 @@ function mockSheetProof(t,h){
   });
   return read;
 }
+
+function reportRequest(h,stage,action,manifest='a'.repeat(64)){
+  const env=h.workerEnv;
+  const binding=sha(['malipang-issue348-serial-uat-v1',env.ISSUE348_UAT_D1_ID,env.ISSUE348_UAT_SPREADSHEET_ID]);
+  return worker.fetch(new Request(`http://localhost/workbook-cutover/report/${stage}/${action}`,{method:'POST',headers:{
+    authorization:`Bearer ${env.ISSUE348_UAT_IDENTITY_TOKEN}`,'x-uat-binding-sha256':binding,'x-uat-worker-version':h.version,
+    'x-uat-cutover-operation':h.claim,'x-uat-manifest-sha256':manifest,
+  }}),env);
+}
+
+test('UAT report stages are closed by default and require the verified preceding stage',async t=>{
+  const h=adoption(t),view=mockSheetProof(t,h);h.grant();
+  assert.equal((await reportRequest(h,'DAILY_J','apply')).status,409);
+  h.workerEnv.ISSUE348_UAT_REPORT_STAGES_ENABLED='true';
+  assert.equal((await reportRequest(h,'REPORTS','apply')).status,409);
+  assert.equal(view.mock.callCount(),0);
+  assert.equal(h.sqlite.prepare('SELECT count(*) AS n FROM continuous_report_cutover_attempts').get().n,0);
+});
+
+async function mockReportStages(t,h){
+  h.workerEnv.ISSUE348_UAT_REPORT_STAGES_ENABLED='true';
+  const {ISSUE348_UAT_D1_ID:database,ISSUE348_UAT_SPREADSHEET_ID:book,ISSUE348_UAT_GOOGLE_SERVICE_ACCOUNT_EMAIL:writer}=h.workerEnv;
+  const namespace='malipang-issue348-serial-uat-v1',binding=sha([namespace,database,book]);
+  const daily={sheetId:7,sheetName:'รายวันต่อเนื่อง_แบบร่าง',rowCount:10,columnCount:29,
+    formula:Array.from({length:10},(_,i)=>i<3?[]:Array.from({length:10},(_,column)=>column===9?continuousDailyHelperFormulas(i+1)[9]:null))};
+  const snapshots=preparedReportSnapshots();
+  for(const entry of Object.values(snapshots))entry.sheetId+=100;
+  const inputs={DAILY_J:{stage:'DAILY_J',snapshot:daily},REPORTS:{stage:'REPORTS',snapshots,
+    titles:{rawNew:'RAW',detailNew:'DETAIL',rawCombined:'V52_EXPENSE_RAW_ALL',detailCombined:'V52_PURCHASE_DETAIL_ALL'}}};
+  const {digest:dailyDigest}=await planReportCutover(inputs.DAILY_J),{digest:reportsDigest}=await planReportCutover(inputs.REPORTS);
+  for(const [stage,manifest] of [['DAILY_J',dailyDigest],['REPORTS',reportsDigest]]){
+    h.sqlite.prepare(`INSERT INTO issue348_uat_report_stage_approvals(worker_version,claim_token,stage,binding_sha256,writer_sha256,
+      isolation_evidence_sha256,expected_manifest_sha256,expires_at) VALUES(?,?,?,?,?,?,?,?)`)
+      .run(h.version,h.claim,stage,binding,sha([namespace,'report-stage-writer',writer]),'d'.repeat(64),manifest,new Date(Date.now()+300_000).toISOString());
+  }
+  const sheets=[daily,...Object.values(snapshots)],working=structuredClone(sheets);
+  const metadata=working.map(({sheetName,...sheet})=>({title:sheetName,sheetId:sheet.sheetId,rowCount:sheet.rowCount,columnCount:sheet.columnCount}));
+  const capture=t.mock.method(cutoverController,'captureContinuousReportInputs',async(env,stage,policy)=>{
+    assert.equal(env.GOOGLE_SPREADSHEET_ID,book);assert.equal(env.CONTINUOUS_RAW_SHEET,'RAW');assert.equal(await policy.authorizeRead(),true);
+    return structuredClone(inputs[stage]);
+  });
+  t.mock.method(googleAuth,'createGoogleOAuthLease',async()=>({tokenFor:()=> 'synthetic'}));
+  t.mock.method(client,'getSpreadsheetSheetProperties',async()=>metadata);
+  const column=s=>[...s].reduce((n,c)=>n*26+c.charCodeAt(0)-64,0);
+  t.mock.method(exactRead,'batchGetExactSheetValues',async(_env,ranges,mode)=>{
+    assert.equal(mode,'FORMULA');
+    return ranges.map(range=>{
+      const parsed=/^'(.+)'!([A-Z]+)(\d+):([A-Z]+)(\d+)$/.exec(range);assert.ok(parsed);
+      const data=working.find(s=>s.sheetName===parsed[1]);assert.ok(data);
+      return Array.from({length:Number(parsed[5])-Number(parsed[3])+1},(_,week)=>data.formula[Number(parsed[3])+week-1].slice(column(parsed[2])-1,column(parsed[4])));
+    });
+  });
+  let mode='ok';
+  const dispatch=t.mock.method(client,'batchUpdateSpreadsheetWithReply',async(_env,requests,guard)=>{
+    await guard();
+    const replies=requests.map(({findReplace})=>{
+      const {sheetId,startRowIndex,endRowIndex,startColumnIndex,endColumnIndex}=findReplace.range;
+      assert.equal(endRowIndex-startRowIndex,1);assert.equal(endColumnIndex-startColumnIndex,1);
+      const data=working.find(sheet=>sheet.sheetId===sheetId).formula;
+      assert.equal(data[startRowIndex][startColumnIndex],findReplace.find);
+      data[startRowIndex][startColumnIndex]=findReplace.replacement;
+      return {findReplace:{formulasChanged:1,occurrencesChanged:1}};
+    });
+    if(mode==='lost')throw Error('provider acknowledgement lost');
+    return {replies};
+  });
+  return {dailyDigest,reportsDigest,dispatch,capture,setMode(value){mode=value;}};
+}
+
+test('UAT applies DAILY_J and REPORTS under one held claim and records distinct signed stage receipts',async t=>{
+  const h=adoption(t);mockSheetProof(t,h);h.grant();
+  assert.equal((await h.request('adopt',h.manifestSha256)).status,200);
+  const {dailyDigest,reportsDigest,dispatch,capture}=await mockReportStages(t,h);
+  assert.equal((await reportRequest(h,'REPORTS','probe',reportsDigest)).status,409);
+  assert.equal((await reportRequest(h,'DAILY_J','apply')).status,409);
+  assert.equal(capture.mock.callCount(),0);
+  for(const [stage,digest,count] of [['DAILY_J',dailyDigest,7],['REPORTS',reportsDigest,252]]){
+    const probe=await reportRequest(h,stage,'probe',digest);
+    assert.deepEqual(await probe.json(),{stage,state:'MATCHED',manifestSha256:digest,cellCount:count,workerVersion:h.version});
+    if(stage==='REPORTS'){
+      const env={...h.workerEnv,ISSUE348_UAT_WORKER_ORIGIN:'http://localhost',ISSUE348_UAT_WORKER_VERSION:h.version,
+        ISSUE348_UAT_CUTOVER_OPERATION:h.claim,ISSUE348_UAT_REPORT_STAGE:stage,ISSUE348_UAT_REPORT_MANIFEST_SHA256:digest};
+      const calls=[];
+      const transport=async(url,options)=>{
+        const path=new URL(url).pathname;
+        calls.push(path);
+        const request=new Request(url,options);
+        assert.equal(request.headers.get('x-uat-cutover-operation'),h.claim);
+        assert.equal(request.headers.get('x-uat-manifest-sha256'),digest);
+        const response=await worker.fetch(request,h.workerEnv);
+        if(path.endsWith('/apply')&&response.ok)throw Error('lost response after verified write');
+        return response;
+      };
+      assert.deepEqual(await runSerialUatIdentity('APPLY_REPORT_STAGE',env,transport),{stage,state:'VERIFIED',manifestSha256:digest,cellCount:count});
+      assert.deepEqual(calls,['/workbook-cutover/report/REPORTS/apply','/workbook-cutover/report/REPORTS/read']);
+    }else{
+      const applied=await reportRequest(h,stage,'apply',digest);
+      assert.deepEqual(await applied.json(),{stage,state:'VERIFIED',manifestSha256:digest,cellCount:count,workerVersion:h.version});
+    }
+    assert.equal(h.sqlite.prepare('SELECT state FROM continuous_cutover_operator').get().state,'HELD');
+    assert.equal((await reportRequest(h,stage,'apply',digest)).status,409);
+  }
+  h.workerEnv.ISSUE348_UAT_REPORT_STAGES_ENABLED='false';
+  assert.equal((await (await reportRequest(h,'REPORTS','read',reportsDigest)).json()).state,'VERIFIED');
+  assert.equal(dispatch.mock.callCount(),2);
+  assert.equal(h.sqlite.prepare('SELECT count(*) AS n FROM issue348_uat_report_stages').get().n,2);
+});
+
+test('UAT formula provider acknowledgement loss retains one IN_FLIGHT intent and blocks the next write',async t=>{
+  const h=adoption(t);mockSheetProof(t,h);h.grant();await h.request('adopt',h.manifestSha256);
+  const model=await mockReportStages(t,h);model.setMode('lost');
+  assert.equal((await reportRequest(h,'DAILY_J','apply',model.dailyDigest)).status,503);
+  assert.equal((await (await reportRequest(h,'DAILY_J','read',model.dailyDigest)).json()).state,'IN_FLIGHT');
+  assert.equal((await reportRequest(h,'DAILY_J','apply',model.dailyDigest)).status,409);
+  assert.equal((await reportRequest(h,'REPORTS','apply',model.reportsDigest)).status,409);
+  assert.equal(model.dispatch.mock.callCount(),1);
+});
 
 test('prepared UAT VIEWS requires a version-bound owner digest and leaves no attempt when it differs',async t=>{
   const h=adoption(t),read=mockSheetProof(t,h);

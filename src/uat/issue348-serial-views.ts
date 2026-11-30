@@ -29,6 +29,7 @@ const approvalIntegrity=`(SELECT count(*) FROM sqlite_master WHERE type='trigger
   AND name IN ('issue348_uat_view_approval_insert','issue348_uat_view_approval_revoke','issue348_uat_view_approval_no_delete'))=3`;
 const auditIntegrity=`(SELECT count(*) FROM sqlite_master WHERE type='trigger' AND tbl_name='admin_audit'
   AND name IN ('issue348_uat_views_audit_insert','issue348_uat_views_audit_no_update','issue348_uat_views_audit_no_delete'))=3`;
+export const uatViewReceiptIntegrity=`(${viewsIntegrity} AND ${approvalIntegrity} AND ${auditIntegrity})`;
 const heldCutover=`SELECT o.updated_at AS operatorUpdated,c.updated_at AS claimUpdated,c.notice_stamp AS stamp,c.notice_identity AS identity
   FROM continuous_cutover_operator o JOIN stable_workbook_claims c
    ON c.spreadsheet_id=o.spreadsheet_id AND c.operation_token=o.operation_token
@@ -46,8 +47,7 @@ const heldCutover=`SELECT o.updated_at AS operatorUpdated,c.updated_at AS claimU
    AND NOT EXISTS(SELECT 1 FROM sync_jobs WHERE status='PROCESSING')
    AND NOT EXISTS(SELECT 1 FROM staff_config_sync_outbox WHERE status='PROCESSING')`;
 
-async function recoverViews(db:D1Database,binding:string,workbook:string,claim:string,expected:string):Promise<boolean>{
-  const rows=await db.prepare(`SELECT a.manifest_json AS manifest FROM continuous_report_cutover_attempts a
+export const verifiedUatViewReceiptSql=`SELECT a.manifest_json AS manifest,a.manifest_digest AS digest FROM continuous_report_cutover_attempts a
     JOIN issue348_uat_binding_guard b ON b.singleton=1 AND b.binding_sha256=?
     JOIN admin_audit j ON j.action=? AND j.entity_key=a.operation_token AND json_valid(j.after_json)
       AND json_extract(j.after_json,'$.bindingSha256')=b.binding_sha256
@@ -57,10 +57,15 @@ async function recoverViews(db:D1Database,binding:string,workbook:string,claim:s
       AND p.writer_sha256=json_extract(j.after_json,'$.writerSha256')
       AND p.isolation_evidence_sha256=json_extract(j.after_json,'$.isolationEvidenceSha256')
     WHERE a.spreadsheet_id=? AND a.operation_token=? AND a.stage='VIEWS' AND a.state='VERIFIED'
-      AND a.manifest_digest=? AND a.cell_count=4 AND ${viewsIntegrity} AND ${approvalIntegrity} AND ${auditIntegrity}`)
-    .bind(binding,auditAction,workbook,claim,expected)
-    .all<{manifest:string}>();
-  return rows.success===true&&rows.results?.length===1&&await hash(rows.results[0]!.manifest)===expected;
+      AND a.cell_count=4 AND ${uatViewReceiptIntegrity}`;
+
+export const verifiedUatViewArgs=(binding:string,book:string,claim:string)=>[binding,auditAction,book,claim];
+
+export async function readVerifiedUatViews(db:D1Database,binding:string,workbook:string,claim:string){
+  const rows=await db.prepare(verifiedUatViewReceiptSql).bind(...verifiedUatViewArgs(binding,workbook,claim))
+    .all<{manifest:string;digest:string}>();
+  const row=rows.success===true&&rows.results?.length===1?rows.results[0]:null;
+  return row&&await hash(row.manifest)===row.digest?row:null;
 }
 
 export async function controlUatViews(action:ViewsAction,env:UatViewsEnv,request:Request,binding:string){
@@ -75,7 +80,7 @@ export async function controlUatViews(action:ViewsAction,env:UatViewsEnv,request
   const stable=()=>env.UAT_DB===db&&env.ISSUE348_UAT_SPREADSHEET_ID===workbook&&env.ISSUE348_UAT_D1_ID===database&&
     env.CF_VERSION_METADATA?.id===version;
   if(!pilotUuid.test(claim)||((action!=='probe'||expected)&&!digest.test(expected)))return {status:400,body:{error:'VIEWS_INPUT_INVALID'}};
-  if(action==='read')return stable()&&await recoverViews(db,binding,workbook,claim,expected)&&stable()?
+  if(action==='read')return stable()&&(await readVerifiedUatViews(db,binding,workbook,claim))?.digest===expected&&stable()?
     result('VERIFIED',expected):conflict('VIEWS_RECEIPT_UNVERIFIED');
 
   const writer=env.ISSUE348_UAT_GOOGLE_SERVICE_ACCOUNT_EMAIL,key=env.ISSUE348_UAT_GOOGLE_PRIVATE_KEY_BASE64;
@@ -136,6 +141,6 @@ export async function controlUatViews(action:ViewsAction,env:UatViewsEnv,request
       WHERE spreadsheet_id=? AND operation_token=? AND state='VIEWS'`).bind(workbook,claim),assertChange(),
   ]);
   return stable()&&writes.length===11&&writes.every(outcome=>outcome.success===true)&&
-    await recoverViews(db,binding,workbook,claim,observed)&&stable()?result('VERIFIED',observed):
+    (await readVerifiedUatViews(db,binding,workbook,claim))?.digest===observed&&stable()?result('VERIFIED',observed):
     {status:503,body:{error:'VIEWS_ADOPTION_UNVERIFIED'}};
 }

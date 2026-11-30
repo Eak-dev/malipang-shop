@@ -38,7 +38,7 @@ Worker ที่รองรับ `CHECK_HISTORICAL_SETTLEMENT` ใช้ได
 
 ตัวรันคิวค่าใช้จ่ายมีโหมด [RUN_SERIAL](ISSUE296_NORMAL_QUEUE_PILOT_TH.md#run_serial) สำหรับส่งงานหลัง cutover ทีละรายการโดยตรวจแถวเดิมและหลักฐาน D1 ก่อนจองงานถัดไป ดู [แผนผัง](system-flow/serial-expense.svg)
 
-UAT แยกของ #348 ตรวจความพร้อมจากแท็บที่เตรียมด้วยข้อมูลสมมติ Worker ยืนยันป้ายพัก B1:C1 กับ claim ของ cutover ก่อนใช้ digest ที่ผู้ตรวจอ่านไว้รับรอง `VIEWS` ใน D1 ตัวรันอ่านหลักฐานเดิมเมื่อคำตอบหาย และใช้ round identity เดิมสำหรับตรวจ A ก่อนเปิดรอบ [คู่มือ UAT #348](ISSUE348_ACCEPTANCE_AUDIT_TH.md)
+UAT แยกของ #348 ใช้ข้อมูลสมมติ Worker ยืนยันป้ายพัก B1:C1 กับ claim ของ cutover ก่อนรับรอง `VIEWS` และปรับ `DAILY_J` กับ `REPORTS` ตาม digest ของผู้ตรวจ ตัวรันอ่านหลักฐานเดิมเมื่อคำตอบหาย และใช้ round identity เดิมสำหรับตรวจ A ก่อนเปิดรอบ [คู่มือ UAT #348](ISSUE348_ACCEPTANCE_AUDIT_TH.md)
 
 `RUN_SERIAL` นอกรอบผนึกรองรับ UUID และ `sync_<uuid>` จากระบบ โดยผูกกับรหัสงานเดิมใน D1. [ช่องทางรับช่วง B ข้าม Worker](ISSUE296_NORMAL_QUEUE_PILOT_TH.md#รับช่วง-b-ที่จบแล้วบน-worker-รุ่นเดิม) ตรวจ root ที่จบแล้ว, หลักฐานทุกรายการของ B และการจองครั้งเดียวบน Worker ใหม่ก่อนเดินคิวต่อ. เงื่อนไขนี้ใช้กับ root ที่จองจากเหตุเดิม #296 และการตรวจ Production อ้างผลรันแยกตามรุ่น.
 

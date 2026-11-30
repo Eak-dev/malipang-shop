@@ -59,6 +59,7 @@ function runnerIdentity(env) {
 }
 
 const viewActions = new Map([['PROBE_VIEWS','probe'],['ADOPT_VIEWS','adopt'],['RECOVER_VIEWS','read']]);
+const reportActions = new Map([['PROBE_REPORT_STAGE','probe'],['APPLY_REPORT_STAGE','apply'],['RECOVER_REPORT_STAGE','read']]);
 
 function cutoverScope(env){
   const {origin,headers}=runnerBinding(env);
@@ -126,8 +127,44 @@ async function runCutoverStart(readOnly, env, fetchImpl){
   }
 }
 
+async function runReportStage(operation, env, fetchImpl){
+  const {origin,version,headers}=cutoverScope(env);
+  const {ISSUE348_UAT_REPORT_STAGE:stage,ISSUE348_UAT_REPORT_MANIFEST_SHA256:manifest}=env;
+  if(!['DAILY_J','REPORTS'].includes(stage)||((operation!=='probe'||manifest)&&!digest.test(manifest??''))){
+    throw new IdentityError('INPUT_INVALID');
+  }
+  const path=`${origin}/workbook-cutover/report/${stage}`;
+  const scopedHeaders={...headers,...(manifest?{'x-uat-manifest-sha256':manifest}:{})};
+  const request=async action=>{
+    const response=await fetchImpl(`${path}/${action}`,{method:'POST',redirect:'error',
+      signal:AbortSignal.timeout(action==='read'?15000:240000),headers:scopedHeaders});
+    if(response.status===401||response.status===403)throw new IdentityError('AUTH_DENIED');
+    const result=await response.json();
+    if(!response.ok){
+      const rejected=['BINDING_CONFLICT','WORKER_VERSION_MISMATCH','REPORT_STAGE_NOT_READY','REPORT_STAGE_INPUT_INVALID','REPORT_STAGE_MANIFEST_UNVERIFIED'];
+      throw new IdentityError(rejected.includes(result?.error)?result.error:'REPORT_STAGE_UNVERIFIED');
+    }
+    const allowed=action==='probe'?['MATCHED']:action==='apply'?['VERIFIED']:['VERIFIED','IN_FLIGHT'];
+    if(result?.stage!==stage||result.workerVersion!==version||!allowed.includes(result.state)||
+       !digest.test(result.manifestSha256??'')||(manifest&&result.manifestSha256!==manifest)||
+       !Number.isSafeInteger(result.cellCount)||result.cellCount<1||result.cellCount>1000)throw new IdentityError('REPORT_STAGE_UNVERIFIED');
+    return {stage,state:result.state,manifestSha256:result.manifestSha256,cellCount:result.cellCount};
+  };
+  if(operation!=='read'){
+    try{return await request(operation);}
+    catch(error){
+      if(error instanceof IdentityError&&error.code!=='REPORT_STAGE_UNVERIFIED')throw error;
+      if(operation==='probe')throw new IdentityError('REPORT_STAGE_UNVERIFIED');
+    }
+  }
+  try{return await request('read');}
+  catch(error){if(error instanceof IdentityError&&error.code!=='REPORT_STAGE_UNVERIFIED')throw error;throw new IdentityError('REPORT_STAGE_UNKNOWN');}
+}
+
 export async function runSerialUatIdentity(action, env, fetchImpl = fetch) {
   if(action==='START_CUTOVER'||action==='RECOVER_CUTOVER_START')return runCutoverStart(action==='RECOVER_CUTOVER_START',env,fetchImpl);
+  const reportOperation=reportActions.get(action);
+  if(reportOperation)return runReportStage(reportOperation,env,fetchImpl);
   const viewOperation=viewActions.get(action);
   if(viewOperation)return runViews(viewOperation,env,fetchImpl);
   const originActions = ['INSPECT_ORIGIN', 'PROBE_ORIGIN', 'SETTLE_ORIGIN', 'RECOVER_SETTLE'];

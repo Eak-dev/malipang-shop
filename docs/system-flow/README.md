@@ -25,7 +25,7 @@
 
 ## เมื่อส่งต่อหลายรายการหลังพักงานเดิม
 
-สำหรับ UAT #348 ขั้นเริ่ม cutover จอง claim และยืนยันป้ายพัก B1:C1 ก่อนรับรอง `VIEWS` ทั้งสองขั้นอ่านหลักฐานเดิมจาก D1 เมื่อคำตอบขาด ก่อนเตรียมข้อมูล A ตัวรันใช้ identity เดิมตรวจหลักฐานและเลือกชุดงาน `OPEN` ยืนยันชุดงานที่เลือก ส่วน sequence ของการทดสอบ B/C ใช้หลักฐานตามลำดับด้านล่าง [เริ่ม cutover](../ISSUE348_ACCEPTANCE_AUDIT_TH.md#เริ่ม-cutover-และเก็บ-claim-ใน-d1-uat) · [รับรอง VIEWS](../ISSUE348_ACCEPTANCE_AUDIT_TH.md#รับรอง-raw-detail-และ-views-ใน-d1-uat) · [จองและอ่าน round identity เดิม](../ISSUE348_ACCEPTANCE_AUDIT_TH.md#เตรียม-uat-แยก--30-พฤศจิกายน-2569) · [ตรวจและบันทึกหลักฐาน A](../ISSUE348_ACCEPTANCE_AUDIT_TH.md#ตรวจและบันทึกหลักฐานของ-a-สำหรับ-uat) · [เปิดรอบ](../ISSUE348_ACCEPTANCE_AUDIT_TH.md#เปิดรอบ-uat-จากหลักฐานของ-a)
+สำหรับ UAT #348 ขั้นเริ่ม cutover จอง claim และยืนยันป้ายพัก B1:C1 จากนั้นรับรอง `VIEWS` แล้วตรวจและปรับ `DAILY_J` กับ `REPORTS` ตาม digest ของแต่ละขั้น เมื่อคำตอบขาดให้อ่านหลักฐานเดิมจาก D1 ก่อนเตรียมข้อมูล A ตัวรันใช้ identity เดิมตรวจหลักฐานและเลือกชุดงาน `OPEN` ยืนยันชุดงานที่เลือก [เริ่ม cutover](../ISSUE348_ACCEPTANCE_AUDIT_TH.md#เริ่ม-cutover-และเก็บ-claim-ใน-d1-uat) · [รับรอง VIEWS](../ISSUE348_ACCEPTANCE_AUDIT_TH.md#รับรอง-raw-detail-และ-views-ใน-d1-uat) · [ปรับสูตรรายงาน](../ISSUE348_ACCEPTANCE_AUDIT_TH.md#ปรับสูตร-daily_j-และ-reports-ในชีต-uat) · [ตรวจและบันทึกหลักฐาน A](../ISSUE348_ACCEPTANCE_AUDIT_TH.md#ตรวจและบันทึกหลักฐานของ-a-สำหรับ-uat) · [เปิดรอบ](../ISSUE348_ACCEPTANCE_AUDIT_TH.md#เปิดรอบ-uat-จากหลักฐานของ-a)
 
 คนรับช่วงให้อ่าน [Sequence diagram พร้อมจุดตรวจเมื่อหยุด](serial-sequence.md) เพื่อดูว่าใครเรียกใคร และต้องพบหลักฐานใดก่อนจองรายการถัดไป
 

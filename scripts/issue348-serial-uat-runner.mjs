@@ -450,6 +450,16 @@ const canaryFollowupActions=new Map([
     failureCode:'CANARY_UNDO_PROOF',states:['VERIFIED'],withCancellationProof:true}],
   ['READ_CANARY_UNDO_DAILY_PROOF',{lifecycle:'undo-projection',phase:'read-proof',readPhase:'read-proof',
     failureCode:'CANARY_UNDO_PROOF',states:['VERIFIED'],withCancellationProof:true}],
+  ['SETTLE_CANARY_UNDO_LEDGER',{lifecycle:'undo-projection',phase:'settle',readPhase:'read-proof',
+    failureCode:'CANARY_UNDO_PROOF',states:['VERIFIED'],withCancellationProof:true,ledgerProof:true}],
+  ['READ_CANARY_UNDO_LEDGER_PROOF',{lifecycle:'undo-projection',phase:'read-proof',readPhase:'read-proof',
+    failureCode:'CANARY_UNDO_PROOF',states:['VERIFIED'],withCancellationProof:true,ledgerProof:true}],
+  ['RELEASE_CANARY_UNDO_LEDGER',{lifecycle:'undo-projection',phase:'release',readPhase:'read-release',
+    failureCode:'CANARY_UNDO_RELEASE',states:['RELEASED','IN_FLIGHT'],requiresCancellationProof:true,ledgerProof:true}],
+  ['RECOVER_CANARY_UNDO_LEDGER_RELEASE',{lifecycle:'undo-projection',phase:'recover-release',readPhase:'read-release',
+    failureCode:'CANARY_UNDO_RELEASE',states:['RELEASED','IN_FLIGHT'],requiresCancellationProof:true,ledgerProof:true}],
+  ['READ_CANARY_UNDO_LEDGER_RELEASE',{lifecycle:'undo-projection',phase:'read-release',readPhase:'read-release',
+    failureCode:'CANARY_UNDO_RELEASE',states:['RELEASED','IN_FLIGHT'],requiresCancellationProof:true,ledgerProof:true}],
   ['RELEASE_CANARY_UNDO_DAILY',{lifecycle:'undo-projection',phase:'release',readPhase:'read-release',
     failureCode:'CANARY_UNDO_RELEASE',states:['RELEASED','IN_FLIGHT'],requiresCancellationProof:true}],
   ['RECOVER_CANARY_UNDO_DAILY_RELEASE',{lifecycle:'undo-projection',phase:'recover-release',readPhase:'read-release',
@@ -458,17 +468,20 @@ const canaryFollowupActions=new Map([
     failureCode:'CANARY_UNDO_RELEASE',states:['RELEASED','IN_FLIGHT'],requiresCancellationProof:true}],
 ]);
 
-async function runCanaryAfterFinal({lifecycle='duplicate',phase,states,readPhase='read',failureCode,withCancellationProof=false,requiresCancellationProof=false},env,fetchImpl){
+async function runCanaryAfterFinal({lifecycle='duplicate',phase,states,readPhase='read',failureCode,withCancellationProof=false,requiresCancellationProof=false,ledgerProof=false},env,fetchImpl){
   const {origin,version,headers}=cutoverScope(env);
   const proof=env.ISSUE348_UAT_CUTOVER_FINAL_PROOF_SHA256,preimage=env.ISSUE348_UAT_CANARY_DAILY_PREIMAGE_DIGEST;
   const finalProofDigest=env.ISSUE348_UAT_CANARY_FINAL_PROOF_SHA256,epoch=env.ISSUE348_UAT_CANARY_DUPLICATE_EPOCH;
   const stage=lifecycle==='undo-projection',undo=lifecycle==='undo'||stage;
   const expectedUndo=undo?env.ISSUE348_UAT_CANARY_UNDO_EPOCH:undefined;
   const projection=stage?env.ISSUE348_UAT_CANARY_PROJECTION:undefined;
-  const expectedCancellation=requiresCancellationProof?env.ISSUE348_UAT_CANARY_UNDO_DAILY_PROOF_SHA256:undefined;
+  const expectedCancellation=requiresCancellationProof?
+    (ledgerProof?env.ISSUE348_UAT_CANARY_UNDO_LEDGER_PROOF_SHA256:env.ISSUE348_UAT_CANARY_UNDO_DAILY_PROOF_SHA256):undefined;
+  const ledgerProjection=['prepare','read','send','read-send'].includes(phase);
   if(!digest.test(proof??'')||!digest.test(preimage??'')||!digest.test(finalProofDigest??'')||
     ((undo||epoch!==undefined||phase==='deliver'||phase==='verify')&&!canaryDuplicateEpoch.test(epoch??''))||
-    ((stage||expectedUndo!==undefined)&&!canaryUndoEpoch.test(expectedUndo??''))||(stage&&projection!=='DAILY')||
+    ((stage||expectedUndo!==undefined)&&!canaryUndoEpoch.test(expectedUndo??''))||(stage&&(ledgerProof?!['EXPENSE_RAW','DETAIL'].includes(projection):
+      projection!=='DAILY'&&(!ledgerProjection||!['EXPENSE_RAW','DETAIL'].includes(projection))))||
     (requiresCancellationProof&&!digest.test(expectedCancellation??'')))
     throw new IdentityError('INPUT_INVALID');
   const code=failureCode??(stage?'CANARY_UNDO_PAUSE':undo?'CANARY_UNDO':'CANARY_DUPLICATE');

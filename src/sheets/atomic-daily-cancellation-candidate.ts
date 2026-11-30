@@ -1,6 +1,7 @@
 import {normalNoticeHandoffEnabled,finishVerifiedNormalStage} from './continuous-normal-notice-handoff';
 import {continuousSheetsReadPolicy,type ContinuousSheetsReadPolicy} from './client';
 import {withProviderReadAuthority} from './approved-sheet-read';
+import type {ScopedCancellationDispatch} from './scoped-cancellation-dispatch';
 import type {Env,SheetsSyncJob} from '../types';
 import {batchGetSheetEffectiveSerialValues,batchGetSheetFormulaValues,batchUpdateSpreadsheetWithReply,getSheetGridInfo,getSpreadsheetSheetProperties} from './client';
 import {columnName} from './daily-expense';
@@ -52,16 +53,8 @@ function unchangedExceptCancellation(before:Snapshot,after:Snapshot,rowCount:num
  * Any previous cancellation intent (including VERIFIED) is held for separate
  * reconciliation; it is NEVER replayed here. Unknown write outcomes remain
  * IN_FLIGHT under the surrounding workbook review fence. */
-export type ScopedDailyCancellation={
- authorize:(...evidence:D1PreparedStatement[])=>Promise<boolean>;
- paused:()=>Promise<boolean>;
- guards:()=>readonly D1PreparedStatement[];
- policy:ContinuousSheetsReadPolicy;
- accepted:()=>Promise<void>;
-};
-
 export async function cancelAtomicDailyCandidateUnderClaim(env:Env,job:SheetsSyncJob,lease:string,claim:string,sheet:string,sheetId:number,
- publication?:PublicationAccountingTarget,budget?:ReviewRequestBudget,scoped?:ScopedDailyCancellation):Promise<void>{
+ publication?:PublicationAccountingTarget,budget?:ReviewRequestBudget,scoped?:ScopedCancellationDispatch):Promise<void>{
  if(scoped&&(env.APP_ENV!=='uat'||env.RUNTIME_MODE!=='shadow'||env.STABLE_SHEETS_PACING_ENABLED!=='true'||
    job.entityVersion!==2||publication||normalNoticeHandoffEnabled(env)||!(budget instanceof ReviewRequestBudget)||
    scoped.policy.budget!==budget||!scoped.policy.oauthLease||!scoped.policy.authorizeRead||scoped.policy.authorizeOnceWithOAuthLease!==true))

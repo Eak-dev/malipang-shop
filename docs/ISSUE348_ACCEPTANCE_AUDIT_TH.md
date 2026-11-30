@@ -400,6 +400,16 @@ flowchart LR
 
 เมื่อคำตอบหาย ใช้ `READ_CANARY_UNDO_DAILY_RELEASE` อ่านใบรับจาก D1 แม้เริ่ม RAW แล้ว ถ้ายัง `IN_FLIGHT` ใช้ `RECOVER_CANARY_UNDO_DAILY_RELEASE` เพื่ออ่านคู่ป้ายและปิดธุรกรรมตามผล หาก grant เดิมถูกเพิกถอนหรือหมดอายุ ให้ผู้ตรวจอนุมัติ grant กู้เฉพาะ operation และเวลาป้ายพร้อมจาก intent เดิม Grant กู้ใช้ตรวจป้ายและบันทึกผลเท่านั้น ใบรับเก็บ digest ของ grant ที่ใช้ยืนยันผลด้วย หากผลอ่านตรงเพียงเซลล์เดียวให้คง `REVIEW` และตรวจต่อ
 
+วันที่ 30 พฤศจิกายน 2569 ติดตั้งเฉพาะ schema `0024` และ `0025` บน D1 UAT ผลอ่านกลับพบสี่ตาราง สิบสอง trigger และไม่มี grant หรือใบรับ ตัวกั้น serial ทั้ง 17 ตัวยังปิด `quick_check` ผ่าน และไม่พบ foreign key violation
+
+### ส่งและยืนยันการยกเลิก RAW และ DETAIL ของ canary
+
+หลังใบรับคืนป้าย DAILY เป็น `RELEASED` ใช้ `PREPARE_CANARY_UNDO_PROJECTION` เลือก `EXPENSE_RAW` ตรวจป้ายพร้อมจากใบรับ DAILY และจอง lease ของงานรุ่น 2 ตามเวลารอ เมื่อได้ `PAUSED` ให้ใช้ `DISPATCH_CANARY_UNDO_PROJECTION` ด้วย grant ของ operation เดิม การจอง send intent เกิดในธุรกรรมเดียวกับ ledger journal และหลักฐานก่อนส่ง หากการอ่านก่อนจองล้มเหลว ให้คง claim เดิมและตรวจสาเหตุก่อนลองใหม่ หากมี intent เดิมให้ใช้ `READ_CANARY_UNDO_PROJECTION_SEND`
+
+ใช้ `SETTLE_CANARY_UNDO_LEDGER` ตรวจ carrier, ค่าในชีต และรายงานจาก provider แล้วใช้ digest กับ `RELEASE_CANARY_UNDO_LEDGER` เพื่ออ่านป้ายพร้อมสองเซลล์ก่อนปล่อย claim หลัง RAW เป็น `RELEASED` จึงทำขั้นเดียวกันสำหรับ `DETAIL` ของรายการสังเคราะห์ที่ผูกกับ canary ใช้คำสั่ง `READ_CANARY_UNDO_LEDGER_PROOF` และ `READ_CANARY_UNDO_LEDGER_RELEASE` อ่านหลักฐานเดิมจาก D1 ได้แม้เริ่มขั้นถัดไป การกู้ป้ายด้วย `RECOVER_CANARY_UNDO_LEDGER_RELEASE` อ่านค่าเดิมและยืนยันผลตาม intent เดิม
+
+Workerd กับ Google จำลองซ้อม RAW ที่อ่านก่อนส่งล้มเหลวแล้วทำต่อจาก claim เดิม สำเร็จด้วยคำขอเขียน RAW หนึ่งครั้งเมื่อคำตอบ Google ขาด ตรวจพบ carrier ที่แก้ผิด และอ่านใบรับ RAW เดิมได้หลังเริ่ม DETAIL ขั้น DETAIL ส่งยกเลิกและคืนป้ายอย่างละหนึ่งครั้ง เมื่อทั้งสาม journal เป็น `VERIFIED` งานรุ่น 2 รอ FINAL
+
 ### จอง B จากรอบ UAT ที่เปิดแล้ว
 
 ในการรันบริการจริง ให้เก็บผล canary ของสมุด UAT ที่ `VERIFIED` หลังเปิด provenance และก่อน seed งาน A, B และ C ระบบจองงานตามปกติใช้หลักฐาน canary นี้และยังคงตรวจเงื่อนไขเดิมใน D1 ขั้นตอนให้ Worker UAT เขียนและยืนยัน canary ครบวงจรยังอยู่ระหว่างเตรียม

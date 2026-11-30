@@ -388,7 +388,51 @@ async function runCanaryProjectionRelease(phase,env,fetchImpl){
   }
 }
 
+const canaryFinalActions=new Map([
+  ['PROBE_CANARY_FINAL','probe'],['SETTLE_CANARY_FINAL','settle'],['READ_CANARY_FINAL_PROOF','read-proof'],
+  ['CLOSE_CANARY_FINAL','close'],['READ_CANARY_FINAL_CLOSE','read-close'],['RECOVER_CANARY_FINAL_CLOSE','recover-close'],
+]);
+
+async function runCanaryFinal(phase,env,fetchImpl){
+  const {origin,version,headers}=cutoverScope(env);
+  const proof=env.ISSUE348_UAT_CUTOVER_FINAL_PROOF_SHA256,preimage=env.ISSUE348_UAT_CANARY_DAILY_PREIMAGE_DIGEST;
+  const expected=env.ISSUE348_UAT_CANARY_FINAL_PROOF_SHA256;
+  const closing=['close','read-close','recover-close'].includes(phase);
+  const code=closing?'CANARY_FINAL_CLOSE':'CANARY_FINAL',read=closing?'read-close':'read-proof';
+  if(!digest.test(proof??'')||!digest.test(preimage??'')||
+    ((phase==='settle'||closing||expected!==undefined)&&!digest.test(expected??'')))throw new IdentityError('INPUT_INVALID');
+  const request=async action=>{
+    const response=await fetchImpl(`${origin}/workbook-cutover/canary/final/${action}`,{method:'POST',redirect:'error',
+      signal:AbortSignal.timeout(action===read?15000:120000),
+      headers:{...headers,'x-uat-cutover-proof-sha256':proof,'x-uat-canary-daily-preimage':preimage,
+        ...(expected?{'x-uat-canary-final-digest':expected}:{})}});
+    if(response.status===401||response.status===403)throw new IdentityError('AUTH_DENIED');
+    const result=await response.json().catch(()=>null);
+    if(!response.ok){
+      const known=['BINDING_CONFLICT','WORKER_VERSION_MISMATCH',`${code}_INPUT_INVALID`,`${code}_NOT_READY`];
+      throw new IdentityError(known.includes(result?.error)?result.error:`${code}_UNVERIFIED`);
+    }
+    const {state,finalProofDigest}=result??{};
+    if(result?.workerVersion!==version||result.proofSha256!==proof||result.preimageDigest!==preimage||
+      !digest.test(finalProofDigest??'')||(expected&&expected!==finalProofDigest)||
+      (closing?!['IN_FLIGHT','RELEASED'].includes(state):state!==(action==='probe'?'MATCHED':'VERIFIED')))throw new IdentityError(`${code}_UNVERIFIED`);
+    return {state,preimageDigest:preimage,finalProofDigest,proofSha256:proof};
+  };
+  if(phase==='probe')return request(phase);
+  if(phase!==read){
+    try{return await request(phase);}
+    catch(error){if(error instanceof IdentityError&&error.code!==`${code}_UNVERIFIED`)throw error;}
+  }
+  try{return await request(read);}
+  catch(error){
+    if(error instanceof IdentityError&&error.code!==`${code}_UNVERIFIED`)throw error;
+    throw new IdentityError(`${code}_UNKNOWN`);
+  }
+}
+
 export async function runSerialUatIdentity(action, env, fetchImpl = fetch) {
+  const final=canaryFinalActions.get(action);
+  if(final)return runCanaryFinal(final,env,fetchImpl);
   const ledgerRelease=canaryLedgerReleaseActions.get(action);
   if(ledgerRelease)return runCanaryProjectionRelease(ledgerRelease,env,fetchImpl);
   if(action==='READ_CANARY_NEXT')return readCanaryNext(env,fetchImpl);

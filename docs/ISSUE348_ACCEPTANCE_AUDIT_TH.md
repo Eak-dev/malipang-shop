@@ -311,6 +311,41 @@ flowchart LR
   R -->|ตรง| V
 ```
 
+### ตรวจ FINAL ของ canary จากชีต
+
+หลังปล่อยป้ายของ RAW และ DETAIL ให้พักชีตสำหรับขั้น FINAL แล้วเรียก `PROBE_CANARY_FINAL` Worker อ่านป้ายพักและตรวจแถว DAILY, RAW, DETAIL รวมทั้งผลจากรายงานด้วยตัวตรวจเดิมของระบบ ระหว่างอ่านชีต Worker ตรวจ grant และ claim ก่อนคำขอแต่ละครั้ง หลักฐานที่คืนใน `MATCHED` ผูก revision ของต้นทาง รายการ journal และ preimage ที่ผ่านการอ่านกลับ
+
+ตั้ง digest ใน `ISSUE348_UAT_CANARY_FINAL_PROOF_SHA256` แล้วเรียก `SETTLE_CANARY_FINAL` Worker ตรวจชีตซ้ำก่อนบันทึกหลักฐานใน D1 หากคำตอบขาด ให้ใช้ `READ_CANARY_FINAL_PROOF` อ่านหลักฐานเดิม ขั้นนี้คง job เป็น `PROCESSING` และเก็บ claim ไว้เพื่อใช้ปล่อยป้ายและปิด epoch ในขั้นต่อไป
+
+```mermaid
+flowchart LR
+  J[ปล่อยขั้น RAW และ DETAIL แล้ว] --> P[พักชีตขั้น FINAL]
+  P --> R[ตรวจ projection และรายงานจากชีต]
+  R --> M[คืน digest MATCHED]
+  M --> V[ตรวจซ้ำและบันทึก VERIFIED ใน D1]
+  V -. คำตอบขาด .-> O[อ่านหลักฐานเดิม]
+  V --> H[คง claim ไว้เพื่อปิด FINAL]
+```
+
+### ปิด FINAL ของ canary และคืนป้าย
+
+หลัง D1 มีหลักฐาน FINAL ที่ตรวจแล้ว ให้ใช้ digest เดิมกับ `CLOSE_CANARY_FINAL` Worker ตรวจ grant, claim และข้อมูลต้นทางของการยืนยันครั้งแรก แล้วอ่าน projection และรายงานสดซ้ำก่อนเก็บ intent และเปลี่ยนป้าย B1:C1 เป็นพร้อมหนึ่งครั้ง เมื่ออ่านป้ายครบทั้งสองช่อง Worker บันทึก operation เป็น `VERIFIED`, job รุ่น 1 เป็น `COMPLETED` และ epoch เป็น `COMPLETE` พร้อมลบ claim ในธุรกรรมเดียว
+
+เมื่อตัวรันเรียก PROBE, SETTLE และ CLOSE ต่อเนื่อง ให้เว้นช่วงตามกติกา pacing 75 วินาทีเพื่อรักษางบอ่านชีต ถ้าคำตอบ Worker ขาด ให้เรียก `READ_CANARY_FINAL_CLOSE` หาก Google อาจเปลี่ยนป้ายแล้ว ให้ใช้ `RECOVER_CANARY_FINAL_CLOSE` อ่านป้ายของ intent เดิม กู้ได้ในช่วงที่ grant และ lease เดิมยังมีผล ถ้าตรวจป้ายไม่ครบหรือหมดอายุ ระบบเก็บ claim เดิมไว้ ผู้ตรวจต้องรักษาการแยกผู้เขียนตลอดช่วงตามเงื่อนไขปล่อยป้ายของ RAW และ DETAIL
+
+```mermaid
+flowchart LR
+  V[หลักฐาน FINAL VERIFIED] --> I[เก็บ intent ของป้ายพร้อม]
+  I --> W[เปลี่ยน B1:C1 หนึ่งครั้ง]
+  W --> P[อ่านทั้งสองช่องกลับ]
+  P --> C[ปิด job และ epoch แล้วปล่อย claim]
+  C --> D[รอตรวจการส่งงานซ้ำและ Undo]
+  W -. คำตอบ Google ขาด .-> O[อ่านป้ายจาก intent เดิม]
+  O -->|ตรงทั้งคู่| P
+```
+
+สถานะ canary หลังปิด job รุ่น 1 ยังเป็น `ARMED_CONFIRM` การส่งซ้ำและ Undo ต้องเก็บหลักฐานแยกก่อนให้ canary เป็น `VERIFIED` และก่อน seed งาน A, B และ C
+
 ### จอง B จากรอบ UAT ที่เปิดแล้ว
 
 ในการรันบริการจริง ให้เก็บผล canary ของสมุด UAT ที่ `VERIFIED` หลังเปิด provenance และก่อน seed งาน A, B และ C ระบบจองงานตามปกติใช้หลักฐาน canary นี้และยังคงตรวจเงื่อนไขเดิมใน D1 ขั้นตอนให้ Worker UAT เขียนและยืนยัน canary ครบวงจรยังอยู่ระหว่างเตรียม

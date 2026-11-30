@@ -39,7 +39,7 @@ type BeforeSheetsMutationDispatch=()=>void|Promise<void>;
 /** Explicit opt-in for continuous expense operations. Other callers retain the
  * pre-existing read behavior, including their own retry and body handling. */
 export type ContinuousSheetsReadPolicy={readonly kind:'continuous-expense';readonly budget?:ReviewRequestBudget;readonly oauthLease?:GoogleOAuthLease;readonly postWriteRead?:true;
- readonly authorizeRead?:()=>Promise<boolean>};
+ readonly authorizeRead?:()=>Promise<boolean>;readonly authorizeOnceWithOAuthLease?:true};
 export const continuousSheetsReadPolicy:ContinuousSheetsReadPolicy=Object.freeze({kind:'continuous-expense'});
 export type MonthlyGridReadOperation='GRID_METADATA_INITIAL'|'GRID_FULL_INITIAL'|'GRID_VALUES_FORMULA'|'GRID_VALUES_EFFECTIVE'|'GRID_FULL_REPEAT'|'GRID_METADATA_FINAL';
 /** Only PREVIEW uses this wrapper. The original error is never serialized. */

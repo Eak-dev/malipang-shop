@@ -8,17 +8,18 @@ import {controlUatCanaryDailySend} from './issue348-serial-canary-send';
 import {controlUatCanaryDailyProof} from './issue348-serial-canary-proof';
 import {controlUatCanaryProjectionPause} from './issue348-serial-canary-projection';
 import {controlUatCanaryLedgerSend} from './issue348-serial-canary-ledger-send';
-import {controlUatCanaryLedgerRelease,type UatCanaryLedgerReleaseEnv} from './issue348-serial-canary-ledger-release';
+import {controlUatCanaryLedgerRelease} from './issue348-serial-canary-ledger-release';
+import {canaryFinalClosureReceipt,controlUatCanaryFinal,type UatCanaryFinalEnv} from './issue348-serial-canary-final';
 import {readUatCanaryNext} from './issue348-serial-canary-next';
 import {controlUatCanaryDailyRelease,type UatCanaryDailyReleaseEnv} from './issue348-serial-canary-release';
 
 type Phase='PREPARE'|'CONFIRM'|'RECONCILE_CONFIRM'|'ARM_CONFIRM';
 type Operation=Phase|'read'|'daily/prepare'|'daily/read'|'daily/send'|'daily/read-send'|'daily/probe'|'daily/settle'|'daily/read-proof'|
-  'daily/release'|'daily/read-release'|'daily/recover-release'|'projection/next'|'projection/prepare'|'projection/read-pause'|'projection/send'|'projection/read-send'|'projection/release'|'projection/read-release'|'projection/recover-release';
-export interface UatCanarySetupEnv extends UatCanaryDailyReleaseEnv,UatCanaryLedgerReleaseEnv {
+  'daily/release'|'daily/read-release'|'daily/recover-release'|'projection/next'|'projection/prepare'|'projection/read-pause'|'projection/send'|'projection/read-send'|'projection/release'|'projection/read-release'|'projection/recover-release'|'final/probe'|'final/settle'|'final/read-proof'|'final/close'|'final/read-close'|'final/recover-close';
+export interface UatCanarySetupEnv extends UatCanaryDailyReleaseEnv,UatCanaryFinalEnv {
   ISSUE348_UAT_CANARY_SETUP_ENABLED?:string;
 }
-const path=/^\/workbook-cutover\/canary\/(read|PREPARE|CONFIRM|RECONCILE_CONFIRM|ARM_CONFIRM|projection\/(?:next|prepare|read-pause|send|read-send|release|read-release|recover-release)|daily\/(?:prepare|read|send|read-send|probe|settle|read-proof|release|read-release|recover-release))$/;
+const path=/^\/workbook-cutover\/canary\/(read|PREPARE|CONFIRM|RECONCILE_CONFIRM|ARM_CONFIRM|final\/(?:probe|settle|read-proof|close|read-close|recover-close)|projection\/(?:next|prepare|read-pause|send|read-send|release|read-release|recover-release)|daily\/(?:prepare|read|send|read-send|probe|settle|read-proof|release|read-release|recover-release))$/;
 const sha=/^[0-9a-f]{64}$/;
 const integrity=`(SELECT count(*) FROM sqlite_master WHERE type='trigger' AND tbl_name='issue348_uat_canary_setup_grants'
   AND name IN ('issue348_uat_canary_setup_grant_insert','issue348_uat_canary_setup_grant_revoke','issue348_uat_canary_setup_grant_no_delete'))=3`;
@@ -84,6 +85,17 @@ export async function controlUatCanarySetup(phase:Operation,env:UatCanarySetupEn
     const action=phase==='projection/release'?'release':phase==='projection/recover-release'?'recover-release':'read-release';
     return controlUatCanaryLedgerRelease(action,env,context,request.headers.get('x-uat-canary-projection'),
       request.headers.get('x-uat-canary-daily-preimage'),request.headers.get('x-uat-canary-projection-preimage'));
+  }
+  if(phase==='final/probe'||phase==='final/settle'||phase==='final/read-proof'){
+    const action=phase==='final/probe'?'probe':phase==='final/settle'?'settle':'read-proof';
+    return controlUatCanaryFinal(action,env,context,request.headers.get('x-uat-canary-daily-preimage'),
+      request.headers.get('x-uat-canary-final-digest'));
+  }
+  if(phase==='final/close'||phase==='final/read-close'||phase==='final/recover-close'){
+    const action=phase==='final/close'?'release':phase==='final/recover-close'?'recover-release':'read-release';
+    const preimage=request.headers.get('x-uat-canary-daily-preimage');
+    return controlUatCanaryLedgerRelease(action,env,context,'FINAL',preimage,request.headers.get('x-uat-canary-final-digest'),
+      canaryFinalClosureReceipt(context,preimage??''));
   }
   const observe=()=>db.prepare(`SELECT COALESCE(w.state,'UNPREPARED') AS state,
     (w.state='DRAFT' AND EXISTS(SELECT 1 FROM continuous_canary_confirm_attempts x

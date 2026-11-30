@@ -23,20 +23,26 @@ const main='https://api.github.com/repos/Eak-dev/malipang-shop/git/ref/heads/mai
 class RecoveryStop extends Error{}
 const stop=code=>{throw new RecoveryStop('PRE_DISPATCH_DAILY_'+code);};
 
-function configuredPin(){
+function configuredPin(binding){
  const source=readFileSync(new URL('../wrangler.jsonc',import.meta.url),'utf8');
- const pins=[...source.matchAll(/"PRE_DISPATCH_DAILY_INCIDENT_SHA256"\s*:\s*"([0-9a-f]{64})"/g)];
+ const pins=[...source.matchAll(new RegExp('"' + binding + '"\\s*:\\s*"([0-9a-f]{64})"','g'))];
  return pins.length===1?pins[0][1]:null;
 }
 
 export async function runPreDispatchDailyRecovery(env=process.env,send=fetch,{
- now=Date.now,wait=ms=>new Promise(resolve=>setTimeout(resolve,ms)),verifyBackup=requireVerifiedBackup,pin=configuredPin(),
+ now=Date.now,wait=ms=>new Promise(resolve=>setTimeout(resolve,ms)),verifyBackup=requireVerifiedBackup,pin:explicitPin,
 }={}){
  const action=env.RECOVERY_ACTION,sha=env.EXPECTED_SHA,workerHash=env.EXPECTED_WORKER_VERSION_SHA256;
+ const scope=env.RECOVERY_SCOPE||'DAILY';
+ if(scope!=='DAILY'&&scope!=='NORMAL_NOTICE_429')stop('INPUT_INVALID');
+ if(scope==='NORMAL_NOTICE_429'&&(action==='RESUME'||action==='SETTLE'))stop('INPUT_INVALID');
+ const binding=scope==='DAILY'?'PRE_DISPATCH_DAILY_INCIDENT_SHA256':'NORMAL_NOTICE_429_RECOVERY_SHA256';
+ const pin=explicitPin??configuredPin(binding);
  const write=writeActions.has(action);
  if(!actionOutcomes.has(action)||!/^[0-9a-f]{40}$/.test(sha??'')||env.GITHUB_SHA!==sha||env.GITHUB_REF!=='refs/heads/main'||
     env.GITHUB_RUN_ATTEMPT!=='1'||!hex.test(workerHash??'')||!pin||!hex.test(pin)||
-    env.CONFIRMATION!==`OWNER APPROVES PRE-DISPATCH DAILY ${action} ${sha.slice(0,7)}`||
+    env.CONFIRMATION!==(scope==='DAILY'?`OWNER APPROVES PRE-DISPATCH DAILY ${action} ${sha.slice(0,7)}`:
+     `OWNER APPROVES NORMAL NOTICE 429 ${action} ${sha.slice(0,7)}`)||
     env.EXTERNAL_WRITERS_FENCED!=='true'||env.OWNER_SUPERVISING!=='true'||
     (write&&!/^[1-9][0-9]{0,19}$/.test(env.BACKUP_RUN_ID??'')))stop('INPUT_INVALID');
  if(!env.CLOUDFLARE_ACCOUNT_ID||!env.CLOUDFLARE_API_TOKEN||!env.GITHUB_TOKEN||!env.MALIPANG_ADMIN_TOKEN)stop('ENV_INVALID');
@@ -61,7 +67,7 @@ export async function runPreDispatchDailyRecovery(env=process.env,send=fetch,{
  const served=await worker();
  const runtime=await get(root+'/versions/'+served,env.CLOUDFLARE_API_TOKEN);
  const bindings=runtime?.success===true&&runtime.result?.id===served?runtime.result?.resources?.bindings:null;
- const expected={PRE_DISPATCH_DAILY_INCIDENT_SHA256:pin,STABLE_RECOVERY_GATE_ENABLED:'false',SHEETS_SYNC_ENABLED:'true',
+ const expected={[binding]:pin,STABLE_RECOVERY_GATE_ENABLED:'false',SHEETS_SYNC_ENABLED:'true',
   STABLE_PHASE1_ENABLED:'true',STABLE_SHEETS_PACING_ENABLED:'true',STABLE_REDRIVE_HOLD_ENABLED:'true'};
  if(!Array.isArray(bindings)||Object.entries(expected).some(([name,value])=>{
   const found=bindings.filter(x=>x?.name===name);

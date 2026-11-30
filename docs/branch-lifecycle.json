@@ -69,12 +69,12 @@
     },
     {
       "issue": 296,
-      "title": "Recover confirmed historical expense report jobs after the continuous cutover",
+      "title": "Recover the normal expense queue after the pause readback failed",
       "mode": "MANAGED",
-      "primary_branch": "codex/fix-issue296-historical-report-recovery",
+      "primary_branch": "codex/fix-issue296-normal-notice-429",
       "target_branch": "main",
       "coordination_chat": "[ผู้ประสานงาน] MaliPang ทีม Dev/QA",
-      "reason": "DEV_OWNED branch coordination for the exact confirmed historical report cohort in PR #391. Production activation requires the exact #392 claim to be reconciled and the workbook to be idle."
+      "reason": "This branch recovers the exact post-write 429 claim and verifies the normal queue. Production recovery is owner-authorized for this incident and requires the protected release checks."
     },
     {
       "issue": 299,
@@ -117,6 +117,17 @@
     {
       "scope": "remote",
       "source": "canonical-github",
+      "branch": "codex/fix-issue296-normal-notice-429",
+      "source_sha": "252fbbea0c030870d79088d932a067c95454e249",
+      "issues": [296],
+      "pull_requests": [],
+      "status": "ACTIVE",
+      "observed_at": "2026-11-30T15:19:35Z",
+      "reason": "Code observed on the canonical remote before registration. Recovery requires its own Production evidence; historical admission waits for the workbook to be idle."
+    },
+    {
+      "scope": "remote",
+      "source": "canonical-github",
       "branch": "codex/fix-issue296-before-dispatch-daily-recovery",
       "source_sha": "90cddec2894eb1e528225cc8e9f484801ac89ca5",
       "issues": [296],
@@ -155,14 +166,14 @@
       "scope": "remote",
       "source": "canonical-github",
       "branch": "codex/fix-issue296-historical-report-recovery",
-      "source_sha": "fd0b0493c1faed4199da1a43d58bc960473dd75b",
+      "source_sha": "d449cc8c037d772f5f571415074b1cce618d9272",
       "issues": [
         296
       ],
       "pull_requests": [391],
-      "status": "ACTIVE",
-      "observed_at": "2026-11-30T12:35:00Z",
-      "reason": "Observed PR #391 at the existing review head before integrating canonical main fd24a198340632aa96a5d21c250ef2068909b0de. This snapshot records no Production activation."
+      "status": "INTEGRATED",
+      "observed_at": "2026-11-30T15:19:35Z",
+      "reason": "PR #391 was merged to canonical 355a02fe5c03c801756dafc149f7c7d13d160752 with the same tree. Historical admission remains gated on reconciling the current queue."
     },
     {
       "scope": "local",

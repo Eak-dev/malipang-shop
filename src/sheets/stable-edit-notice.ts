@@ -89,8 +89,8 @@ const originalNoticeCells=(x:Snapshot,sheetId=1815870717)=>x.ranges[0].sheetId==
 
 /** Read an unrecorded pause only at the original cells and within the exact
  * claim/acquisition window. The caller still owns the D1 admission guard. */
-export async function readOriginalPauseInWindow(env:Env,earliest:string,latest:string):Promise<{stamp:string;identity:string;style:string}|null>{
- const db=env.DB,initial=scope(env),x=await snapshot(env),time=text(x.cells[1]);
+export async function readOriginalPauseInWindow(env:Env,earliest:string,latest:string,budget?:ReviewRequestBudget):Promise<{stamp:string;identity:string;style:string}|null>{
+ const db=env.DB,initial=scope(env),x=await snapshot(env,budget),time=text(x.cells[1]);
  const stable=()=>env.DB===db&&scope(env)===initial;
  if(!stable()||!originalNoticeCells(x)||text(x.cells[0])!=='พักแก้ไฟล์'||time===null||
    !/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/.test(time)||time<earliest||time>latest)return null;
@@ -114,7 +114,9 @@ export async function stableNoticeStyleFingerprint(env:Env,identityValue:string,
 export type ScopedNoticeAuthority={sheetId:number;authorize:()=>Promise<boolean>;authorizeMutation?:()=>Promise<boolean>;
  expectedReady?:{stamp:string;identity:string;style:string}};
 export type VerifiedPause={stamp:string;identity:string};
-export async function beginStableNotice(env:Env,token:string,wait:(ms:number)=>Promise<void>=ms=>new Promise(resolve=>setTimeout(resolve,ms)),onMutationAuthorized:()=>void|Promise<void>=()=>{},boundedMutation=false,budget?:ReviewRequestBudget,authority?:ScopedNoticeAuthority):Promise<VerifiedPause|void>{
+export async function beginStableNotice(env:Env,token:string,wait:(ms:number)=>Promise<void>=ms=>new Promise(resolve=>setTimeout(resolve,ms)),onMutationAuthorized:()=>void|Promise<void>=()=>{},boundedMutation=false,budget?:ReviewRequestBudget,authorityOrRetry?:ScopedNoticeAuthority|boolean):Promise<VerifiedPause|void>{
+ const authority=typeof authorityOrRetry==='object'?authorityOrRetry:undefined;
+ const allowPacedReadbackRetry=authorityOrRetry===true;
  // The pre-image is read inside the dispatch fence, after authentication, so
  // a single read both proves the ready state and guards the write.
  const db=env.DB,initial=scope(env),stable=()=>env.DB===db&&scope(env)===initial,seen:{before?:Snapshot}={},time=stamp();
@@ -148,7 +150,20 @@ export async function beginStableNotice(env:Env,token:string,wait:(ms:number)=>P
   }else if(boundedMutation)await batchWriteContinuousNoticeValues(env,[{range:names[0],values:[['พักแก้ไฟล์']]},{range:names[1],values:[[time]]}],beforeDispatch,budget);
   else await batchWriteValues(env,[{range:names[0],values:[['พักแก้ไฟล์']]},{range:names[1],values:[[time]]}],beforeDispatch);
  }finally{budget?.releaseMutation();budget?.releasePost();}
- const before=seen.before,after=await read();if(!before||!stable()||!unchanged(before,after)||text(after.cells[0])!=='พักแก้ไฟล์'||text(after.cells[1])!==time)throw Error('STABLE_NOTICE_UNVERIFIED');
+ // A successful pause POST may exhaust Google's read quota for this window.
+ // Keep the same claim and retry only the post-write GET after one cooldown.
+ const pacedReadback=()=>stable()&&env.STABLE_SHEETS_PACING_ENABLED==='true'&&env.STABLE_RECOVERY_GATE_ENABLED==='false';
+ let after:Snapshot;
+ try{after=await read();}
+ catch(error){
+  if(!allowPacedReadbackRetry||!boundedMutation||!pacedReadback()||
+     !(error instanceof SheetsHttpError)||error.status!==429||(error.retryAfterSeconds??0)>65||
+     (budget&&budget.remaining<5)||!await claim(env,token))throw error;
+  await wait(65_000);
+  if(!pacedReadback()||!await claim(env,token)||!pacedReadback())throw Error('STABLE_NOTICE_UNVERIFIED');
+  after=await read();
+ }
+ const before=seen.before;if(!before||!stable()||!unchanged(before,after)||text(after.cells[0])!=='พักแก้ไฟล์'||text(after.cells[1])!==time)throw Error('STABLE_NOTICE_UNVERIFIED');
  if(authority)await verifyAuthority();
  const saved=await env.DB.prepare("UPDATE stable_workbook_claims SET notice_stamp=?,notice_identity=?,updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE spreadsheet_id=? AND operation_token=? AND state='HELD' AND notice_stamp IS NULL AND notice_identity IS NULL").bind(time,identity(after),env.GOOGLE_SPREADSHEET_ID,token).run();if(saved.success!==true||Number(saved.meta?.changes)!==1)throw Error('STABLE_NOTICE_UNCERTAIN');
  await wait(15000);

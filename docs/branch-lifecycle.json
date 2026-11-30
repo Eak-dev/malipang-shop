@@ -52,6 +52,14 @@
       "reason": "Phase2clears28integratedrefs,15ready after scoped handoff;13retained. Task branch observation is temporary; one-branch goal remains pending."
     },
     {
+      "issue": 385,
+      "mode": "MANAGED",
+      "primary_branch": "codex/refactor-pacing-suite",
+      "target_branch": "main",
+      "coordination_chat": "MaliPang Superpowers and Ponytail test refactor (Codex)",
+      "reason": "Reuse the pacing parity cases in both test profiles while retaining separate processes and candidate-only retry cases. DEV_OWNED scope for a separate test-tooling PR."
+    },
+    {
       "issue": 296,
       "title": "Recover the exact existing workbook claim for the pre-cutover Undo",
       "mode": "MANAGED",
@@ -279,6 +287,19 @@
       "status": "INTEGRATED",
       "observed_at": "2026-11-29T05:22:14Z",
       "reason": "PR #378 merged to 87e456fd078d9cd067a716f0b5a334a4614250f8. Exact release CI, A settlement and B production readback passed."
+    },
+    {
+      "scope": "remote",
+      "source": "canonical-github",
+      "branch": "codex/refactor-pacing-suite",
+      "source_sha": "776fc83ef20212f0c7d2a2f48ddd3dda9dbccd87",
+      "issues": [
+        385
+      ],
+      "pull_requests": [],
+      "status": "ACTIVE",
+      "observed_at": "2026-11-30T06:46:34Z",
+      "reason": "Reuse the pacing parity cases in both test profiles while retaining separate processes and candidate-only retry cases. Test commit observed on remote before this registry commit. Integrate through the dedicated PR to main after CI and owner review."
     },
     {
       "scope": "remote",

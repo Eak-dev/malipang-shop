@@ -1045,30 +1045,41 @@ test('normal 429 hold proves the old DAILY and releases after one lost-ack READY
  }
 });
 
-test('normal pause does one read-only cooldown after a post-write 429',async()=>{
+test('normal Production queue does one read-only cooldown after a post-write pause 429 without a publication budget',async()=>{
  const h=await fixture(),fetchBefore=globalThis.fetch,tokenBefore=googleAuth.getGoogleAccessToken;
- const pauseBefore=client.batchWriteContinuousNoticeValues,{ReviewRequestBudget}=require('../dist/sheets/review-request-budget.js');
- let posts=0,throttled=0,status='พร้อมแก้ไข',stamp='before',authorized=0;
+ const pauseBefore=client.batchWriteContinuousNoticeValues,begin=notice.beginStableNotice,end=notice.endStableNotice;
+ let posts=0,throttled=false,status='พร้อมแก้ไข',stamp='before',acked=0;
  const delays=[];
  const names=['MLP_DAILY_STATUS','MLP_DAILY_STATUS_TIME'];
  const namedRanges=names.map((name,i)=>({name,namedRangeId:'notice-'+i,range:{sheetId:1815870717,
   startRowIndex:0,endRowIndex:1,startColumnIndex:i+1,endColumnIndex:i+2}}));
  try{
-  Object.assign(h.env,{STABLE_SHEETS_PACING_ENABLED:'true',STABLE_RECOVERY_GATE_ENABLED:'false'});
+  h.sqlite.exec("DELETE FROM stable_workbook_claims; UPDATE sync_jobs SET status='PENDING',attempt_count=0,lease_token=NULL,lease_until=NULL");
+  Object.assign(h.env,{APP_ENV:'production',RUNTIME_MODE:'production',SHEETS_SYNC_ENABLED:'true',
+   STABLE_SHEETS_PACING_ENABLED:'true',STABLE_RECOVERY_GATE_ENABLED:'false',CONTINUOUS_PUBLICATION_ENABLED:'false',
+   STABLE_REDRIVE_HOLD_ENABLED:'true',JOB_QUEUE:{async send(){}}});
   googleAuth.getGoogleAccessToken=async()=> 'fixture';
+  notice.beginStableNotice=async(env,token,_wait,authorize,bounded,budget,allowReadbackRetry)=>{
+   assert.equal(bounded,true);assert.equal(budget,undefined);
+   return begin(env,token,async ms=>{delays.push(ms);},authorize,bounded,budget,allowReadbackRetry);
+  };
+  notice.endStableNotice=async(_env,_token,_bounded,before)=>before?.();
   client.batchWriteContinuousNoticeValues=async(_env,writes,before)=>{
    await before();posts++;status=writes[0].values[0][0];stamp=writes[1].values[0][0];
   };
   globalThis.fetch=async(url,req)=>{
    assert.equal(req.method??'GET','GET');
-   if(posts===1&&!throttled++){return new Response(null,{status:429,headers:{'Retry-After':'60'}});}
+   if(posts===1&&!throttled){throttled=true;return new Response(null,{status:429,headers:{'Retry-After':'60'}});}
    const data=[status,stamp].map((value,i)=>({startRow:0,startColumn:i+1,rowData:[{values:[{userEnteredValue:{stringValue:value}}]}]}));
    return Response.json({spreadsheetId:'book',namedRanges,sheets:[{properties:{sheetId:1815870717,title:'รายวัน',gridProperties:{rowCount:10,columnCount:25,frozenRowCount:1}},data}]});
   };
-  await notice.beginStableNotice(h.env,h.claim,async ms=>{delays.push(ms);},()=>{authorized++;},true,new ReviewRequestBudget(40));
-  assert.deepEqual(delays,[65_000,15_000]);assert.equal(posts,1);assert.equal(authorized,1);
-  assert.equal(h.sqlite.prepare('SELECT notice_stamp FROM stable_workbook_claims').get().notice_stamp,stamp);
- }finally{globalThis.fetch=fetchBefore;googleAuth.getGoogleAccessToken=tokenBefore;client.batchWriteContinuousNoticeValues=pauseBefore;h.close();}
+  await queueWorker.queue({queue:'malipang-jobs',messages:[{body:h.job,attempts:1,ack(){acked++;},retry(){assert.fail('unexpected recovery retry');}}]},h.env,{});
+  assert.deepEqual(delays,[65_000,15_000]);assert.equal(posts,1);assert.equal(acked,1);
+  assert.equal(h.sqlite.prepare('SELECT count(*) n FROM stable_workbook_claims').get().n,0);
+  const job=h.sqlite.prepare('SELECT status,last_error FROM sync_jobs').get();
+  assert.deepEqual({...job},{status:'PENDING',last_error:'STABLE_STAGE_CONTINUE'});
+  assert.equal(h.writes(),1);
+ }finally{globalThis.fetch=fetchBefore;googleAuth.getGoogleAccessToken=tokenBefore;client.batchWriteContinuousNoticeValues=pauseBefore;notice.beginStableNotice=begin;notice.endStableNotice=end;h.close();}
 });
 
 for(const mode of ['complete','report-changed','detail-changed','legacy-neighbor'])test(`historical admission on the normal queue: ${mode}`,async()=>{

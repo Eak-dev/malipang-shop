@@ -99,7 +99,7 @@ export async function stableNoticeStyleFingerprint(env:Env,identityValue:string,
   return env.DB===db&&scope(env)===initial?digest:null;
  }catch(error){if(strict)throw error;return null;}
 }
-export async function beginStableNotice(env:Env,token:string,wait:(ms:number)=>Promise<void>=ms=>new Promise(resolve=>setTimeout(resolve,ms)),onMutationAuthorized:()=>void|Promise<void>=()=>{},boundedMutation=false,budget?:ReviewRequestBudget):Promise<void>{
+export async function beginStableNotice(env:Env,token:string,wait:(ms:number)=>Promise<void>=ms=>new Promise(resolve=>setTimeout(resolve,ms)),onMutationAuthorized:()=>void|Promise<void>=()=>{},boundedMutation=false,budget?:ReviewRequestBudget,allowPacedReadbackRetry=false):Promise<void>{
  // The pre-image is read inside the dispatch fence, after authentication, so
  // a single read both proves the ready state and guards the write.
  const db=env.DB,initial=scope(env),stable=()=>env.DB===db&&scope(env)===initial,seen:{before?:Snapshot}={},time=stamp();
@@ -109,14 +109,15 @@ export async function beginStableNotice(env:Env,token:string,wait:(ms:number)=>P
  try{if(boundedMutation)await batchWriteContinuousNoticeValues(env,[{range:names[0],values:[['พักแก้ไฟล์']]},{range:names[1],values:[[time]]}],beforeDispatch,budget);else await batchWriteValues(env,[{range:names[0],values:[['พักแก้ไฟล์']]},{range:names[1],values:[[time]]}],beforeDispatch);}finally{budget?.releaseMutation();budget?.releasePost();}
  // A successful pause POST may exhaust Google's read quota for this window.
  // Keep the same claim and retry only the post-write GET after one cooldown.
+ const pacedReadback=()=>stable()&&env.STABLE_SHEETS_PACING_ENABLED==='true'&&env.STABLE_RECOVERY_GATE_ENABLED==='false';
  let after:Snapshot;
  try{after=await snapshot(env,budget);}
  catch(error){
-  if(!boundedMutation||env.STABLE_SHEETS_PACING_ENABLED!=='true'||env.STABLE_RECOVERY_GATE_ENABLED!=='false'||
+  if(!allowPacedReadbackRetry||!boundedMutation||!pacedReadback()||
      !(error instanceof SheetsHttpError)||error.status!==429||(error.retryAfterSeconds??0)>65||
-     (budget?.remaining??0)<4||!stable()||!await claim(env,token))throw error;
+     (budget&&budget.remaining<5)||!await claim(env,token))throw error;
   await wait(65_000);
-  if(!stable()||!await claim(env,token)||!stable())throw Error('STABLE_NOTICE_UNVERIFIED');
+  if(!pacedReadback()||!await claim(env,token)||!pacedReadback())throw Error('STABLE_NOTICE_UNVERIFIED');
   after=await snapshot(env,budget);
  }
  const before=seen.before;if(!before||!stable()||!unchanged(before,after)||text(after.cells[0])!=='พักแก้ไฟล์'||text(after.cells[1])!==time)throw Error('STABLE_NOTICE_UNVERIFIED');

@@ -9,6 +9,8 @@ const expense=/^exp_[A-Za-z0-9_-]{1,128}$/;
 const sha256=value=>createHash('sha256').update(value).digest('hex');
 const origin='https://malipang-backend-v5-2.eakkachai-dev.workers.dev';
 const mainUrl='https://api.github.com/repos/Eak-dev/malipang-shop/git/ref/heads/main';
+const probes=new Set(['PROBE','REPROBE']);
+const mutations=new Set(['ADMIT','RESUME']);
 
 class RecoveryStop extends Error{}
 const stop=reason=>{throw new RecoveryStop(`HISTORICAL_EXPENSE_${reason}`);};
@@ -19,13 +21,14 @@ export async function runHistoricalExpenseRecovery(env=process.env,send=fetch,{
  const sha=env.EXPECTED_SHA??'',action=env.HISTORICAL_EXPENSE_ACTION;
  const workerHash=env.EXPECTED_WORKER_VERSION_SHA256??'',proofDigest=env.HISTORICAL_EXPENSE_PROOF_SHA256??'';
  const position=Number(env.HISTORICAL_EXPENSE_POSITION);
- if(!['PROBE','ADMIT','INSPECT'].includes(action)||!/^[0-9a-f]{40}$/.test(sha)||env.GITHUB_SHA!==sha||
+ const probe=probes.has(action),mutation=mutations.has(action);
+ if((!probe&&!mutation&&!['INSPECT','RESUME_STATUS'].includes(action))||!/^[0-9a-f]{40}$/.test(sha)||env.GITHUB_SHA!==sha||
     env.GITHUB_REF!=='refs/heads/main'||env.GITHUB_RUN_ATTEMPT!=='1'||!hash.test(workerHash)||
     !Number.isInteger(position)||position<1||position>40||
     env.CONFIRMATION!==`OWNER APPROVES HISTORICAL EXPENSE ${action} ${sha.slice(0,7)}`||
     env.EXTERNAL_WRITERS_FENCED!=='true'||env.OWNER_SUPERVISING!=='true'||
-    (action==='PROBE'?proofDigest!=='':!hash.test(proofDigest))||
-    (action==='ADMIT'&&!/^[1-9][0-9]{0,19}$/.test(env.BACKUP_RUN_ID??'')))stop('INPUT_INVALID');
+    (probe?proofDigest!=='':!hash.test(proofDigest))||
+    (mutation&&!/^[1-9][0-9]{0,19}$/.test(env.BACKUP_RUN_ID??'')))stop('INPUT_INVALID');
  if(!env.GITHUB_TOKEN||!env.CLOUDFLARE_ACCOUNT_ID||!env.CLOUDFLARE_API_TOKEN||!env.MALIPANG_ADMIN_TOKEN)stop('ENV_INVALID');
  let cohort;
  try{cohort=JSON.parse(env.MALIPANG_HISTORICAL_EXPENSE_SCOPE??'');}catch{stop('SCOPE_INVALID');}
@@ -61,27 +64,28 @@ export async function runHistoricalExpenseRecovery(env=process.env,send=fetch,{
   return matches.length!==1||matches[0].type!=='plain_text'||matches[0].text!==value;
  }))stop('PROFILE_UNVERIFIED');
  let backup;
- if(action==='ADMIT'){
+ if(mutation){
   try{backup=await verifyBackup(env,send,HISTORICAL_BACKUP_MAX_AGE_MS);}catch{stop('BACKUP_UNVERIFIED');}
   if(!historicalBackupFresh(backup,now()))stop('BACKUP_UNVERIFIED');
  }
  await wait(65_000);
  await assertMain();
  if(await readWorker()!==served)stop('WORKER_CHANGED');
- if(action==='ADMIT'&&!historicalBackupFresh(backup,now()))stop('BACKUP_UNVERIFIED');
- const unknown={outcome:action==='PROBE'?'HELD':'ADMISSION_UNKNOWN'};
+ if(mutation&&!historicalBackupFresh(backup,now()))stop('BACKUP_UNVERIFIED');
+ const unknown={outcome:probe?'HELD':'ADMISSION_UNKNOWN'};
  try{
   const r=await send(origin+'/admin/stable-sync/historical-expense-recovery',{
    method:'POST',headers:{authorization:`Bearer ${env.MALIPANG_ADMIN_TOKEN}`,'content-type':'application/json','x-malipang-expected-worker-version':served},
    redirect:'error',signal:AbortSignal.timeout(240_000),
-   body:JSON.stringify({action,expenseId:target,scope,externalWritersFenced:true,ownerSupervising:true,...(action==='PROBE'?{}:{proofDigest})}),
+   body:JSON.stringify({action,expenseId:target,scope,externalWritersFenced:true,ownerSupervising:true,...(probe?{}:{proofDigest})}),
   });
   const body=await r.json();
   if(body?.servedVersion!==served)return unknown;
   if(r.status===409&&body.ok===false&&body.outcome==='HELD')return {outcome:'HELD'};
   if(!r.ok||body.ok!==true||await readWorker()!==served)return unknown;
-  if(body.outcome==='ADMITTED')return {outcome:'ADMITTED'};
-  if(action==='PROBE'&&body.outcome==='READY'&&hash.test(body.proofDigest??''))return {outcome:'READY',proofDigest:body.proofDigest};
+  if(['PROBE','ADMIT','INSPECT'].includes(action)&&body.outcome==='ADMITTED')return {outcome:'ADMITTED'};
+  if(['RESUME','RESUME_STATUS'].includes(action)&&body.outcome==='RESUMED')return {outcome:'RESUMED'};
+  if(probe&&body.outcome==='READY'&&hash.test(body.proofDigest??''))return {outcome:'READY',proofDigest:body.proofDigest};
  }catch{/* A lost acknowledgment is recovered by inspecting the durable admission. */}
  return unknown;
 }

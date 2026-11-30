@@ -1,6 +1,6 @@
 import type {Env,SheetsSyncJob} from '../types';
 import {normalNoticeHandoffEnabled,hasNormalNoticeHandoff,finishFinalNormalStage} from './continuous-normal-notice-handoff';
-import {readStableExpenseSource} from './stable-expense-source';
+import {historicalExpensePreflightReviewReason,readStableExpenseSource} from './stable-expense-source';
 import {planStableExpenseProjections} from './stable-expense-projection-plan';
 import {writeNewExpenseLedgerUnderClaim} from './stable-expense-ledger-writer';
 import {StableDailyCapacityError,StableDailyPreflightReviewError,writeNewDailyUnderClaim} from './stable-daily-writer';
@@ -212,7 +212,12 @@ export async function runStableExpenseJob(env:Env,job:SheetsSyncJob,lease:string
    }
   }catch(error){
    if(historicalAdmission){
-    if(await holdUnwrittenExpenseReview(env,job,lease,claim,'HISTORICAL_EXPENSE_PREFLIGHT_UNVERIFIED','PREFLIGHT',source.revision))return 'JOB_REVIEW';
+    if(await holdUnwrittenExpenseReview(env,job,lease,claim,historicalExpensePreflightReviewReason,'PREFLIGHT',source.revision)){
+     const code=error instanceof InsertDailyPreflightReviewError||error instanceof InsertDailyDefiniteFailure?error.reason:
+      error instanceof Error&&/^(?:INSERT_DAILY_|ATOMIC_DAILY_)[A-Z_]{1,55}$/.test(error.message)?error.message:'PREFLIGHT_UNCLASSIFIED';
+     console.warn('historical-expense-preflight-hold',code);
+     return 'JOB_REVIEW';
+    }
     throw error;
    }
    if(error instanceof InsertDailyPreflightReviewError){

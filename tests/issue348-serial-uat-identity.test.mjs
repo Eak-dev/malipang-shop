@@ -62,7 +62,7 @@ test('the UAT Worker profile has no public routes and only a placeholder UAT bin
     migrations_dir: 'migrations-uat',
   }]);
   assert.deepEqual(config.vars, { ISSUE348_UAT_IDENTITY_ENABLED: 'false', ISSUE348_UAT_SEED_ENABLED: 'false', ISSUE348_UAT_OPEN_ENABLED: 'false',
-    ISSUE348_UAT_ORIGIN_ENABLED: 'false', ISSUE348_UAT_VIEWS_ENABLED: 'false' });
+    ISSUE348_UAT_ORIGIN_ENABLED: 'false', ISSUE348_UAT_VIEWS_ENABLED: 'false', ISSUE348_UAT_CUTOVER_START_ENABLED: 'false' });
   assert.deepEqual(config.version_metadata, { binding: 'CF_VERSION_METADATA' });
 });
 

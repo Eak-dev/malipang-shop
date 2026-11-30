@@ -121,7 +121,7 @@ test('UAT VIEWS reads exact whole-tab ranges under authority and checks metadata
 
 function adoption(t){
   const h=expenseSqlite();t.after(()=>h.close());
-  for(const name of ['0002_issue348_serial_uat_binding_guard.sql','0004_issue348_uat_view_approval.sql']){
+  for(const name of ['0002_issue348_serial_uat_binding_guard.sql','0004_issue348_uat_view_approval.sql','0005_issue348_uat_cutover_start.sql']){
     const migration=new URL(`../migrations-uat/${name}`,import.meta.url);
     h.sqlite.exec(readFileSync(migration,'utf8'));
   }
@@ -139,7 +139,14 @@ function adoption(t){
     VALUES(?,?,'HELD','now','now')`).run(book,claim);
   h.sqlite.prepare(`INSERT INTO continuous_cutover_operator(spreadsheet_id,operation_token,origin,state,created_at,updated_at)
     VALUES(?,?,'NEW','STARTING','now','now')`).run(book,claim);
+  const startDigest='e'.repeat(64),now="strftime('%Y-%m-%dT%H:%M:%fZ','now')";
+  h.sqlite.prepare(`INSERT INTO issue348_uat_cutover_start_approvals(worker_version,operation_token,binding_sha256,writer_sha256,
+    isolation_evidence_sha256,notice_sheet_id,expires_at) VALUES(?,?,?,?,?,8,?)`)
+    .run(version,claim,binding,sha([namespace,'cutover-start-writer',writer]),startDigest,new Date(Date.now()+300_000).toISOString());
+  h.sqlite.prepare(`INSERT INTO issue348_uat_cutover_starts(operation_token,worker_version,isolation_evidence_sha256,created_at)
+    VALUES(?,?,?,${now})`).run(claim,version,startDigest);
   h.sqlite.prepare('UPDATE stable_workbook_claims SET notice_stamp=?,notice_identity=? WHERE operation_token=?').run(stamp,identity,claim);
+  h.sqlite.prepare(`UPDATE issue348_uat_cutover_starts SET notice_stamp=?,notice_identity=?,held_at=${now} WHERE operation_token=?`).run(stamp,identity,claim);
   h.sqlite.prepare("UPDATE continuous_cutover_operator SET state='HELD' WHERE operation_token=?").run(claim);
   const workerEnv={UAT_DB:h.DB,ISSUE348_UAT_IDENTITY_ENABLED:'true',ISSUE348_UAT_IDENTITY_TOKEN:token,
     ISSUE348_UAT_D1_ID:database,ISSUE348_UAT_SPREADSHEET_ID:book,CF_VERSION_METADATA:{id:version},
@@ -182,6 +189,21 @@ test('prepared UAT VIEWS requires a version-bound owner digest and leaves no att
   assert.equal(rejected.status,409);
   assert.equal(read.mock.callCount(),1);
   assert.equal(h.sqlite.prepare('SELECT count(*) AS n FROM continuous_report_cutover_attempts').get().n,0);
+});
+
+test('prepared UAT VIEWS requires the retained START pause to match the same held claim',async t=>{
+  const h=adoption(t),read=mockSheetProof(t,h);h.grant();
+  h.sqlite.prepare("UPDATE stable_workbook_claims SET notice_stamp='changed' WHERE operation_token=?").run(h.claim);
+  assert.equal((await h.request('probe')).status,409);
+  assert.equal(read.mock.callCount(),0);
+  assert.equal(h.sqlite.prepare('SELECT count(*) AS n FROM continuous_report_cutover_attempts').get().n,0);
+});
+
+test('prepared UAT VIEWS rejects missing START receipt protection before any provider read',async t=>{
+  const h=adoption(t),read=mockSheetProof(t,h);h.grant();
+  h.sqlite.exec('DROP TRIGGER issue348_uat_cutover_start_record_pause');
+  assert.equal((await h.request('probe')).status,409);
+  assert.equal(read.mock.callCount(),0);
 });
 
 test('prepared UAT VIEWS records one receipt and recovers the exact digest after a lost D1 acknowledgement',async t=>{

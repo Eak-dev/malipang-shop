@@ -1,6 +1,7 @@
 import {continuousSheetsReadPolicy} from '../sheets/client';
 import type {Env} from '../types';
-import {beginStableNotice,stableNoticePaused} from '../sheets/stable-edit-notice';
+import {beginStableNotice,stableNoticePaused,type ScopedNoticeAuthority,type VerifiedPause} from '../sheets/stable-edit-notice';
+import {ReviewRequestBudget} from '../sheets/review-request-budget';
 import {releaseContinuousCutoverNotice} from './continuous-cutover-notice';
 import {stableWorkbookClaimOwned} from '../sheets/stable-workbook-claim';
 import {bootstrapContinuousReportViews} from '../sheets/report-view-bootstrap';
@@ -10,10 +11,13 @@ import {continuousDailyCutoverStatements} from '../sheets/continuous-daily-cutov
 import {batchGetSheetFormulaValues,getSpreadsheetSheetProperties} from '../sheets/client';
 import {columnName} from '../sheets/daily-expense';
 import {STABLE_DAILY_REVIEW_REASONS} from '../sheets/stable-daily-writer';
+import {pilotUuid} from './serial-pilot-identity';
 
 type OperatorEnv=Env & {CONTINUOUS_CUTOVER_OPERATOR_ENABLED?:string;CONTINUOUS_CUTOVER_PREWRITE_REVIEW_ENABLED?:string;CONTINUOUS_CUTOVER_REVIEW_FINGERPRINT?:string;CONTINUOUS_REPORT_CUTOVER_ENABLED?:string;CONTINUOUS_RAW_VIEW_ID?:string;CONTINUOUS_DETAIL_VIEW_ID?:string};
 type Action='START'|'START_REVIEW'|'RECONCILE_VIEWS'|'VIEWS'|'DAILY_J'|'REPORTS'|'ACTIVATE'|'RELEASE';
 type Marker={operation_token:string;state:string};
+export type ScopedCutoverStart={operationToken:string;notice:ScopedNoticeAuthority;admit:D1PreparedStatement;
+ record:D1PreparedStatement;hold:(pause:VerifiedPause)=>D1PreparedStatement[]};
 const integrity="(SELECT count(*) FROM sqlite_master WHERE type='trigger' AND tbl_name='continuous_cutover_operator' AND name IN ('continuous_operator_insert','continuous_operator_update','continuous_operator_no_delete','continuous_operator_no_replace'))=4";
 const noUnknown="NOT EXISTS(SELECT 1 FROM stable_projection_writes p WHERE p.spreadsheet_id=? AND p.state<>'VERIFIED') AND NOT EXISTS(SELECT 1 FROM stable_expense_cancellation_writes p WHERE p.spreadsheet_id=? AND p.state<>'VERIFIED')";
 const hash=async(x:string)=>Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',new TextEncoder().encode(x))),b=>b.toString(16).padStart(2,'0')).join('');
@@ -33,19 +37,31 @@ const dailyReviewReasons=STABLE_DAILY_REVIEW_REASONS.map(quote).join(',');
 function enabled(env:OperatorEnv):boolean{return env.CONTINUOUS_CUTOVER_OPERATOR_ENABLED==='true'&&env.CONTINUOUS_REPORT_CUTOVER_ENABLED==='true'&&env.STABLE_PHASE1_ENABLED==='true'&&env.STABLE_RECOVERY_GATE_ENABLED==='true'&&env.STABLE_SHEETS_PACING_ENABLED==='true'&&[undefined,'','false'].includes(env.CONTINUOUS_DAILY_ENABLED)&&!!env.GOOGLE_SPREADSHEET_ID;}
 const scope=(e:OperatorEnv)=>JSON.stringify([e.GOOGLE_SPREADSHEET_ID,e.GOOGLE_SERVICE_ACCOUNT_EMAIL,e.GOOGLE_PRIVATE_KEY_BASE64,e.EXTERNAL_API_TIMEOUT_MS,e.CONTINUOUS_CUTOVER_OPERATOR_ENABLED,e.CONTINUOUS_CUTOVER_PREWRITE_REVIEW_ENABLED,e.CONTINUOUS_CUTOVER_REVIEW_FINGERPRINT,e.CONTINUOUS_REPORT_CUTOVER_ENABLED,e.STABLE_PHASE1_ENABLED,e.STABLE_RECOVERY_GATE_ENABLED,e.STABLE_SHEETS_PACING_ENABLED,e.CONTINUOUS_DAILY_ENABLED,e.SHEET_EXPENSE_DAILY,e.SHEET_EXPENSE_RAW,e.SHEET_PURCHASE_DETAILS,e.CONTINUOUS_DAILY_SHEET,e.CONTINUOUS_DAILY_SHEET_ID,e.CONTINUOUS_RAW_SHEET,e.CONTINUOUS_RAW_SHEET_ID,e.CONTINUOUS_DETAIL_SHEET,e.CONTINUOUS_DETAIL_SHEET_ID,e.CONTINUOUS_RAW_VIEW_ID,e.CONTINUOUS_DETAIL_VIEW_ID]);
 async function marker(env:OperatorEnv):Promise<Marker|null>{return env.DB.prepare(`SELECT operation_token,state FROM continuous_cutover_operator WHERE spreadsheet_id=? AND ${integrity}`).bind(env.GOOGLE_SPREADSHEET_ID).first<Marker>();}
-async function move(env:OperatorEnv,token:string,from:string,to:string):Promise<void>{
- const r=await env.DB.prepare(`UPDATE continuous_cutover_operator SET state=?,updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE spreadsheet_id=? AND operation_token=? AND state=? AND ${integrity} AND EXISTS(SELECT 1 FROM stable_workbook_claims c WHERE c.spreadsheet_id=continuous_cutover_operator.spreadsheet_id AND c.operation_token=continuous_cutover_operator.operation_token AND c.state='HELD')`).bind(to,env.GOOGLE_SPREADSHEET_ID,token,from).run();
+async function move(env:OperatorEnv,token:string,from:string,to:string,guards?:D1PreparedStatement[]):Promise<void>{
+ const update=env.DB.prepare(`UPDATE continuous_cutover_operator SET state=?,updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE spreadsheet_id=? AND operation_token=? AND state=? AND ${integrity} AND EXISTS(SELECT 1 FROM stable_workbook_claims c WHERE c.spreadsheet_id=continuous_cutover_operator.spreadsheet_id AND c.operation_token=continuous_cutover_operator.operation_token AND c.state='HELD')`).bind(to,env.GOOGLE_SPREADSHEET_ID,token,from);
+ if(guards){
+  const result=await env.DB.batch([...guards,update,env.DB.prepare("SELECT CASE WHEN changes()=1 THEN 1 ELSE json_extract('invalid','$') END AS ok")]);
+  if(result.length!==guards.length+2||result.some(r=>r.success!==true))throw Error('CUTOVER_OPERATOR_STATE_UNCERTAIN');
+  return;
+ }
+ const r=await update.run();
  if(r.success!==true||r.meta?.changes!==1)throw Error('CUTOVER_OPERATOR_STATE_UNCERTAIN');
 }
-async function retain(env:OperatorEnv,token:string,from:string):Promise<void>{
+async function retain(env:OperatorEnv,token:string,from:string,scopedStart=false):Promise<void>{
  try{await move(env,token,from,'REVIEW');}catch{/* An in-flight state itself blocks retry. */}
- try{await env.DB.prepare("UPDATE stable_workbook_claims SET state='REVIEW',phase='OPERATION',review_reason='CONTINUOUS_CUTOVER_REVIEW',updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE spreadsheet_id=? AND operation_token=? AND state='HELD'").bind(env.GOOGLE_SPREADSHEET_ID,token).run();}catch{/* HELD is also a fence. */}
+ // A scoped START's commit may have moved the operator to HELD before the
+ // acknowledgement was lost. Retain its verified claim in that case.
+ const unsettled=scopedStart?` AND EXISTS(SELECT 1 FROM continuous_cutover_operator o
+   WHERE o.spreadsheet_id=stable_workbook_claims.spreadsheet_id AND o.operation_token=stable_workbook_claims.operation_token
+     AND o.state IN ('STARTING','REVIEW'))`:'';
+ try{await env.DB.prepare("UPDATE stable_workbook_claims SET state='REVIEW',phase='OPERATION',review_reason='CONTINUOUS_CUTOVER_REVIEW',updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE spreadsheet_id=? AND operation_token=? AND state='HELD'"+unsettled).bind(env.GOOGLE_SPREADSHEET_ID,token).run();}catch{/* HELD is also a fence. */}
 }
-async function start(env:OperatorEnv):Promise<void>{
- const db=env.DB,book=env.GOOGLE_SPREADSHEET_ID!,token=crypto.randomUUID(),initial=scope(env);
+async function start(env:OperatorEnv,restricted?:ScopedCutoverStart):Promise<void>{
+ const db=env.DB,book=env.GOOGLE_SPREADSHEET_ID!,token=restricted?.operationToken??crypto.randomUUID(),initial=scope(env);
  // The insert is atomic with the operator marker. It can never adopt, delete,
  // or change an existing claim, including the incident's original REVIEW.
  const results=await db.batch([
+  ...(restricted?[restricted.admit]:[]),
   db.prepare(`INSERT INTO stable_workbook_claims(spreadsheet_id,operation_token,state,created_at,updated_at)
    SELECT ?,?,'HELD',strftime('%Y-%m-%dT%H:%M:%fZ','now'),strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE ${integrity}
    AND NOT EXISTS(SELECT 1 FROM stable_workbook_claims WHERE spreadsheet_id=?)
@@ -56,11 +72,23 @@ async function start(env:OperatorEnv):Promise<void>{
    AND NOT EXISTS(SELECT 1 FROM staff_config_sync_outbox WHERE status='PROCESSING')
    AND NOT EXISTS(SELECT 1 FROM continuous_report_cutover_attempts WHERE spreadsheet_id=?) AND ${noUnknown}`).bind(book,token,book,book,book,book,book,book,book),
   db.prepare("INSERT INTO continuous_cutover_operator(spreadsheet_id,operation_token,origin,state,created_at,updated_at) SELECT ?,?,'NEW','STARTING',strftime('%Y-%m-%dT%H:%M:%fZ','now'),strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE EXISTS(SELECT 1 FROM stable_workbook_claims WHERE spreadsheet_id=? AND operation_token=? AND state='HELD')").bind(book,token,book,token),
-  db.prepare("SELECT CASE WHEN changes()=1 THEN 1 ELSE json_extract('invalid-json','$') END AS ok")
+  db.prepare("SELECT CASE WHEN changes()=1 THEN 1 ELSE json_extract('invalid-json','$') END AS ok"),
+  ...(restricted?[restricted.record,db.prepare("SELECT CASE WHEN changes()=1 THEN 1 ELSE json_extract('invalid-json','$') END AS ok")]:[]),
  ]);
  if(env.DB!==db||scope(env)!==initial||!results.every(x=>x.success===true))throw Error('CUTOVER_OPERATOR_START_UNCERTAIN');
- try{await beginStableNotice(env,token,undefined,undefined,true);if(env.DB!==db||scope(env)!==initial||!await stableWorkbookClaimOwned(env,token))throw Error('CUTOVER_OPERATOR_NOTICE_UNVERIFIED');await move(env,token,'STARTING','HELD');}
- catch(error){await retain(env,token,'STARTING');throw error;}
+ try{
+  const budget=restricted?new ReviewRequestBudget(16,'invocation'):undefined;
+  const pause=await beginStableNotice(env,token,undefined,undefined,true,budget,restricted?.notice);
+  if(env.DB!==db||scope(env)!==initial)throw Error('CUTOVER_OPERATOR_NOTICE_UNVERIFIED');
+  if(restricted){
+   if(!pause||!await restricted.notice.authorize()||env.DB!==db||scope(env)!==initial)throw Error('CUTOVER_OPERATOR_NOTICE_UNVERIFIED');
+   await move(env,token,'STARTING','HELD',restricted.hold(pause));
+  }else{
+   if(!await stableWorkbookClaimOwned(env,token))throw Error('CUTOVER_OPERATOR_NOTICE_UNVERIFIED');
+   await move(env,token,'STARTING','HELD');
+  }
+ }
+ catch(error){await retain(env,token,'STARTING',Boolean(restricted));throw error;}
 }
 type ReviewClaim={operation_token:string;notice_stamp:string;notice_identity:string;created_at:string;phase:string;review_reason:string};
 /** The fingerprint is pinned out of band after verifying the exact deployed
@@ -146,9 +174,11 @@ async function stageReady(env:OperatorEnv,action:Exclude<Action,'START'|'START_R
  * inventory external consumers or grant production release by itself. Those must be
  * verified independently before enabling this feature flag. Each mutation has
  * an operator-owned durable in-flight state and is never automatically retried. */
-export async function operateContinuousCutover(env:OperatorEnv,action:unknown,expenseIds?:unknown):Promise<{action:Action;ok:true}>{
+export async function operateContinuousCutover(env:OperatorEnv,action:unknown,expenseIds?:unknown,restrictedStart?:ScopedCutoverStart):Promise<{action:Action;ok:true}>{
  if(!enabled(env)||!['START','START_REVIEW','RECONCILE_VIEWS','VIEWS','DAILY_J','REPORTS','ACTIVATE','RELEASE'].includes(String(action)))throw Error('CUTOVER_OPERATOR_DISABLED');
- const a=action as Action,db=env.DB,initial=scope(env);if(a==='START'){await start(env);return{action:a,ok:true};}if(a==='START_REVIEW'){await startPrewriteReview(env);return{action:a,ok:true};}if(a==='RECONCILE_VIEWS'){await reconcileContinuousViewsIncident(env);return{action:a,ok:true};}
+ const a=action as Action,db=env.DB,initial=scope(env);
+ if(restrictedStart&&(a!=='START'||env.APP_ENV!=='uat'||env.RUNTIME_MODE!=='shadow'||!pilotUuid.test(restrictedStart.operationToken)))throw Error('CUTOVER_OPERATOR_DISABLED');
+ if(a==='START'){await start(env,restrictedStart);return{action:a,ok:true};}if(a==='START_REVIEW'){await startPrewriteReview(env);return{action:a,ok:true};}if(a==='RECONCILE_VIEWS'){await reconcileContinuousViewsIncident(env);return{action:a,ok:true};}
  if(a==='ACTIVATE'&&(!Array.isArray(expenseIds)||expenseIds.length!==2||expenseIds[0]===expenseIds[1]||expenseIds.some(x=>typeof x!=='string'||!/^exp_[A-Za-z0-9_-]{1,128}$/.test(x))))throw Error('CUTOVER_RECEIPTS_INVALID');
  const record=await marker(env);if(!record||record.state!=='HELD'||!await stableWorkbookClaimOwned(env,record.operation_token)||env.DB!==db||scope(env)!==initial)throw Error('CUTOVER_OPERATOR_NOT_HELD');
  if(!await stageReady(env,a)||env.DB!==db||scope(env)!==initial)throw Error('CUTOVER_STAGE_NOT_READY');

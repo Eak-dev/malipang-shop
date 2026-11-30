@@ -4,8 +4,9 @@ import { seedSerialUatExpense } from './issue348-serial-seed';
 import { controlUatFixtureRound } from './issue348-serial-round';
 import { controlUatOrigin, type OriginAction } from './issue348-serial-origin';
 import { controlUatViews, viewsActions, type UatViewsEnv } from './issue348-serial-views';
+import { controlUatCutoverStart, cutoverStartPath, type UatCutoverStartEnv } from './issue348-serial-cutover-start';
 
-interface IdentityEnv extends UatViewsEnv {
+interface IdentityEnv extends UatCutoverStartEnv, UatViewsEnv {
   ISSUE348_UAT_IDENTITY_ENABLED?: string;
   ISSUE348_UAT_IDENTITY_TOKEN?: string;
   ISSUE348_UAT_SEED_ENABLED?: string;
@@ -140,7 +141,8 @@ export default {
   async fetch(request: Request, env: IdentityEnv): Promise<Response> {
     const path = new URL(request.url).pathname;
     const action = actions.get(path),viewsAction=viewsActions.get(path);
-    if (!action && !viewsAction && !['/round-identity/claim', '/round-identity/read'].includes(path)) {
+    const recoverStart=path===`${cutoverStartPath}/read`,cutoverStart=path===cutoverStartPath||recoverStart;
+    if (!action && !viewsAction && !cutoverStart && !['/round-identity/claim', '/round-identity/read'].includes(path)) {
       return reply(404, { error: 'NOT_FOUND' });
     }
     if (request.method !== 'POST') return reply(405, { error: 'METHOD_NOT_ALLOWED' });
@@ -151,6 +153,15 @@ export default {
     if (!authorized(request, token)) return reply(401, { error: 'UNAUTHORIZED' });
 
     const binding = request.headers.get('x-uat-binding-sha256') ?? '';
+    if (cutoverStart) {
+      if (!digest.test(binding)) return reply(400,{error:'CUTOVER_START_INPUT_INVALID'});
+      try {
+        const result=await controlUatCutoverStart(recoverStart,env,request,binding);
+        return reply(result.status,result.body);
+      } catch {
+        return reply(503,{error:'CUTOVER_START_UNVERIFIED'});
+      }
+    }
     if (viewsAction) {
       if (!digest.test(binding)) return reply(400, { error: 'VIEWS_INPUT_INVALID' });
       try {

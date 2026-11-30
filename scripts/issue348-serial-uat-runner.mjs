@@ -60,15 +60,18 @@ function runnerIdentity(env) {
 
 const viewActions = new Map([['PROBE_VIEWS','probe'],['ADOPT_VIEWS','adopt'],['RECOVER_VIEWS','read']]);
 
-async function runViews(operation, env, fetchImpl) {
+function cutoverScope(env){
   const {origin,headers}=runnerBinding(env);
-  const {ISSUE348_UAT_WORKER_VERSION:version, ISSUE348_UAT_CUTOVER_OPERATION:claim,
-    ISSUE348_UAT_VIEWS_MANIFEST_SHA256:manifest}=env;
-  if(!uuid.test(version??'')||!uuid.test(claim??'')||((operation!=='probe'||manifest)&&!digest.test(manifest??''))) {
-    throw new IdentityError('INPUT_INVALID');
-  }
-  const scopedHeaders={...headers,'x-uat-worker-version':version,'x-uat-cutover-operation':claim,
-    ...(manifest?{'x-uat-manifest-sha256':manifest}:{})};
+  const {ISSUE348_UAT_WORKER_VERSION:version, ISSUE348_UAT_CUTOVER_OPERATION:claim}=env;
+  if(!uuid.test(version??'')||!uuid.test(claim??''))throw new IdentityError('INPUT_INVALID');
+  return {origin,version,headers:{...headers,'x-uat-worker-version':version,'x-uat-cutover-operation':claim}};
+}
+
+async function runViews(operation, env, fetchImpl) {
+  const {origin,version,headers}=cutoverScope(env);
+  const manifest=env.ISSUE348_UAT_VIEWS_MANIFEST_SHA256;
+  if((operation!=='probe'||manifest)&&!digest.test(manifest??''))throw new IdentityError('INPUT_INVALID');
+  const scopedHeaders={...headers,...(manifest?{'x-uat-manifest-sha256':manifest}:{})};
   const request=async path=>{
     const response=await fetchImpl(`${origin}/workbook-cutover/views/${path}`,{method:'POST',redirect:'error',
       signal:AbortSignal.timeout(path==='read'?15000:240000),headers:scopedHeaders});
@@ -96,7 +99,35 @@ async function runViews(operation, env, fetchImpl) {
   return read();
 }
 
+async function runCutoverStart(readOnly, env, fetchImpl){
+  const {origin,version,headers}=cutoverScope(env);
+  const request=async read=>{
+    const response=await fetchImpl(origin+'/workbook-cutover/start'+(read?'/read':''),{method:'POST',redirect:'error',
+      signal:AbortSignal.timeout(read?15000:240000),headers});
+    if(response.status===401||response.status===403)throw new IdentityError('AUTH_DENIED');
+    const result=await response.json();
+    if(!response.ok){
+      const rejected=['BINDING_CONFLICT','WORKER_VERSION_MISMATCH','CUTOVER_START_NOT_READY','CUTOVER_START_INPUT_INVALID'];
+      throw new IdentityError(rejected.includes(result?.error)?result.error:'CUTOVER_START_UNVERIFIED');
+    }
+    if(result?.workerVersion!==version||!(result.state==='HELD'||read&&['STARTING','REVIEW'].includes(result.state))){
+      throw new IdentityError('CUTOVER_START_UNVERIFIED');
+    }
+    return {state:result.state};
+  };
+  if(!readOnly){
+    try{return await request(false);}
+    catch(error){if(error instanceof IdentityError&&error.code!=='CUTOVER_START_UNVERIFIED')throw error;}
+  }
+  try{return await request(true);}
+  catch(error){
+    if(error instanceof IdentityError&&error.code!=='CUTOVER_START_UNVERIFIED')throw error;
+    throw new IdentityError('CUTOVER_START_UNKNOWN');
+  }
+}
+
 export async function runSerialUatIdentity(action, env, fetchImpl = fetch) {
+  if(action==='START_CUTOVER'||action==='RECOVER_CUTOVER_START')return runCutoverStart(action==='RECOVER_CUTOVER_START',env,fetchImpl);
   const viewOperation=viewActions.get(action);
   if(viewOperation)return runViews(viewOperation,env,fetchImpl);
   const originActions = ['INSPECT_ORIGIN', 'PROBE_ORIGIN', 'SETTLE_ORIGIN', 'RECOVER_SETTLE'];

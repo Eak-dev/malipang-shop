@@ -69,12 +69,12 @@
     },
     {
       "issue": 296,
-      "title": "Recover the exact existing workbook claim for the pre-cutover Undo",
+      "title": "Recover confirmed historical expense report jobs after the continuous cutover",
       "mode": "MANAGED",
-      "primary_branch": "codex/fix-issue296-exact-undo-claim-recovery",
+      "primary_branch": "codex/fix-issue296-historical-report-recovery",
       "target_branch": "main",
       "coordination_chat": "[ผู้ประสานงาน] MaliPang ทีม Dev/QA",
-      "reason": "Scoped #296 AUTO_RELEASE. PR #382 merged containment, and PR #383 is the single primary for the separately verified recovery of the retained claim."
+      "reason": "DEV_OWNED recovery for the exact confirmed historical report cohort. Review in a dedicated PR to main. Merge and Production activation are separately authorized."
     },
     {
       "issue": 299,
@@ -132,32 +132,58 @@
     {
       "scope": "remote",
       "source": "canonical-github",
+      "branch": "codex/fix-issue296-historical-report-recovery",
+      "source_sha": "052fc69e92fae97b4b3450af8e97a247d4ca5e51",
+      "issues": [
+        296
+      ],
+      "pull_requests": [],
+      "status": "ACTIVE",
+      "observed_at": "2026-11-30T10:57:13Z",
+      "reason": "Code commit observed on the canonical remote and in the coordination worktree before this registration. Integrate through a dedicated PR to main after CI and owner review."
+    },
+    {
+      "scope": "local",
+      "source": "issue348-sealed-advance-receipt",
+      "branch": "codex/fix-issue296-historical-report-recovery",
+      "source_sha": "052fc69e92fae97b4b3450af8e97a247d4ca5e51",
+      "issues": [
+        296
+      ],
+      "pull_requests": [],
+      "status": "ACTIVE",
+      "observed_at": "2026-11-30T10:57:13Z",
+      "reason": "Code commit observed on the canonical remote and in the coordination worktree before this registration. Integrate through a dedicated PR to main after CI and owner review."
+    },
+    {
+      "scope": "remote",
+      "source": "canonical-github",
       "branch": "codex/fix-issue296-exact-undo-claim-recovery",
-      "source_sha": "f75c9debf390eeb1754d28a86606df10bb72cedf",
+      "source_sha": "840690c70e0e830fd78ad097eae018f27f35a079",
       "issues": [
         296
       ],
       "pull_requests": [
         383
       ],
-      "status": "ACTIVE",
-      "observed_at": "2026-11-29T21:49:49Z",
-      "reason": "Observed PR #383 for the retained Undo claim from canonical main e3fe230510c654f77d7183dc9d36843cf5c265f3; for this SHA release still needs CI, UAT gates and a current owner fence."
+      "status": "INTEGRATED",
+      "observed_at": "2026-11-30T10:57:13Z",
+      "reason": "Observed exact PR #383 head integrated by 9c79d9077c0d60e7d068836be1a7a0c93cbc6493. The branch retains its source commit."
     },
     {
       "scope": "local",
       "source": "issue348-sealed-advance-receipt",
       "branch": "codex/fix-issue296-exact-undo-claim-recovery",
-      "source_sha": "f75c9debf390eeb1754d28a86606df10bb72cedf",
+      "source_sha": "840690c70e0e830fd78ad097eae018f27f35a079",
       "issues": [
         296
       ],
       "pull_requests": [
         383
       ],
-      "status": "ACTIVE",
-      "observed_at": "2026-11-29T21:49:49Z",
-      "reason": "Observed PR #383 for the retained Undo claim from canonical main e3fe230510c654f77d7183dc9d36843cf5c265f3; for this SHA release still needs CI, UAT gates and a current owner fence."
+      "status": "INTEGRATED",
+      "observed_at": "2026-11-30T10:57:13Z",
+      "reason": "Observed exact PR #383 head integrated by 9c79d9077c0d60e7d068836be1a7a0c93cbc6493. The branch retains its source commit."
     },
     {
       "scope": "remote",

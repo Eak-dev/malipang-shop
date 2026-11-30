@@ -43,9 +43,7 @@ export function parseUatFinalizePath(requestPath:string){
   return match?{stage:match[1] as Stage,action:match[2] as Action}:null;
 }
 
-async function readState(context:{db:D1Database;book:string;claim:string;binding:string;stage:Stage;proof:string}):Promise<State|null>{
-  const {db,book,claim,binding,stage,proof}=context;
-  const row=await db.prepare(`SELECT CASE WHEN f.action='ACTIVATE' THEN 'ACTIVE'
+export const uatCutoverFinalReceiptSql=`SELECT CASE WHEN f.action='ACTIVATE' THEN 'ACTIVE'
       WHEN n.state='VERIFIED' AND o.state='COMPLETE' AND c.spreadsheet_id IS NULL THEN 'RELEASED'
       WHEN n.state='IN_FLIGHT' AND o.state='RELEASING' AND c.operation_token=f.claim_token AND c.state='HELD'
         AND c.notice_stamp=s.notice_stamp AND c.notice_identity=s.notice_identity THEN 'IN_FLIGHT' END AS state
@@ -58,7 +56,11 @@ async function readState(context:{db:D1Database;book:string;claim:string;binding
       AND n.sheet_id=d.legacy_sheet_id AND n.paused_stamp=s.notice_stamp
     LEFT JOIN stable_workbook_claims c ON c.spreadsheet_id=o.spreadsheet_id AND c.operation_token=o.operation_token
     WHERE b.binding_sha256=? AND b.binding_sha256=g.binding_sha256 AND o.spreadsheet_id=? AND f.claim_token=?
-      AND f.action=? AND g.report_proof_sha256=? AND ${finalGuard}`)
+      AND f.action=? AND g.report_proof_sha256=? AND ${finalGuard}`;
+
+async function readState(context:{db:D1Database;book:string;claim:string;binding:string;stage:Stage;proof:string}):Promise<State|null>{
+  const {db,book,claim,binding,stage,proof}=context;
+  const row=await db.prepare(uatCutoverFinalReceiptSql)
     .bind(binding,book,claim,stage,proof).first<{state:State|null}>();
   return row?.state??null;
 }

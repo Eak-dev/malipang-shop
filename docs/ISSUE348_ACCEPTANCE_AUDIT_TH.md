@@ -30,6 +30,14 @@ sequenceDiagram
 
 ### เตรียมค่าใช้จ่ายและงานคิวของ fixture ใน D1 UAT
 
+หลังอ่านใบรับ `RELEASED` ให้ใช้ `ACTIVATE_PROVENANCE` กับ claim และ `ISSUE348_UAT_CUTOVER_FINAL_PROOF_SHA256` เดิม ผู้ตรวจบันทึกสิทธิ์ใน `issue348_uat_provenance_approvals` สำหรับรุ่น Worker และ binding ที่ตรวจแล้ว Worker ยืนยันว่า D1 UAT ยังว่างและใบรับปล่อย claim ตรงกัน ก่อนบันทึกตัวเปิดทั้งสองและใบรับ activation ในธุรกรรมเดียว เมื่อคำตอบขาดให้ใช้ `RECOVER_PROVENANCE` อ่านผลเดิมจาก D1 ก่อน seed ขั้นนี้เปิดเฉพาะ source และ job provenance ส่วนตัวกั้นเปิดรอบยังปิดอยู่
+
+การซ้อม Worker bundle บน Workerd ใช้ D1 ในเครื่องและตัวจำลอง Google ตัดคำตอบหลังเปิด provenance แล้วตัวรันอ่านใบรับเดิมจาก D1 ได้ จากนั้น `SEED_FIXTURE` ยืนยันรายการ A, B และ C พร้อมงานคิวสถานะ `PENDING` ที่มี provenance ครบสามรายการ D1 ทดสอบยังไม่มีรอบเปิดและตัวกั้นอื่นอีก 15 ตัวอยู่ครบ
+
+ติดตั้งโครง `0008_issue348_uat_provenance_approval.sql` บน D1 UAT แยกแล้ว การอ่านกลับพบสองตารางและหก trigger ใหม่ ตัวกั้น serial ทั้ง 17 ตัวยังปิด ไม่มี approval, ใบรับ activation, ค่าใช้จ่าย หรืองานคิว `quick_check` ผ่านและไม่พบ foreign key violation
+
+ชุดตรวจในเครื่องสำหรับขั้นนี้ผ่าน 2,919 กรณี ข้าม 6 และชุดเฉพาะผ่าน 109 กรณี ผล UAT จริงยังรอ Worker และบัญชีบริการของชีต UAT
+
 `SEED_FIXTURE` อ่าน identity เดิมก่อนส่งทีละบทบาท โดยใช้ `ISSUE348_UAT_MONTH` จาก fixture และ `ISSUE348_UAT_WORKER_VERSION` จากรุ่น UAT ที่ตรวจแล้ว Worker สร้างแผนจากกรณีและเดือนเดิม ตรวจ digest, รุ่น, คู่ D1 กับชีต และสถานะ provenance ก่อนบันทึก การยืนยันและสร้าง outbox ใช้ตรรกะเดิมใน D1 batch เดียว โดยต้องพบ UUID และหลักฐานที่มาของงานก่อน commit ตัวรันเก็บคู่รหัสค่าใช้จ่ายกับ job ของแต่ละบทบาทไว้เป็นชุดส่งต่อให้ขั้นเปิดรอบ
 
 ```mermaid
@@ -37,6 +45,8 @@ sequenceDiagram
     participant R as ตัวรัน UAT
     participant W as Worker แยก
     participant D as D1 UAT
+    R->>W: ACTIVATE_PROVENANCE หลังได้ RELEASED
+    W->>D: ตรวจ approval และบันทึก source/job provenance พร้อมใบรับ
     R->>W: อ่าน roundId เดิม
     loop ทีละบทบาท
         R->>W: ส่งบทบาท กรณี เดือน และ Worker version ที่ตรึงไว้

@@ -65,6 +65,8 @@ const finalizeActions = new Map([
   ['RELEASE_CUTOVER',{stage:'RELEASE',readOnly:false}],
   ['RECOVER_ACTIVATE_CUTOVER',{stage:'ACTIVATE',readOnly:true}],
   ['RECOVER_RELEASE_CUTOVER',{stage:'RELEASE',readOnly:true}],
+  ['ACTIVATE_PROVENANCE',{stage:'PROVENANCE',readOnly:false}],
+  ['RECOVER_PROVENANCE',{stage:'PROVENANCE',readOnly:true}],
 ]);
 
 function cutoverScope(env){
@@ -171,30 +173,34 @@ async function runCutoverFinalize({stage,readOnly},env,fetchImpl){
   const {origin,version,headers}=cutoverScope(env);
   const proof=env.ISSUE348_UAT_CUTOVER_FINAL_PROOF_SHA256;
   if(!digest.test(proof??''))throw new IdentityError('INPUT_INVALID');
-  const path=`${origin}/workbook-cutover/finalize/${stage}`;
-  const expected=stage==='ACTIVATE'?'ACTIVE':'RELEASED';
+  const provenance=stage==='PROVENANCE';
+  const path=`${origin}/workbook-cutover/${provenance?'provenance':`finalize/${stage}`}`;
+  const expected=stage==='RELEASE'?'RELEASED':'ACTIVE';
+  const code=provenance?'PROVENANCE':'CUTOVER_FINAL';
+  const sourceNamespace=provenance?
+    hash([serialUatNamespace,'source-provenance',headers['x-uat-binding-sha256'],headers['x-uat-cutover-operation']]).slice(0,32):undefined;
   const request=async action=>{
     const response=await fetchImpl(`${path}/${action}`,{method:'POST',redirect:'error',
       signal:AbortSignal.timeout(action==='read'?15000:240000),headers:{...headers,'x-uat-cutover-proof-sha256':proof}});
     if(response.status===401||response.status===403)throw new IdentityError('AUTH_DENIED');
     const result=await response.json();
     if(!response.ok){
-      const rejected=['BINDING_CONFLICT','WORKER_VERSION_MISMATCH','CUTOVER_FINAL_NOT_READY','CUTOVER_FINAL_INPUT_INVALID'];
-      throw new IdentityError(rejected.includes(result?.error)?result.error:'CUTOVER_FINAL_UNVERIFIED');
+      const rejected=['BINDING_CONFLICT','WORKER_VERSION_MISMATCH',`${code}_NOT_READY`,`${code}_INPUT_INVALID`];
+      throw new IdentityError(rejected.includes(result?.error)?result.error:`${code}_UNVERIFIED`);
     }
     const observedPending=action==='read'&&stage==='RELEASE'&&result?.state==='IN_FLIGHT';
     if(result?.stage!==stage||result.workerVersion!==version||result.proofSha256!==proof||
-      (result.state!==expected&&!observedPending))throw new IdentityError('CUTOVER_FINAL_UNVERIFIED');
-    return {stage,state:result.state,proofSha256:proof};
+      (provenance&&result.sourceNamespace!==sourceNamespace)||(result.state!==expected&&!observedPending))throw new IdentityError(`${code}_UNVERIFIED`);
+    return {stage,state:result.state,proofSha256:proof,...(provenance?{sourceNamespace}:{})};
   };
   if(!readOnly){
     try{return await request('apply');}
-    catch(error){if(error instanceof IdentityError&&error.code!=='CUTOVER_FINAL_UNVERIFIED')throw error;}
+    catch(error){if(error instanceof IdentityError&&error.code!==`${code}_UNVERIFIED`)throw error;}
   }
   try{return await request('read');}
   catch(error){
-    if(error instanceof IdentityError&&error.code!=='CUTOVER_FINAL_UNVERIFIED')throw error;
-    throw new IdentityError('CUTOVER_FINAL_UNKNOWN');
+    if(error instanceof IdentityError&&error.code!==`${code}_UNVERIFIED`)throw error;
+    throw new IdentityError(`${code}_UNKNOWN`);
   }
 }
 

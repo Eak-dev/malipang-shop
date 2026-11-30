@@ -6,6 +6,7 @@ import {createRequire} from 'node:module';
 import {combinedLedgerSpillFormulas} from '../scripts/combined-ledger-report-formulas.mjs';
 import {runSerialUatIdentity} from '../scripts/issue348-serial-uat-runner.mjs';
 import {expenseSqlite} from './helpers/expense-sqlite.mjs';
+import {DRAFT_DIR,migrationFiles,releaseSchemaOnly} from './helpers/migration-files.mjs';
 import {preparedReportSnapshots} from './helpers/report-cutover-preimages.mjs';
 
 const require=createRequire(import.meta.url);
@@ -123,10 +124,16 @@ test('UAT VIEWS reads exact whole-tab ranges under authority and checks metadata
   assert.equal(finalApprovalCheck,9);
 });
 
-function adoption(t){
+function adoption(t,{provenance=false}={}){
   const h=expenseSqlite();t.after(()=>h.close());
+  if(provenance&&releaseSchemaOnly){
+    for(const {url} of migrationFiles({draft:true}).filter(file=>file.url.href.startsWith(DRAFT_DIR.href))){
+      h.sqlite.exec(readFileSync(url,'utf8'));
+    }
+  }
   for(const name of ['0002_issue348_serial_uat_binding_guard.sql','0004_issue348_uat_view_approval.sql',
-    '0005_issue348_uat_cutover_start.sql','0006_issue348_uat_report_stages.sql','0007_issue348_uat_cutover_finalize.sql']){
+    '0005_issue348_uat_cutover_start.sql','0006_issue348_uat_report_stages.sql','0007_issue348_uat_cutover_finalize.sql',
+    '0008_issue348_uat_provenance_approval.sql']){
     const migration=new URL(`../migrations-uat/${name}`,import.meta.url);
     h.sqlite.exec(readFileSync(migration,'utf8'));
   }
@@ -285,8 +292,8 @@ async function mockReportStages(t,h){
     adjustDailyFormula(value){working[0].formula[3][9]=value;}};
 }
 
-async function finalizeFixture(t){
-  const h=adoption(t),view=mockSheetProof(t,h);h.grant();
+async function finalizeFixture(t,options){
+  const h=adoption(t,options),view=mockSheetProof(t,h);h.grant();
   assert.equal((await h.request('adopt',h.manifestSha256)).status,200);
   const model=await mockReportStages(t,h);
   for(const [stage,digest] of [['DAILY_J',model.dailyDigest],['REPORTS',model.reportsDigest]]){
@@ -380,6 +387,64 @@ test('UAT runner observes ACTIVATE and RELEASE once when their D1 commit respons
   }
   assert.deepEqual(calls,['/workbook-cutover/finalize/ACTIVATE/apply','/workbook-cutover/finalize/ACTIVATE/read',
     '/workbook-cutover/finalize/RELEASE/apply','/workbook-cutover/finalize/RELEASE/read']);
+  assert.equal(model.dispatch.mock.callCount(),3);
+});
+
+function provenanceRequest(h,action,proof){
+  const env=h.workerEnv,namespace='malipang-issue348-serial-uat-v1';
+  const binding=sha([namespace,env.ISSUE348_UAT_D1_ID,env.ISSUE348_UAT_SPREADSHEET_ID]);
+  return worker.fetch(new Request('http://localhost/workbook-cutover/provenance/'+action,{method:'POST',headers:{
+    authorization:`Bearer ${env.ISSUE348_UAT_IDENTITY_TOKEN}`,'x-uat-binding-sha256':binding,'x-uat-worker-version':h.version,
+    'x-uat-cutover-operation':h.claim,'x-uat-cutover-proof-sha256':proof,
+  }}),env);
+}
+
+test('UAT source and job provenance are closed by default and remain closed before RELEASE',async t=>{
+  const {h,model,proof}=await finalizeFixture(t,{provenance:true});
+  assert.equal((await provenanceRequest(h,'apply',proof)).status,409);
+  h.workerEnv.ISSUE348_UAT_PROVENANCE_ENABLED='true';
+  assert.equal((await finalizeRequest(h,'ACTIVATE','apply',proof)).status,200);
+  assert.equal((await provenanceRequest(h,'apply',proof)).status,409);
+  assert.equal(model.dispatch.mock.callCount(),2);
+  assert.equal(h.sqlite.prepare("SELECT count(*) AS n FROM sqlite_master WHERE type='trigger' AND name IN ('serial_source_provenance_not_ready','serial_job_provenance_not_ready')").get().n,2);
+});
+
+test('UAT provenance uses the retained release, commits source and job together, and recovers the original receipt',async t=>{
+  const {h,model,proof}=await finalizeFixture(t,{provenance:true});
+  h.workerEnv.ISSUE348_UAT_PROVENANCE_ENABLED='true';
+  assert.equal((await finalizeRequest(h,'ACTIVATE','apply',proof)).status,200);
+  assert.equal((await finalizeRequest(h,'RELEASE','apply',proof)).status,200);
+  assert.equal((await provenanceRequest(h,'apply',proof)).status,409);
+  const ns='malipang-issue348-serial-uat-v1';
+  const binding=sha([ns,h.workerEnv.ISSUE348_UAT_D1_ID,h.book]);
+  const sourceNamespace=sha([ns,'source-provenance',binding,h.claim]).slice(0,32);
+  h.sqlite.prepare(`INSERT INTO issue348_uat_provenance_approvals VALUES(?,?,?,?,?,?,NULL)`)
+    .run(h.version,h.claim,binding,proof,'e'.repeat(64),new Date(Date.now()+300_000).toISOString());
+  assert.equal((await provenanceRequest(h,'apply','f'.repeat(64))).status,409);
+  h.DB.failAt=4;
+  assert.equal((await provenanceRequest(h,'apply',proof)).status,503);
+  h.DB.failAt=null;
+  assert.equal(h.sqlite.prepare("SELECT count(*) AS n FROM serial_source_provenance_activation").get().n,0);
+  assert.equal(h.sqlite.prepare("SELECT count(*) AS n FROM sqlite_master WHERE type='trigger' AND name IN ('serial_source_provenance_not_ready','serial_job_provenance_not_ready')").get().n,2);
+  const env={...h.workerEnv,ISSUE348_UAT_WORKER_ORIGIN:'http://localhost',ISSUE348_UAT_WORKER_VERSION:h.version,
+    ISSUE348_UAT_CUTOVER_OPERATION:h.claim,ISSUE348_UAT_CUTOVER_FINAL_PROOF_SHA256:proof};
+  const paths=[];
+  const request=(url,options)=>{
+    paths.push(new URL(url).pathname);
+    return worker.fetch(new Request(url,options),h.workerEnv);
+  };
+  h.DB.failAfterCommit=true;
+  assert.deepEqual(await runSerialUatIdentity('ACTIVATE_PROVENANCE',env,request),{stage:'PROVENANCE',state:'ACTIVE',proofSha256:proof,sourceNamespace});
+  h.DB.failAfterCommit=false;
+  assert.deepEqual(paths,['/workbook-cutover/provenance/apply','/workbook-cutover/provenance/read']);
+  assert.equal(h.sqlite.prepare("SELECT namespace FROM serial_source_provenance_activation").get().namespace,sourceNamespace);
+  assert.equal(h.sqlite.prepare("SELECT spreadsheet_id AS book FROM serial_job_provenance_activation").get().book,h.book);
+  assert.equal(h.sqlite.prepare("SELECT count(*) AS n FROM sqlite_master WHERE name='serial_pilot_fence_not_ready'").get().n,1);
+  assert.equal(h.sqlite.prepare("SELECT count(*) AS n FROM sqlite_master WHERE name IN ('serial_source_provenance_not_ready','serial_job_provenance_not_ready')").get().n,0);
+  assert.equal((await provenanceRequest(h,'apply',proof)).status,409);
+  h.workerEnv.ISSUE348_UAT_PROVENANCE_ENABLED='false';
+  assert.deepEqual(await (await provenanceRequest(h,'read',proof)).json(),
+    {stage:'PROVENANCE',state:'ACTIVE',proofSha256:proof,sourceNamespace,workerVersion:h.version});
   assert.equal(model.dispatch.mock.callCount(),3);
 });
 

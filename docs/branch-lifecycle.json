@@ -69,12 +69,12 @@
     },
     {
       "issue": 296,
-      "title": "Release the exact historical RAW preflight 429 hold",
+      "title": "Verify the exact DETAIL projection after the queue lease expires",
       "mode": "MANAGED",
-      "primary_branch": "codex/fix-issue296-raw-preflight-429-recovery",
+      "primary_branch": "codex/fix-issue296-expired-detail-readback",
       "target_branch": "main",
       "coordination_chat": "[ผู้ประสานงาน] MaliPang ทีม Dev/QA",
-      "reason": "Owner-authorized #296 follow-up for the exact RAW preflight 429 workbook claim. Integrated anchor RAW and unwritten preflight resume remain release dependencies."
+      "reason": "Owner-authorized #296 recovery for one retained DETAIL claim. The integrated anchor RAW and preflight resume remain pending Production steps."
     },
     {
       "issue": 299,
@@ -106,13 +106,24 @@
     {
       "scope": "remote",
       "source": "canonical-github",
+      "branch": "codex/fix-issue296-expired-detail-readback",
+      "source_sha": "54a81eb2ece6ad41e2f39acbe5e62787635cd61e",
+      "issues": [296],
+      "pull_requests": [],
+      "status": "ACTIVE",
+      "observed_at": "2026-11-30T22:58:46.584Z",
+      "reason": "Exact pushed recovery implementation for the single expired DETAIL reservation. PR creation follows this observation."
+    },
+    {
+      "scope": "remote",
+      "source": "canonical-github",
       "branch": "codex/fix-issue296-raw-preflight-429-recovery",
-      "source_sha": "6f0b1a6ed9cb0a54e80872f06c7f5d036a8ef366",
+      "source_sha": "27f53cf7a1010e35310137e0e7ef1fa316567b17",
       "issues": [296],
       "pull_requests": [397],
-      "status": "ACTIVE",
-      "observed_at": "2026-11-30T21:40:30Z",
-      "reason": "Exact pushed revision for the pinned pre-write RAW hold. The preceding DAILY stays the reporting authority."
+      "status": "INTEGRATED",
+      "observed_at": "2026-11-30T21:53:57Z",
+      "reason": "PR 397 merged to d9aa30c9c1868a346f57cbf1460df10afd15a07c. Protected Production receipt verified the exact RAW claim release."
     },
     {
       "scope": "remote",

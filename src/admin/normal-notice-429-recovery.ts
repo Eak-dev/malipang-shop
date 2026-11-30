@@ -15,6 +15,8 @@ import {ReviewRequestBudget} from '../sheets/review-request-budget';
 import {readOriginalPauseInWindow,stableNoticeStyleFingerprint} from '../sheets/stable-edit-notice';
 import {noticeReplace,noticeWasAccepted,stampedNonce} from './exact-pre-cutover-undo-operation';
 import {normalRawTimeoutEvidenceSql,normalRawTimeoutFingerprint,proveNormalRawTimeout,type NormalDailyEvidence,type NormalRawTimeoutEvidence} from './normal-raw-timeout-evidence';
+import {normalExpiredDetailEvidenceSql,normalExpiredDetailFingerprint,proveNormalExpiredDetail,type NormalExpiredDetailEvidence} from './normal-expired-detail-evidence';
+export {normalExpiredDetailFingerprint} from './normal-expired-detail-evidence';
 
 const oldMain='fd24a198340632aa96a5d21c250ef2068909b0de';
 const reason='STABLE_NOTICE_READ:HTTP_429';
@@ -26,7 +28,7 @@ const checkOne="SELECT CASE WHEN changes()=1 THEN 1 ELSE json_extract('invalid n
 type Action='PROBE'|'WRITE_NOTICE'|'INSPECT'|'FINALIZE';
 type Receipt={worker:string;identity:string;style:string;stamp:string};
 type Evidence=NormalDailyEvidence&{earliest:string;latest:string;notice_stamp:string|null;notice_identity:string|null};
-type RecoveryEvidence=Evidence|NormalRawTimeoutEvidence;
+type RecoveryEvidence=Evidence|NormalRawTimeoutEvidence|NormalExpiredDetailEvidence;
 
 // The ordinary queue has no recovery epoch. Match one retained claim to the
 // only job which entered REVIEW within its exact hold window and pin the pair.
@@ -104,7 +106,9 @@ const candidate='FROM candidate WHERE identity=? AND revision=?';
 const cases={notice:{sql:dailyOnlyEvidenceSql(false),key:'normal-notice-429',audit:'ISSUE296_NORMAL_NOTICE_429',phase:'BEGIN_NOTICE',reason,pin:'NORMAL_NOTICE_429_RECOVERY_SHA256'},
  raw:{sql:normalRawTimeoutEvidenceSql,key:'normal-raw-timeout',audit:'ISSUE296_NORMAL_RAW_TIMEOUT',phase:'OPERATION',reason:'TIMEOUT',pin:'NORMAL_RAW_TIMEOUT_RECOVERY_SHA256'},
  rawPreflight:{sql:normalRawPreflight429EvidenceSql,key:'normal-raw-preflight-429',audit:'ISSUE296_NORMAL_RAW_PREFLIGHT_429',
-  phase:'OPERATION',reason:rawPreflightReason,pin:'NORMAL_RAW_PREFLIGHT_429_RECOVERY_SHA256'}} as const;
+  phase:'OPERATION',reason:rawPreflightReason,pin:'NORMAL_RAW_PREFLIGHT_429_RECOVERY_SHA256'},
+ detail:{sql:normalExpiredDetailEvidenceSql,key:'normal-expired-detail',audit:'ISSUE296_NORMAL_EXPIRED_DETAIL',
+  phase:null,reason:null,pin:'NORMAL_EXPIRED_DETAIL_RECOVERY_SHA256'}} as const;
 type Incident=typeof cases[keyof typeof cases];
 const auditId=(incident:Incident,pin:string,kind:'notice'|'release')=>'issue296:historical-daily:'+incident.key+':'+pin+':'+kind;
 const noticeAudit=(incident:Incident)=>incident.audit+'_SENT';
@@ -125,6 +129,10 @@ export function readNormalRawTimeoutEvidence(env:Env):Promise<NormalRawTimeoutEv
 
 export function readNormalRawPreflight429Evidence(env:Env):Promise<Evidence|null>{
  return readEvidence<Evidence>(env,cases.rawPreflight);
+}
+
+export function readNormalExpiredDetailEvidence(env:Env):Promise<NormalExpiredDetailEvidence|null>{
+ return readEvidence<NormalExpiredDetailEvidence>(env,cases.detail);
 }
 
 export function normalNotice429Fingerprint(e:Evidence):Promise<string>{
@@ -160,30 +168,31 @@ async function reserve(env:Env,incident:Incident,e:RecoveryEvidence,pin:string,v
 
 async function release(env:Env,incident:Incident,e:RecoveryEvidence,pin:string,value:Receipt,preimage:D1PreparedStatement|null):Promise<void>{
  const db=env.DB;
- const raw='raw_sheet_id' in e?e:null;
- if(raw&&!preimage)throw Error('NORMAL_RAW_PREIMAGE_MISSING');
+ const ledger='raw_sheet_id' in e?{entity:e.entity_id,projection:'EXPENSE_RAW',sheetId:e.raw_sheet_id,sheet:e.raw_sheet_name}:
+  'detail_entity_id' in e?{entity:e.detail_entity_id,projection:'DETAIL',sheetId:e.detail_sheet_id,sheet:e.detail_sheet_name}:null;
+ if(ledger&&!preimage)throw Error('NORMAL_LEDGER_PREIMAGE_MISSING');
  await db.batch([
   db.prepare(`${incident.sql} INSERT INTO admin_audit(id,action,entity_key,reason,before_json,after_json,created_at)
    SELECT ?,?,entity_id,?,NULL,?,strftime('%Y-%m-%dT%H:%M:%fZ','now') ${candidate}
    AND EXISTS(SELECT 1 FROM admin_audit WHERE id=? AND action=? AND reason=? AND after_json=?)`)
    .bind(e.book,auditId(incident,pin,'release'),releaseAudit(incident),pin,JSON.stringify(value),e.identity,e.revision,
     auditId(incident,pin,'notice'),noticeAudit(incident),pin,JSON.stringify(value)),
-  ...(raw&&preimage?[db.prepare(`UPDATE stable_projection_writes SET state='VERIFIED',updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')
-    WHERE changes()=1 AND spreadsheet_id=? AND entity_type='EXPENSE' AND entity_id=? AND projection='EXPENSE_RAW' AND state='IN_FLIGHT'
+  ...(ledger&&preimage?[db.prepare(`UPDATE stable_projection_writes SET state='VERIFIED',updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')
+    WHERE changes()=1 AND spreadsheet_id=? AND entity_type='EXPENSE' AND entity_id=? AND projection=? AND state='IN_FLIGHT'
      AND source_version=? AND source_digest=? AND sheet_id=? AND sheet_name=? AND operation_token=?`)
-    .bind(e.book,e.entity_id,e.version,e.source_digest,raw.raw_sheet_id,raw.raw_sheet_name,e.claim),preimage]:[]),
+    .bind(e.book,ledger.entity,ledger.projection,e.version,e.source_digest,ledger.sheetId,ledger.sheet,e.claim),preimage]:[]),
   db.prepare(`UPDATE sync_jobs SET status='PENDING',last_error=NULL,next_attempt_at=strftime('%Y-%m-%dT%H:%M:%fZ','now','+90 seconds'),
    updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE changes()=1 AND job_id=? AND trace_id=? AND status='REVIEW'`).bind(e.job_id,e.trace_id),
   db.prepare(`DELETE FROM stable_workbook_claims WHERE changes()=1 AND spreadsheet_id=? AND operation_token=?
-   AND phase=? AND state='REVIEW' AND review_reason=? AND notice_stamp IS ? AND notice_identity IS ?`)
-    .bind(e.book,e.claim,incident.phase,incident.reason,e.notice_stamp,e.notice_identity),
+   AND phase IS ? AND state=? AND review_reason IS ? AND notice_stamp IS ? AND notice_identity IS ?`)
+    .bind(e.book,e.claim,incident.phase,incident===cases.detail?'HELD':'REVIEW',incident.reason,e.notice_stamp,e.notice_identity),
   db.prepare(checkOne),
  ]);
 }
 
 const quote=(name:string)=>`'${name.replaceAll("'","''")}'`;
 
-async function verifyDaily(env:Env,e:NormalDailyEvidence,job:SheetsSyncJob,source:StableExpenseSource,budget:ReviewRequestBudget):Promise<boolean>{
+async function verifyDaily(env:Env,e:NormalDailyEvidence,job:SheetsSyncJob,source:StableExpenseSource,budget:ReviewRequestBudget,allowDetails=false):Promise<boolean>{
  const target=await assertContinuousDailyActivated(env);
  if(source.revision!==e.revision||target?.sheet!==e.sheet_name||target.sheetId!==e.sheet_id)return false;
  const policy={...continuousSheetsReadPolicy,budget,exactRanges:true as const};
@@ -194,7 +203,7 @@ async function verifyDaily(env:Env,e:NormalDailyEvidence,job:SheetsSyncJob,sourc
  const [effective]=await batchGetExactSheetValues(env,[range],'EFFECTIVE',policy);
  if(!formula||!effective||JSON.stringify(await getSheetGridInfo(env,target.sheet,policy))!==JSON.stringify(grid))return false;
  const plan=planStableExpenseProjections(source),d=/^(\d{4})-(\d\d)-(\d\d)$/.exec(plan.record.transactionDate);
- if(!d||plan.details.length!==0)return false;
+ if(!d||(!allowDetails&&plan.details.length!==0))return false;
  const payment=verifiedInsertDailyPayment(formula,plan.record.paymentKey,Number(d[1]),Number(d[2]),Number(d[3]));
  const legacy=await readLegacyDailyCoverage(env,payment.postingYear,payment.postingMonth,target.sheet,policy);
  if(!await readVerifiedLegacyDailyIds(env,`${quote(env.SHEET_EXPENSE_DAILY)}!X1:X${legacy.grid.rowCount}`,legacy.grid.rowCount,job.entityKey,policy))return false;
@@ -234,6 +243,10 @@ export function operateNormalRawPreflight429Recovery(env:Env,body:unknown,served
  return operateNormalClaimRecovery(env,body,served,cases.rawPreflight);
 }
 
+export function operateNormalExpiredDetailRecovery(env:Env,body:unknown,served:string):Promise<string>{
+ return operateNormalClaimRecovery(env,body,served,cases.detail);
+}
+
 // Send only the nonce-stamped notice, preserve the original job, and read
 // the exact durable receipt if a response is lost.
 async function operateNormalClaimRecovery(env:Env,body:unknown,served:string,incident:Incident):Promise<string>{
@@ -259,6 +272,7 @@ async function operateNormalClaimRecovery(env:Env,body:unknown,served:string,inc
   const e=await read();
   if(!e||!/^exp_[a-zA-Z0-9_-]{1,128}$/.test(e.entity_id))return 'HELD';
   const fingerprint='raw_sheet_id' in e?normalRawTimeoutFingerprint(e):
+   'detail_entity_id' in e?normalExpiredDetailFingerprint(e):
    incident===cases.rawPreflight?normalRawPreflight429Fingerprint(e):normalNotice429Fingerprint(e);
   if(await fingerprint!==pin||!stable())return 'HELD';
   const job:SheetsSyncJob={kind:'SHEETS_SYNC',entityType:'EXPENSE',entityKey:e.entity_id,entityVersion:e.version,traceId:e.trace_id};
@@ -274,12 +288,17 @@ async function operateNormalClaimRecovery(env:Env,body:unknown,served:string,inc
    const style=await stableNoticeStyleFingerprint(env,e.notice_identity,paused,e.notice_stamp,budget,true);
    return style?{stamp:e.notice_stamp,identity:e.notice_identity,style}:null;
   };
-  const source=await readVerifiedExpenseNeighbor(env,job,e.source_digest),alreadyWritten='raw_sheet_id' in e;
-  if(!source||!await verifyDaily(env,e,job,source,budget))return 'HELD';
-  const itemIds=incident===cases.rawPreflight?await readHistoricalExpenseItemIds(env,source):[];
-  if(!await verifyAbsentLedgers(env,e,budget,alreadyWritten,itemIds))return 'HELD';
-  const preimage=alreadyWritten?await proveNormalRawTimeout(env,e,job,source,{...continuousSheetsReadPolicy,budget}):null;
-  if(alreadyWritten&&!preimage)return 'HELD';
+  const source=await readVerifiedExpenseNeighbor(env,job,e.source_digest);
+  const rawWritten='raw_sheet_id' in e,detailWritten='detail_entity_id' in e;
+  if(!source||!await verifyDaily(env,e,job,source,budget,detailWritten))return 'HELD';
+  if(!detailWritten){
+   const itemIds=incident===cases.rawPreflight?await readHistoricalExpenseItemIds(env,source):[];
+   if(!await verifyAbsentLedgers(env,e,budget,rawWritten,itemIds))return 'HELD';
+  }
+  const policy={...continuousSheetsReadPolicy,budget};
+  const preimage=rawWritten?await proveNormalRawTimeout(env,e,job,source,policy):
+   detailWritten?await proveNormalExpiredDetail(env,e,job,source,policy):null;
+  if((rawWritten||detailWritten)&&!preimage)return 'HELD';
   if(action==='PROBE')return !existing&&await before()&&await fresh()?'READY':'HELD';
   if(action==='WRITE_NOTICE'){
    if(existing)return 'HELD';

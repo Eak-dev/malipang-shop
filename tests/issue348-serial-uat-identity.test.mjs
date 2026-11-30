@@ -61,7 +61,7 @@ test('the UAT Worker profile has no public routes and only a placeholder UAT bin
     database_id: '00000000-0000-0000-0000-000000000000',
     migrations_dir: 'migrations-uat',
   }]);
-  assert.deepEqual(config.vars, { ISSUE348_UAT_IDENTITY_ENABLED: 'false', ISSUE348_UAT_SEED_ENABLED: 'false', ISSUE348_UAT_OPEN_ENABLED: 'false',
+  assert.deepEqual(config.vars, { ISSUE348_UAT_IDENTITY_ENABLED: 'false', ISSUE348_UAT_SEED_ENABLED: 'false', ISSUE348_UAT_OPEN_ENABLED: 'false', ISSUE348_UAT_FAULTS_ENABLED: 'false',
     ISSUE348_UAT_ORIGIN_ENABLED: 'false', ISSUE348_UAT_VIEWS_ENABLED: 'false', ISSUE348_UAT_CUTOVER_START_ENABLED: 'false',
     ISSUE348_UAT_REPORT_STAGES_ENABLED:'false', ISSUE348_UAT_FINALIZE_ENABLED:'false',
     ISSUE348_UAT_PROVENANCE_ENABLED:'false', ISSUE348_UAT_ORIGIN_DISPATCH_ENABLED:'false',

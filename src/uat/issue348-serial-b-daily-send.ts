@@ -12,7 +12,7 @@ import {parseUatCutoverTabs,uatReadAuthorization,uatWorkbookCutoverEnv,type UatC
 export interface UatBDailySendEnv extends UatCutoverEnv {
   ISSUE348_UAT_B_DAILY_SEND_ENABLED?:string;
 }
-type Input={roundId:string;jobId:string;binding:string;grantId:string;month:string};
+type Input={roundId:string;jobId:string;binding:string;grantId:string;month:string;dropAcknowledgement?:true};
 type SendEvidence={worker_version:string;state:'IN_FLIGHT'|'ACCEPTED'|null};
 type Live={operation:string;lease:string;expense:string;trace:string;revision:number;date:string;expires:string;
   identity:string;stamp:string;style:string};
@@ -155,6 +155,9 @@ export async function controlUatBDailySend(readOnly:boolean,env:UatBDailySendEnv
           ids.legacyDailyId,policy.authorizeRead,policy.oauthLease)===row.style,
         authorizeDispatch,
         accepted:async()=>{
+          // This callback runs only after the canonical writer validates Google's reply.
+          // In the selected synthetic case, stop before recording its acceptance.
+          if(input.dropAcknowledgement)throw Error('ISSUE348_UAT_B_ACK_WITHHELD');
           const mark=db.prepare(`UPDATE issue348_uat_b_daily_sends SET accepted_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')
             WHERE operation_token=? AND grant_id=? AND accepted_at IS NULL AND ${exactJournal}`)
             .bind(row.operation,grantId,...journalArgs);

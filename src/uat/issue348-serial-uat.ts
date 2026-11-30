@@ -42,6 +42,7 @@ interface IdentityEnv extends UatRoundFenceEnv, UatCutoverStartEnv, UatViewsEnv,
   ISSUE348_UAT_IDENTITY_TOKEN?: string;
   ISSUE348_UAT_SEED_ENABLED?: string;
   ISSUE348_UAT_OPEN_ENABLED?: string;
+  ISSUE348_UAT_FAULTS_ENABLED?: string;
 }
 
 interface IdentityRow {
@@ -304,12 +305,16 @@ async function fixtureAction(action: FixtureAction, request: Request, env: Ident
       return result.state==='UNKNOWN'?reply(503,{error:'B_DAILY_READY_UNVERIFIED'}):reply(200,{...result,workerVersion:version});
     }
     if(proving){
-      const result=await controlUatBDailyProof(action==='read-b-daily-proof',env,{...pin,month});
+      const missingReadback=action==='settle-b-daily'&&env.ISSUE348_UAT_FAULTS_ENABLED==='true'&&caseId==='google-ack-stays-unknown';
+      const result=await controlUatBDailyProof(action==='read-b-daily-proof'||missingReadback,env,{...pin,month});
       if(result.state==='NOT_READY')return failed('B_DAILY_PROOF_NOT_READY');
       return result.state==='UNKNOWN'?reply(503,{error:'B_DAILY_PROOF_UNVERIFIED'}):reply(200,{...result,workerVersion:version});
     }
     if(!adopting){
-      const result=await controlUatBDailySend(action==='read-b-daily-send',env,{...pin,month});
+      const dropAcknowledgement=action==='send-b-daily'&&env.ISSUE348_UAT_FAULTS_ENABLED==='true'&&
+        ['google-ack-lost','google-ack-stays-unknown'].includes(caseId);
+      const result=await controlUatBDailySend(action==='read-b-daily-send',env,
+        {...pin,month,...(dropAcknowledgement?{dropAcknowledgement:true as const}:{})});
       if(result.state==='NOT_READY')return failed('B_DAILY_SEND_NOT_READY');
       return result.state==='UNKNOWN'?reply(503,{error:'B_DAILY_SEND_UNVERIFIED'}):reply(200,{...result,workerVersion:version});
     }

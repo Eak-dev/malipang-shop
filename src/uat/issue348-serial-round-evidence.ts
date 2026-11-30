@@ -126,7 +126,9 @@ export async function readUatRoundEvidence({db,roundId,workbook,binding,fingerpr
     return {jobId:row.job_id,ordinal:index,category,missing,nextRead:safeRead,
       reservation:row.audit_count===1?'RECORDED':'NO_RECORDED_RESERVATION',successorJobId:row.successor,
       jobState:job.job_state,epochState:job.epoch_state,lastVerifiedStage:job.last_verified_stage,
-      unresolvedStages:job.unresolved_stages,claim:job.claim_relationship,claimState:job.workbook_claim,
+      lastVerifiedAt:job.last_verified_at,verifiedStages:job.verified_stages,admittedOperations:job.admitted_operations,
+      unresolvedStage:row.uncertain_projection,unresolvedStages:job.unresolved_stages,
+      claim:job.claim_relationship,claimState:job.workbook_claim,
       proofSha256:verified?row.final_proof:parked?row.parked_proof:null,
       proofWorkerVersion:verified?row.final_worker:null,closedCategory:closedResult?.category??null} as const;
   });

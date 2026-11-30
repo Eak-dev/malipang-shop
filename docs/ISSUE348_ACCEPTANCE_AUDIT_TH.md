@@ -489,13 +489,27 @@ Workerd กับ Google จำลองปฏิเสธการจองก�
 
 เมื่อหลักฐานครบ ธุรกรรมเดียวพัก B ใน `REVIEW` ปิด epoch เดิม และสร้าง audit กับ epoch ของ C โดยเก็บ claim และป้ายพักเดิม `RECOVER_C_AFTER_PARK_B` อ่าน D1 เพื่อกู้ผลจากรอบเดิม การซ้อมบน Workerd พบการจองหนึ่งครั้งจากคำขอพร้อมกันสี่รายการ และไม่มีคำขอเขียน Google ในขั้นส่งสิทธิ์
 
+### เรียก Worker UAT ผ่านเครื่องผู้ทดสอบ
+
+Worker UAT ใช้โปรไฟล์แยกที่ปิด public routes ฝั่งผู้ทดสอบใช้ Wrangler Service Binding ที่ชี้ไปยัง `malipang-issue348-serial-uat` จาก relay ที่ฟังเฉพาะ `127.0.0.1` ตัวรันยังตรวจค่าแฮชที่ผูก D1 กับสมุด UAT และคำสั่งรอบยังตรึง Worker version จาก Cloudflare ตามเดิม relay ไม่มี D1 หรือ Google binding ของตัวเอง [Cloudflare Service Binding](https://developers.cloudflare.com/workers/runtime-apis/bindings/service-bindings/) · [Remote bindings](https://developers.cloudflare.com/workers/local-development/#remote-bindings)
+
+เมื่อผู้ปฏิบัติได้สิทธิ์ Wrangler บนบัญชี UAT และตรวจพบ Worker ปลายทางแล้ว ให้เปิด relay ด้วย Wrangler 4.28.1 ที่ repo ตรึงไว้
+
+```sh
+./node_modules/.bin/wrangler dev --x-remote-bindings --config wrangler.issue348-serial-relay.jsonc
+```
+
+ตั้ง origin ของตัวรันให้ตรงกับ URL loopback ที่ Wrangler เปิด จากนั้นเริ่มด้วยคำสั่งอ่าน identity ของรอบเดิมหรือคำสั่งเตรียมรอบตามกรณี เมื่อเปลี่ยน Worker ให้ตรวจ Worker version ที่ปลายทางและรักษา D1 กับสมุดเดิม การรันทดสอบบริการจริงยังต้องมีสิทธิ์ Google service account เฉพาะสมุด UAT
+
+การซ้อมคำตอบ Google หายใช้ `ISSUE348_UAT_FAULTS_ENABLED=true` เฉพาะ Worker UAT ในกรณี `google-ack-lost` ตัวเขียนส่ง DAILY จริงหนึ่งครั้ง แล้วจำลองขาดคำตอบหลังตรวจโครงสร้าง ACK และก่อนบันทึกการรับใน D1 ใช้ `SETTLE_B_DAILY` ตรวจแถวเดิมโดยอิสระ กรณี `google-ack-stays-unknown` จำลองว่าการอ่านกลับเข้าไม่ถึง ให้ตรวจว่า claim และ intent เดิมยังอยู่ และ C ยังไม่มีการจอง ค่า flag ปริยายปิด
+
 ### ติดตาม C และตรวจหลักฐานของรอบ
 
 เมื่อได้ใบรับจอง C ใช้ `PAUSE_C_DAILY` เพื่อรับ lease จากสิทธิ์ที่จองไว้ ถ้า B พักก่อนเริ่มเขียน C ใช้ป้ายพักเดิม หาก B ปิดครบ C ต้องอ่านป้ายพร้อมจากใบรับ FINAL ของ B ก่อนพักชีตอีกครั้ง ใช้ `DISPATCH_C_DAILY` และ `SETTLE_C_DAILY` ตามลำดับ เมื่อคำตอบหายให้อ่านใบรับเดิมและตรวจ projection กับ preimage ในชีตก่อนคืนป้ายด้วย `RELEASE_C_DAILY` หรือกู้การคืนป้ายเดิมด้วย `RECOVER_C_DAILY_READY`
 
 สำหรับ RAW และ DETAIL ทีละชิ้น ใช้ `PAUSE_C_PROJECTION`, `DISPATCH_C_PROJECTION`, `SETTLE_C_PROJECTION` และ `RELEASE_C_PROJECTION` แต่ละขั้นผูกกับใบรับก่อนหน้า การปล่อยป้ายพร้อมต้องมีผลอ่านกลับตรงกัน เมื่อถึง FINAL ให้ `VERIFY_C_FINAL` ทวน DAILY, RAW, DETAIL ทุกชิ้นและรายงาน จากนั้น `CLOSE_C_FINAL` ตรวจป้ายพร้อมก่อนปิด job และ epoch ใน D1 หากคำตอบหาย `RECOVER_C_FINAL_CLOSE` ใช้ intent เดิม ส่วน `READ_C_FINAL_CLOSE` อ่านผลที่บันทึกจาก Worker รุ่นก่อนหน้าได้
 
-ผู้ตรวจใช้ `READ_ROUND_EVIDENCE` กับ round identity เดิมและ fingerprint ของ A คำสั่งอ่านข้อมูลจาก D1 แล้วแสดงสมาชิกตามลำดับ ข้อมูลการจอง สถานะ job และ epoch ผลขั้นล่าสุด หลักฐานที่ขาด และคำสั่งอ่านถัดไป ยอดต่อหมวดนับจากรหัสสมาชิกที่ผูกไว้ครั้งเดียว การอ่านขณะรอบยังเปิดแสดงสถานะ `OPEN` และยังต้องเทียบรายงานในชีต UAT กับหลักฐานที่ได้จากการเขียนจริงก่อนรับงาน
+ผู้ตรวจใช้ `READ_ROUND_EVIDENCE` กับ round identity เดิมและ fingerprint ของ A คำสั่งอ่านข้อมูลจาก D1 แล้วแสดงสมาชิกตามลำดับ ข้อมูลการจอง สถานะ job และ epoch ขั้นและเวลาที่ตรวจผ่านล่าสุด จำนวนขั้นที่ผ่านและที่ค้าง หลักฐานที่ขาด และคำสั่งอ่านถัดไป ยอดต่อหมวดนับจากรหัสสมาชิกที่ผูกไว้ครั้งเดียว การอ่านขณะรอบยังเปิดแสดงสถานะ `OPEN` และยังต้องเทียบรายงานในชีต UAT กับหลักฐานที่ได้จากการเขียนจริงก่อนรับงาน
 
 ### เริ่ม cutover และเก็บ claim ใน D1 UAT
 

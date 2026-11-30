@@ -109,3 +109,45 @@ test('a consistent snapshot for the wrong round or expected reservation count is
   assert.throws(() => check(evidence, { roundId: 'b050213f-c6d2-4938-966e-bfe94ca2104e' }), /ISSUE348_UAT_RESULT_UNVERIFIED/);
   assert.throws(() => check(evidence, { successorReservations: 0 }), /ISSUE348_UAT_RESULT_UNVERIFIED/);
 });
+
+test('the independent reader uses the stored round and rejects inconsistent member totals',async()=>{
+  const {runSerialUatIdentity}=await import('../scripts/issue348-serial-uat-runner.mjs');
+  const {buildSerialUatFixture}=await import('../scripts/issue348-serial-uat-plan.mjs');
+  const runId='76735480-fcc8-4b8e-bfa1-e550a630b377',month='2026-11',caseId='four-statuses';
+  const {planSha256}=await buildSerialUatFixture({runId,month,caseId});
+  const workerVersion='6fdd6917-3431-4b8c-8f56-9b391ad3bfff';
+  const env={
+    ISSUE348_UAT_RUN_ID:runId,ISSUE348_UAT_MONTH:month,ISSUE348_UAT_CASE:caseId,
+    ISSUE348_UAT_PLAN_SHA256:planSha256,ISSUE348_UAT_WORKER_VERSION:workerVersion,
+    ISSUE348_UAT_WORKER_ORIGIN:'http://127.0.0.1:8787',ISSUE348_UAT_ORIGIN_FINGERPRINT:'a'.repeat(64),
+    ISSUE348_UAT_IDENTITY_TOKEN:'f'.repeat(43),ISSUE348_UAT_D1_ID:runId,ISSUE348_UAT_SPREADSHEET_ID:'synthetic-uat-review-book',
+  };
+  const counts={VERIFIED:1,PARKED:1,RECONCILE:1,NOT_STARTED:1};
+  const response={roundId,workerVersion,state:'OPEN',selected:jobs.length,counts,members:jobs.map((jobId,ordinal)=>({
+    ordinal,jobId,category:categories[ordinal],successorJobId:ordinal===0?jobs[1]:null,
+    reservation:ordinal<2?'RECORDED':'NO_RECORDED_RESERVATION',verifiedStages:ordinal===1?2:0,
+    unresolvedStages:0,admittedOperations:0,proofSha256:ordinal<2?'a'.repeat(64):null,proofWorkerVersion:ordinal===1?workerVersion:null,
+  }))};
+  const requestPaths=[];
+  const read=body=>runSerialUatIdentity('READ_ROUND_EVIDENCE',env,async(url,options)=>{
+    const path=new URL(url).pathname;
+    requestPaths.push(path);
+    if(path==='/round-identity/read')return Response.json({state:'EXISTING',roundId});
+    assert.equal(path,'/round-control/read-evidence');
+    assert.equal(options.headers['x-uat-round-id'],roundId);
+    return Response.json(body);
+  });
+  assert.deepEqual((await read(response)).counts,counts);
+  assert.deepEqual(requestPaths,['/round-identity/read','/round-control/read-evidence']);
+  for(const corrupt of [
+    body=>{body.counts.PARKED=2;},
+    body=>{body.members[3].jobId=body.members[2].jobId;},
+    body=>{body.members[0].successorJobId=body.members[3].jobId;},
+    body=>{body.members[1].verifiedStages=-1;},
+    body=>{body.workerVersion=runId;},
+  ]){
+    const broken=structuredClone(response);
+    corrupt(broken);
+    await assert.rejects(read(broken),/ROUND_EVIDENCE_UNVERIFIED/);
+  }
+});

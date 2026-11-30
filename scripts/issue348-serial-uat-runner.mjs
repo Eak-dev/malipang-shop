@@ -788,6 +788,7 @@ export async function runSerialUatIdentity(action, env, fetchImpl = fetch) {
       for(const [index,row] of body.members.entries()){
         if(!uuid.test(row?.jobId??'')||row.ordinal!==index||!Object.hasOwn(counts,row.category)||
           !['RECORDED','NO_RECORDED_RESERVATION'].includes(row.reservation)||
+          [row.verifiedStages,row.unresolvedStages,row.admittedOperations].some(count=>!Number.isSafeInteger(count)||count<0)||
           (row.successorJobId!==null&&(row.successorJobId!==jobs[index+1]||body.members[index+1]?.reservation!=='RECORDED'))||
           (['VERIFIED','PARKED'].includes(row.category)&&!digest.test(row.proofSha256??''))||
           (row.category==='VERIFIED'&&!uuid.test(row.proofWorkerVersion??''))||

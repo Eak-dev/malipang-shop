@@ -250,8 +250,48 @@ async function runCanarySetup({phase,after},env,fetchImpl){
   }
 }
 
+const canaryProofActions=new Map([
+  ['PROBE_CANARY_DAILY','probe'],['SETTLE_CANARY_DAILY','settle'],['READ_CANARY_DAILY_PROOF','read-proof'],
+]);
+
+async function runCanaryProof(action,env,fetchImpl){
+  const {origin,version,headers}=cutoverScope(env);
+  const proof=env.ISSUE348_UAT_CUTOVER_FINAL_PROOF_SHA256;
+  const expected=env.ISSUE348_UAT_CANARY_DAILY_PREIMAGE_DIGEST;
+  if(!digest.test(proof??'')||((action==='settle'||expected!==undefined)&&!digest.test(expected??'')))
+    throw new IdentityError('INPUT_INVALID');
+  const request=async phase=>{
+    const response=await fetchImpl(`${origin}/workbook-cutover/canary/daily/${phase}`,{method:'POST',redirect:'error',
+      signal:AbortSignal.timeout(phase==='read-proof'?15000:120000),
+      headers:{...headers,'x-uat-cutover-proof-sha256':proof,...(expected?{'x-uat-canary-daily-preimage':expected}:{})}});
+    if(response.status===401||response.status===403)throw new IdentityError('AUTH_DENIED');
+    const result=await response.json();
+    if(!response.ok){
+      const known=['BINDING_CONFLICT','WORKER_VERSION_MISMATCH','CANARY_DAILY_PROOF_INPUT_INVALID','CANARY_DAILY_PROOF_NOT_READY'];
+      throw new IdentityError(known.includes(result?.error)?result.error:'CANARY_DAILY_PROOF_UNVERIFIED');
+    }
+    const states=phase==='probe'?['MATCHED','VERIFIED']:['VERIFIED'];
+    if(result?.workerVersion!==version||result.proofSha256!==proof||!states.includes(result.state)||
+      !digest.test(result.preimageDigest??'')||(expected&&result.preimageDigest!==expected))
+      throw new IdentityError('CANARY_DAILY_PROOF_UNVERIFIED');
+    return {state:result.state,preimageDigest:result.preimageDigest,proofSha256:proof};
+  };
+  if(action==='probe')return request(action);
+  if(action==='settle'){
+    try{return await request(action);}
+    catch(error){if(error instanceof IdentityError&&error.code!=='CANARY_DAILY_PROOF_UNVERIFIED')throw error;}
+  }
+  try{return await request('read-proof');}
+  catch(error){
+    if(error instanceof IdentityError&&error.code!=='CANARY_DAILY_PROOF_UNVERIFIED')throw error;
+    throw new IdentityError('CANARY_DAILY_PROOF_UNKNOWN');
+  }
+}
+
 export async function runSerialUatIdentity(action, env, fetchImpl = fetch) {
   if(action==='START_CUTOVER'||action==='RECOVER_CUTOVER_START')return runCutoverStart(action==='RECOVER_CUTOVER_START',env,fetchImpl);
+  const canaryProof=canaryProofActions.get(action);
+  if(canaryProof)return runCanaryProof(canaryProof,env,fetchImpl);
   const canary=canaryActions.get(action);
   if(canary)return runCanarySetup(canary,env,fetchImpl);
   const finalize=finalizeActions.get(action);

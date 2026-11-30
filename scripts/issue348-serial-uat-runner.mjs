@@ -349,7 +349,48 @@ async function runCanaryProjection(send,readOnly,env,fetchImpl){
   }
 }
 
+const canaryLedgerReleaseActions=new Map([
+  ['RELEASE_CANARY_PROJECTION','release'],['READ_CANARY_PROJECTION_RELEASE','read-release'],
+  ['RECOVER_CANARY_PROJECTION_RELEASE','recover-release'],
+]);
+
+async function runCanaryProjectionRelease(phase,env,fetchImpl){
+  const {origin,version,headers}=cutoverScope(env);
+  const proof=env.ISSUE348_UAT_CUTOVER_FINAL_PROOF_SHA256,preimage=env.ISSUE348_UAT_CANARY_DAILY_PREIMAGE_DIGEST;
+  const projection=env.ISSUE348_UAT_CANARY_PROJECTION,projectionPreimageDigest=env.ISSUE348_UAT_CANARY_PROJECTION_PREIMAGE_DIGEST;
+  if(!digest.test(proof??'')||!digest.test(preimage??'')||!digest.test(projectionPreimageDigest??'')||
+    !['EXPENSE_RAW','DETAIL'].includes(projection))throw new IdentityError('INPUT_INVALID');
+  const code='CANARY_PROJECTION_RELEASE';
+  const request=async action=>{
+    const response=await fetchImpl(`${origin}/workbook-cutover/canary/projection/${action}`,{method:'POST',redirect:'error',
+      signal:AbortSignal.timeout(action==='read-release'?15000:120000),
+      headers:{...headers,'x-uat-cutover-proof-sha256':proof,'x-uat-canary-daily-preimage':preimage,
+        'x-uat-canary-projection':projection,'x-uat-canary-projection-preimage':projectionPreimageDigest}});
+    if(response.status===401||response.status===403)throw new IdentityError('AUTH_DENIED');
+    const result=await response.json().catch(()=>null);
+    if(!response.ok){
+      const known=['BINDING_CONFLICT','WORKER_VERSION_MISMATCH',`${code}_INPUT_INVALID`,`${code}_NOT_READY`];
+      throw new IdentityError(known.includes(result?.error)?result.error:`${code}_UNVERIFIED`);
+    }
+    if(result?.workerVersion!==version||result.proofSha256!==proof||result.preimageDigest!==preimage||
+      result.projection!==projection||result.projectionPreimageDigest!==projectionPreimageDigest||!['IN_FLIGHT','RELEASED'].includes(result.state))
+      throw new IdentityError(`${code}_UNVERIFIED`);
+    return {state:result.state,projection,preimageDigest:preimage,projectionPreimageDigest,proofSha256:proof};
+  };
+  if(phase!=='read-release'){
+    try{return await request(phase);}
+    catch(error){if(error instanceof IdentityError&&error.code!==`${code}_UNVERIFIED`)throw error;}
+  }
+  try{return await request('read-release');}
+  catch(error){
+    if(error instanceof IdentityError&&error.code!==`${code}_UNVERIFIED`)throw error;
+    throw new IdentityError(`${code}_UNKNOWN`);
+  }
+}
+
 export async function runSerialUatIdentity(action, env, fetchImpl = fetch) {
+  const ledgerRelease=canaryLedgerReleaseActions.get(action);
+  if(ledgerRelease)return runCanaryProjectionRelease(ledgerRelease,env,fetchImpl);
   if(action==='READ_CANARY_NEXT')return readCanaryNext(env,fetchImpl);
   if(action==='PREPARE_CANARY_PROJECTION'||action==='READ_CANARY_PROJECTION_PAUSE')
     return runCanaryProjection(false,action==='READ_CANARY_PROJECTION_PAUSE',env,fetchImpl);

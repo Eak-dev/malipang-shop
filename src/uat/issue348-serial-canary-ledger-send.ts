@@ -22,19 +22,8 @@ const integrity=`(SELECT count(*) FROM sqlite_schema WHERE type='trigger' AND tb
     'issue348_uat_canary_projection_send_no_delete'))=3 AND ${canaryProjectionPauseIntegrity}`;
 const requireChange="SELECT CASE WHEN changes()=1 THEN 1 ELSE json_extract('invalid','$') END AS ok";
 
-export async function controlUatCanaryLedgerSend(readOnly:boolean,env:UatCanaryLedgerSendEnv,context:UatCanaryCutoverContext,
-  projection:string|null,preimage:string|null){
-  if((projection!=='EXPENSE_RAW'&&projection!=='DETAIL')||!preimage||!sha.test(preimage))
-    return {status:400,body:{error:'CANARY_PROJECTION_SEND_INPUT_INVALID'}};
-  const {db,book,binding,claim,proof,version,stable,readySql,readyArgs}=context;
-  const attempt=projection==='EXPENSE_RAW'?1:2;
-  const observed=(projectionPreimageDigest:string|null)=>({status:200,body:{
-    state:projectionPreimageDigest?'VERIFIED':'IN_FLIGHT',projection,preimageDigest:preimage,proofSha256:proof,workerVersion:version,
-    ...(projectionPreimageDigest?{projectionPreimageDigest}:{}),
-  }});
-  const cutover=()=>db.prepare(readySql).bind(...readyArgs);
-  const guard=(sql:string,args:unknown[])=>db.prepare(`SELECT CASE WHEN EXISTS(${sql}) THEN 1 ELSE json_extract('invalid','$') END AS ok`)
-    .bind(...args);
+export function canaryLedgerReceipt(context:UatCanaryCutoverContext,projection:'EXPENSE_RAW'|'DETAIL',preimage:string){
+  const {book,claim,version,binding,proof}=context;
   const scopeArgs=[book,claim,projection,version,preimage,binding,proof];
   const operationScope=`SELECT p.*,e.spreadsheet_id,j.entity_key,j.trace_id,c.item_id,g.expires_at,
      CASE p.projection WHEN 'EXPENSE_RAW' THEN d.raw_sheet_id ELSE d.detail_sheet_id END AS sheet_id,
@@ -49,7 +38,7 @@ export async function controlUatCanaryLedgerSend(readOnly:boolean,env:UatCanaryL
     WHERE p.claim_token=? AND p.projection=? AND p.worker_version=? AND p.daily_preimage_sha256=? AND p.prepared_at IS NOT NULL
       AND g.binding_sha256=? AND g.proof_sha256=? AND ${integrity}`;
   const receiptSql=`WITH active AS (${operationScope})
-      SELECT i.preimage_digest FROM active a
+      SELECT a.operation_token,i.preimage_digest FROM active a
         JOIN issue348_uat_canary_projection_sends s ON s.operation_token=a.operation_token
         LEFT JOIN stable_projection_writes w ON w.spreadsheet_id=a.spreadsheet_id AND w.entity_type='EXPENSE' AND w.source_version=1
           AND w.operation_token=a.operation_token AND w.projection=a.projection AND w.sheet_id=a.sheet_id AND w.sheet_name=a.sheet_name
@@ -61,6 +50,23 @@ export async function controlUatCanaryLedgerSend(readOnly:boolean,env:UatCanaryL
         LEFT JOIN stable_expense_projection_preimages i ON i.spreadsheet_id=w.spreadsheet_id AND i.entity_type=w.entity_type
           AND i.entity_id=w.entity_id AND i.projection=w.projection AND i.source_version=w.source_version
           AND i.source_digest=w.source_digest AND i.sheet_id=w.sheet_id AND i.sheet_name=w.sheet_name AND l.marker IS NOT NULL`;
+  return {scopeArgs,operationScope,receiptSql};
+}
+
+export async function controlUatCanaryLedgerSend(readOnly:boolean,env:UatCanaryLedgerSendEnv,context:UatCanaryCutoverContext,
+  projection:string|null,preimage:string|null){
+  if((projection!=='EXPENSE_RAW'&&projection!=='DETAIL')||!preimage||!sha.test(preimage))
+    return {status:400,body:{error:'CANARY_PROJECTION_SEND_INPUT_INVALID'}};
+  const {db,book,proof,version,stable,readySql,readyArgs}=context;
+  const attempt=projection==='EXPENSE_RAW'?1:2;
+  const observed=(projectionPreimageDigest:string|null)=>({status:200,body:{
+    state:projectionPreimageDigest?'VERIFIED':'IN_FLIGHT',projection,preimageDigest:preimage,proofSha256:proof,workerVersion:version,
+    ...(projectionPreimageDigest?{projectionPreimageDigest}:{}),
+  }});
+  const cutover=()=>db.prepare(readySql).bind(...readyArgs);
+  const guard=(sql:string,args:unknown[])=>db.prepare(`SELECT CASE WHEN EXISTS(${sql}) THEN 1 ELSE json_extract('invalid','$') END AS ok`)
+    .bind(...args);
+  const {scopeArgs,operationScope,receiptSql}=canaryLedgerReceipt(context,projection,preimage);
   const read=async()=>{
     if(!stable())return null;
     const receipt=db.prepare(receiptSql).bind(...scopeArgs);

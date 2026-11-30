@@ -33,7 +33,7 @@ test('scoped UAT origin uses the retained claim token and exact notice cells, an
   Object.assign(h.env,{APP_ENV:'uat',STABLE_SHEETS_PACING_ENABLED:'true',CONTINUOUS_DAILY_ENABLED:'true'});
   const job={kind:'SHEETS_SYNC',entityType:'EXPENSE',entityKey:'synthetic',entityVersion:1,traceId:'fixture'};
   const claim='c0b97655-d604-45c1-ac70-20e92f98daaf';
-  const scope={operationToken:claim,admitGuard:h.DB.prepare('SELECT 1 AS ok'),notice:{sheetId:17,authorize:async()=>true}};
+  const scope={operationToken:claim,admitGuards:[h.DB.prepare('SELECT 1 AS ok')],notice:{sheetId:17,authorize:async()=>true}};
   await assert.rejects(withStableWorkbookClaim(h.env,async token=>{
    assert.equal(token,claim);assert.equal(h.status,'พักแก้ไฟล์');
    throw Error('INSERT_DAILY_SNAPSHOT_UNVERIFIED');

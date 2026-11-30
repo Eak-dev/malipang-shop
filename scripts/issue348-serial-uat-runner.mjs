@@ -211,34 +211,38 @@ const canaryActions=new Map([
   ['ARM_CANARY_CONFIRM',{phase:'ARM_CONFIRM',after:['ARMED_CONFIRM']}],
   ['READ_CANARY',{phase:'read',after:['UNPREPARED','DRAFT','CONFIRMING','CONFIRMED','ARMED_CONFIRM','DUPLICATE_ARMED',
     'DUPLICATE_SEEN','DUPLICATE_VERIFIED','UNDOING','UNDONE','ARMED_UNDO','VERIFIED','ABORTED']}],
+  ['PREPARE_CANARY_DAILY',{phase:'daily/prepare',after:['PAUSED']}],
+  ['READ_CANARY_DAILY_PAUSE',{phase:'daily/read',after:['PAUSED']}],
 ]);
 
 async function runCanarySetup({phase,after},env,fetchImpl){
   const {origin,version,headers}=cutoverScope(env);
   const proof=env.ISSUE348_UAT_CUTOVER_FINAL_PROOF_SHA256;
   if(!digest.test(proof??''))throw new IdentityError('INPUT_INVALID');
+  const daily=phase.startsWith('daily/'),read=daily?'daily/read':'read';
+  const code=daily?'CANARY_DAILY':'CANARY_SETUP';
   const request=async operation=>{
     const response=await fetchImpl(`${origin}/workbook-cutover/canary/${operation}`,{method:'POST',redirect:'error',
-      signal:AbortSignal.timeout(15000),headers:{...headers,'x-uat-cutover-proof-sha256':proof}});
+      signal:AbortSignal.timeout(operation==='daily/prepare'?60000:15000),headers:{...headers,'x-uat-cutover-proof-sha256':proof}});
     if(response.status===401||response.status===403)throw new IdentityError('AUTH_DENIED');
     const result=await response.json();
     if(!response.ok){
-      const known=['BINDING_CONFLICT','WORKER_VERSION_MISMATCH','CANARY_SETUP_NOT_READY','CANARY_SETUP_INPUT_INVALID'];
-      throw new IdentityError(known.includes(result?.error)?result.error:'CANARY_SETUP_UNVERIFIED');
+      const known=['BINDING_CONFLICT','WORKER_VERSION_MISMATCH','CANARY_SETUP_INPUT_INVALID',`${code}_NOT_READY`];
+      throw new IdentityError(known.includes(result?.error)?result.error:`${code}_UNVERIFIED`);
     }
     if(result?.workerVersion!==version||result.proofSha256!==proof||!after.includes(result.state)||
        (phase==='RECONCILE_CONFIRM'&&result.state==='DRAFT'&&result.confirmationRecovered!==true))
-      throw new IdentityError('CANARY_SETUP_UNVERIFIED');
+      throw new IdentityError(`${code}_UNVERIFIED`);
     return {state:result.state,proofSha256:proof,...(result.confirmationRecovered===true?{confirmationRecovered:true}:{})};
   };
-  if(phase!=='read'){
+  if(phase!==read){
     try{return await request(phase);}
-    catch(error){if(error instanceof IdentityError&&error.code!=='CANARY_SETUP_UNVERIFIED')throw error;}
+    catch(error){if(error instanceof IdentityError&&error.code!==`${code}_UNVERIFIED`)throw error;}
   }
-  try{return await request('read');}
+  try{return await request(read);}
   catch(error){
-    if(error instanceof IdentityError&&error.code!=='CANARY_SETUP_UNVERIFIED')throw error;
-    throw new IdentityError('CANARY_SETUP_UNKNOWN');
+    if(error instanceof IdentityError&&error.code!==`${code}_UNVERIFIED`)throw error;
+    throw new IdentityError(`${code}_UNKNOWN`);
   }
 }
 

@@ -56,3 +56,21 @@ test('a draft without a retained invalidated attempt cannot recover reconciliati
   await assert.rejects(runSerialUatIdentity('RECONCILE_CANARY_CONFIRM',env,fake),/CANARY_SETUP_UNKNOWN/);
   assert.deepEqual(paths,['/workbook-cutover/canary/RECONCILE_CONFIRM','/workbook-cutover/canary/read']);
 });
+
+test('canary DAILY pause recovery uses the same cutover and sends no second pause request',async()=>{
+  const paths=[];
+  const fake=async(url,options)=>{
+    const path=new URL(url).pathname;paths.push(path);
+    const headers=new Request(url,options).headers;
+    assert.equal(headers.get('x-uat-cutover-operation'),env.ISSUE348_UAT_CUTOVER_OPERATION);
+    assert.equal(headers.get('x-uat-cutover-proof-sha256'),env.ISSUE348_UAT_CUTOVER_FINAL_PROOF_SHA256);
+    if(path==='/workbook-cutover/canary/daily/prepare')throw Error('pause acknowledgement dropped');
+    assert.equal(path,'/workbook-cutover/canary/daily/read');
+    return Response.json({state:'PAUSED',proofSha256:env.ISSUE348_UAT_CUTOVER_FINAL_PROOF_SHA256,
+      workerVersion:env.ISSUE348_UAT_WORKER_VERSION});
+  };
+  const expected={state:'PAUSED',proofSha256:env.ISSUE348_UAT_CUTOVER_FINAL_PROOF_SHA256};
+  assert.deepEqual(await runSerialUatIdentity('PREPARE_CANARY_DAILY',env,fake),expected);
+  assert.deepEqual(await runSerialUatIdentity('READ_CANARY_DAILY_PAUSE',env,fake),expected);
+  assert.deepEqual(paths,['/workbook-cutover/canary/daily/prepare','/workbook-cutover/canary/daily/read','/workbook-cutover/canary/daily/read']);
+});

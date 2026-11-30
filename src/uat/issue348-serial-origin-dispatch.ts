@@ -4,7 +4,7 @@ import {insertDailyExpenseUnderClaim} from '../sheets/insert-daily-writer';
 import {ReviewRequestBudget} from '../sheets/review-request-budget';
 import {readStableExpenseSource} from '../sheets/stable-expense-source';
 import {holdStableSyncJob} from '../sheets/stable-phase1-dispatch';
-import {retainForReview,withStableWorkbookClaim} from '../sheets/stable-workbook-claim';
+import {retainForReview,UAT_PAUSE_PREPARED,withStableWorkbookClaim} from '../sheets/stable-workbook-claim';
 import {claimSheetSyncJob} from '../sheets/sync';
 import type {SheetsSyncJob} from '../types';
 import {parseUatCutoverTabs,uatReadAuthorization,uatWorkbookCutoverEnv,type UatCutoverEnv} from './issue348-serial-cutover-config';
@@ -127,8 +127,8 @@ export async function dispatchUatOrigin(action:'prepare'|'prepared'|'dispatch',e
         const proof=await db.batch([guard(),db.prepare(`UPDATE issue348_uat_origin_dispatches SET prepared_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')
           WHERE operation_token=? AND prepared_at IS NULL`).bind(token),db.prepare(requireChange)]);
         if(proof.length!==3||proof.some(row=>!row.success))throw Error('ORIGIN_DISPATCH_PAUSE_UNVERIFIED');
-        return 'ORIGIN_PREPARED';
-      },job,undefined,budget,{job,lease:leaseId},undefined,{operationToken:claim,admitGuard:guard(),notice:{sheetId:ids.legacyDailyId,authorize}});
+        return UAT_PAUSE_PREPARED;
+      },job,undefined,budget,{job,lease:leaseId},undefined,{operationToken:claim,admitGuards:[guard()],notice:{sheetId:ids.legacyDailyId,authorize}});
       return scope()?pauseReceipt:uncertain;
     }catch{
       await holdStableSyncJob(sheets,job,leaseId,'STABLE_SYNC_REVIEW');

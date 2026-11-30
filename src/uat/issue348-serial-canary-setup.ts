@@ -1,14 +1,16 @@
 import {serialUatDigest,serialUatNamespace} from '../../scripts/issue348-serial-uat-plan.mjs';
 import {operateContinuousCanary} from '../admin/continuous-canary-operator';
 import {pilotUuid} from '../admin/serial-pilot-identity';
-import {parseUatCutoverTabs,uatWorkbookCutoverEnv,type UatCutoverEnv} from './issue348-serial-cutover-config';
+import {parseUatCutoverTabs,uatWorkbookCutoverEnv} from './issue348-serial-cutover-config';
 import {uatCutoverFinalReceiptSql} from './issue348-serial-cutover-finalize';
+import {controlUatCanaryDaily,type UatCanaryDailyEnv} from './issue348-serial-canary-daily';
 
 type Phase='PREPARE'|'CONFIRM'|'RECONCILE_CONFIRM'|'ARM_CONFIRM';
-export interface UatCanarySetupEnv extends UatCutoverEnv {
+type Operation=Phase|'read'|'daily/prepare'|'daily/read';
+export interface UatCanarySetupEnv extends UatCanaryDailyEnv {
   ISSUE348_UAT_CANARY_SETUP_ENABLED?:string;
 }
-const path=/^\/workbook-cutover\/canary\/(read|PREPARE|CONFIRM|RECONCILE_CONFIRM|ARM_CONFIRM)$/;
+const path=/^\/workbook-cutover\/canary\/(read|PREPARE|CONFIRM|RECONCILE_CONFIRM|ARM_CONFIRM|daily\/(?:prepare|read))$/;
 const sha=/^[0-9a-f]{64}$/;
 const integrity=`(SELECT count(*) FROM sqlite_master WHERE type='trigger' AND tbl_name='issue348_uat_canary_setup_grants'
   AND name IN ('issue348_uat_canary_setup_grant_insert','issue348_uat_canary_setup_grant_revoke','issue348_uat_canary_setup_grant_no_delete'))=3`;
@@ -17,10 +19,10 @@ const complete:Record<Phase,readonly string[]>={
 };
 
 export function parseUatCanarySetupPath(urlPath:string){
-  return (path.exec(urlPath)?.[1] as Phase|'read'|undefined)??null;
+  return (path.exec(urlPath)?.[1] as Operation|undefined)??null;
 }
 
-export async function controlUatCanarySetup(phase:Phase|'read',env:UatCanarySetupEnv,request:Request,binding:string){
+export async function controlUatCanarySetup(phase:Operation,env:UatCanarySetupEnv,request:Request,binding:string){
   const db=env.UAT_DB,book=env.ISSUE348_UAT_SPREADSHEET_ID,database=env.ISSUE348_UAT_D1_ID,version=env.CF_VERSION_METADATA?.id;
   const claim=request.headers.get('x-uat-cutover-operation')??'',proof=request.headers.get('x-uat-cutover-proof-sha256')??'';
   const conflict=(error:string)=>({status:409,body:{error}});
@@ -46,6 +48,8 @@ export async function controlUatCanarySetup(phase:Phase|'read',env:UatCanarySetu
     AND s.spreadsheet_id=? AND EXISTS(SELECT 1 FROM stable_sync_cutover WHERE singleton=1 AND state='ACTIVE')
     AND (${uatCutoverFinalReceiptSql})='RELEASED'`;
   const expected=[claim,namespace,proof,binding,book,binding,book,claim,'RELEASE',proof];
+  if(phase==='daily/prepare'||phase==='daily/read')return controlUatCanaryDaily(phase==='daily/read',env,
+    {db,book,binding,claim,proof,version,stable,readySql:`SELECT 1 ${base} WHERE ${pinned}`,readyArgs:expected});
   const observe=()=>db.prepare(`SELECT COALESCE(w.state,'UNPREPARED') AS state,
     (w.state='DRAFT' AND EXISTS(SELECT 1 FROM continuous_canary_confirm_attempts x
       JOIN expense_documents d ON d.document_id=x.document_id AND d.expense_id=x.expense_id AND d.status='WAITING_CONFIRM'

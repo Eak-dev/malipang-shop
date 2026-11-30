@@ -17,7 +17,8 @@ export type StableClaimPhase='ADMISSION'|'BEGIN_NOTICE'|'OPERATION'|'END_NOTICE'
 export const STABLE_NOTICE_READ_DEFERRED='STABLE_NOTICE_READ_DEFERRED';
 export const STABLE_NONFINANCIAL_JOB_CLOSED='STABLE_NONFINANCIAL_JOB_CLOSED';
 type SheetIdentity=Extract<RecoveryIdentity,{entityType:string}>;
-export type ScopedUatOriginClaim={operationToken:string;admitGuard:D1PreparedStatement;notice:ScopedNoticeAuthority};
+export const UAT_PAUSE_PREPARED='UAT_PAUSE_PREPARED' as const;
+export type ScopedUatPreparedClaim={operationToken:string;admitGuards:readonly D1PreparedStatement[];notice:ScopedNoticeAuthority};
 async function nonfinancialJobClosed(db:D1Database,job:SheetIdentity):Promise<boolean>{
  const row=await db.prepare("SELECT status FROM sync_jobs WHERE entity_type=? AND entity_key=? AND entity_version=?").bind(job.entityType,job.entityKey,job.entityVersion).first<{status:string}>();
  return row?.status==='REVIEW'||row?.status==='COMPLETED';
@@ -109,9 +110,9 @@ export async function stableWorkbookClaimOwned(env:Env,token:string,budget?:Revi
  * The caller must return only after all provider writes are read back and
  * verified; an exception retains the claim for review rather than retrying. */
 export async function withStableWorkbookClaim<T>(env:Env,operation:(token:string,captureFinalProof?: (proof:CapturedProjectionProof)=>Promise<void>)=>Promise<T>,identity?:RecoveryIdentity,onUntouchedNoticeFailure?:(token:string,error:unknown)=>Promise<{value:T}|null>,invocationBudget?:ReviewRequestBudget,expenseInvocation?:{job:SheetsSyncJob;lease:string},heldRaw?:{token:string;noticeStyle:string},
-  uatOrigin?:ScopedUatOriginClaim):Promise<T>{
+  uatPause?:ScopedUatPreparedClaim):Promise<T>{
   const db=env.DB,book=env.GOOGLE_SPREADSHEET_ID,flag=env.STABLE_PHASE1_ENABLED,gateSetting=env.STABLE_RECOVERY_GATE_ENABLED,pacingSetting=env.STABLE_SHEETS_PACING_ENABLED;
-  let token:string=uatOrigin?.operationToken??crypto.randomUUID(),pilot:PausedPilot|null=null,continuation=false;
+  let token:string=uatPause?.operationToken??crypto.randomUUID(),pilot:PausedPilot|null=null,continuation=false;
   let finalProof:CapturedProjectionProof|undefined;
   const mockEnabled=serialMockEnabled(env),mockScope=serialMockScope(env);
   const mockStable=()=>db===env.DB&&serialMockEnabled(env)===mockEnabled&&serialMockScope(env)===mockScope;
@@ -121,10 +122,10 @@ export async function withStableWorkbookClaim<T>(env:Env,operation:(token:string
   const boundedNotice=sheetJob?.entityType==='EXPENSE'&&env.CONTINUOUS_DAILY_ENABLED==='true';
   const guardedJob=sheetJob&&sheetJob.entityType!=='EXPENSE'&&sheetJob.entityType!=='PERSONAL_USE'?sheetJob:undefined;
   if(!book)throw new Error('STABLE_WORKBOOK_NOT_CONFIGURED');
-  if(uatOrigin&&(env.APP_ENV!=='uat'||env.RUNTIME_MODE!=='shadow'||flag!=='true'||pacingSetting!=='true'||
+  if(uatPause&&(env.APP_ENV!=='uat'||env.RUNTIME_MODE!=='shadow'||flag!=='true'||pacingSetting!=='true'||
     !boundedNotice||!invocationBudget||!expenseInvocation||expenseInvocation.job!==sheetJob||heldRaw||onUntouchedNoticeFailure||
-    mockEnabled||handoffFlag==='true'||env.CONTINUOUS_NORMAL_QUEUE_PILOT_ENABLED==='true'||!pilotUuid.test(token)||
-    !await uatOrigin.notice.authorize()))throw Error('UAT_ORIGIN_CLAIM_NOT_READY');
+    mockEnabled||handoffFlag==='true'||env.CONTINUOUS_NORMAL_QUEUE_PILOT_ENABLED==='true'||!pilotUuid.test(token)||uatPause.admitGuards.length===0||
+    !await uatPause.notice.authorize()))throw Error('UAT_ORIGIN_CLAIM_NOT_READY');
   // The normal notice handoff has a different release protocol. A serial
   // mock invocation must never enter it, including before notice dispatch.
   if(mockEnabled&&handoffFlag==='true')throw Error('SERIAL_MOCK_HANDOFF_INCOMPATIBLE');
@@ -167,9 +168,10 @@ export async function withStableWorkbookClaim<T>(env:Env,operation:(token:string
           if(!mockStable())throw Error('SERIAL_CONTINUATION_UNVERIFIED');
           inserted=transferred?.found===1?{success:true,meta:{changes:0}}:await db.prepare(admissionSql).bind(...args).run();
         }
-      }else if(uatOrigin){
-        const [approval,admitted]=await db.batch([uatOrigin.admitGuard,db.prepare(admissionSql).bind(...args)]);
-        if(approval?.success!==true||!admitted)throw Error('UAT_ORIGIN_CLAIM_NOT_READY');
+      }else if(uatPause){
+        const result=await db.batch([...uatPause.admitGuards,db.prepare(admissionSql).bind(...args)]);
+        const admitted=result.at(-1);
+        if(result.length!==uatPause.admitGuards.length+1||result.some(row=>row.success!==true)||!admitted)throw Error('UAT_ORIGIN_CLAIM_NOT_READY');
         inserted=admitted;
       }else inserted=await db.prepare(admissionSql).bind(...args).run();
       if(inserted.success!==true||!Number.isSafeInteger(inserted.meta?.changes))throw new Error('STABLE_WORKBOOK_CLAIM_OUTCOME_UNKNOWN');
@@ -210,7 +212,7 @@ export async function withStableWorkbookClaim<T>(env:Env,operation:(token:string
         // MUST be the last instruction before returning to mutation dispatch:
         // a lost POST acknowledgement must never look like a safe read defer.
         beginNoticeMayHaveWritten=true;
-      },boundedNotice,invocationBudget,uatOrigin?.notice);
+      },boundedNotice,invocationBudget,uatPause?.notice);
     }
     if(env.DB!==db||env.GOOGLE_SPREADSHEET_ID!==book||env.STABLE_PHASE1_ENABLED!==flag||continuation&&!mockStable())throw new Error('STABLE_WORKBOOK_SCOPE_CHANGED');
     phase='OPERATION';
@@ -224,10 +226,10 @@ export async function withStableWorkbookClaim<T>(env:Env,operation:(token:string
       if(finalProof||!expenseInvocation||!mockStable()||await continuationFenceOwned(env,token,mockStable)!=='OWNED'||!mockStable()||!consumeCapturedProjectionProof(proof,env,expenseInvocation.job,token,expenseInvocation.lease))throw Error('SERIAL_FINAL_PROOF_UNVERIFIED');
       finalProof=proof;
     }:undefined;
-    if(uatOrigin&&!await uatOrigin.notice.authorize())throw Error('UAT_ORIGIN_CLAIM_NOT_READY');
+    if(uatPause&&!await uatPause.notice.authorize())throw Error('UAT_ORIGIN_CLAIM_NOT_READY');
     const result=await operation(token,captureFinalProof);
-    if(uatOrigin){
-      if(result==='ORIGIN_PREPARED'&&await uatOrigin.notice.authorize())return result;
+    if(uatPause){
+      if(result===UAT_PAUSE_PREPARED&&await uatPause.notice.authorize())return result;
       throw Error('UAT_ORIGIN_HOLD_REQUIRED');
     }
     if(sheetJob&&await hasTerminalSheetHold(env,sheetJob))throw Error(STABLE_TERMINAL_HOLD);

@@ -1,6 +1,6 @@
 CREATE TABLE IF NOT EXISTS issue348_uat_canary_undo_ledger_pause_grants (
   undo_epoch_id TEXT NOT NULL REFERENCES issue348_uat_canary_undo_receipts(undo_epoch_id),
-  projection TEXT NOT NULL CHECK(projection IN ('EXPENSE_RAW','DETAIL')),
+  projection TEXT NOT NULL CHECK(projection IN ('EXPENSE_RAW','DETAIL','FINAL')),
   worker_version TEXT NOT NULL CHECK(length(worker_version)=36 AND length(replace(worker_version,'-',''))=32
     AND replace(worker_version,'-','') NOT GLOB '*[^0-9a-f]*'
     AND substr(worker_version,9,1)='-' AND substr(worker_version,14,1)='-'
@@ -15,7 +15,7 @@ CREATE TABLE IF NOT EXISTS issue348_uat_canary_undo_ledger_pause_grants (
 
 CREATE TABLE IF NOT EXISTS issue348_uat_canary_undo_ledger_pauses (
   undo_epoch_id TEXT NOT NULL REFERENCES issue348_uat_canary_undo_receipts(undo_epoch_id),
-  projection TEXT NOT NULL CHECK(projection IN ('EXPENSE_RAW','DETAIL')),
+  projection TEXT NOT NULL CHECK(projection IN ('EXPENSE_RAW','DETAIL','FINAL')),
   worker_version TEXT NOT NULL,
   isolation_sha256 TEXT NOT NULL,
   operation_token TEXT NOT NULL UNIQUE,
@@ -64,7 +64,7 @@ WHEN NEW.prepared_at IS NOT NULL OR EXISTS(SELECT 1 FROM issue348_uat_canary_und
    JOIN issue348_uat_canary_undo_receipts r ON r.undo_epoch_id=g.undo_epoch_id
    JOIN stable_source_revision v ON v.singleton=1 AND v.revision=r.source_revision
    JOIN sync_jobs j ON j.job_id=r.undo_job_id AND j.entity_type='EXPENSE' AND j.entity_version=2 AND j.status='PENDING'
-     AND j.attempt_count=CASE NEW.projection WHEN 'EXPENSE_RAW' THEN 1 ELSE 2 END AND j.last_error='STABLE_CANCELLATION_STAGE_CONTINUE' AND j.lease_token IS NULL AND j.lease_until IS NULL
+     AND j.attempt_count=CASE NEW.projection WHEN 'EXPENSE_RAW' THEN 1 WHEN 'DETAIL' THEN 2 ELSE 3 END AND j.last_error='STABLE_CANCELLATION_STAGE_CONTINUE' AND j.lease_token IS NULL AND j.lease_until IS NULL
    WHERE g.undo_epoch_id=NEW.undo_epoch_id AND g.projection=NEW.projection AND g.worker_version=NEW.worker_version
      AND g.isolation_sha256=NEW.isolation_sha256 AND g.revoked_at IS NULL AND g.expires_at>strftime('%Y-%m-%dT%H:%M:%fZ','now'))
 BEGIN SELECT RAISE(ABORT,'UAT canary Undo ledger pause invalid'); END;
@@ -79,7 +79,7 @@ WHEN OLD.rowid IS NOT NEW.rowid OR OLD.undo_epoch_id IS NOT NEW.undo_epoch_id OR
    JOIN stable_workbook_claims c ON c.spreadsheet_id=e.spreadsheet_id AND c.operation_token=o.operation_token AND c.state='HELD'
      AND c.notice_stamp=NEW.notice_stamp AND c.notice_identity=NEW.notice_identity
    JOIN issue348_uat_canary_undo_receipts r ON r.undo_epoch_id=e.epoch_id
-   JOIN sync_jobs j ON j.job_id=r.undo_job_id AND j.status='PROCESSING' AND j.attempt_count=CASE OLD.projection WHEN 'EXPENSE_RAW' THEN 2 ELSE 3 END AND j.lease_token=OLD.lease_token
+   JOIN sync_jobs j ON j.job_id=r.undo_job_id AND j.status='PROCESSING' AND j.attempt_count=CASE OLD.projection WHEN 'EXPENSE_RAW' THEN 2 WHEN 'DETAIL' THEN 3 ELSE 4 END AND j.lease_token=OLD.lease_token
      AND j.lease_until>strftime('%Y-%m-%dT%H:%M:%fZ','now')
    WHERE e.epoch_id=OLD.undo_epoch_id AND e.state='ARMED' AND e.target_type='EXPENSE' AND e.target_version=2)
 BEGIN SELECT RAISE(ABORT,'UAT canary Undo ledger pause retained'); END;

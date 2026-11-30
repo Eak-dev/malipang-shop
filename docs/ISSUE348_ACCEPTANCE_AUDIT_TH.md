@@ -410,6 +410,20 @@ flowchart LR
 
 Workerd กับ Google จำลองซ้อม RAW ที่อ่านก่อนส่งล้มเหลวแล้วทำต่อจาก claim เดิม สำเร็จด้วยคำขอเขียน RAW หนึ่งครั้งเมื่อคำตอบ Google ขาด ตรวจพบ carrier ที่แก้ผิด และอ่านใบรับ RAW เดิมได้หลังเริ่ม DETAIL ขั้น DETAIL ส่งยกเลิกและคืนป้ายอย่างละหนึ่งครั้ง เมื่อทั้งสาม journal เป็น `VERIFIED` งานรุ่น 2 รอ FINAL
 
+### ปิด FINAL ของ canary รุ่น 2
+
+หลัง DAILY, RAW และ DETAIL เป็น `RELEASED` ใช้ `PREPARE_CANARY_UNDO_PROJECTION` เลือก `FINAL` จากนั้น `SETTLE_CANARY_UNDO_FINAL` จะอ่านสาม projection และรายงานในสมุดเดิมใต้ป้ายพัก ใช้ `READ_CANARY_UNDO_FINAL_PROOF` อ่าน digest เดิมจาก D1 เมื่อคำตอบขาด ขั้นนี้ยังคง claim และงานรุ่น 2 ไว้เพื่อปิด FINAL
+
+ใช้ `CLOSE_CANARY_UNDO_FINAL` ด้วย grant และ digest เดิม Worker อ่านทั้งสาม projection และรายงานซ้ำก่อนจอง intent คืนป้ายพร้อม หากรายงานยังแสดงรายการยกเลิก ให้คงป้ายพักไว้ เมื่อ Google เขียนแล้วคำตอบหาย ใช้ `RECOVER_CANARY_UNDO_FINAL_CLOSE` อ่านป้ายพร้อมทั้งสองเซลล์และผล provider จาก intent เดิม ใช้ `READ_CANARY_UNDO_FINAL_CLOSE` เมื่อผลปิดถูกบันทึกใน D1 แล้ว เมื่อหลักฐานครบ ธุรกรรมเดียวบันทึก job เป็น `COMPLETED`, epoch เป็น `COMPLETE`, canary เป็น `VERIFIED` และปล่อย claim FINAL เดิม
+
+Workerd กับ Google จำลองผ่านทั้งกรณีได้รับคำตอบและคำตอบ Google หาย พบ Ready POST หนึ่งครั้งต่อกรณี ขั้นปิดปกติใช้ D1 50 calls ขั้นส่งเมื่อคำตอบขาดใช้ 45 calls และขั้นกู้ใช้ 46 calls
+
+### เปิดตัวกั้นรอบจากใบรับ canary เดิม
+
+ใช้ `ACTIVATE_ROUND_FENCE` หลังผู้ตรวจยืนยัน cutover และ provenance ของสมุด UAT พร้อมใบรับปิด FINAL รุ่น 2 ตัวกั้นต้องยังปิดและ D1 ต้องไม่มีรอบ งานที่ถือ lease หรือ claim ค้าง Worker บันทึกตัวกั้นและใบรับในธุรกรรมเดียว เมื่อคำตอบขาดใช้ `RECOVER_ROUND_FENCE` อ่านใบรับเดิมได้จาก Worker รุ่นที่ให้บริการ เมื่อได้ `ACTIVE` จึงเริ่ม seed A และงานที่เลือกไว้ในรอบ
+
+Workerd ซ้อมเปิดตัวกั้นจากใบรับ FINAL ที่ได้ในแบบจำลองและอ่านคืนได้เมื่อคำตอบหาย การเปิดใช้ D1 อย่างเดียว ผลบนบริการจริงยังรอ Worker UAT และบัญชีเขียนชีต UAT
+
 ### จอง B จากรอบ UAT ที่เปิดแล้ว
 
 ในการรันบริการจริง ให้เก็บผล canary ของสมุด UAT ที่ `VERIFIED` หลังเปิด provenance และก่อน seed งาน A, B และ C ระบบจองงานตามปกติใช้หลักฐาน canary นี้และยังคงตรวจเงื่อนไขเดิมใน D1 ขั้นตอนให้ Worker UAT เขียนและยืนยัน canary ครบวงจรยังอยู่ระหว่างเตรียม

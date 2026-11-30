@@ -67,6 +67,8 @@ const finalizeActions = new Map([
   ['RECOVER_RELEASE_CUTOVER',{stage:'RELEASE',readOnly:true}],
   ['ACTIVATE_PROVENANCE',{stage:'PROVENANCE',readOnly:false}],
   ['RECOVER_PROVENANCE',{stage:'PROVENANCE',readOnly:true}],
+  ['ACTIVATE_ROUND_FENCE',{stage:'ROUND_FENCE',readOnly:false}],
+  ['RECOVER_ROUND_FENCE',{stage:'ROUND_FENCE',readOnly:true}],
 ]);
 
 function cutoverScope(env){
@@ -173,10 +175,10 @@ async function runCutoverFinalize({stage,readOnly},env,fetchImpl){
   const {origin,version,headers}=cutoverScope(env);
   const proof=env.ISSUE348_UAT_CUTOVER_FINAL_PROOF_SHA256;
   if(!digest.test(proof??''))throw new IdentityError('INPUT_INVALID');
-  const provenance=stage==='PROVENANCE';
-  const path=`${origin}/workbook-cutover/${provenance?'provenance':`finalize/${stage}`}`;
+  const provenance=stage==='PROVENANCE',roundFence=stage==='ROUND_FENCE';
+  const path=`${origin}/workbook-cutover/${roundFence?'round-fence':provenance?'provenance':`finalize/${stage}`}`;
   const expected=stage==='RELEASE'?'RELEASED':'ACTIVE';
-  const code=provenance?'PROVENANCE':'CUTOVER_FINAL';
+  const code=provenance||roundFence?stage:'CUTOVER_FINAL';
   const sourceNamespace=provenance?
     hash([serialUatNamespace,'source-provenance',headers['x-uat-binding-sha256'],headers['x-uat-cutover-operation']]).slice(0,32):undefined;
   const request=async action=>{
@@ -191,6 +193,13 @@ async function runCutoverFinalize({stage,readOnly},env,fetchImpl){
     const observedPending=action==='read'&&stage==='RELEASE'&&result?.state==='IN_FLIGHT';
     if(result?.stage!==stage||result.workerVersion!==version||result.proofSha256!==proof||
       (provenance&&result.sourceNamespace!==sourceNamespace)||(result.state!==expected&&!observedPending))throw new IdentityError(`${code}_UNVERIFIED`);
+    if(roundFence){
+      const {activationWorkerVersion,activatedAt}=result;
+      if(!uuid.test(activationWorkerVersion??'')||(action==='apply'&&activationWorkerVersion!==version)||
+        typeof activatedAt!=='string'||!Number.isFinite(Date.parse(activatedAt))||
+        new Date(activatedAt).toISOString()!==activatedAt)throw new IdentityError('ROUND_FENCE_UNVERIFIED');
+      return {stage,state:result.state,proofSha256:proof,activationWorkerVersion,activatedAt};
+    }
     return {stage,state:result.state,proofSha256:proof,...(provenance?{sourceNamespace}:{})};
   };
   if(!readOnly){
@@ -450,6 +459,16 @@ const canaryFollowupActions=new Map([
     failureCode:'CANARY_UNDO_PROOF',states:['VERIFIED'],withCancellationProof:true}],
   ['READ_CANARY_UNDO_DAILY_PROOF',{lifecycle:'undo-projection',phase:'read-proof',readPhase:'read-proof',
     failureCode:'CANARY_UNDO_PROOF',states:['VERIFIED'],withCancellationProof:true}],
+  ['CLOSE_CANARY_UNDO_FINAL',{lifecycle:'undo-final',phase:'close',readPhase:'read-close',
+    failureCode:'CANARY_UNDO_FINAL_CLOSE',states:['RELEASED','IN_FLIGHT'],requiresCancellationProof:true}],
+  ['RECOVER_CANARY_UNDO_FINAL_CLOSE',{lifecycle:'undo-final',phase:'recover-close',readPhase:'read-close',
+    failureCode:'CANARY_UNDO_FINAL_CLOSE',states:['RELEASED','IN_FLIGHT'],requiresCancellationProof:true}],
+  ['READ_CANARY_UNDO_FINAL_CLOSE',{lifecycle:'undo-final',phase:'read-close',readPhase:'read-close',
+    failureCode:'CANARY_UNDO_FINAL_CLOSE',states:['RELEASED','IN_FLIGHT'],requiresCancellationProof:true}],
+  ['SETTLE_CANARY_UNDO_FINAL',{lifecycle:'undo-final',phase:'prove',readPhase:'read-proof',
+    failureCode:'CANARY_UNDO_FINAL',states:['VERIFIED'],withCancellationProof:true}],
+  ['READ_CANARY_UNDO_FINAL_PROOF',{lifecycle:'undo-final',phase:'read-proof',readPhase:'read-proof',
+    failureCode:'CANARY_UNDO_FINAL',states:['VERIFIED'],withCancellationProof:true}],
   ['SETTLE_CANARY_UNDO_LEDGER',{lifecycle:'undo-projection',phase:'settle',readPhase:'read-proof',
     failureCode:'CANARY_UNDO_PROOF',states:['VERIFIED'],withCancellationProof:true,ledgerProof:true}],
   ['READ_CANARY_UNDO_LEDGER_PROOF',{lifecycle:'undo-projection',phase:'read-proof',readPhase:'read-proof',
@@ -472,16 +491,18 @@ async function runCanaryAfterFinal({lifecycle='duplicate',phase,states,readPhase
   const {origin,version,headers}=cutoverScope(env);
   const proof=env.ISSUE348_UAT_CUTOVER_FINAL_PROOF_SHA256,preimage=env.ISSUE348_UAT_CANARY_DAILY_PREIMAGE_DIGEST;
   const finalProofDigest=env.ISSUE348_UAT_CANARY_FINAL_PROOF_SHA256,epoch=env.ISSUE348_UAT_CANARY_DUPLICATE_EPOCH;
-  const stage=lifecycle==='undo-projection',undo=lifecycle==='undo'||stage;
+  const finalStage=lifecycle==='undo-final',stage=lifecycle==='undo-projection'||finalStage,undo=lifecycle==='undo'||stage;
   const expectedUndo=undo?env.ISSUE348_UAT_CANARY_UNDO_EPOCH:undefined;
   const projection=stage?env.ISSUE348_UAT_CANARY_PROJECTION:undefined;
-  const expectedCancellation=requiresCancellationProof?
-    (ledgerProof?env.ISSUE348_UAT_CANARY_UNDO_LEDGER_PROOF_SHA256:env.ISSUE348_UAT_CANARY_UNDO_DAILY_PROOF_SHA256):undefined;
+  const expectedCancellation=requiresCancellationProof?(finalStage?env.ISSUE348_UAT_CANARY_UNDO_FINAL_PROOF_SHA256:
+    ledgerProof?env.ISSUE348_UAT_CANARY_UNDO_LEDGER_PROOF_SHA256:env.ISSUE348_UAT_CANARY_UNDO_DAILY_PROOF_SHA256):undefined;
   const ledgerProjection=['prepare','read','send','read-send'].includes(phase);
+  const finalPause=projection==='FINAL'&&(phase==='prepare'||phase==='read');
+  const validProjection=finalStage?projection==='FINAL':ledgerProof?['EXPENSE_RAW','DETAIL'].includes(projection):
+    projection==='DAILY'||finalPause||(ledgerProjection&&['EXPENSE_RAW','DETAIL'].includes(projection));
   if(!digest.test(proof??'')||!digest.test(preimage??'')||!digest.test(finalProofDigest??'')||
     ((undo||epoch!==undefined||phase==='deliver'||phase==='verify')&&!canaryDuplicateEpoch.test(epoch??''))||
-    ((stage||expectedUndo!==undefined)&&!canaryUndoEpoch.test(expectedUndo??''))||(stage&&(ledgerProof?!['EXPENSE_RAW','DETAIL'].includes(projection):
-      projection!=='DAILY'&&(!ledgerProjection||!['EXPENSE_RAW','DETAIL'].includes(projection))))||
+    ((stage||expectedUndo!==undefined)&&!canaryUndoEpoch.test(expectedUndo??''))||(stage&&!validProjection)||
     (requiresCancellationProof&&!digest.test(expectedCancellation??'')))
     throw new IdentityError('INPUT_INVALID');
   const code=failureCode??(stage?'CANARY_UNDO_PAUSE':undo?'CANARY_UNDO':'CANARY_DUPLICATE');

@@ -122,3 +122,5 @@
 - [x] Rehearse the Undo DAILY Ready release from verified cancellation evidence. Reconcile a lost acknowledgement only from matching B1:C1 and D1 intent. Retain the original receipt for read-back after RAW starts. A new grant scoped to the original Ready stamp permits recovery reads and D1 settlement after the sending grant is revoked or expires.
 
 - [x] Rehearse the v2 RAW and DETAIL cancellation stages with an atomic send intent, read-only proof and verified Ready release. Check preflight failure, a missing RAW data acknowledgement, carrier drift, and historical RAW evidence after DETAIL.
+
+- [x] Rehearse v2 FINAL proof, paired Ready, atomic canary completion, and the isolated D1 round fence from the retained final-close receipt. Check report drift and lost acknowledgements.

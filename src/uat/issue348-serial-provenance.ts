@@ -27,6 +27,8 @@ const writerIntegrity=`(SELECT count(*) FROM sqlite_master WHERE type='trigger' 
   'continuous_daily_post_no_delete','continuous_daily_post_no_update','continuous_daily_post_no_replace',
   'continuous_daily_record_post_cutover'))=19`;
 
+export const uatProvenanceIntegrity=`${approvalIntegrity} AND ${writerIntegrity} AND ${stableSourceIntegrity}`;
+
 export async function controlUatProvenance(readOnly:boolean,env:UatProvenanceEnv,request:Request,binding:string){
   const db=env.UAT_DB,book=env.ISSUE348_UAT_SPREADSHEET_ID,database=env.ISSUE348_UAT_D1_ID,version=env.CF_VERSION_METADATA?.id;
   const claim=request.headers.get('x-uat-cutover-operation')??'',proof=request.headers.get('x-uat-cutover-proof-sha256')??'';
@@ -50,7 +52,7 @@ export async function controlUatProvenance(readOnly:boolean,env:UatProvenanceEnv
     JOIN serial_source_provenance_activation s ON s.singleton=1 AND s.namespace=r.namespace AND s.activated_at=r.activated_at
     JOIN serial_job_provenance_activation j ON j.singleton=1 AND j.spreadsheet_id=s.spreadsheet_id AND j.activated_at=r.activated_at
     WHERE r.singleton=1 AND s.spreadsheet_id=? AND r.claim_token=? AND r.namespace=? AND a.binding_sha256=? AND a.report_proof_sha256=?
-      AND ${approvalIntegrity} AND ${writerIntegrity} AND ${stableSourceIntegrity}
+      AND ${uatProvenanceIntegrity}
       AND EXISTS(SELECT 1 FROM stable_sync_cutover WHERE singleton=1 AND state='ACTIVE')
       AND NOT EXISTS(SELECT 1 FROM sqlite_master WHERE ${barrierNames}) AND ${released}`)
     .bind(book,claim,sourceNamespace,binding,proof,...releasedArgs).first<{ok:number}>())?.ok===1&&stable();
@@ -60,7 +62,7 @@ export async function controlUatProvenance(readOnly:boolean,env:UatProvenanceEnv
   const guard=`SELECT a.isolation_evidence_sha256 AS evidence,a.expires_at AS expiry FROM issue348_uat_provenance_approvals a
     WHERE a.worker_version=? AND a.claim_token=? AND a.binding_sha256=? AND a.report_proof_sha256=?
       AND a.revoked_at IS NULL AND strftime('%Y-%m-%dT%H:%M:%fZ','now')<a.expires_at
-      AND ${approvalIntegrity} AND ${writerIntegrity} AND ${stableSourceIntegrity}
+      AND ${uatProvenanceIntegrity}
       AND (SELECT count(*) FROM sqlite_master WHERE ${barrierNames})=2
       AND (SELECT count(*) FROM sqlite_master WHERE type='trigger' AND name GLOB 'serial_*_not_ready')=17
       AND NOT EXISTS(SELECT 1 FROM issue348_uat_provenance_receipt)

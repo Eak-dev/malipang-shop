@@ -27,23 +27,26 @@ export type UndoProjection='DAILY'|'EXPENSE_RAW'|'DETAIL';
 export function isUndoProjection(value:string|null):value is UndoProjection {
   return value==='DAILY'||value==='EXPENSE_RAW'||value==='DETAIL';
 }
-export const undoAttempt=(projection:UndoProjection)=>projection==='DAILY'?1:projection==='EXPENSE_RAW'?2:3;
+export type UndoStage=UndoProjection|'FINAL';
+export const undoAttempt=(stage:UndoStage)=>({DAILY:1,EXPENSE_RAW:2,DETAIL:3,FINAL:4})[stage];
 type Identity={preimage:string;finalProof:string;duplicateEpoch:string;undoEpoch:string};
 type Observation='PAUSED'|'IN_FLIGHT';
 
 export function armedUndo(context:UatCanaryCutoverContext,identity:Identity,ids:NonNullable<ReturnType<typeof parseUatCutoverTabs>>,
- stage:'before-daily'|'daily'|'retained-daily'|'raw'|'retained-raw'|'detail'|'retained-detail'='before-daily'){
+ stage:'before-daily'|'daily'|'retained-daily'|'raw'|'retained-raw'|'detail'|'retained-detail'|'final'|'retained-final'='before-daily'){
   const {book}=context;
-  const retained=stage.startsWith('retained-'),detail=stage==='detail'||stage==='retained-detail';
+  const retained=stage.startsWith('retained-'),final=stage==='final'||stage==='retained-final';
+  const detail=final||stage==='detail'||stage==='retained-detail';
   const ledger=detail||stage==='raw'||stage==='retained-raw';
-  const priorReady=detail?'raw_ready':ledger?'daily_ready':'ready';
-  const priorPause=detail?'raw_pause':ledger?'daily':'prior';
+  const priorReady=final?'detail_ready':detail?'raw_ready':ledger?'daily_ready':'ready';
+  const priorPause=final?'detail_pause':detail?'raw_pause':ledger?'daily':'prior';
   const v1=canaryV1DuplicateReceipt(context,identity.preimage,identity.finalProof);
   const sql=`WITH confirmed AS (${v1.scope})
     SELECT r.undo_epoch_id,r.undo_job_id,r.source_revision,c.expense_id,c.trace_id,j.status,j.attempt_count,
       j.lease_token,j.lease_until,j.last_error,${priorReady}.ready_stamp,${priorReady}.style_sha256,${priorPause}.notice_identity AS ready_identity,
       ${ledger?`${priorPause}.operation_token`:'NULL'} AS previous_operation,${ledger?'daily.operation_token':'NULL'} AS daily_operation,
-      ${detail?"c.expense_id||'|'||item.item_id":'c.expense_id'} AS target_entity,${detail?'item.item_id':'NULL'} AS item_id
+      ${detail?"raw_pause.operation_token":'NULL'} AS raw_operation,
+      ${detail&&!final?"c.expense_id||'|'||item.item_id":'c.expense_id'} AS target_entity,${detail?'item.item_id':'NULL'} AS item_id
     FROM confirmed c
     JOIN issue348_uat_canary_final_closes ready ON ready.operation_token=c.operation_token AND ready.verified_at IS NOT NULL
     JOIN issue348_uat_canary_projection_pauses prior ON prior.operation_token=ready.operation_token AND prior.projection='FINAL' JOIN issue348_uat_canary_undo_receipts r ON r.final_operation=c.operation_token
@@ -92,6 +95,21 @@ export function armedUndo(context:UatCanaryCutoverContext,identity:Identity,ids:
       AND original_detail.entity_type='EXPENSE' AND original_detail.entity_id=c.expense_id||'|'||item.item_id
       AND original_detail.projection='DETAIL' AND original_detail.sheet_id=cut.detail_sheet_id
       AND original_detail.state='VERIFIED' AND original_detail.source_version=1
+    `:''}${final?`JOIN issue348_uat_canary_undo_ledger_pauses detail_pause ON detail_pause.undo_epoch_id=r.undo_epoch_id
+      AND detail_pause.projection='DETAIL' AND detail_pause.worker_version=daily.worker_version AND detail_pause.prepared_at IS NOT NULL
+    JOIN issue348_uat_canary_undo_ledger_releases detail_ready ON detail_ready.operation_token=detail_pause.operation_token
+      AND detail_ready.worker_version=detail_pause.worker_version AND detail_ready.verified_at IS NOT NULL
+    JOIN issue348_uat_canary_undo_ledger_release_grants detail_grant ON detail_grant.operation_token=detail_ready.operation_token
+      AND detail_grant.worker_version=detail_ready.worker_version AND detail_grant.isolation_sha256=detail_ready.isolation_sha256
+      AND detail_grant.binding_sha256=daily_grant.binding_sha256
+    JOIN issue348_uat_canary_undo_ledger_proofs detail_proof ON detail_proof.operation_token=detail_pause.operation_token
+      AND detail_proof.proof_sha256=detail_ready.proof_sha256 AND detail_proof.source_revision=r.source_revision
+    JOIN stable_recovery_operations detail_op ON detail_op.operation_token=detail_pause.operation_token
+      AND detail_op.epoch_id=r.undo_epoch_id AND detail_op.state='VERIFIED'
+    JOIN stable_expense_cancellation_writes detail_journal ON detail_journal.spreadsheet_id=cut.spreadsheet_id
+      AND detail_journal.entity_id=c.expense_id||'|'||item.item_id AND detail_journal.projection='DETAIL'
+      AND detail_journal.operation_token=detail_pause.operation_token AND detail_journal.cancellation_version=2
+      AND detail_journal.previous_version=1 AND detail_journal.state='VERIFIED'
     `:''}WHERE c.state IN (${retained?"'ARMED_UNDO','VERIFIED'":"'ARMED_UNDO'"})
       AND c.duplicate_epoch_id=? AND c.duplicate_state='COMPLETE' AND ${pauseIntegrity(dailyPrefix)}
       AND NOT EXISTS(SELECT 1 FROM stable_recovery_operations o WHERE o.epoch_id=c.duplicate_epoch_id)
@@ -115,15 +133,17 @@ export function armedUndo(context:UatCanaryCutoverContext,identity:Identity,ids:
 
 export async function controlUatCanaryUndoPause(readOnly:boolean,env:UatCanaryUndoPauseEnv,context:UatCanaryCutoverContext,
   projection:string|null,preimage:string|null,finalProof:string|null,duplicateEpoch:string|null,undoEpoch:string|null){
-  if(!isUndoProjection(projection)||!preimage||!sha.test(preimage)||!finalProof||!sha.test(finalProof)||!duplicateEpoch||
+  if((projection!=='FINAL'&&!isUndoProjection(projection))||!preimage||!sha.test(preimage)||!finalProof||!sha.test(finalProof)||!duplicateEpoch||
     !duplicatePattern.test(duplicateEpoch)||!undoEpoch||!undoPattern.test(undoEpoch))return {status:400,body:{error:'CANARY_UNDO_PAUSE_INPUT_INVALID'}};
   const {db,book,binding,version,stable,readySql,readyArgs,proof}=context;
   const ledger=projection!=='DAILY',prefix=ledger?ledgerPrefix:dailyPrefix;
   const grantTable=`${prefix}_pause_grants`,pauseTable=`${prefix}_pauses`;
   const attempt=undoAttempt(projection),beforeAttempt=attempt-1;
   const priorReason=ledger?"'STABLE_CANCELLATION_STAGE_CONTINUE'":'NULL';
-  const detailGuard=projection==='DETAIL'?`AND EXISTS(SELECT 1 FROM sqlite_schema WHERE type='trigger'
-    AND tbl_name='issue348_uat_canary_undo_ledger_pause_grants' AND name='issue348_uat_canary_undo_detail_pause_grant_insert')`:'';
+  const nextStageTrigger=projection==='FINAL'?'issue348_uat_canary_undo_final_pause_grant_insert':
+    projection==='DETAIL'?'issue348_uat_canary_undo_detail_pause_grant_insert':null;
+  const nextStageGuard=nextStageTrigger?`AND EXISTS(SELECT 1 FROM sqlite_schema WHERE type='trigger'
+    AND tbl_name='issue348_uat_canary_undo_ledger_pause_grants' AND name='${nextStageTrigger}')`:'';
   const tabs=env.ISSUE348_UAT_CUTOVER_TABS,ids=parseUatCutoverTabs(tabs);
   if(!ids)return unavailable;
   const observed=(state:Observation)=>({status:200,body:{state,projection,duplicateEpoch,undoEpoch,
@@ -131,11 +151,11 @@ export async function controlUatCanaryUndoPause(readOnly:boolean,env:UatCanaryUn
   const cutover=()=>db.prepare(readySql).bind(...readyArgs);
   const guard=(sql:string,args:unknown[])=>db.prepare(`SELECT CASE WHEN EXISTS(${sql}) THEN 1 ELSE json_extract('invalid','$') END AS ok`).bind(...args);
   const cutoverGuard=()=>guard(readySql,readyArgs);
-  const stage=armedUndo(context,{preimage,finalProof,duplicateEpoch,undoEpoch},ids,projection==='DETAIL'?'detail':ledger?'raw':'before-daily');
+  const stage=armedUndo(context,{preimage,finalProof,duplicateEpoch,undoEpoch},ids,projection==='FINAL'?'final':projection==='DETAIL'?'detail':ledger?'raw':'before-daily');
   const receiptProof=`FROM (${stage.sql}) j JOIN ${pauseTable} p ON p.undo_epoch_id=j.undo_epoch_id
     JOIN ${grantTable} g ON g.undo_epoch_id=p.undo_epoch_id AND g.projection=p.projection
       AND g.worker_version=p.worker_version AND g.isolation_sha256=p.isolation_sha256
-    WHERE p.worker_version=? AND p.projection=? AND g.binding_sha256=? AND ${pauseIntegrity(prefix)} ${detailGuard}`;
+    WHERE p.worker_version=? AND p.projection=? AND g.binding_sha256=? AND ${pauseIntegrity(prefix)} ${nextStageGuard}`;
   const receiptArgs=[...stage.args,version,projection,binding];
   const observe=async()=>{
     if(!stable()||env.ISSUE348_UAT_CUTOVER_TABS!==tabs)return null;
@@ -169,7 +189,7 @@ export async function controlUatCanaryUndoPause(readOnly:boolean,env:UatCanaryUn
       AND NOT EXISTS(SELECT 1 FROM stable_workbook_claims)
       AND NOT EXISTS(SELECT 1 FROM stable_recovery_operations WHERE state='ADMITTED')
       AND NOT EXISTS(SELECT 1 FROM stable_recovery_operations o WHERE o.epoch_id=j.undo_epoch_id
-        AND NOT (o.state='VERIFIED' AND (o.operation_token IS j.previous_operation OR o.operation_token IS j.daily_operation)))
+        AND NOT (o.state='VERIFIED' AND coalesce(o.operation_token IN (j.previous_operation,j.daily_operation,j.raw_operation),0)))
       AND NOT EXISTS(SELECT 1 FROM ${pauseTable} WHERE undo_epoch_id=j.undo_epoch_id AND projection=g.projection)`;
   const candidateArgs=[...stage.args,book,version,projection,binding,writerHash,now-STABLE_SHEETS_ADMISSION_GAP_MS];
   type Grant={undo_job_id:string;expense_id:string;trace_id:string;isolation_sha256:string;expires_at:string;source_revision:number;
@@ -205,7 +225,7 @@ export async function controlUatCanaryUndoPause(readOnly:boolean,env:UatCanaryUn
       WHERE w.spreadsheet_id IS NOT ? OR w.operation_token IS NOT p.operation_token OR w.state IS NOT 'HELD')
     AND NOT EXISTS(SELECT 1 FROM stable_recovery_operations o WHERE (o.epoch_id=p.undo_epoch_id OR o.state='ADMITTED')
       AND NOT (o.epoch_id IS p.undo_epoch_id AND o.state='VERIFIED'
-        AND (o.operation_token IS j.previous_operation OR o.operation_token IS j.daily_operation))
+        AND coalesce(o.operation_token IN (j.previous_operation,j.daily_operation,j.raw_operation),0))
       AND (o.epoch_id IS NOT p.undo_epoch_id OR o.operation_token IS NOT p.operation_token OR o.state IS NOT 'ADMITTED'))`;
   const held=" AND EXISTS(SELECT 1 FROM stable_workbook_claims w WHERE w.spreadsheet_id=? AND w.operation_token=p.operation_token AND w.state='HELD')";
   const admitted=" AND EXISTS(SELECT 1 FROM stable_recovery_operations o WHERE o.epoch_id=p.undo_epoch_id AND o.operation_token=p.operation_token AND o.state='ADMITTED')";

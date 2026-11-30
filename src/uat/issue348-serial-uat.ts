@@ -7,12 +7,13 @@ import { controlUatViews, viewsActions, type UatViewsEnv } from './issue348-seri
 import { controlUatCutoverStart, cutoverStartPath, type UatCutoverStartEnv } from './issue348-serial-cutover-start';
 import { controlUatReportStage, parseUatReportStagePath, type UatReportStagesEnv } from './issue348-serial-report-stages';
 import { controlUatFinalize, parseUatFinalizePath, type UatFinalizeEnv } from './issue348-serial-cutover-finalize';
+import { controlUatRoundFence, uatRoundFencePath, type UatRoundFenceEnv } from './issue348-serial-round-fence';
 import { controlUatProvenance, uatProvenancePath, type UatProvenanceEnv } from './issue348-serial-provenance';
 import { dispatchUatOrigin, type UatOriginDispatchEnv } from './issue348-serial-origin-dispatch';
 import { controlUatReserveB,type UatReserveBEnv } from './issue348-serial-reserve-b';
 import { controlUatCanarySetup,parseUatCanarySetupPath,type UatCanarySetupEnv } from './issue348-serial-canary-setup';
 
-interface IdentityEnv extends UatCutoverStartEnv, UatViewsEnv, UatReportStagesEnv, UatFinalizeEnv, UatProvenanceEnv, UatOriginDispatchEnv, UatReserveBEnv, UatCanarySetupEnv {
+interface IdentityEnv extends UatRoundFenceEnv, UatCutoverStartEnv, UatViewsEnv, UatReportStagesEnv, UatFinalizeEnv, UatProvenanceEnv, UatOriginDispatchEnv, UatReserveBEnv, UatCanarySetupEnv {
   ISSUE348_UAT_IDENTITY_ENABLED?: string;
   ISSUE348_UAT_IDENTITY_TOKEN?: string;
   ISSUE348_UAT_SEED_ENABLED?: string;
@@ -170,8 +171,9 @@ export default {
     const action = actions.get(path),viewsAction=viewsActions.get(path),reportStage=parseUatReportStagePath(path),finalize=parseUatFinalizePath(path);
     const recoverStart=path===`${cutoverStartPath}/read`,cutoverStart=path===cutoverStartPath||recoverStart;
     const provenanceRead=path===`${uatProvenancePath}/read`,provenance=provenanceRead||path===`${uatProvenancePath}/apply`;
+    const roundFenceRead=path===`${uatRoundFencePath}/read`,roundFence=roundFenceRead||path===`${uatRoundFencePath}/apply`;
     const canarySetup=parseUatCanarySetupPath(path);
-    if (!action && !viewsAction && !cutoverStart && !reportStage && !finalize && !provenance && !canarySetup && !['/round-identity/claim', '/round-identity/read'].includes(path)) {
+    if (!action && !viewsAction && !cutoverStart && !reportStage && !finalize && !provenance && !roundFence && !canarySetup && !['/round-identity/claim', '/round-identity/read'].includes(path)) {
       return reply(404, { error: 'NOT_FOUND' });
     }
     if (request.method !== 'POST') return reply(405, { error: 'METHOD_NOT_ALLOWED' });
@@ -189,6 +191,15 @@ export default {
         return reply(result.status,result.body);
       } catch {
         return reply(503,{error:'CANARY_SETUP_UNVERIFIED'});
+      }
+    }
+    if (roundFence) {
+      if (!digest.test(binding)) return reply(400,{error:'ROUND_FENCE_INPUT_INVALID'});
+      try {
+        const result=await controlUatRoundFence(roundFenceRead,env,request,binding);
+        return reply(result.status,result.body);
+      } catch {
+        return reply(503,{error:'ROUND_FENCE_UNVERIFIED'});
       }
     }
     if (provenance) {

@@ -2,6 +2,7 @@ import test from 'node:test';import assert from 'node:assert/strict';import {cre
 import {cutoverReadySql} from './helpers/cutover-ready.mjs';
 const require=createRequire(import.meta.url),client=require('../dist/sheets/client.js'),notice=require('../dist/sheets/stable-edit-notice.js'),route=require('../dist/sheets/continuous-daily-route.js'),legacy=require('../dist/sheets/legacy-daily-coverage.js'),health=require('../dist/sheets/continuous-report-health.js'),{cancelAtomicDailyCandidateUnderClaim}=require('../dist/sheets/atomic-daily-cancellation-candidate.js'),{verifyStableCancellationFinal}=require('../dist/sheets/stable-cancellation-final-check.js'),{atomicDailyRowFormulas,atomicDailyMarker,encodeAtomicDailyPayload}=require('../dist/sheets/atomic-daily-template.js'),{appendDailyRowFormulas}=require('../dist/sheets/append-daily-template.js'),{continuousDailyHelperFormulas}=require('../dist/sheets/continuous-daily-plan.js');
 const {ReviewRequestBudget}=require('../dist/sheets/review-request-budget.js');
+const {GoogleOAuthLease}=require('../dist/sheets/google-auth.js');
 const {verifyReviewedDailyCancellation}=require('../dist/sheets/continuous-daily-cancel-positive-recovery.js');
 // Test-only stub: lifecycle tests simulate an already admitted readiness gate.
 // The real, currently fail-closed gate is covered in continuous-notice-readiness.test.mjs.
@@ -55,6 +56,38 @@ async function reviewedLostUndo(setup){
 }
 function addLinkedCancelEvidence(h){h.sqlite.exec("INSERT INTO expense_documents(document_id,message_id,line_user_id,document_type,status,created_at) VALUES('doc_linked','doc_message','owner','RECEIPT','CANCELLED','now'); INSERT INTO expense_document_links(link_id,expense_id,document_id,relation_type,match_method,created_at) VALUES('link_1','exp_test','doc_linked','SUPPORTING_DOCUMENT','MANUAL','now'); INSERT INTO expense_document_items(item_id,document_id,description,created_at,updated_at) VALUES('item_linked','doc_linked','before','now','now')");}
 function addOtherExpense(h){h.sqlite.exec("INSERT INTO expense_events(expense_id,message_id,line_user_id,description,amount_satang,payment_key,source_wallet,category,transaction_date,status,created_at,version) VALUES('exp_other','other_message','owner','other',100,'transfer','SHOP_BANK','ingredients','2026-10-09','CONFIRMED','now',1)");}
+test('Undo FINAL stops further provider GETs after its pinned grant is revoked',async()=>{
+ const env={GOOGLE_SPREADSHEET_ID:'book',GOOGLE_SERVICE_ACCOUNT_EMAIL:'synthetic-writer',
+  GOOGLE_PRIVATE_KEY_BASE64:'fixture-key',STABLE_SHEETS_PACING_ENABLED:'true'};
+ const job={kind:'SHEETS_SYNC',entityType:'EXPENSE',entityKey:'exp_test',entityVersion:2,traceId:'trace'};
+ const projections=[['DAILY',9,'carrier'],['EXPENSE_RAW',10,'raw_helper']].map(([projection,sheet_id,sheet_name])=>({
+  entity_id:job.entityKey,projection,sheet_id,sheet_name,source_version:1,source_digest:'a'.repeat(64),state:'VERIFIED',
+ }));
+ const writes=projections.map(({entity_id,projection})=>({entity_id,projection,cancellation_version:2,
+  previous_version:1,preimage_digest:'b'.repeat(64),operation_token:'operation',state:'VERIFIED'}));
+ const now=Date.now(),token='synthetic-pinned-token';
+ const oauthLease=new GoogleOAuthLease(token,env.GOOGLE_SERVICE_ACCOUNT_EMAIL,env.GOOGLE_PRIVATE_KEY_BASE64,
+  env.GOOGLE_SPREADSHEET_ID,now+3600000,now+60000);
+ let grantLive=true,providerGets=0;
+ const policy={kind:'continuous-expense',budget:new ReviewRequestBudget(40,'invocation'),oauthLease,
+  authorizeOnceWithOAuthLease:true,authorizeRead:async()=>grantLive};
+ const originalFetch=globalThis.fetch;
+ globalThis.fetch=async(url,options)=>{
+  assert.equal(options.method,'GET');
+  assert.equal(new Headers(options.headers).get('Authorization'),`Bearer ${token}`);
+  assert.match(String(url),/^https:\/\/sheets\.googleapis\.com\//);
+  providerGets++;
+  grantLive=false;
+  return Response.json({spreadsheetId:'book',sheets:projections.map(({sheet_id,sheet_name})=>({properties:{
+   sheetId:sheet_id,title:sheet_name,gridProperties:{rowCount:10,columnCount:29},
+  }}))});
+ };
+ try{
+  await assert.rejects(verifyStableCancellationFinal(env,job,projections,writes,'now','claim',undefined,policy),
+   /SHEETS_READ_AUTHORITY_EXPIRED/);
+  assert.equal(providerGets,1);
+ }finally{globalThis.fetch=originalFetch;}
+});
 test('Undo positive recovery forwards its request policy to every nested reader',async()=>{const h=await reviewedLostUndo();try{
  const budget={},policy={kind:'continuous-expense',budget},seen=new Set();
  for(const name of ['getSheetGridInfo','batchGetSheetFormulaValues','batchGetSheetEffectiveSerialValues']){const next=client[name];client[name]=async(...args)=>{assert.equal(args[2],policy,name);seen.add(name);return next(...args);};}

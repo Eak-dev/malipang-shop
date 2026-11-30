@@ -18,15 +18,17 @@ import {controlUatCanaryUndo} from './issue348-serial-canary-undo';
 import {controlUatCanaryUndoPause} from './issue348-serial-canary-undo-pause';
 import {controlUatCanaryUndoSend} from './issue348-serial-canary-undo-send';
 import {controlUatCanaryUndoProof} from './issue348-serial-canary-undo-proof';
-import {controlUatCanaryUndoRelease,type UatCanaryUndoReleaseEnv} from './issue348-serial-canary-undo-release';
+import {controlUatCanaryUndoRelease} from './issue348-serial-canary-undo-release';
+import {controlUatCanaryUndoFinalProof,type UatCanaryUndoFinalEnv} from './issue348-serial-canary-undo-final';
+import {controlUatCanaryUndoFinalClose} from './issue348-serial-canary-undo-final-close';
 
 type Phase='PREPARE'|'CONFIRM'|'RECONCILE_CONFIRM'|'ARM_CONFIRM';
 type Operation=Phase|'read'|'daily/prepare'|'daily/read'|'daily/send'|'daily/read-send'|'daily/probe'|'daily/settle'|'daily/read-proof'|
-  'daily/release'|'daily/read-release'|'daily/recover-release'|'projection/next'|'projection/prepare'|'projection/read-pause'|'projection/send'|'projection/read-send'|'projection/release'|'projection/read-release'|'projection/recover-release'|'final/probe'|'final/settle'|'final/read-proof'|'final/close'|'final/read-close'|'final/recover-close'|'duplicate/arm'|'duplicate/deliver'|'duplicate/verify'|'duplicate/read'|'undo/execute'|'undo/arm'|'undo/read'|'undo-projection/prepare'|'undo-projection/read'|'undo-projection/send'|'undo-projection/read-send'|'undo-projection/settle'|'undo-projection/read-proof'|'undo-projection/release'|'undo-projection/read-release'|'undo-projection/recover-release';
-export interface UatCanarySetupEnv extends UatCanaryDailyReleaseEnv,UatCanaryUndoReleaseEnv {
+  'daily/release'|'daily/read-release'|'daily/recover-release'|'projection/next'|'projection/prepare'|'projection/read-pause'|'projection/send'|'projection/read-send'|'projection/release'|'projection/read-release'|'projection/recover-release'|'final/probe'|'final/settle'|'final/read-proof'|'final/close'|'final/read-close'|'final/recover-close'|'duplicate/arm'|'duplicate/deliver'|'duplicate/verify'|'duplicate/read'|'undo/execute'|'undo/arm'|'undo/read'|'undo-projection/prepare'|'undo-projection/read'|'undo-projection/send'|'undo-projection/read-send'|'undo-projection/settle'|'undo-projection/read-proof'|'undo-projection/release'|'undo-projection/read-release'|'undo-projection/recover-release'|'undo-final/prove'|'undo-final/read-proof'|'undo-final/close'|'undo-final/read-close'|'undo-final/recover-close';
+export interface UatCanarySetupEnv extends UatCanaryDailyReleaseEnv,UatCanaryUndoFinalEnv {
   ISSUE348_UAT_CANARY_SETUP_ENABLED?:string;
 }
-const path=/^\/workbook-cutover\/canary\/(read|PREPARE|CONFIRM|RECONCILE_CONFIRM|ARM_CONFIRM|duplicate\/(?:arm|deliver|verify|read)|undo\/(?:execute|arm|read)|undo-projection\/(?:prepare|read|send|read-send|settle|read-proof|release|read-release|recover-release)|final\/(?:probe|settle|read-proof|close|read-close|recover-close)|projection\/(?:next|prepare|read-pause|send|read-send|release|read-release|recover-release)|daily\/(?:prepare|read|send|read-send|probe|settle|read-proof|release|read-release|recover-release))$/;
+const path=/^\/workbook-cutover\/canary\/(read|PREPARE|CONFIRM|RECONCILE_CONFIRM|ARM_CONFIRM|duplicate\/(?:arm|deliver|verify|read)|undo\/(?:execute|arm|read)|undo-final\/(?:prove|read-proof|close|read-close|recover-close)|undo-projection\/(?:prepare|read|send|read-send|settle|read-proof|release|read-release|recover-release)|final\/(?:probe|settle|read-proof|close|read-close|recover-close)|projection\/(?:next|prepare|read-pause|send|read-send|release|read-release|recover-release)|daily\/(?:prepare|read|send|read-send|probe|settle|read-proof|release|read-release|recover-release))$/;
 const sha=/^[0-9a-f]{64}$/;
 const integrity=`(SELECT count(*) FROM sqlite_master WHERE type='trigger' AND tbl_name='issue348_uat_canary_setup_grants'
   AND name IN ('issue348_uat_canary_setup_grant_insert','issue348_uat_canary_setup_grant_revoke','issue348_uat_canary_setup_grant_no_delete'))=3`;
@@ -114,6 +116,19 @@ export async function controlUatCanarySetup(phase:Operation,env:UatCanarySetupEn
     return controlUatCanaryUndo(action,env,context,request.headers.get('x-uat-canary-daily-preimage'),
       request.headers.get('x-uat-canary-final-digest'),request.headers.get('x-uat-canary-duplicate-epoch'),
       request.headers.get('x-uat-canary-undo-epoch'));
+  }
+  if(phase==='undo-final/close'||phase==='undo-final/read-close'||phase==='undo-final/recover-close'){
+    const action=phase==='undo-final/close'?'release':phase==='undo-final/read-close'?'read-release':'recover-release';
+    return controlUatCanaryUndoFinalClose(action,env,context,request.headers.get('x-uat-canary-projection'),
+      request.headers.get('x-uat-canary-daily-preimage'),request.headers.get('x-uat-canary-final-digest'),
+      request.headers.get('x-uat-canary-duplicate-epoch'),request.headers.get('x-uat-canary-undo-epoch'),
+      request.headers.get('x-uat-canary-undo-daily-proof'));
+  }
+  if(phase==='undo-final/prove'||phase==='undo-final/read-proof'){
+    if(request.headers.get('x-uat-canary-projection')!=='FINAL')return {status:400,body:{error:'CANARY_UNDO_FINAL_INPUT_INVALID'}};
+    return controlUatCanaryUndoFinalProof(phase==='undo-final/read-proof',env,context,
+      request.headers.get('x-uat-canary-daily-preimage'),request.headers.get('x-uat-canary-final-digest'),
+      request.headers.get('x-uat-canary-duplicate-epoch'),request.headers.get('x-uat-canary-undo-epoch'));
   }
   if(phase==='undo-projection/prepare'||phase==='undo-projection/read'){
     return controlUatCanaryUndoPause(phase==='undo-projection/read',env,context,request.headers.get('x-uat-canary-projection'),

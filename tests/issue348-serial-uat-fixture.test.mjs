@@ -16,12 +16,12 @@ async function loadFixture() {
 
 test('each UAT case has a stable fingerprint and excludes A from its selected jobs', async () => {
   const build = await loadFixture();
-  const fixtures = selections.map(caseId => build({ caseId, runId, month: '2026-11' }));
+  const fixtures = await Promise.all(selections.map(caseId => build({ caseId, runId, month: '2026-11' })));
   assert.equal(new Set(fixtures.map(x => x.planSha256)).size, selections.length);
   for (const { plan, planSha256 } of fixtures) {
     assert.equal(plan.schema, 'MALIPANG_ISSUE348_SERIAL_UAT_FIXTURE_V1');
     assert.equal(planSha256, createHash('sha256').update(JSON.stringify(plan)).digest('hex'));
-    assert.equal(build({ caseId: plan.caseId, runId, month: '2026-11' }).planSha256, planSha256);
+    assert.equal((await build({ caseId: plan.caseId, runId, month: '2026-11' })).planSha256, planSha256);
     assert.equal(plan.expenses[0].role, 'A');
     assert.deepEqual(plan.selectedRoles.slice(0, 2), ['B', 'C']);
     assert.ok(!plan.selectedRoles.includes('A'));
@@ -32,17 +32,17 @@ test('each UAT case has a stable fingerprint and excludes A from its selected jo
 
 test('rollover spans two months, multiple DETAIL totals balance, and all four categories have one expected job', async () => {
   const build = await loadFixture();
-  const cross = build({ caseId: 'cross-month', runId, month: '2026-12' }).plan;
+  const cross = (await build({ caseId: 'cross-month', runId, month: '2026-12' })).plan;
   assert.deepEqual(cross.expenses.map(x => x.transactionDate), ['2026-12-31', '2026-12-31', '2027-01-01']);
-  const many = build({ caseId: 'many-detail', runId, month: '2026-11' }).plan;
+  const many = (await build({ caseId: 'many-detail', runId, month: '2026-11' })).plan;
   const b = many.expenses.find(x => x.role === 'B');
   assert.equal(b.details.length, 12);
   assert.equal(b.details.reduce((total, x) => total + x.lineTotalSatang, 0), b.amountSatang);
-  const four = build({ caseId: 'four-statuses', runId, month: '2026-11' }).plan;
+  const four = (await build({ caseId: 'four-statuses', runId, month: '2026-11' })).plan;
   assert.deepEqual(four.selectedRoles, ['B', 'C', 'D', 'E']);
   assert.deepEqual(four.expectedCategories, { B: 'PARKED', C: 'VERIFIED', D: 'RECONCILE', E: 'NOT_STARTED' });
   assert.equal(four.expectedSuccessorReservations, 1);
-  const unknown = build({ caseId: 'google-ack-stays-unknown', runId, month: '2026-11' }).plan;
+  const unknown = (await build({ caseId: 'google-ack-stays-unknown', runId, month: '2026-11' })).plan;
   assert.deepEqual(unknown.expectedCategories, { B: 'RECONCILE', C: 'NOT_STARTED' });
   assert.equal(unknown.expectedSuccessorReservations, 0);
 });
@@ -51,6 +51,6 @@ test('fixture inputs reject unknown scenarios and malformed run IDs or months', 
   const build = await loadFixture();
   const base = { caseId: 'success', runId, month: '2026-11' };
   for (const override of [{ caseId: 'other' }, { runId: '..' }, { month: '2026-13' }, { month: '2026-011' }]) {
-    assert.throws(() => build({ ...base, ...override }), { message: 'ISSUE348_UAT_FIXTURE_INPUT_INVALID' });
+    await assert.rejects(build({ ...base, ...override }), { message: 'ISSUE348_UAT_FIXTURE_INPUT_INVALID' });
   }
 });

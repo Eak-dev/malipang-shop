@@ -6,7 +6,7 @@ import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { Miniflare } from 'miniflare';
-import ts from 'typescript';
+import { workerBundle } from './helpers/issue348-uat-bundle.mjs';
 
 const migrations = ['0001_issue348_serial_uat_round_identity.sql', '0002_issue348_serial_uat_binding_guard.sql'];
 const token = 't'.repeat(43);
@@ -18,17 +18,9 @@ const workbookBinding = createHash('sha256')
   .update(JSON.stringify(['malipang-issue348-serial-uat-v1', databaseId, spreadsheetId]))
   .digest('hex');
 
-function workerModule(path) {
-  const source = readFileSync(new URL(`../${path}.ts`, import.meta.url), 'utf8');
-  const { outputText } = ts.transpileModule(source, {
-    compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ESNext },
-  });
-  return { type: 'ESModule', path, contents: outputText };
-}
-
 async function fixture(t, enabled = true) {
   const mf = new Miniflare({
-    modules: ['src/uat/issue348-serial-uat', 'src/admin/serial-pilot-identity'].map(workerModule),
+    modules: true, script: workerBundle(),
     compatibilityDate: '2026-07-20',
     d1Databases: { UAT_DB: 'issue348-serial-uat-test' },
     bindings: { ISSUE348_UAT_IDENTITY_ENABLED: String(enabled), ISSUE348_UAT_IDENTITY_TOKEN: token },
@@ -69,7 +61,8 @@ test('the UAT Worker profile has no public routes and only a placeholder UAT bin
     database_id: '00000000-0000-0000-0000-000000000000',
     migrations_dir: 'migrations-uat',
   }]);
-  assert.deepEqual(config.vars, { ISSUE348_UAT_IDENTITY_ENABLED: 'false' });
+  assert.deepEqual(config.vars, { ISSUE348_UAT_IDENTITY_ENABLED: 'false', ISSUE348_UAT_SEED_ENABLED: 'false' });
+  assert.deepEqual(config.version_metadata, { binding: 'CF_VERSION_METADATA' });
 });
 
 test('concurrent UAT identity claims have one winner and a recoverable durable receipt', async t => {

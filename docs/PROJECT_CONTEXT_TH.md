@@ -6,7 +6,7 @@
 
 ทุกงานให้อ่าน [แผนผังระบบและคิวรายงาน](system-flow/README.md) ก่อนเริ่ม พร้อมอัปเดตส่วนที่เปลี่ยนใน PR เดียวกัน
 
-งาน UAT แยกของ #348 สำหรับคิวค่าใช้จ่ายเริ่มจาก [การเก็บ round identity ใน D1](ISSUE348_ACCEPTANCE_AUDIT_TH.md#เตรียม-uat-แยก--30-พฤศจิกายน-2569) ตัวทดสอบตรวจการจองพร้อมกันและการอ่านคืนหลังคำตอบหายด้วย D1 จำลอง โปรไฟล์ Worker แยกปิดการเรียกและการจองโดยปริยาย งานเชื่อมตัวรันกับ Google Sheets และการทดสอบบริการจริงยังอยู่ระหว่างเตรียม
+งาน UAT แยกของ #348 สำหรับคิวค่าใช้จ่ายใช้ [round identity และการเตรียม fixture ใน D1](ISSUE348_ACCEPTANCE_AUDIT_TH.md#เตรียม-uat-แยก--30-พฤศจิกายน-2569) ตัวรันตรวจ binding และตรึงรุ่น Worker ก่อนยืนยันค่าใช้จ่ายสมมติทีละงานและสร้าง outbox เดิมหลังรีสตาร์ต โปรไฟล์ Worker แยกปิด route, identity และ seed โดยปริยาย การเปิดรอบ การเชื่อม Google Sheets และหลักฐาน UAT ครบเส้นทางยังอยู่ระหว่างเตรียม
 
 ชุด migration ที่ปล่อยจริงคือ `migrations/` (จบที่ `0068_issue296_historical_daily_audit.sql`) ส่วน schema serial ทดลอง 0068–0079 อยู่ที่ `migrations-draft/` สำหรับ local และเทสต์เท่านั้น ดู [README ข้อ 15](../README.md#draft-schema-local-only) และ [#356](https://github.com/Eak-dev/malipang-shop/pull/356)
 

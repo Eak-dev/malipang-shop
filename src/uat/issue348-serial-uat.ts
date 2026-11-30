@@ -1,9 +1,15 @@
 import { pilotUuid } from '../admin/serial-pilot-identity';
+import { buildSerialUatFixture, serialUatDigest, serialUatNamespace } from '../../scripts/issue348-serial-uat-plan.mjs';
+import { seedSerialUatExpense } from './issue348-serial-seed';
 
 interface IdentityEnv {
   UAT_DB: D1Database;
   ISSUE348_UAT_IDENTITY_ENABLED?: string;
   ISSUE348_UAT_IDENTITY_TOKEN?: string;
+  ISSUE348_UAT_SEED_ENABLED?: string;
+  ISSUE348_UAT_D1_ID?: string;
+  ISSUE348_UAT_SPREADSHEET_ID?: string;
+  CF_VERSION_METADATA?: { id: string };
 }
 
 interface IdentityRow {
@@ -37,10 +43,60 @@ function identityResponse(row: IdentityRow, scope: string, state: 'FRESH' | 'EXI
   return reply(200, { state, roundId: row.round_id });
 }
 
+async function seed(request: Request, env: IdentityEnv, runKey: string, scope: string, binding: string): Promise<Response> {
+  if (env.ISSUE348_UAT_SEED_ENABLED !== 'true') return reply(503, { error: 'SEED_NOT_READY' });
+  const version = env.CF_VERSION_METADATA?.id;
+  if (!version || !pilotUuid.test(version) || request.headers.get('x-uat-worker-version') !== version) {
+    return reply(409, { error: 'WORKER_VERSION_MISMATCH' });
+  }
+  const database = env.ISSUE348_UAT_D1_ID, workbook = env.ISSUE348_UAT_SPREADSHEET_ID;
+  if (!database || !pilotUuid.test(database) || !workbook || !/^[A-Za-z0-9_-]{20,128}$/.test(workbook) ||
+      await serialUatDigest([serialUatNamespace, database, workbook]) !== binding) {
+    return reply(409, { error: 'BINDING_CONFLICT' });
+  }
+  const runId = request.headers.get('x-uat-run-id') ?? '';
+  const caseId = request.headers.get('x-uat-case') ?? '';
+  const month = request.headers.get('x-uat-month') ?? '';
+  const role = request.headers.get('x-uat-role');
+  const roundId = request.headers.get('x-uat-round-id') ?? '';
+  let fixture;
+  try { fixture = await buildSerialUatFixture({ runId, caseId, month }); }
+  catch { return reply(400, { error: 'SEED_INPUT_INVALID' }); }
+  const expense = fixture.plan.expenses.find(entry => entry.role === role);
+  if (!expense || !pilotUuid.test(roundId) || await serialUatDigest([serialUatNamespace, runId]) !== runKey ||
+      await serialUatDigest([serialUatNamespace, database, workbook, caseId, fixture.planSha256]) !== scope) {
+    return reply(409, { error: 'SCOPE_CONFLICT' });
+  }
+
+  const db = env.UAT_DB;
+  const readySql = `SELECT s.namespace FROM issue348_uat_round_identity r JOIN issue348_uat_binding_guard b
+    ON b.singleton=1 AND b.binding_sha256=? JOIN continuous_daily_cutovers c ON c.spreadsheet_id=? AND c.state='ACTIVE'
+    JOIN serial_source_provenance_activation s ON s.singleton=1 AND s.spreadsheet_id=c.spreadsheet_id
+    JOIN serial_job_provenance_activation j ON j.singleton=1 AND j.spreadsheet_id=c.spreadsheet_id
+    WHERE r.run_key=? AND r.scope_sha256=? AND r.round_id=?
+      AND NOT EXISTS (SELECT 1 FROM sqlite_master WHERE type='trigger' AND name IN ('serial_source_provenance_not_ready','serial_job_provenance_not_ready'))
+      AND (SELECT count(*) FROM sqlite_master WHERE type='trigger' AND name IN (
+        'serial_source_provenance_no_update','serial_source_provenance_no_delete','serial_source_provenance_no_replace',
+        'serial_source_provenance_namespace_guard','serial_source_provenance_insert_guard','serial_source_provenance_update_guard',
+        'serial_source_provenance_delete_guard','serial_source_job_birth_guard',
+        'serial_job_provenance_insert_guard','serial_job_provenance_update_guard','serial_job_provenance_delete_guard',
+        'serial_job_provenance_activation_no_update','serial_job_provenance_activation_no_delete','serial_job_provenance_activation_no_replace',
+        'continuous_daily_post_no_delete','continuous_daily_post_no_update','continuous_daily_post_no_replace','continuous_daily_record_post_cutover'))=18
+      AND NOT EXISTS (SELECT 1 FROM serial_pilot_rounds x WHERE x.round_id=r.round_id OR x.state IN ('PREPARING','OPEN'))`;
+  const readiness = [binding, workbook, runKey, scope, roundId];
+  const ready = await db.prepare(readySql).bind(...readiness)
+    .first<{ namespace: string }>().catch(() => null);
+  if (!ready || !/^[0-9a-f]{32}$/.test(ready.namespace)) return reply(409, { error: 'SEED_NOT_READY' });
+  const guard = db.prepare(`SELECT CASE WHEN (${readySql})=? THEN 1 ELSE json_extract('invalid','$') END AS ok`)
+    .bind(...readiness, ready.namespace);
+  const member = await seedSerialUatExpense(db, workbook, ready.namespace, roundId, expense, guard);
+  return reply(200, { roundId, workerVersion: version, member });
+}
+
 export default {
   async fetch(request: Request, env: IdentityEnv): Promise<Response> {
     const path = new URL(request.url).pathname;
-    if (path !== '/round-identity/claim' && path !== '/round-identity/read') {
+    if (!['/round-identity/claim', '/round-identity/read', '/round-fixture/seed'].includes(path)) {
       return reply(404, { error: 'NOT_FOUND' });
     }
     if (request.method !== 'POST') return reply(405, { error: 'METHOD_NOT_ALLOWED' });
@@ -58,6 +114,7 @@ export default {
     }
 
     try {
+      if (path === '/round-fixture/seed') return await seed(request, env, runKey, scope, binding);
       const db = env.UAT_DB;
       const lookup = db.prepare(`
         SELECT i.scope_sha256, i.round_id FROM issue348_uat_binding_guard b
@@ -90,7 +147,7 @@ export default {
       }
       return identityResponse(row, scope, changes === 1 ? 'FRESH' : 'EXISTING');
     } catch {
-      return reply(503, { error: 'IDENTITY_UNVERIFIED' });
+      return reply(503, { error: path === '/round-fixture/seed' ? 'SEED_UNVERIFIED' : 'IDENTITY_UNVERIFIED' });
     }
   },
 };

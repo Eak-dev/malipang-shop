@@ -119,7 +119,8 @@ async function personalUseClaimOutcome(env:Env,job:SheetsSyncJob,nowIso:string):
 }
 /** Durable outbox row for a delivery, so acknowledging a message that cannot
  * run yet never loses the job; scheduled recovery re-sends it later. */
-export function sheetSyncOutboxStatement(env:Env,job:SheetsSyncJob,now:string):D1PreparedStatement{
+type OutboxEnv=Pick<Env,'DB'|'EXPENSE_OUTBOX_SOURCE_GUARD_ENABLED'|'SERIAL_JOB_PROVENANCE_ENABLED'|'GOOGLE_SPREADSHEET_ID'>;
+export function sheetSyncOutboxStatement(env:OutboxEnv,job:SheetsSyncJob,now:string):D1PreparedStatement{
  const guarded=env.EXPENSE_OUTBOX_SOURCE_GUARD_ENABLED==='true'&&job.entityType==='EXPENSE';
  if(job.entityType==='EXPENSE'&&env.SERIAL_JOB_PROVENANCE_ENABLED==='true'){
   // INSERT ... SELECT avoids a collision on normal redelivery. The statement

@@ -25,7 +25,7 @@
 
 ## เมื่อส่งต่อหลายรายการหลังพักงานเดิม
 
-[ลำดับ claim/read ของ round identity สำหรับ UAT #348](../ISSUE348_ACCEPTANCE_AUDIT_TH.md#เตรียม-uat-แยก--30-พฤศจิกายน-2569) แสดง Worker แยกและจุดอ่านคืนเมื่อคำตอบหาย ขั้นนี้ตรวจเฉพาะการเก็บ identity ใน D1 จำลอง เส้นทาง `SETTLE`, `RUN_SERIAL`, การส่งต่อ และภาพเดิมใช้พฤติกรรมเดิม
+[ลำดับ claim/read ของ round identity สำหรับ UAT #348](../ISSUE348_ACCEPTANCE_AUDIT_TH.md#เตรียม-uat-แยก--30-พฤศจิกายน-2569) และ [ลำดับเตรียม fixture](../ISSUE348_ACCEPTANCE_AUDIT_TH.md#เตรียมค่าใช้จ่ายและงานคิวของ-fixture-ใน-d1-uat) แสดง Worker แยก การอ่านคืนเมื่อคำตอบหาย และจุดตรวจ provenance ก่อนสร้าง outbox ใน D1 ทดสอบ เส้นทาง `SETTLE`, `RUN_SERIAL` และ B → C ในภาพประกอบเดิมยังใช้เงื่อนไขเดิม
 
 คนรับช่วงให้อ่าน [Sequence diagram พร้อมจุดตรวจเมื่อหยุด](serial-sequence.md) เพื่อดูว่าใครเรียกใคร และต้องพบหลักฐานใดก่อนจองรายการถัดไป
 

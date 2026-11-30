@@ -1,9 +1,9 @@
 import { createHash } from 'node:crypto';
 import { pathToFileURL } from 'node:url';
+import { buildSerialUatFixture, serialUatNamespace } from './issue348-serial-uat-plan.mjs';
 
 const uuid = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
 const digest = /^[0-9a-f]{64}$/;
-const namespace = 'malipang-issue348-serial-uat-v1';
 
 class IdentityError extends Error {
   constructor(code) {
@@ -46,15 +46,15 @@ function runnerIdentity(env) {
     origin: target.origin,
     headers: {
       Authorization: `Bearer ${token}`,
-      'x-uat-run-key': hash([namespace, runId]),
-      'x-uat-scope-sha256': hash([namespace, databaseId, spreadsheetId, caseId, planDigest]),
-      'x-uat-binding-sha256': hash([namespace, databaseId, spreadsheetId]),
+      'x-uat-run-key': hash([serialUatNamespace, runId]),
+      'x-uat-scope-sha256': hash([serialUatNamespace, databaseId, spreadsheetId, caseId, planDigest]),
+      'x-uat-binding-sha256': hash([serialUatNamespace, databaseId, spreadsheetId]),
     },
   };
 }
 
 export async function runSerialUatIdentity(action, env, fetchImpl = fetch) {
-  if (!['CLAIM_IDENTITY', 'RECOVER_IDENTITY'].includes(action)) throw new IdentityError('INPUT_INVALID');
+  if (!['CLAIM_IDENTITY', 'RECOVER_IDENTITY', 'SEED_FIXTURE'].includes(action)) throw new IdentityError('INPUT_INVALID');
   const { origin, headers } = runnerIdentity(env);
 
   const request = async operation => {
@@ -82,6 +82,39 @@ export async function runSerialUatIdentity(action, env, fetchImpl = fetch) {
     return { state: result.state, roundId: result.roundId };
   };
 
+  if (action === 'SEED_FIXTURE') {
+    const { ISSUE348_UAT_RUN_ID: runId, ISSUE348_UAT_CASE: caseId, ISSUE348_UAT_MONTH: month,
+      ISSUE348_UAT_PLAN_SHA256: planDigest, ISSUE348_UAT_WORKER_VERSION: version } = env;
+    let fixture;
+    try { fixture = await buildSerialUatFixture({ runId, caseId, month }); }
+    catch { throw new IdentityError('INPUT_INVALID'); }
+    if (!uuid.test(version ?? '') || fixture.planSha256 !== planDigest) throw new IdentityError('INPUT_INVALID');
+    const { roundId } = await request('read');
+    const members = [];
+    for (const { role } of fixture.plan.expenses) {
+      let result, response;
+      try {
+        response = await fetchImpl(`${origin}/round-fixture/seed`, {
+          method: 'POST', redirect: 'error', signal: AbortSignal.timeout(15000),
+          headers: { ...headers, 'x-uat-worker-version': version, 'x-uat-round-id': roundId,
+            'x-uat-run-id': runId, 'x-uat-case': caseId, 'x-uat-month': month, 'x-uat-role': role },
+        });
+        result = await response.json();
+      } catch { throw new IdentityError('SEED_UNVERIFIED'); }
+      if (!response.ok) {
+        const code = result?.error;
+        throw new IdentityError(['SEED_NOT_READY', 'WORKER_VERSION_MISMATCH', 'SCOPE_CONFLICT', 'BINDING_CONFLICT'].includes(code) ? code : 'SEED_UNVERIFIED');
+      }
+      const member = result?.member;
+      if (result?.roundId !== roundId || result?.workerVersion !== version || member?.role !== role || !uuid.test(member?.jobId ?? '') ||
+          !/^exp_[a-f0-9]{32}_[a-f0-9-]{36}$/.test(member?.expenseId ?? '') ||
+          members.some(earlier => earlier.expenseId === member.expenseId || earlier.jobId === member.jobId)) {
+        throw new IdentityError('SEED_UNVERIFIED');
+      }
+      members.push({ role, expenseId: member.expenseId, jobId: member.jobId });
+    }
+    return { roundId, members };
+  }
   if (action === 'RECOVER_IDENTITY') return request('read');
   try { return await request('claim'); }
   catch (error) {

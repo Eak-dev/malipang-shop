@@ -6,8 +6,9 @@ import { controlUatOrigin, type OriginAction } from './issue348-serial-origin';
 import { controlUatViews, viewsActions, type UatViewsEnv } from './issue348-serial-views';
 import { controlUatCutoverStart, cutoverStartPath, type UatCutoverStartEnv } from './issue348-serial-cutover-start';
 import { controlUatReportStage, parseUatReportStagePath, type UatReportStagesEnv } from './issue348-serial-report-stages';
+import { controlUatFinalize, parseUatFinalizePath, type UatFinalizeEnv } from './issue348-serial-cutover-finalize';
 
-interface IdentityEnv extends UatCutoverStartEnv, UatViewsEnv, UatReportStagesEnv {
+interface IdentityEnv extends UatCutoverStartEnv, UatViewsEnv, UatReportStagesEnv, UatFinalizeEnv {
   ISSUE348_UAT_IDENTITY_ENABLED?: string;
   ISSUE348_UAT_IDENTITY_TOKEN?: string;
   ISSUE348_UAT_SEED_ENABLED?: string;
@@ -141,9 +142,9 @@ async function fixtureAction(action: FixtureAction, request: Request, env: Ident
 export default {
   async fetch(request: Request, env: IdentityEnv): Promise<Response> {
     const path = new URL(request.url).pathname;
-    const action = actions.get(path),viewsAction=viewsActions.get(path),reportStage=parseUatReportStagePath(path);
+    const action = actions.get(path),viewsAction=viewsActions.get(path),reportStage=parseUatReportStagePath(path),finalize=parseUatFinalizePath(path);
     const recoverStart=path===`${cutoverStartPath}/read`,cutoverStart=path===cutoverStartPath||recoverStart;
-    if (!action && !viewsAction && !cutoverStart && !reportStage && !['/round-identity/claim', '/round-identity/read'].includes(path)) {
+    if (!action && !viewsAction && !cutoverStart && !reportStage && !finalize && !['/round-identity/claim', '/round-identity/read'].includes(path)) {
       return reply(404, { error: 'NOT_FOUND' });
     }
     if (request.method !== 'POST') return reply(405, { error: 'METHOD_NOT_ALLOWED' });
@@ -154,6 +155,15 @@ export default {
     if (!authorized(request, token)) return reply(401, { error: 'UNAUTHORIZED' });
 
     const binding = request.headers.get('x-uat-binding-sha256') ?? '';
+    if (finalize) {
+      if (!digest.test(binding)) return reply(400,{error:'CUTOVER_FINAL_INPUT_INVALID'});
+      try {
+        const result=await controlUatFinalize(finalize,env,request,binding);
+        return reply(result.status,result.body);
+      } catch {
+        return reply(503,{error:'CUTOVER_FINAL_UNVERIFIED'});
+      }
+    }
     if (reportStage) {
       if (!digest.test(binding)) return reply(400,{error:'REPORT_STAGE_INPUT_INVALID'});
       try {

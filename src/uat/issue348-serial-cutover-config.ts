@@ -1,4 +1,5 @@
 import type {UatOriginAuthorityEnv} from './issue348-serial-origin';
+import type {captureContinuousReportInputs} from '../sheets/report-cutover-controller';
 
 export interface UatCutoverEnv extends UatOriginAuthorityEnv {
   UAT_DB:D1Database;
@@ -22,4 +23,15 @@ export function parseUatCutoverTabs(json:string|undefined){
   const entries=keys.map(key=>[key,value[key]] as const),ids=entries.map(([,id])=>id);
   if(new Set(ids).size!==keys.length||ids.some(id=>typeof id!=='number'||!Number.isSafeInteger(id)||id<0||id>2147483647))return null;
   return Object.fromEntries(entries) as Record<(typeof keys)[number],number>;
+}
+
+export function uatWorkbookCutoverEnv(db:D1Database,book:string,writer:string,key:string,
+  ids:NonNullable<ReturnType<typeof parseUatCutoverTabs>>){
+  return {DB:db,GOOGLE_SPREADSHEET_ID:book,GOOGLE_SERVICE_ACCOUNT_EMAIL:writer,GOOGLE_PRIVATE_KEY_BASE64:key,
+    APP_ENV:'uat',RUNTIME_MODE:'shadow',STABLE_PHASE1_ENABLED:'true',STABLE_RECOVERY_GATE_ENABLED:'true',
+    STABLE_SHEETS_PACING_ENABLED:'true',CONTINUOUS_REPORT_CUTOVER_ENABLED:'true',SHEET_EXPENSE_DAILY:'รายวัน',
+    SHEET_EXPENSE_RAW:'V52_EXPENSE_RAW',SHEET_PURCHASE_DETAILS:'รายละเอียดการซื้อ',CONTINUOUS_DAILY_SHEET:'รายวันต่อเนื่อง_แบบร่าง',
+    CONTINUOUS_DAILY_SHEET_ID:String(ids.dailyId),CONTINUOUS_RAW_SHEET:'RAW',CONTINUOUS_RAW_SHEET_ID:String(ids.rawId),
+    CONTINUOUS_DETAIL_SHEET:'DETAIL',CONTINUOUS_DETAIL_SHEET_ID:String(ids.detailId),
+    CONTINUOUS_RAW_VIEW_ID:String(ids.rawViewId),CONTINUOUS_DETAIL_VIEW_ID:String(ids.detailViewId)} as Parameters<typeof captureContinuousReportInputs>[0];
 }

@@ -126,7 +126,7 @@ test('UAT VIEWS reads exact whole-tab ranges under authority and checks metadata
 function adoption(t){
   const h=expenseSqlite();t.after(()=>h.close());
   for(const name of ['0002_issue348_serial_uat_binding_guard.sql','0004_issue348_uat_view_approval.sql',
-    '0005_issue348_uat_cutover_start.sql','0006_issue348_uat_report_stages.sql']){
+    '0005_issue348_uat_cutover_start.sql','0006_issue348_uat_report_stages.sql','0007_issue348_uat_cutover_finalize.sql']){
     const migration=new URL(`../migrations-uat/${name}`,import.meta.url);
     h.sqlite.exec(readFileSync(migration,'utf8'));
   }
@@ -194,6 +194,24 @@ function reportRequest(h,stage,action,manifest='a'.repeat(64)){
   }}),env);
 }
 
+function finalizeRequest(h,stage,action,proof='b'.repeat(64)){
+  const env=h.workerEnv;
+  const binding=sha(['malipang-issue348-serial-uat-v1',env.ISSUE348_UAT_D1_ID,env.ISSUE348_UAT_SPREADSHEET_ID]);
+  return worker.fetch(new Request(`http://localhost/workbook-cutover/finalize/${stage}/${action}`,{method:'POST',headers:{
+    authorization:`Bearer ${env.ISSUE348_UAT_IDENTITY_TOKEN}`,'x-uat-binding-sha256':binding,'x-uat-worker-version':h.version,
+    'x-uat-cutover-operation':h.claim,'x-uat-cutover-proof-sha256':proof,
+  }}),env);
+}
+
+test('UAT ACTIVATE and RELEASE default closed and require the exact retained reports',async t=>{
+  const h=adoption(t),view=mockSheetProof(t,h);h.grant();
+  assert.equal((await finalizeRequest(h,'ACTIVATE','apply')).status,409);
+  h.workerEnv.ISSUE348_UAT_FINALIZE_ENABLED='true';
+  assert.equal((await finalizeRequest(h,'RELEASE','apply')).status,409);
+  assert.equal(view.mock.callCount(),0);
+  assert.equal(h.sqlite.prepare('SELECT count(*) AS n FROM continuous_daily_cutovers').get().n,0);
+});
+
 test('UAT report stages are closed by default and require the verified preceding stage',async t=>{
   const h=adoption(t),view=mockSheetProof(t,h);h.grant();
   assert.equal((await reportRequest(h,'DAILY_J','apply')).status,409);
@@ -221,6 +239,8 @@ async function mockReportStages(t,h){
   }
   const sheets=[daily,...Object.values(snapshots)],working=structuredClone(sheets);
   const metadata=working.map(({sheetName,...sheet})=>({title:sheetName,sheetId:sheet.sheetId,rowCount:sheet.rowCount,columnCount:sheet.columnCount}));
+  metadata.push({title:'RAW',sheetId:10,rowCount:1000,columnCount:26},
+    {title:'DETAIL',sheetId:11,rowCount:1000,columnCount:26},{title:'รายวัน',sheetId:8,rowCount:1000,columnCount:29});
   const capture=t.mock.method(cutoverController,'captureContinuousReportInputs',async(env,stage,policy)=>{
     assert.equal(env.GOOGLE_SPREADSHEET_ID,book);assert.equal(env.CONTINUOUS_RAW_SHEET,'RAW');assert.equal(await policy.authorizeRead(),true);
     return structuredClone(inputs[stage]);
@@ -236,12 +256,23 @@ async function mockReportStages(t,h){
       return Array.from({length:Number(parsed[5])-Number(parsed[3])+1},(_,week)=>data.formula[Number(parsed[3])+week-1].slice(column(parsed[2])-1,column(parsed[4])));
     });
   });
-  let mode='ok';
+  let mode='ok',readyNotice;
   const dispatch=t.mock.method(client,'batchUpdateSpreadsheetWithReply',async(_env,requests,guard)=>{
     await guard();
     const replies=requests.map(({findReplace})=>{
       const {sheetId,startRowIndex,endRowIndex,startColumnIndex,endColumnIndex}=findReplace.range;
       assert.equal(endRowIndex-startRowIndex,1);assert.equal(endColumnIndex-startColumnIndex,1);
+      if(sheetId===8){
+        assert.equal(startRowIndex,0);
+        if(startColumnIndex===1){
+          assert.equal(findReplace.find,'พักแก้ไฟล์');
+          readyNotice={status:findReplace.replacement};
+        }else{
+          assert.equal(startColumnIndex,2);assert.equal(findReplace.find,h.stamp);
+          readyNotice.stamp=findReplace.replacement;
+        }
+        return {findReplace:{valuesChanged:1,occurrencesChanged:1}};
+      }
       const data=working.find(sheet=>sheet.sheetId===sheetId).formula;
       assert.equal(data[startRowIndex][startColumnIndex],findReplace.find);
       data[startRowIndex][startColumnIndex]=findReplace.replacement;
@@ -250,8 +281,107 @@ async function mockReportStages(t,h){
     if(mode==='lost')throw Error('provider acknowledgement lost');
     return {replies};
   });
-  return {dailyDigest,reportsDigest,dispatch,capture,setMode(value){mode=value;}};
+  return {dailyDigest,reportsDigest,dispatch,capture,notice:()=>readyNotice,setMode(value){mode=value;},
+    adjustDailyFormula(value){working[0].formula[3][9]=value;}};
 }
+
+async function finalizeFixture(t){
+  const h=adoption(t),view=mockSheetProof(t,h);h.grant();
+  assert.equal((await h.request('adopt',h.manifestSha256)).status,200);
+  const model=await mockReportStages(t,h);
+  for(const [stage,digest] of [['DAILY_J',model.dailyDigest],['REPORTS',model.reportsDigest]]){
+    assert.equal((await reportRequest(h,stage,'apply',digest)).status,200);
+  }
+  const namespace='malipang-issue348-serial-uat-v1',env=h.workerEnv;
+  const binding=sha([namespace,env.ISSUE348_UAT_D1_ID,env.ISSUE348_UAT_SPREADSHEET_ID]);
+  const proof=sha([namespace,'cutover-final-report-proof',h.manifestSha256,model.dailyDigest,model.reportsDigest]);
+  env.ISSUE348_UAT_FINALIZE_ENABLED='true';
+  for(const stage of ['ACTIVATE','RELEASE']){
+    h.sqlite.prepare(`INSERT INTO issue348_uat_cutover_final_approvals(worker_version,claim_token,action,binding_sha256,writer_sha256,
+      isolation_evidence_sha256,report_proof_sha256,expires_at) VALUES(?,?,?,?,?,?,?,?)`)
+      .run(h.version,h.claim,stage,binding,sha([namespace,'cutover-final-writer',env.ISSUE348_UAT_GOOGLE_SERVICE_ACCOUNT_EMAIL]),
+        'd'.repeat(64),proof,new Date(Date.now()+300_000).toISOString());
+  }
+  t.mock.method(notice,'stableNoticeStyleFingerprint',async(_env,identity,status,stamp,_budget,_strict,id,authorize)=>{
+    assert.equal(identity,h.identity);assert.equal(id,8);
+    const actual=model.notice()??{status:'พักแก้ไฟล์',stamp:h.stamp};
+    return actual.status===status&&actual.stamp===stamp&&await authorize()?'a'.repeat(64):null;
+  });
+  return {h,model,proof,view};
+}
+
+test('UAT finalization activates without a Google write, then releases one exact notice and recovers from D1',async t=>{
+  const {h,model,proof}=await finalizeFixture(t);
+  assert.equal((await finalizeRequest(h,'ACTIVATE','apply','f'.repeat(64))).status,409);
+  assert.equal((await finalizeRequest(h,'RELEASE','apply',proof)).status,409);
+  assert.equal((await finalizeRequest(h,'ACTIVATE','apply',proof)).status,200);
+  assert.equal(model.dispatch.mock.callCount(),2);
+  assert.equal(h.sqlite.prepare('SELECT state FROM continuous_daily_cutovers').get().state,'ACTIVE');
+  assert.equal(h.sqlite.prepare('SELECT state FROM stable_workbook_claims').get().state,'HELD');
+  assert.equal((await finalizeRequest(h,'ACTIVATE','apply',proof)).status,409);
+  assert.equal((await finalizeRequest(h,'RELEASE','apply',proof)).status,200);
+  assert.equal(model.dispatch.mock.callCount(),3);
+  assert.equal(h.sqlite.prepare('SELECT state FROM continuous_cutover_operator').get().state,'COMPLETE');
+  assert.equal(h.sqlite.prepare('SELECT count(*) AS n FROM stable_workbook_claims').get().n,0);
+  assert.equal(h.sqlite.prepare('SELECT sheet_id AS sheet,state FROM continuous_cutover_notice_release').get().sheet,8);
+  h.workerEnv.ISSUE348_UAT_FINALIZE_ENABLED='false';
+  h.workerEnv.ISSUE348_UAT_GOOGLE_PRIVATE_KEY_BASE64=undefined;
+  for(const [stage,state] of [['ACTIVATE','ACTIVE'],['RELEASE','RELEASED']]){
+    assert.deepEqual(await (await finalizeRequest(h,stage,'read',proof)).json(),{stage,state,proofSha256:proof,workerVersion:h.version});
+  }
+  assert.equal(model.dispatch.mock.callCount(),3);
+});
+
+test('UAT release with a lost Google acknowledgement retains the exact held claim and never repeats the write',async t=>{
+  const {h,model,proof}=await finalizeFixture(t);
+  assert.equal((await finalizeRequest(h,'ACTIVATE','apply',proof)).status,200);
+  model.setMode('lost');
+  assert.equal((await finalizeRequest(h,'RELEASE','apply',proof)).status,503);
+  assert.equal((await (await finalizeRequest(h,'RELEASE','read',proof)).json()).state,'IN_FLIGHT');
+  assert.equal((await finalizeRequest(h,'RELEASE','apply',proof)).status,409);
+  assert.equal(model.dispatch.mock.callCount(),3);
+  assert.equal(h.sqlite.prepare('SELECT state FROM stable_workbook_claims').get().state,'HELD');
+  assert.equal(h.sqlite.prepare('SELECT state FROM continuous_cutover_operator').get().state,'RELEASING');
+});
+
+test('UAT activation requires the verified formula postimages and leaves the paused cutover held on drift',async t=>{
+  const {h,model,proof}=await finalizeFixture(t);
+  model.adjustDailyFormula('=0');
+  assert.equal((await finalizeRequest(h,'ACTIVATE','apply',proof)).status,503);
+  assert.equal((await finalizeRequest(h,'ACTIVATE','read',proof)).status,409);
+  assert.equal(h.sqlite.prepare('SELECT count(*) AS n FROM issue348_uat_cutover_finalizations').get().n,0);
+  assert.equal(h.sqlite.prepare('SELECT count(*) AS n FROM continuous_daily_cutovers').get().n,0);
+  assert.equal(h.sqlite.prepare('SELECT state FROM stable_workbook_claims').get().state,'HELD');
+  assert.equal(model.dispatch.mock.callCount(),2);
+});
+
+test('UAT runner observes ACTIVATE and RELEASE once when their D1 commit responses are lost',async t=>{
+  const {h,model,proof}=await finalizeFixture(t);
+  const env={...h.workerEnv,ISSUE348_UAT_WORKER_ORIGIN:'http://localhost',ISSUE348_UAT_WORKER_VERSION:h.version,
+    ISSUE348_UAT_CUTOVER_OPERATION:h.claim,ISSUE348_UAT_CUTOVER_FINAL_PROOF_SHA256:proof};
+  let loseBatch;
+  const realBatch=h.DB.batch.bind(h.DB);
+  h.DB.batch=async statements=>{
+    const result=await realBatch(statements);
+    if(!--loseBatch)throw Error('D1 commit acknowledgement lost');
+    return result;
+  };
+  const calls=[];
+  const transport=(url,options)=>{
+    calls.push(new URL(url).pathname);
+    const req=new Request(url,options);
+    assert.equal(req.headers.get('x-uat-cutover-proof-sha256'),proof);
+    assert.equal(req.headers.get('x-uat-cutover-operation'),h.claim);
+    return worker.fetch(req,h.workerEnv);
+  };
+  for(const [stage,state,batch] of [['ACTIVATE','ACTIVE',1],['RELEASE','RELEASED',2]]){
+    loseBatch=batch;
+    assert.deepEqual(await runSerialUatIdentity(stage+'_CUTOVER',env,transport),{stage,state,proofSha256:proof});
+  }
+  assert.deepEqual(calls,['/workbook-cutover/finalize/ACTIVATE/apply','/workbook-cutover/finalize/ACTIVATE/read',
+    '/workbook-cutover/finalize/RELEASE/apply','/workbook-cutover/finalize/RELEASE/read']);
+  assert.equal(model.dispatch.mock.callCount(),3);
+});
 
 test('UAT applies DAILY_J and REPORTS under one held claim and records distinct signed stage receipts',async t=>{
   const h=adoption(t);mockSheetProof(t,h);h.grant();

@@ -191,7 +191,7 @@ sequenceDiagram
 
 หลัง D1 ยืนยัน `VIEWS` ให้ใช้ `PROBE_REPORT_STAGE` ตรวจ `DAILY_J` ก่อน เมื่อได้ `MATCHED` ตรง digest ที่ผู้ตรวจอนุมัติจึงใช้ `APPLY_REPORT_STAGE` พร้อม manifest เดิม ขั้น `REPORTS` เริ่มได้เมื่อ `DAILY_J` มีใบรับ `VERIFIED` ของ claim เดียวกัน ตั้ง `ISSUE348_UAT_REPORT_STAGE` และ `ISSUE348_UAT_REPORT_MANIFEST_SHA256` แยกตามขั้น ผู้ตรวจออก approval ตามรุ่น Worker และ digest ของแต่ละขั้น
 
-Worker ตรวจคู่ป้ายพัก สิทธิ์ และสูตรตั้งต้นก่อนบันทึก `IN_FLIGHT` แล้วส่ง `findReplace` แบบตรงทั้งเซลล์ตามตำแหน่งที่อยู่ในแผน อ่านกลับครบก่อนเปลี่ยนเป็น `VERIFIED` และคืนสถานะผู้ดำเนินการเป็น `HELD` ใน D1 batch เดียว ถ้าคำตอบจาก Sheets หรือ Worker ขาดหาย `RECOVER_REPORT_STAGE` อ่าน D1 ด้วยขั้น claim และ digest เดิม ผล `IN_FLIGHT` ให้คงหลักฐานเดิมและตรวจเหตุค้างก่อนส่งคำขอเพิ่มเติม ผล `VERIFIED` ใช้ตรวจสิทธิ์ของขั้นถัดไป ขั้น `ACTIVATE` และ `RELEASE` ยังรอเส้นทาง UAT แยก
+Worker ตรวจคู่ป้ายพัก สิทธิ์ และสูตรตั้งต้นก่อนบันทึก `IN_FLIGHT` แล้วส่ง `findReplace` แบบตรงทั้งเซลล์ตามตำแหน่งที่อยู่ในแผน อ่านกลับครบก่อนเปลี่ยนเป็น `VERIFIED` และคืนสถานะผู้ดำเนินการเป็น `HELD` ใน D1 batch เดียว ถ้าคำตอบจาก Sheets หรือ Worker ขาดหาย `RECOVER_REPORT_STAGE` อ่าน D1 ด้วยขั้น claim และ digest เดิม ผล `IN_FLIGHT` ให้คงหลักฐานเดิมและตรวจเหตุค้างก่อนส่งคำขอเพิ่มเติม ผล `VERIFIED` ใช้ตรวจสิทธิ์ของขั้นถัดไป
 
 ซ้อม bundle จริงใน Workerd ด้วย D1 ในเครื่องและตัวจำลอง OAuth/Sheets ผ่านตั้งแต่ `START` ถึง `REPORTS` ตัวจำลองรับคำขอตั้งป้ายหนึ่งครั้งและ batch สูตรสองครั้ง ขนาด 997 และ 252 เซลล์ตามลำดับ เมื่อตัดคำตอบของ `ADOPT_VIEWS` และ `APPLY_REPORT_STAGE` สำหรับ `REPORTS` ตัวรันอ่านใบรับเดิมได้ ผลนี้เป็นหลักฐานในเครื่อง ผล UAT ต้องอ่านจาก Worker และชีตทดสอบจริง
 
@@ -214,6 +214,40 @@ sequenceDiagram
     opt คำตอบขาดหาย
         R->>W: RECOVER_REPORT_STAGE
         W->>D: อ่านสถานะของ stage และ digest เดิม
+    end
+```
+
+### เปิดใช้รายวันต่อเนื่องและปล่อย claim ใน UAT
+
+ก่อนเตรียมข้อมูล A ให้ผู้ตรวจอนุมัติ `ACTIVATE` และ `RELEASE` แยกกันสำหรับรุ่น Worker, claim, binding และบัญชีบริการ UAT เดียวกัน ใช้ `ISSUE348_UAT_CUTOVER_FINAL_PROOF_SHA256` เป็น SHA-256 ของอาร์เรย์ JSON `[namespace, "cutover-final-report-proof", viewsDigest, dailyJDigest, reportsDigest]` โดย `namespace` คือ `malipang-issue348-serial-uat-v1` และ digest ทั้งสามมาจากใบรับ `VERIFIED` ของ claim เดิม
+
+`ACTIVATE_CUTOVER` อ่านสูตรที่ติดตั้งและป้ายพักอีกครั้ง ตรวจรหัสแท็บและ D1 ที่ยังไม่มีรายการค่าใช้จ่าย จากนั้นบันทึก `ACTIVE` ใน D1 และถือ claim เดิมต่อ `RELEASE_CUTOVER` ตรวจหลักฐานซ้ำแล้วจอง intent `IN_FLIGHT` ก่อนเปลี่ยน B1:C1 ของแท็บรายวันที่อนุมัติด้วยคำขอเดียว เมื่อ Google ยืนยันผลครบสองเซลล์และอ่านกลับตรงกัน Worker บันทึก `VERIFIED` เปลี่ยนสถานะ cutover เป็น `COMPLETE` และปล่อย claim ใน D1 batch เดียว
+
+เมื่อคำตอบหาย `RECOVER_ACTIVATE_CUTOVER` และ `RECOVER_RELEASE_CUTOVER` อ่านเฉพาะ D1 ด้วย claim และ digest เดิม ผล `IN_FLIGHT` หมายถึงยังถือ claim อยู่ ให้ตรวจหลักฐานเดิมก่อนดำเนินการต่อ ผล `RELEASED` ใช้ยืนยันว่าจบการเตรียม cutover แล้วจึงเริ่มเตรียม A
+
+การซ้อม Worker bundle บน Workerd ใช้ D1 ในเครื่องและตัวจำลอง Google ผ่านตั้งแต่ `START` ถึง `RELEASE` พบการตั้งป้ายพักและป้ายพร้อมอย่างละครั้ง พร้อม batch สูตร 997 และ 252 เซลล์ เมื่อจำลองคำตอบขาด ตัวรันอ่าน D1 คืนได้ทั้งสองขั้น การทดสอบย่อยจำลองคำตอบ Google ขาดระหว่าง `RELEASE` แล้วพบ claim เดิมยังค้าง `IN_FLIGHT` และมีคำขอเขียนครั้งเดียว ผล UAT ยังต้องยืนยันบน Worker และชีตทดสอบจริง
+
+ติดตั้งเฉพาะโครง `0007_issue348_uat_cutover_finalize.sql` บน D1 UAT แยกหลังเก็บ Time Travel bookmark การอ่านกลับยืนยันสองตาราง หก trigger ตัวกั้น serial 17 ตัว และผล `quick_check` ผ่านโดยไม่มี foreign key violation จำนวน approval, ใบรับ finalization, ค่าใช้จ่าย และงานคิวยังเป็นศูนย์
+
+ชุดตรวจในเครื่องสำหรับขั้นนี้ผ่าน 2,917 กรณี ข้าม 6 ชุดเฉพาะผ่าน 107 กรณี และ Wrangler dry-run ผ่านทั้งโปรไฟล์หลักและ UAT ผลบริการจริงยังอยู่ที่ 0 จาก 5 เกณฑ์
+
+```mermaid
+sequenceDiagram
+    participant R as ตัวรัน UAT
+    participant W as Worker แยก
+    participant D as D1 UAT
+    participant S as Google Sheets UAT
+    R->>W: ACTIVATE_CUTOVER ด้วย claim และ proof เดิม
+    W->>S: ตรวจสูตรที่ติดตั้งและป้ายพัก
+    W->>D: บันทึก ACTIVE และถือ claim เดิม
+    R->>W: RELEASE_CUTOVER ด้วย claim และ proof เดิม
+    W->>S: ตรวจสูตรและป้ายพักอีกครั้ง
+    W->>D: จอง intent IN_FLIGHT
+    W->>S: เปลี่ยน B1:C1 หนึ่งครั้งและอ่านกลับ
+    W->>D: บันทึก VERIFIED, COMPLETE และปล่อย claim พร้อมกัน
+    opt คำตอบขาดหาย
+        R->>W: RECOVER_ACTIVATE_CUTOVER หรือ RECOVER_RELEASE_CUTOVER
+        W->>D: อ่านหลักฐาน claim และ proof เดิม
     end
 ```
 

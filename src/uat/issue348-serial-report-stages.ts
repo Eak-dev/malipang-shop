@@ -4,7 +4,7 @@ import {captureContinuousReportInputs} from '../sheets/report-cutover-controller
 import {executeContinuousReportCutover,planReportCutover,type ReportInput} from '../sheets/report-cutover-executor';
 import {ReviewRequestBudget} from '../sheets/review-request-budget';
 import {stableNoticeStyleFingerprint} from '../sheets/stable-edit-notice';
-import {cutoverStartIntegrity,parseUatCutoverTabs,type UatCutoverEnv} from './issue348-serial-cutover-config';
+import {cutoverStartIntegrity,parseUatCutoverTabs,uatWorkbookCutoverEnv,type UatCutoverEnv} from './issue348-serial-cutover-config';
 import {readVerifiedUatViews,uatViewReceiptIntegrity,verifiedUatViewArgs,verifiedUatViewReceiptSql} from './issue348-serial-views';
 
 export interface UatReportStagesEnv extends UatCutoverEnv {
@@ -18,12 +18,12 @@ type Pause={stamp:string;identity:string};
 const reportPath=/^\/workbook-cutover\/report\/(DAILY_J|REPORTS)\/(probe|apply|read)$/;
 const sha=/^[a-f0-9]{64}$/;
 const requireChange="SELECT CASE WHEN changes()=1 THEN 1 ELSE json_extract('invalid','$') END AS ok";
-const stageIntegrity=`(SELECT count(*) FROM sqlite_master WHERE type='trigger' AND
+export const uatReportStageIntegrity=`(SELECT count(*) FROM sqlite_master WHERE type='trigger' AND
  ((tbl_name='issue348_uat_report_stage_approvals' AND name IN ('issue348_uat_report_stage_approval_insert',
    'issue348_uat_report_stage_approval_revoke','issue348_uat_report_stage_approval_no_delete')) OR
   (tbl_name='issue348_uat_report_stages' AND name IN ('issue348_uat_report_stage_insert',
    'issue348_uat_report_stage_no_update','issue348_uat_report_stage_no_delete'))))=6`;
-const approvedAdmission=`JOIN issue348_uat_report_stage_approvals g ON g.worker_version=u.worker_version
+export const uatApprovedReportAdmission=`JOIN issue348_uat_report_stage_approvals g ON g.worker_version=u.worker_version
  AND g.claim_token=u.claim_token AND g.stage=u.stage AND g.isolation_evidence_sha256=u.isolation_evidence_sha256`;
 
 export function parseUatReportStagePath(path:string){
@@ -31,15 +31,15 @@ export function parseUatReportStagePath(path:string){
   return parts?{stage:parts[1] as Stage,action:parts[2] as Action}:null;
 }
 
-async function attemptSnapshot(context:{db:D1Database;book:string;binding:string;claim:string;stage:Stage},expected?:string){
+export async function readUatReportStageReceipt(context:{db:D1Database;book:string;binding:string;claim:string;stage:Stage},expected?:string){
   const {db,book,binding,claim,stage}=context;
   const row=await db.prepare(`SELECT a.state,a.cell_count AS verifiedCells,a.manifest_json AS manifest,a.manifest_digest AS digest
-   FROM issue348_uat_report_stages u ${approvedAdmission}
+   FROM issue348_uat_report_stages u ${uatApprovedReportAdmission}
    JOIN issue348_uat_binding_guard b ON b.singleton=1 AND b.binding_sha256=g.binding_sha256
    JOIN continuous_report_cutover_attempts a ON a.spreadsheet_id=? AND a.stage=u.stage AND a.operation_token=u.claim_token
      AND a.manifest_digest=g.expected_manifest_sha256 AND a.state IN ('IN_FLIGHT','VERIFIED')
    WHERE b.binding_sha256=? AND u.claim_token=? AND u.stage=? AND a.manifest_digest=COALESCE(?,a.manifest_digest)
-     AND ${stageIntegrity} AND ${uatViewReceiptIntegrity}`)
+     AND ${uatReportStageIntegrity} AND ${uatViewReceiptIntegrity}`)
     .bind(book,binding,claim,stage,expected??null).first<{state:'IN_FLIGHT'|'VERIFIED';verifiedCells:number;manifest:string;digest:string}>();
   if(!row||!Number.isSafeInteger(row.verifiedCells)||row.verifiedCells<1||row.verifiedCells>1000)return null;
   const exact=Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',new TextEncoder().encode(row.manifest))),
@@ -62,7 +62,7 @@ export async function controlUatReportStage({stage,action}:{stage:Stage;action:A
     env.CF_VERSION_METADATA?.id===version;
   const context={db,book,binding,claim,stage};
   if(action==='read'){
-    const snapshot=await attemptSnapshot(context,expected);
+    const snapshot=await readUatReportStageReceipt(context,expected);
     return snapshot&&stable()?result(snapshot.state,expected,snapshot.cellCount):conflict('REPORT_STAGE_UNVERIFIED');
   }
 
@@ -73,9 +73,9 @@ export async function controlUatReportStage({stage,action}:{stage:Stage;action:A
   if(!ids||!writer||!/^[a-z0-9-]+@[a-z0-9-]+\.iam\.gserviceaccount\.com$/.test(writer)||!key||!scope())return conflict('REPORT_STAGE_NOT_READY');
   const views=await readVerifiedUatViews(db,binding,book,claim);
   if(!views||!scope())return conflict('REPORT_STAGE_NOT_READY');
-  const daily=stage==='REPORTS'?await attemptSnapshot({...context,stage:'DAILY_J'}):null;
+  const daily=stage==='REPORTS'?await readUatReportStageReceipt({...context,stage:'DAILY_J'}):null;
   if(stage==='REPORTS'&&daily?.state!=='VERIFIED')return conflict('REPORT_STAGE_NOT_READY');
-  const requireDaily=daily?`AND EXISTS(SELECT 1 FROM issue348_uat_report_stages u ${approvedAdmission}
+  const requireDaily=daily?`AND EXISTS(SELECT 1 FROM issue348_uat_report_stages u ${uatApprovedReportAdmission}
    JOIN continuous_report_cutover_attempts a ON a.stage=u.stage AND a.spreadsheet_id=o.spreadsheet_id
      AND a.operation_token=u.claim_token AND a.manifest_digest=g.expected_manifest_sha256
    WHERE u.stage='DAILY_J' AND u.claim_token=o.operation_token AND g.binding_sha256=b.binding_sha256
@@ -92,7 +92,7 @@ export async function controlUatReportStage({stage,action}:{stage:Stage;action:A
     AND NOT EXISTS(SELECT 1 FROM sync_jobs WHERE status='PROCESSING')
     AND NOT EXISTS(SELECT 1 FROM staff_config_sync_outbox WHERE status='PROCESSING')
     AND EXISTS(SELECT 1 FROM (${verifiedUatViewReceiptSql}) WHERE digest=? AND manifest=?)
-    AND ${cutoverStartIntegrity} AND ${stageIntegrity} AND ${uatViewReceiptIntegrity} ${requireDaily}`;
+    AND ${cutoverStartIntegrity} AND ${uatReportStageIntegrity} AND ${uatViewReceiptIntegrity} ${requireDaily}`;
   const idle=`${base} AND o.state='HELD' AND NOT EXISTS(SELECT 1 FROM continuous_report_cutover_attempts a
     WHERE a.spreadsheet_id=o.spreadsheet_id AND a.stage=?)`;
   const readyArgs=[binding,book,claim,ids.legacyDailyId,...verifiedUatViewArgs(binding,book,claim),views.digest,views.manifest,
@@ -124,13 +124,7 @@ export async function controlUatReportStage({stage,action}:{stage:Stage;action:A
     .bind(...approvedArgs,...qualifiedArgs,...pendingArgs).first<{ok:number}>())?.ok===1&&scope();
   if(!await authorize())return conflict('REPORT_STAGE_NOT_READY');
 
-  const sheets={DB:db,GOOGLE_SPREADSHEET_ID:book,GOOGLE_SERVICE_ACCOUNT_EMAIL:writer,GOOGLE_PRIVATE_KEY_BASE64:key,
-    APP_ENV:'uat',RUNTIME_MODE:'shadow',STABLE_PHASE1_ENABLED:'true',STABLE_RECOVERY_GATE_ENABLED:'true',
-    STABLE_SHEETS_PACING_ENABLED:'true',CONTINUOUS_REPORT_CUTOVER_ENABLED:'true',SHEET_EXPENSE_DAILY:'รายวัน',
-    SHEET_EXPENSE_RAW:'V52_EXPENSE_RAW',SHEET_PURCHASE_DETAILS:'รายละเอียดการซื้อ',CONTINUOUS_DAILY_SHEET:'รายวันต่อเนื่อง_แบบร่าง',
-    CONTINUOUS_DAILY_SHEET_ID:String(ids.dailyId),CONTINUOUS_RAW_SHEET:'RAW',CONTINUOUS_RAW_SHEET_ID:String(ids.rawId),
-    CONTINUOUS_DETAIL_SHEET:'DETAIL',CONTINUOUS_DETAIL_SHEET_ID:String(ids.detailId),
-    CONTINUOUS_RAW_VIEW_ID:String(ids.rawViewId),CONTINUOUS_DETAIL_VIEW_ID:String(ids.detailViewId)} as Parameters<typeof captureContinuousReportInputs>[0];
+  const sheets=uatWorkbookCutoverEnv(db,book,writer,key,ids);
   const budget=new ReviewRequestBudget(36,'invocation');
   const policy={kind:'continuous-expense' as const,budget,authorizeRead:authorize};
   const notice=()=>stableNoticeStyleFingerprint(sheets,pause.identity,'พักแก้ไฟล์',pause.stamp,budget,true,ids.legacyDailyId,authorize);
@@ -151,7 +145,7 @@ export async function controlUatReportStage({stage,action}:{stage:Stage;action:A
   const finished=await executeContinuousReportCutover(sheets,claim,input,{expectedManifestSha256:plan.digest,policy,verifyPause,
     intentGuard:check(idleGuard,qualifiedArgs),beforeIntent:[step('HELD',stage),db.prepare(requireChange),record],
     verifiedGuard:check(pendingGuard,pendingArgs),afterVerification:[step(stage,'HELD'),db.prepare(requireChange)]});
-  const observed=await attemptSnapshot(context,plan.digest);
+  const observed=await readUatReportStageReceipt(context,plan.digest);
   return stable()&&observed?.state==='VERIFIED'&&observed.cellCount===finished.verifiedCells?
     result('VERIFIED',plan.digest,observed.cellCount):{status:503,body:{error:'REPORT_STAGE_UNVERIFIED'}};
 }

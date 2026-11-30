@@ -1,4 +1,4 @@
-import {continuousSheetsReadPolicy} from '../sheets/client';
+import {continuousSheetsReadPolicy,type ContinuousSheetsReadPolicy} from '../sheets/client';
 import type {Env} from '../types';
 import {beginStableNotice,stableNoticePaused,type ScopedNoticeAuthority,type VerifiedPause} from '../sheets/stable-edit-notice';
 import {ReviewRequestBudget} from '../sheets/review-request-budget';
@@ -9,7 +9,10 @@ import {reconcileContinuousViewsIncident} from '../sheets/continuous-views-incid
 import {captureContinuousReportInputs,runContinuousReportCutoverStage} from '../sheets/report-cutover-controller';
 import {continuousDailyCutoverStatements} from '../sheets/continuous-daily-cutover';
 import {batchGetSheetFormulaValues,getSpreadsheetSheetProperties} from '../sheets/client';
+import {withProviderReadAuthority} from '../sheets/approved-sheet-read';
+import {batchGetExactSheetValues} from '../sheets/exact-range-read';
 import {columnName} from '../sheets/daily-expense';
+import {knownProviderFormulaVariants} from '../sheets/provider-formula-variants';
 import {STABLE_DAILY_REVIEW_REASONS} from '../sheets/stable-daily-writer';
 import {pilotUuid} from './serial-pilot-identity';
 
@@ -24,9 +27,13 @@ const hash=async(x:string)=>Array.from(new Uint8Array(await crypto.subtle.digest
 /** Google's FORMULA readback may remove optional quotes from these three
  * ASCII-only sheet references. The incident's stored after-hash is still
  * required to match exactly after the single known provider rewrite. */
-export async function expectedReportFormulaHashMatches(observed:unknown,recordedHash:unknown):Promise<boolean>{
+export async function expectedReportFormulaHashMatches(observed:unknown,recordedHash:unknown,preparedUat=false):Promise<boolean>{
  if(typeof observed!=='string'||!observed.startsWith('=')||typeof recordedHash!=='string'||!/^[0-9a-f]{64}$/.test(recordedHash))return false;
  if(await hash(observed)===recordedHash)return true;
+ if(preparedUat){
+  for(const candidate of knownProviderFormulaVariants(observed))if(candidate!==observed&&await hash(candidate)===recordedHash)return true;
+  return false;
+ }
  const requoted=observed.replace(/(?<![A-Za-z0-9_'])(V52_EXPENSE_RAW_ALL|V52_PURCHASE_DETAIL_ALL|V52_EXPENSE_RAW)!/g,(_,name:string)=>"'"+name+"'!");
  return requoted!==observed&&await hash(requoted)===recordedHash;
 }
@@ -122,11 +129,13 @@ async function startPrewriteReview(env:OperatorEnv):Promise<void>{
 }
 type ManifestEntry={sheetId:number;sheetName:string;row:number;column:number;after:string};
 /** Re-read each exact formula after migration; no contents enter the response. */
-async function verifyInstalledReports(env:OperatorEnv):Promise<void>{
- await captureContinuousReportInputs(env,'REPORTS');
+export async function verifyInstalledReports(env:OperatorEnv,policy?:ContinuousSheetsReadPolicy){
+ if(policy&&(env.APP_ENV!=='uat'||env.RUNTIME_MODE!=='shadow'||!policy.authorizeRead||!policy.budget))throw Error('CUTOVER_REPORT_NOT_VERIFIED');
+ await captureContinuousReportInputs(env,'REPORTS',policy);
  const rows=await env.DB.prepare("SELECT stage,state,manifest_json,manifest_digest,cell_count FROM continuous_report_cutover_attempts WHERE spreadsheet_id=? AND stage IN ('DAILY_J','REPORTS')").bind(env.GOOGLE_SPREADSHEET_ID).all<{stage:string;state:string;manifest_json:string;manifest_digest:string;cell_count:number}>();
  if(rows.success!==true||rows.results?.length!==2)throw Error('CUTOVER_REPORT_NOT_VERIFIED');
- const sheets=await getSpreadsheetSheetProperties(env,continuousSheetsReadPolicy);
+ const sheets=policy?await withProviderReadAuthority(env,policy,p=>getSpreadsheetSheetProperties(env,p)):
+  await getSpreadsheetSheetProperties(env,continuousSheetsReadPolicy);
  for(const row of rows.results){
   if(row.state!=='VERIFIED'||await hash(row.manifest_json)!==row.manifest_digest)throw Error('CUTOVER_REPORT_NOT_VERIFIED');
   let entries:ManifestEntry[];try{entries=JSON.parse(row.manifest_json) as ManifestEntry[];}catch{throw Error('CUTOVER_REPORT_NOT_VERIFIED');}
@@ -138,10 +147,13 @@ async function verifyInstalledReports(env:OperatorEnv):Promise<void>{
    else groups.set(e.sheetId,{name:e.sheetName,minRow:e.row,maxRow:e.row,minColumn:e.column,maxColumn:e.column,entries:[e]});
   }
   const grouped=[...groups.values()];if(grouped.length>10)throw Error('CUTOVER_REPORT_NOT_VERIFIED');
-  const values=await batchGetSheetFormulaValues(env,grouped.map(g=>`${quote(g.name)}!${columnName(g.minColumn)}${g.minRow}:${columnName(g.maxColumn)}${g.maxRow}`),continuousSheetsReadPolicy);
+  const ranges=grouped.map(g=>`${quote(g.name)}!${columnName(g.minColumn)}${g.minRow}:${columnName(g.maxColumn)}${g.maxRow}`);
+  const values=policy?await withProviderReadAuthority(env,policy,p=>batchGetExactSheetValues(env,ranges,'FORMULA',p)):
+   await batchGetSheetFormulaValues(env,ranges,continuousSheetsReadPolicy);
   if(values.length!==grouped.length)throw Error('CUTOVER_REPORT_NOT_VERIFIED');
-  for(let i=0;i<grouped.length;i++){const g=grouped[i]!;for(const e of g.entries){const value=values[i]?.[e.row-g.minRow]?.[e.column-g.minColumn];if(!await expectedReportFormulaHashMatches(value,e.after))throw Error('CUTOVER_REPORT_NOT_VERIFIED');}}
+  for(let i=0;i<grouped.length;i++){const g=grouped[i]!;for(const e of g.entries){const value=values[i]?.[e.row-g.minRow]?.[e.column-g.minColumn];if(!await expectedReportFormulaHashMatches(value,e.after,!!policy))throw Error('CUTOVER_REPORT_NOT_VERIFIED');}}
  }
+ return sheets;
 }
 async function activate(env:OperatorEnv,token:string,expenseIds:readonly [string,string]):Promise<void>{
  await verifyInstalledReports(env);

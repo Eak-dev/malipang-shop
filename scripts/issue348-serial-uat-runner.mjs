@@ -60,6 +60,12 @@ function runnerIdentity(env) {
 
 const viewActions = new Map([['PROBE_VIEWS','probe'],['ADOPT_VIEWS','adopt'],['RECOVER_VIEWS','read']]);
 const reportActions = new Map([['PROBE_REPORT_STAGE','probe'],['APPLY_REPORT_STAGE','apply'],['RECOVER_REPORT_STAGE','read']]);
+const finalizeActions = new Map([
+  ['ACTIVATE_CUTOVER',{stage:'ACTIVATE',readOnly:false}],
+  ['RELEASE_CUTOVER',{stage:'RELEASE',readOnly:false}],
+  ['RECOVER_ACTIVATE_CUTOVER',{stage:'ACTIVATE',readOnly:true}],
+  ['RECOVER_RELEASE_CUTOVER',{stage:'RELEASE',readOnly:true}],
+]);
 
 function cutoverScope(env){
   const {origin,headers}=runnerBinding(env);
@@ -161,8 +167,41 @@ async function runReportStage(operation, env, fetchImpl){
   catch(error){if(error instanceof IdentityError&&error.code!=='REPORT_STAGE_UNVERIFIED')throw error;throw new IdentityError('REPORT_STAGE_UNKNOWN');}
 }
 
+async function runCutoverFinalize({stage,readOnly},env,fetchImpl){
+  const {origin,version,headers}=cutoverScope(env);
+  const proof=env.ISSUE348_UAT_CUTOVER_FINAL_PROOF_SHA256;
+  if(!digest.test(proof??''))throw new IdentityError('INPUT_INVALID');
+  const path=`${origin}/workbook-cutover/finalize/${stage}`;
+  const expected=stage==='ACTIVATE'?'ACTIVE':'RELEASED';
+  const request=async action=>{
+    const response=await fetchImpl(`${path}/${action}`,{method:'POST',redirect:'error',
+      signal:AbortSignal.timeout(action==='read'?15000:240000),headers:{...headers,'x-uat-cutover-proof-sha256':proof}});
+    if(response.status===401||response.status===403)throw new IdentityError('AUTH_DENIED');
+    const result=await response.json();
+    if(!response.ok){
+      const rejected=['BINDING_CONFLICT','WORKER_VERSION_MISMATCH','CUTOVER_FINAL_NOT_READY','CUTOVER_FINAL_INPUT_INVALID'];
+      throw new IdentityError(rejected.includes(result?.error)?result.error:'CUTOVER_FINAL_UNVERIFIED');
+    }
+    const observedPending=action==='read'&&stage==='RELEASE'&&result?.state==='IN_FLIGHT';
+    if(result?.stage!==stage||result.workerVersion!==version||result.proofSha256!==proof||
+      (result.state!==expected&&!observedPending))throw new IdentityError('CUTOVER_FINAL_UNVERIFIED');
+    return {stage,state:result.state,proofSha256:proof};
+  };
+  if(!readOnly){
+    try{return await request('apply');}
+    catch(error){if(error instanceof IdentityError&&error.code!=='CUTOVER_FINAL_UNVERIFIED')throw error;}
+  }
+  try{return await request('read');}
+  catch(error){
+    if(error instanceof IdentityError&&error.code!=='CUTOVER_FINAL_UNVERIFIED')throw error;
+    throw new IdentityError('CUTOVER_FINAL_UNKNOWN');
+  }
+}
+
 export async function runSerialUatIdentity(action, env, fetchImpl = fetch) {
   if(action==='START_CUTOVER'||action==='RECOVER_CUTOVER_START')return runCutoverStart(action==='RECOVER_CUTOVER_START',env,fetchImpl);
+  const finalize=finalizeActions.get(action);
+  if(finalize)return runCutoverFinalize(finalize,env,fetchImpl);
   const reportOperation=reportActions.get(action);
   if(reportOperation)return runReportStage(reportOperation,env,fetchImpl);
   const viewOperation=viewActions.get(action);

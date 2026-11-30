@@ -138,7 +138,8 @@ export function verifyInsertedDailyTransform(before:Snapshot,after:Snapshot,oldR
 }
 
 export type ScopedUatOriginDaily={authorize:()=>Promise<boolean>;authorizeRead?:()=>Promise<boolean>;
- intentGuard:D1PreparedStatement;accepted:()=>Promise<void>};
+ intentGuard:D1PreparedStatement;reserveIntent?:readonly D1PreparedStatement[];accepted:()=>Promise<void>;
+ ownsPause?:(policy:ContinuousSheetsReadPolicy)=>Promise<boolean>;authorizeDispatch?:()=>Promise<boolean>};
 
 export function assertDailyInsertOpening(formula:unknown[][],year:number,month:number,legacy:VerifiedLegacyCoverage):void{
  const openings=formula.slice(3,243).filter(r=>r[26]===year&&r[27]===month);
@@ -204,7 +205,8 @@ export async function insertDailyExpenseUnderClaim(env:Env,job:SheetsSyncJob,lea
   publication?{kind:'continuous-expense',budget:budget!}:continuousSheetsReadPolicy;
  const readDaily=<T>(read:(p:ContinuousSheetsReadPolicy)=>Promise<T>)=>withProviderReadAuthority(env,policy,read);
  const readGrid=()=>readDaily(p=>getSheetGridInfo(env,sheet,p));
- const sourceMatches=async()=>{const s=await readStableExpenseSource(env,job,lease,claim),r=await db.prepare(`SELECT 1 AS ok WHERE ${guarded}`).bind(...args).first<{ok:number}>();return !!s&&s.revision===source.revision&&s.digest===source.digest&&s.fingerprint===source.fingerprint&&r?.ok===1&&stable()&&await stableWorkbookClaimOwned(env,claim,publication||uatOrigin?budget:undefined)&&stable();};
+ const ownsPause=()=>uatOrigin?.ownsPause?readDaily(uatOrigin.ownsPause):stableWorkbookClaimOwned(env,claim,publication||uatOrigin?budget:undefined);
+ const sourceMatches=async()=>{const s=await readStableExpenseSource(env,job,lease,claim),r=await db.prepare(`SELECT 1 AS ok WHERE ${guarded}`).bind(...args).first<{ok:number}>();return !!s&&s.revision===source.revision&&s.digest===source.digest&&s.fingerprint===source.fingerprint&&r?.ok===1&&stable()&&await ownsPause()&&stable();};
  if(uatOrigin&&!await authorized())throw Error('INSERT_DAILY_AUTHORITY_EXPIRED');
  if(!await sourceMatches())throw Error('INSERT_DAILY_SOURCE_UNVERIFIED');
  const planned=planStableExpenseProjections(source),record=planned.record,date=/^(\d{4})-(\d{2})-(\d{2})$/.exec(record.transactionDate);
@@ -275,7 +277,7 @@ export async function insertDailyExpenseUnderClaim(env:Env,job:SheetsSyncJob,lea
   heldPost=true;
  }
  try{
- const approval=uatOrigin?[uatOrigin.intentGuard]:[];
+ const approval=uatOrigin?[uatOrigin.intentGuard,...(uatOrigin.reserveIntent??[])]:[];
  if(uatOrigin&&!await authorized())throw Error('INSERT_DAILY_AUTHORITY_EXPIRED');
  const reservations=await db.batch([...approval,
   db.prepare(`INSERT INTO atomic_daily_marker_reservations(spreadsheet_id,sheet_id,marker,entity_id,source_version,operation_token,created_at) SELECT ?,?,?,?,?,?,strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE ${guarded}`).bind(book,sheetId,marker,job.entityKey,job.entityVersion,claim,...args),
@@ -290,7 +292,7 @@ export async function insertDailyExpenseUnderClaim(env:Env,job:SheetsSyncJob,lea
   if(!await sourceMatches())throw Error('INSERT_DAILY_PRE_DISPATCH_CHANGED');
   const current=await capture(grid),captured=current.batch;
   if(publication&&JSON.stringify(captured)!==JSON.stringify(beforeBatch)||!await publicationMatches(captured)||JSON.stringify(current.daily)!==JSON.stringify(before)||JSON.stringify(await readLegacyDailyCoverage(env,payment.postingYear,payment.postingMonth,sheet,policy,captured))!==JSON.stringify(legacy)||JSON.stringify(await readVerifiedLegacyDailyIds(env,legacyIdRange,legacy.grid.rowCount,job.entityKey,policy,captured?{snapshot:captured,sheetId:legacy.grid.sheetId}:undefined))!==JSON.stringify(legacyIds)||await readContinuousReportHealth(env,reportExpected,reportPublication,policy,captured)!=='OK'||!await sourceMatches()||publication&&budget!.postReserved!==(blankTail?16:14))throw Error('INSERT_DAILY_PRE_DISPATCH_CHANGED');
-  if(uatOrigin&&!await authorized())throw Error('INSERT_DAILY_AUTHORITY_EXPIRED');
+  if(uatOrigin&&(!await authorized()||uatOrigin.authorizeDispatch&&!await uatOrigin.authorizeDispatch()))throw Error('INSERT_DAILY_AUTHORITY_EXPIRED');
  },publication||uatOrigin?budget:undefined);
  if(heldPost){budget!.releasePost();heldPost=false;}
  const replies=reply&&typeof reply==='object'?(reply as {replies?:unknown[]}).replies:undefined;if(!Array.isArray(replies)||replies.length!==(blankTail?3:2)||replies.some(r=>!r||typeof r!=='object'))throw Error('INSERT_DAILY_OUTCOME_UNKNOWN');

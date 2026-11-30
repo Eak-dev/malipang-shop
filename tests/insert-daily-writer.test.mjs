@@ -144,6 +144,21 @@ test('scoped UAT origin retains the original DAILY evidence when the accepted re
  }finally{h.close();}
 });
 
+test('scoped UAT DAILY rejects a changed named pause after journal reservation without sending',async t=>{
+ const h=await fixture(),{ReviewRequestBudget}=require('../dist/sheets/review-request-budget.js');
+ try{
+  h.env.APP_ENV='uat';h.env.STABLE_SHEETS_PACING_ENABLED='true';
+  t.mock.method(googleAuth,'createGoogleOAuthLease',async()=>({tokenFor(){return 'synthetic';}}));
+  const pause=async()=>h.sqlite.prepare("SELECT count(*) AS n FROM stable_projection_writes WHERE state='IN_FLIGHT'").get().n===0;
+  await assert.rejects(insertDailyExpenseUnderClaim(h.env,h.job,'lease',h.claim,h.source,'draft',2,undefined,
+   new ReviewRequestBudget(48,'invocation'),{authorize:async()=>true,ownsPause:pause,
+    authorizeDispatch:async()=>true,intentGuard:h.DB.prepare('SELECT 1 AS ok'),accepted:async()=>assert.fail('POST accepted')}),
+   /INSERT_DAILY_PRE_DISPATCH_CHANGED/);
+  assert.equal(h.writes(),0);
+  assert.equal(h.sqlite.prepare("SELECT state FROM stable_projection_writes WHERE projection='DAILY'").get().state,'IN_FLIGHT');
+ }finally{h.close();}
+});
+
 test('monthly operator projects one record without replaying original incident or changing business data',async()=>{for(const mode of ['ok','lost-provider','post-tamper','unrelated-before','incident-child','multi']){const h=await fixture(false,true,'claim-token-recovery',false,'รายวันต่อเนื่อง_แบบร่าง'),originalRead=client.readMonthlyReportGrid,originalInfo=client.getSheetGridInfo,originalPost=client.batchUpdateSpreadsheetWithReply,originalNotice=notice.stableNoticePaused,originalLease=googleAuth.createGoogleOAuthLease;let posts=0;try{
  h.setMode('timeout');await assert.rejects(h.run(),/synthetic lost response/);h.sqlite.exec("UPDATE stable_workbook_claims SET state='REVIEW',phase='OPERATION',review_reason='INSERT_DAILY_SNAPSHOT_UNVERIFIED',notice_stamp='stamp',notice_identity='identity' WHERE spreadsheet_id='book'; UPDATE sync_jobs SET status='REVIEW',lease_token=NULL,lease_until=NULL,last_error='STABLE_SYNC_REVIEW' WHERE job_id='job'");
  Object.assign(h.env,{MONTHLY_REPORT_OPERATOR_ENABLED:'true',STABLE_SHEETS_PACING_ENABLED:'true',CF_VERSION_METADATA:{id:'test-version'}});const workerHash=createHash('sha256').update('test-version').digest('hex'),beforeExpense={...h.sqlite.prepare("SELECT * FROM expense_events WHERE expense_id='exp_test'").get()};

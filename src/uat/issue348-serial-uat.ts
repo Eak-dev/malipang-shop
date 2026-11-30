@@ -11,9 +11,13 @@ import { controlUatRoundFence, uatRoundFencePath, type UatRoundFenceEnv } from '
 import { controlUatProvenance, uatProvenancePath, type UatProvenanceEnv } from './issue348-serial-provenance';
 import { dispatchUatOrigin, type UatOriginDispatchEnv } from './issue348-serial-origin-dispatch';
 import { controlUatReserveB,type UatReserveBEnv } from './issue348-serial-reserve-b';
+import {adoptUatReservedBPause,readUatBAdoption,type UatAdoptionEnv} from './issue348-serial-adopt-b';
+import {controlUatBDailySend,type UatBDailySendEnv} from './issue348-serial-b-daily-send';
+import {controlUatBDailyProof,type UatBDailyProofEnv} from './issue348-serial-b-daily-proof';
+import {controlUatBDailyReady,type UatBDailyReadyEnv} from './issue348-serial-b-daily-ready';
 import { controlUatCanarySetup,parseUatCanarySetupPath,type UatCanarySetupEnv } from './issue348-serial-canary-setup';
 
-interface IdentityEnv extends UatRoundFenceEnv, UatCutoverStartEnv, UatViewsEnv, UatReportStagesEnv, UatFinalizeEnv, UatProvenanceEnv, UatOriginDispatchEnv, UatReserveBEnv, UatCanarySetupEnv {
+interface IdentityEnv extends UatRoundFenceEnv, UatCutoverStartEnv, UatViewsEnv, UatReportStagesEnv, UatFinalizeEnv, UatProvenanceEnv, UatOriginDispatchEnv, UatReserveBEnv, UatCanarySetupEnv, UatAdoptionEnv, UatBDailySendEnv, UatBDailyProofEnv, UatBDailyReadyEnv {
   ISSUE348_UAT_IDENTITY_ENABLED?: string;
   ISSUE348_UAT_IDENTITY_TOKEN?: string;
   ISSUE348_UAT_SEED_ENABLED?: string;
@@ -51,12 +55,17 @@ function identityResponse(row: IdentityRow, scope: string, state: 'FRESH' | 'EXI
   return reply(200, { state, roundId: row.round_id });
 }
 
-type FixtureAction = 'seed' | 'open' | 'read' | 'prepare' | 'prepared' | 'dispatch' | 'reserve-b' | 'read-b-reservation' | OriginAction;
+type FixtureAction = 'seed' | 'open' | 'read' | 'prepare' | 'prepared' | 'dispatch' | 'reserve-b' | 'read-b-reservation' | 'adopt-b' | 'read-b-adoption' | 'send-b-daily' | 'read-b-daily-send' | 'settle-b-daily' | 'read-b-daily-proof' | 'release-b-daily' | 'recover-b-daily-ready' | 'read-b-daily-ready' | OriginAction;
 const actions = new Map<string, FixtureAction>([
   ['/round-fixture/seed', 'seed'], ['/round-control/open', 'open'], ['/round-control/read', 'read'],
   ['/round-origin/inspect', 'inspect'], ['/round-origin/probe', 'probe'], ['/round-origin/settle', 'settle'],
   ['/round-origin/prepare', 'prepare'], ['/round-origin/prepared', 'prepared'], ['/round-origin/dispatch', 'dispatch'],
   ['/round-control/reserve-b','reserve-b'], ['/round-control/read-b-reservation','read-b-reservation'],
+  ['/round-control/adopt-b','adopt-b'], ['/round-control/read-b-adoption','read-b-adoption'],
+  ['/round-control/send-b-daily','send-b-daily'], ['/round-control/read-b-daily-send','read-b-daily-send'],
+  ['/round-control/settle-b-daily','settle-b-daily'], ['/round-control/read-b-daily-proof','read-b-daily-proof'],
+  ['/round-control/release-b-daily','release-b-daily'], ['/round-control/recover-b-daily-ready','recover-b-daily-ready'],
+  ['/round-control/read-b-daily-ready','read-b-daily-ready'],
 ]);
 
 async function fixtureAction(action: FixtureAction, request: Request, env: IdentityEnv, runKey: string, scope: string,
@@ -144,6 +153,46 @@ async function fixtureAction(action: FixtureAction, request: Request, env: Ident
     const result = await controlUatOrigin(originDispatch?'inspect':action, env, context);
     if(action==='dispatch'&&(!('receipt'in result)||result.receipt?.state!=='IN_FLIGHT'))return reply(503,{error:'ORIGIN_DISPATCH_UNVERIFIED'});
     return 'receipt' in result ? reply(200, result.receipt) : failed(result.error);
+  }
+  const readyAction=action==='release-b-daily'?'write':action==='recover-b-daily-ready'?'recover':action==='read-b-daily-ready'?'read':null;
+  if(readyAction||action==='adopt-b'||action==='read-b-adoption'||action==='send-b-daily'||action==='read-b-daily-send'||
+     action==='settle-b-daily'||action==='read-b-daily-proof'){
+    const adopting=action==='adopt-b'||action==='read-b-adoption';
+    const proving=action==='settle-b-daily'||action==='read-b-daily-proof';
+    const code=readyAction?'B_DAILY_READY':adopting?'B_ADOPTION':proving?'B_DAILY_PROOF':'B_DAILY_SEND';
+    const grantId=request.headers.get('x-uat-b-grant-id')??'',jobId=request.headers.get('x-uat-b-job-id')??'';
+    if(!pilotUuid.test(grantId)||!pilotUuid.test(jobId))return reply(400,{error:`${code}_INPUT_INVALID`});
+    const chosen=await db.prepare(`SELECT j.entity_key,j.trace_id FROM serial_pilot_round_items i
+      JOIN serial_pilot_round_bindings b ON b.round_id=i.round_id AND b.spreadsheet_id=? AND b.fingerprint=?
+      JOIN sync_jobs j ON j.job_id=i.job_id AND j.entity_type='EXPENSE' AND j.entity_version=1
+      WHERE i.round_id=? AND i.ordinal=0 AND i.job_id=?`).bind(workbook,fingerprint,roundId,jobId).first<{entity_key:string;trace_id:string}>();
+    if(!chosen)return failed(`${code}_NOT_READY`);
+    const pin={roundId,jobId,grantId,binding};
+    if(readyAction){
+      const result=await controlUatBDailyReady(readyAction,env,{...pin,month});
+      if(result.state==='NOT_READY')return failed('B_DAILY_READY_NOT_READY');
+      return result.state==='UNKNOWN'?reply(503,{error:'B_DAILY_READY_UNVERIFIED'}):reply(200,{...result,workerVersion:version});
+    }
+    if(proving){
+      const result=await controlUatBDailyProof(action==='read-b-daily-proof',env,{...pin,month});
+      if(result.state==='NOT_READY')return failed('B_DAILY_PROOF_NOT_READY');
+      return result.state==='UNKNOWN'?reply(503,{error:'B_DAILY_PROOF_UNVERIFIED'}):reply(200,{...result,workerVersion:version});
+    }
+    if(!adopting){
+      const result=await controlUatBDailySend(action==='read-b-daily-send',env,{...pin,month});
+      if(result.state==='NOT_READY')return failed('B_DAILY_SEND_NOT_READY');
+      return result.state==='UNKNOWN'?reply(503,{error:'B_DAILY_SEND_UNVERIFIED'}):reply(200,{...result,workerVersion:version});
+    }
+    if(action==='adopt-b'){
+      const isolationSha256=request.headers.get('x-uat-b-isolation-sha256')??'',expiresAt=request.headers.get('x-uat-b-grant-expires-at')??'';
+      if(!digest.test(isolationSha256)||!Number.isFinite(Date.parse(expiresAt))||new Date(expiresAt).toISOString()!==expiresAt)
+        return reply(400,{error:'B_ADOPTION_INPUT_INVALID'});
+      const result=await adoptUatReservedBPause(env,{...pin,fingerprint,workerVersion:version,isolationSha256,expiresAt,
+        job:{kind:'SHEETS_SYNC',entityType:'EXPENSE',entityVersion:1,entityKey:chosen.entity_key,traceId:chosen.trace_id}});
+      if(result==='NOT_READY')return failed('B_ADOPTION_NOT_READY');
+    }
+    const receipt=await readUatBAdoption(env,pin);
+    return receipt?reply(200,{...receipt,state:'ADOPTION_RECORDED',workerVersion:version}):reply(503,{error:'B_ADOPTION_UNVERIFIED'});
   }
   if(action==='reserve-b'||action==='read-b-reservation'){
     const selected=await controlUatFixtureRound({db,workbook,namespace:saved.namespace,roundId,expenses:fixture.plan.expenses,fingerprint,preimageDigest});
@@ -290,6 +339,10 @@ export default {
       const error = action === 'seed' ? 'SEED_UNVERIFIED' : action === 'open' || action === 'read' ? 'OPEN_UNVERIFIED' :
         action === 'dispatch' || action === 'prepare' || action === 'prepared' ? 'ORIGIN_DISPATCH_UNVERIFIED' :
         action === 'reserve-b' || action === 'read-b-reservation' ? 'B_RESERVATION_UNVERIFIED' :
+        action === 'adopt-b' || action === 'read-b-adoption' ? 'B_ADOPTION_UNVERIFIED' :
+        action === 'send-b-daily' || action === 'read-b-daily-send' ? 'B_DAILY_SEND_UNVERIFIED' :
+        action === 'settle-b-daily' || action === 'read-b-daily-proof' ? 'B_DAILY_PROOF_UNVERIFIED' :
+        action === 'release-b-daily' || action === 'recover-b-daily-ready' || action === 'read-b-daily-ready' ? 'B_DAILY_READY_UNVERIFIED' :
         action === 'settle' ? 'SETTLEMENT_UNVERIFIED' : action ? 'ORIGIN_UNVERIFIED' : 'IDENTITY_UNVERIFIED';
       return reply(503, { error });
     }

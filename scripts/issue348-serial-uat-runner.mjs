@@ -565,7 +565,10 @@ export async function runSerialUatIdentity(action, env, fetchImpl = fetch) {
   const viewOperation=viewActions.get(action);
   if(viewOperation)return runViews(viewOperation,env,fetchImpl);
   const originActions = ['DISPATCH_ORIGIN', 'RESUME_ORIGIN_DISPATCH', 'INSPECT_ORIGIN', 'PROBE_ORIGIN', 'SETTLE_ORIGIN', 'RECOVER_SETTLE'];
-  const fixtureActions = ['SEED_FIXTURE', 'OPEN_ROUND', 'RECOVER_OPEN', 'RESERVE_B', 'RECOVER_B_RESERVATION', ...originActions];
+  const bActions={ADOPT_B:'adopt-b',RECOVER_B_ADOPTION:'read-b-adoption',DISPATCH_B_DAILY:'send-b-daily',RECOVER_B_DAILY_SEND:'read-b-daily-send',
+    SETTLE_B_DAILY:'settle-b-daily',READ_B_DAILY_PROOF:'read-b-daily-proof',
+    RELEASE_B_DAILY:'release-b-daily',RECOVER_B_DAILY_READY:'recover-b-daily-ready',READ_B_DAILY_READY:'read-b-daily-ready'};
+  const fixtureActions = ['SEED_FIXTURE', 'OPEN_ROUND', 'RECOVER_OPEN', 'RESERVE_B', 'RECOVER_B_RESERVATION', ...Object.keys(bActions), ...originActions];
   if (!['CLAIM_IDENTITY', 'RECOVER_IDENTITY', ...fixtureActions].includes(action)) throw new IdentityError('INPUT_INVALID');
   const { origin, headers } = runnerIdentity(env);
 
@@ -666,6 +669,40 @@ export async function runSerialUatIdentity(action, env, fetchImpl = fetch) {
         if (error instanceof IdentityError && error.code !== 'SETTLEMENT_UNVERIFIED') throw error;
         throw new IdentityError('SETTLEMENT_UNKNOWN');
       }
+    }
+
+    if(Object.hasOwn(bActions,action)){
+      const adopting=action==='ADOPT_B'||action==='RECOVER_B_ADOPTION';
+      const proving=action==='SETTLE_B_DAILY'||action==='READ_B_DAILY_PROOF';
+      const releasing=['RELEASE_B_DAILY','RECOVER_B_DAILY_READY','READ_B_DAILY_READY'].includes(action);
+      const code=releasing?'B_DAILY_READY':adopting?'B_ADOPTION':proving?'B_DAILY_PROOF':'B_DAILY_SEND';
+      const readOnly=bActions[action].startsWith('read'),grantId=env[`ISSUE348_UAT_${code}_GRANT_ID`];
+      const jobId=env.ISSUE348_UAT_B_JOB_ID,fingerprint=env.ISSUE348_UAT_ORIGIN_FINGERPRINT;
+      const isolation=env.ISSUE348_UAT_B_ADOPTION_ISOLATION_SHA256,expiresAt=env.ISSUE348_UAT_B_ADOPTION_EXPIRES_AT;
+      if(!uuid.test(grantId??'')||!uuid.test(jobId??'')||!digest.test(fingerprint??'')||
+        (action==='ADOPT_B'&&(!digest.test(isolation??'')||!Number.isFinite(Date.parse(expiresAt))||new Date(expiresAt).toISOString()!==expiresAt)))
+        throw new IdentityError('INPUT_INVALID');
+      const read=async(operation)=>{
+        const authorizeAdoption=operation==='adopt-b';
+        const response=await fixtureRequest(`/round-control/${operation}`,{'x-uat-b-grant-id':grantId,'x-uat-b-job-id':jobId,
+          'x-uat-origin-fingerprint':fingerprint,...(authorizeAdoption?{'x-uat-b-isolation-sha256':isolation,'x-uat-b-grant-expires-at':expiresAt}:{})},
+          operation.startsWith('read')?15000:120000);
+        if(response.status===401||response.status===403)throw new IdentityError('AUTH_DENIED');
+        const result=await response.json().catch(()=>null);
+        if(!response.ok){const allowed=['SCOPE_CONFLICT','BINDING_CONFLICT','WORKER_VERSION_MISMATCH',`${code}_INPUT_INVALID`,`${code}_NOT_READY`];
+          throw new IdentityError(allowed.includes(result?.error)?result.error:`${code}_UNVERIFIED`);}
+        const receiptVersion=releasing?'readyWorkerVersion':adopting?'adoptionWorkerVersion':proving?'proofWorkerVersion':'sendWorkerVersion';
+        const recorded=result?.[receiptVersion];
+        const states=releasing?['RELEASED','IN_FLIGHT']:adopting?['ADOPTION_RECORDED']:proving?['VERIFIED']:['ACCEPTED','IN_FLIGHT'];
+        if(!states.includes(result?.state)||result.roundId!==roundId||result.jobId!==jobId||result.workerVersion!==version||
+          !uuid.test(recorded??'')||proving&&!digest.test(result.proofSha256??'')||
+          !operation.startsWith('read')&&operation!=='recover-b-daily-ready'&&recorded!==version)throw new IdentityError(`${code}_UNVERIFIED`);
+        return {state:result.state,roundId,jobId,[receiptVersion]:recorded,...(proving?{proofSha256:result.proofSha256}:{})};
+      };
+      if(!readOnly){try{return await read(bActions[action]);}
+        catch(error){if(error instanceof IdentityError&&error.code!==`${code}_UNVERIFIED`)throw error;}}
+      try{return await read(releasing?'read-b-daily-ready':adopting?'read-b-adoption':proving?'read-b-daily-proof':'read-b-daily-send');}
+      catch(error){if(error instanceof IdentityError&&error.code!==`${code}_UNVERIFIED`)throw error;throw new IdentityError(`${code}_UNKNOWN`);}
     }
 
     if (action !== 'SEED_FIXTURE') {

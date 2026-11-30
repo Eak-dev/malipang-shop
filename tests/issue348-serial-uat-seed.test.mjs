@@ -22,7 +22,7 @@ const version = '79bed332-7366-4bb1-ab2b-041145673eb1';
 const sourceNamespace = '4'.repeat(32);
 const binding = createHash('sha256').update(JSON.stringify(['malipang-issue348-serial-uat-v1', database, workbook])).digest('hex');
 
-async function scenario(t, caseId, ready = false, month = '2026-11') {
+async function scenario(t, caseId, ready = false, month = '2026-11', dailyName = 'daily') {
   const h = expenseSqlite();
   t.after(() => h.close());
   for (const file of ['0001_issue348_serial_uat_round_identity.sql', '0002_issue348_serial_uat_binding_guard.sql',
@@ -40,7 +40,7 @@ async function scenario(t, caseId, ready = false, month = '2026-11') {
     }
     const cutoverTrigger = h.sqlite.prepare("SELECT sql FROM sqlite_master WHERE name='continuous_daily_cutover_prepared'").get().sql;
     h.sqlite.exec('DROP TRIGGER continuous_daily_cutover_prepared; DROP TRIGGER serial_job_provenance_not_ready; DROP TRIGGER serial_source_provenance_not_ready');
-    h.sqlite.prepare("INSERT INTO continuous_daily_cutovers VALUES(?,1,'legacy',2,'daily',3,'raw',4,'detail','claim',0,'ACTIVE','now','now')").run(workbook);
+    h.sqlite.prepare("INSERT INTO continuous_daily_cutovers VALUES(?,1,'legacy',2,?,3,'raw',4,'detail','claim',0,'ACTIVE','now','now')").run(workbook,dailyName);
     h.sqlite.prepare("INSERT INTO serial_source_provenance_activation VALUES(1,?,?,'now')").run(workbook, sourceNamespace);
     h.sqlite.prepare("INSERT INTO serial_job_provenance_activation VALUES(1,?,'now')").run(workbook);
     h.sqlite.exec(cutoverTrigger);
@@ -71,9 +71,9 @@ test('origin dispatch is closed by default and rejects a seeded fixture without 
 });
 
 async function withOriginEvidence(t, { openEnabled = true, settledRole = 'A', extraSource = false, caseId = 'success',
-  beforeProof, settled = true } = {}) {
+  beforeProof, settled = true, noticeIdentity = 'identity', dailyName = 'daily' } = {}) {
   const month = new Date(Date.now() + 7 * 60 * 60_000).toISOString().slice(0, 7);
-  const h = await scenario(t, caseId, true, month);
+  const h = await scenario(t, caseId, true, month, dailyName);
   const { members, roundId } = await runSerialUatIdentity('SEED_FIXTURE', h.runnerEnv, h.fetch);
   if (extraSource) {
     h.sqlite.prepare(`INSERT INTO expense_events(expense_id,message_id,line_user_id,description,amount_satang,payment_key,source_wallet,
@@ -86,16 +86,16 @@ async function withOriginEvidence(t, { openEnabled = true, settledRole = 'A', ex
   const time = '2000-01-01T00:01:00.000Z', claim = 'synthetic-uat-origin', sourceDigest = 'a'.repeat(64);
   const preimageDigest = 'b'.repeat(64), marker = `INSERT_${'1'.repeat(32)}`;
   h.sqlite.prepare(`INSERT INTO stable_workbook_claims(spreadsheet_id,operation_token,state,notice_stamp,notice_identity,created_at,updated_at,phase,review_reason)
-    VALUES(?,?,'REVIEW','stamp','identity',?,?,'OPERATION','INSERT_DAILY_SNAPSHOT_UNVERIFIED')`).run(workbook, claim, time, time);
-  h.sqlite.prepare("INSERT INTO stable_projection_writes VALUES(?, 'EXPENSE',?,'DAILY',2,'daily',1,?,?,'IN_FLIGHT',?)")
-    .run(workbook, expenseId, sourceDigest, claim, time);
+    VALUES(?,?,'REVIEW','stamp',?,?,?,'OPERATION','INSERT_DAILY_SNAPSHOT_UNVERIFIED')`).run(workbook, claim, noticeIdentity, time, time);
+  h.sqlite.prepare("INSERT INTO stable_projection_writes VALUES(?, 'EXPENSE',?,'DAILY',2,?,1,?,?,'IN_FLIGHT',?)")
+    .run(workbook, expenseId, dailyName, sourceDigest, claim, time);
   h.sqlite.prepare('INSERT INTO atomic_daily_marker_reservations VALUES(?,2,?,?,1,?,?)').run(workbook, marker, expenseId, claim, time);
-  h.sqlite.prepare(`INSERT INTO continuous_daily_write_evidence VALUES(?,?,2,'daily',1,?,?,?,5,8,29,?,?,?)`)
-    .run(workbook, expenseId, sourceDigest, claim, marker, 'c'.repeat(64), 'd'.repeat(64), time);
+  h.sqlite.prepare(`INSERT INTO continuous_daily_write_evidence VALUES(?,?,2,?,1,?,?,?,5,8,29,?,?,?)`)
+    .run(workbook, expenseId, dailyName, sourceDigest, claim, marker, 'c'.repeat(64), 'd'.repeat(64), time);
   if (settled) {
     h.sqlite.prepare("UPDATE stable_projection_writes SET state='VERIFIED' WHERE operation_token=?").run(claim);
-    h.sqlite.prepare("INSERT INTO stable_expense_projection_preimages VALUES(?, 'EXPENSE',?,'DAILY',2,'daily',1,?,29,?,?)")
-      .run(workbook, expenseId, sourceDigest, preimageDigest, time);
+    h.sqlite.prepare("INSERT INTO stable_expense_projection_preimages VALUES(?, 'EXPENSE',?,'DAILY',2,?,1,?,29,?,?)")
+      .run(workbook, expenseId, dailyName, sourceDigest, preimageDigest, time);
   }
   const { updated_at: updatedAt } = h.sqlite.prepare(`UPDATE sync_jobs SET status='REVIEW',attempt_count=1,last_error='STABLE_SYNC_REVIEW',
     updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE job_id=? RETURNING updated_at`).get(jobId);
@@ -606,4 +606,308 @@ test('the Workerd route recovers only the pinned A settlement with provider acce
   });
   const wrong = { ...h.runnerEnv, ISSUE348_UAT_ORIGIN_PREIMAGE_DIGEST: '0'.repeat(64) };
   await assert.rejects(runSerialUatIdentity('RECOVER_SETTLE', wrong, dispatch), /ORIGIN_UNVERIFIED/);
+});
+
+async function reservedBForAdoption(t) {
+  const h = await withOriginEvidence(t, { noticeIdentity: JSON.stringify([1, 'status-range', 'stamp-range']) });
+  const opened = await runSerialUatIdentity('OPEN_ROUND', h.runnerEnv, h.fetch);
+  const [b, c] = opened.members;
+  const { sqlite } = h;
+  const { claim_token: oldToken, failed_id: failed, failed_updated: failedUpdated, notice_stamp: stamp,
+    notice_identity: identity, source_revision: revision, job_id: originJob } = h.evidence;
+  const claim='a3b2858f-c585-44c3-9e8a-95906baf3ca9', epoch='normal_pilot296_synthetic_B', style='d'.repeat(64);
+  const auditId='issue296:parked:'+oldToken, now=new Date().toISOString();
+  // Completed cutover and canary are fixture inputs, as in the default-off UAT.
+  const cutoverInsert=sqlite.prepare("SELECT sql FROM sqlite_schema WHERE name='continuous_operator_insert'").get().sql;
+  sqlite.exec('DROP TRIGGER continuous_operator_insert');
+  sqlite.prepare("INSERT INTO continuous_cutover_operator VALUES(?,'cutover-fixture','NEW',NULL,'COMPLETE',?,?)").run(workbook,now,now);
+  sqlite.exec(cutoverInsert);
+  sqlite.prepare(`INSERT INTO continuous_canary_operator(spreadsheet_id,expense_id,document_id,item_id,line_user_id,transaction_date,trace_id,state,created_at,updated_at)
+    VALUES(?,'exp_canary_fixture','doc_canary_fixture','item_canary_fixture','CANARY_NO_LINE_fixture','2026-11-15','trace_canary_fixture','DRAFT',?,?)`).run(workbook,now,now);
+  for(const state of ['CONFIRMING','CONFIRMED','ARMED_CONFIRM','DUPLICATE_ARMED','DUPLICATE_SEEN','DUPLICATE_VERIFIED','UNDOING','UNDONE','ARMED_UNDO','VERIFIED'])
+    sqlite.prepare("UPDATE continuous_canary_operator SET state=?,duplicate_epoch_id=CASE WHEN ?='DUPLICATE_ARMED' THEN 'duplicate-epoch' ELSE duplicate_epoch_id END")
+      .run(state,state);
+  // Model the committed canonical RESERVE_B batch. The real round fence writes
+  // the immutable reservation snapshot and checks the sealed B in SQLite.
+  sqlite.exec('BEGIN');
+  sqlite.prepare('INSERT INTO admin_audit(id,action,entity_key,reason,before_json,after_json,created_at) VALUES(?,?,?,?,?,?,?)')
+    .run(auditId,'ISSUE296_PAUSED_NOTICE_HANDOVER',b.jobId,h.fingerprint,
+      JSON.stringify({book:workbook,oldToken,job:originJob,failed,failedUpdated,stamp,identity,style,revision,preimage:'b'.repeat(64)}),
+      JSON.stringify({version,epoch,token:claim,roundId:h.roundId}),now);
+  sqlite.prepare('DELETE FROM stable_workbook_claims WHERE operation_token=?').run(oldToken);
+  sqlite.prepare("INSERT INTO stable_recovery_epochs VALUES(?,?,'ARMED','EXPENSE',?,1,?,?)").run(epoch,workbook,b.expenseId,now,now);
+  sqlite.prepare("INSERT INTO continuous_normal_recovery_admissions VALUES(?,?,?,1,?)").run(epoch,workbook,b.expenseId,now);
+  sqlite.prepare(`INSERT INTO stable_workbook_claims(spreadsheet_id,operation_token,state,phase,created_at,updated_at)
+    VALUES(?,?,'HELD','PILOT_RESERVED',?,?)`).run(workbook,claim,now,now);
+  sqlite.exec('COMMIT');
+
+  sqlite.exec(readFileSync(new URL('../migrations-uat/0033_issue348_uat_b_adoption.sql', import.meta.url), 'utf8'));
+  const writer='synthetic@isolated-348.iam.gserviceaccount.com';
+  const writerHash=createHash('sha256').update(JSON.stringify(['malipang-issue348-serial-uat-v1','b-adoption-writer',writer])).digest('hex');
+  const expiresAt=new Date(Date.now()+60_000).toISOString(), isolationSha256='e'.repeat(64);
+  const issueGrant=grantId=>{
+    sqlite.prepare(`INSERT INTO issue348_uat_b_adoption_grants(grant_id,round_id,job_id,audit_id,claim_token,worker_version,notice_sheet_id,
+      binding_sha256,writer_sha256,isolation_sha256,expires_at) VALUES(?,?,?,?,?,?,1,?,?,?,?)`)
+      .run(grantId,h.roundId,b.jobId,auditId,claim,version,binding,writerHash,isolationSha256,expiresAt);
+    return grantId;
+  };
+  const grantId=issueGrant('38f68d7a-72c8-43b5-89b0-4cbf93f35ddf');
+  const revoke=grant=>sqlite.prepare("UPDATE issue348_uat_b_adoption_grants SET revoked_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE grant_id=?").run(grant);
+  sqlite.prepare('INSERT INTO stable_sheet_pacing VALUES(?,0,52,?,1)').run(workbook,Date.now()-76_000);
+  const env={...h.workerEnv,ISSUE348_UAT_B_ADOPTION_ENABLED:'true',ISSUE348_UAT_GOOGLE_SERVICE_ACCOUNT_EMAIL:writer,
+    ISSUE348_UAT_GOOGLE_PRIVATE_KEY_BASE64:'synthetic-local',ISSUE348_UAT_CUTOVER_TABS:JSON.stringify({
+      legacyDailyId:1,dailyId:2,rawId:3,detailId:4,rawViewId:5,detailViewId:6,legacyRawId:7,legacyDetailId:8,
+    })};
+  const traceId=sqlite.prepare('SELECT trace_id FROM sync_jobs WHERE job_id=?').get(b.jobId).trace_id;
+  const input={roundId:h.roundId,jobId:b.jobId,grantId,binding,fingerprint:h.fingerprint,workerVersion:version,isolationSha256,expiresAt,
+    job:{kind:'SHEETS_SYNC',entityType:'EXPENSE',entityVersion:1,entityKey:b.expenseId,traceId}};
+  t.mock.method(globalThis,'fetch',()=>assert.fail('The adoption integration test must stay offline'));
+  const oauthLease={tokenFor:()=> 'synthetic'};
+  t.mock.method(require('../dist/sheets/google-auth.js'),'createGoogleOAuthLease',async()=>oauthLease);
+  const pauseRead=t.mock.method(require('../dist/sheets/stable-edit-notice.js'),'stableNoticeStyleFingerprint',
+    async (_env,seenIdentity,expectedStatus,seenStamp,_budget,_strict,sheet,authorize,lease)=>{
+      assert.deepEqual([seenIdentity,expectedStatus,seenStamp,sheet,lease],[identity,'พักแก้ไฟล์',stamp,1,oauthLease]);
+      assert.equal(await authorize(),true);
+      const beforeRead=sqlite.prepare('SELECT status,serial_lease_generation,lease_token FROM sync_jobs WHERE job_id=?').get(b.jobId);
+      assert.deepEqual({...beforeRead},{status:'PENDING',serial_lease_generation:0,lease_token:null});
+      return style;
+    });
+  const readJob=job=>({...sqlite.prepare('SELECT status,attempt_count,serial_lease_generation,lease_token,lease_until FROM sync_jobs WHERE job_id=?').get(job.jobId)});
+  const blocked=()=>({job:readJob(b),jobC:readJob(c),phase:sqlite.prepare('SELECT phase FROM stable_workbook_claims').get().phase,
+    admissions:sqlite.prepare('SELECT count(*) n FROM stable_recovery_operations').get().n,
+    pacing:sqlite.prepare('SELECT total_admissions FROM stable_sheet_pacing').get().total_admissions,
+    receipts:sqlite.prepare('SELECT count(*) n FROM issue348_uat_b_adoption_receipts').get().n});
+  return {...h,env,input,epoch,claim,auditId,issueGrant,revoke,blocked,pauseRead};
+}
+
+for (const failure of ['approval revoked','pacing unavailable']) {
+  test(`B adoption leaves its original outbox PENDING when ${failure} before the batch`, async t => {
+    const { adoptUatReservedBPause }=require('../dist/uat/issue348-serial-adopt-b.js');
+    const h=await reservedBForAdoption(t), before=h.blocked();
+    const batch=h.DB.batch.bind(h.DB);
+    h.DB.batch=statements=>{
+      if (failure==='approval revoked') h.revoke(h.input.grantId);
+      else h.sqlite.prepare('UPDATE stable_sheet_pacing SET last_admission_ms=?').run(Date.now());
+      return batch(statements);
+    };
+    assert.equal(await adoptUatReservedBPause(h.env,h.input),'UNCERTAIN');
+    assert.equal(h.pauseRead.mock.callCount(),1);
+    assert.deepEqual(h.blocked(),before);
+    assert.deepEqual(before.job,{status:'PENDING',attempt_count:0,serial_lease_generation:0,lease_token:null,lease_until:null});
+    h.DB.batch=batch;
+    const grantId=failure==='approval revoked'?h.issueGrant('b08b4faf-d9bd-40ce-bbc2-01497c9a20d7'):h.input.grantId;
+    h.sqlite.prepare('UPDATE stable_sheet_pacing SET last_admission_ms=?').run(Date.now()-76_000);
+    assert.equal(await adoptUatReservedBPause(h.env,{...h.input,grantId}),'ADOPTED');
+    const after=h.blocked();
+    assert.equal(after.job.serial_lease_generation,1);
+    assert.equal(after.pacing,before.pacing+1);
+    assert.equal(after.receipts,1);
+    assert.deepEqual(after.jobC,before.jobC);
+  });
+}
+
+test('B adoption commits the exact first lease once and retains history when the D1 ACK is lost',async t=>{
+  const {adoptUatReservedBPause,readUatBAdoption}=require('../dist/uat/issue348-serial-adopt-b.js');
+  const h=await reservedBForAdoption(t), before=h.blocked();
+  const {SHEET_SYNC_LEASE_MS}=require('../dist/sheets/sync.js');
+  const wallTime=Date.now, shortLeaseClock=wallTime()-SHEET_SYNC_LEASE_MS+2_500;
+  // The lease uses the canonical duration. Shift the fixture's allocation clock
+  // so SQLite can independently observe actual expiry within this test.
+  h.sqlite.prepare('UPDATE stable_sheet_pacing SET last_admission_ms=?').run(shortLeaseClock-76_000);
+  h.sqlite.prepare('UPDATE sync_jobs SET next_attempt_at=NULL WHERE job_id=?').run(h.input.jobId);
+  t.mock.method(Date,'now',()=>shortLeaseClock);
+  h.DB.failAfterCommit=true;
+  assert.equal(await adoptUatReservedBPause(h.env,h.input),'UNCERTAIN');
+  const after=h.blocked();
+  assert.deepEqual({status:after.job.status,attempt:after.job.attempt_count,generation:after.job.serial_lease_generation},
+    {status:'PROCESSING',attempt:1,generation:1});
+  assert.equal(after.phase,'PILOT_ADOPTED');
+  assert.equal(after.admissions,1);
+  assert.equal(after.pacing,before.pacing+1);
+  assert.deepEqual(after.jobC,before.jobC);
+  const stored=h.sqlite.prepare('SELECT * FROM issue348_uat_b_adoption_receipts').get();
+  assert.deepEqual([stored.lease_token,stored.lease_generation,stored.claim_token,stored.epoch_id,stored.audit_id,stored.grant_id],
+    [after.job.lease_token,1,h.claim,h.epoch,h.auditId,h.input.grantId]);
+  await new Promise(resolve=>setTimeout(resolve,Math.max(1,Date.parse(after.job.lease_until)-wallTime()+10)));
+  const expired=h.sqlite.prepare("SELECT lease_until<=strftime('%Y-%m-%dT%H:%M:%fZ','now') AS yes FROM sync_jobs WHERE job_id=?")
+    .get(h.input.jobId);
+  assert.equal(expired.yes,1);
+  h.revoke(h.input.grantId);
+  const replacement={...h.env,CF_VERSION_METADATA:{id:'b08b4faf-d9bd-40ce-bbc2-01497c9a20d7'},ISSUE348_UAT_B_ADOPTION_ENABLED:'false',
+    ISSUE348_UAT_GOOGLE_PRIVATE_KEY_BASE64:undefined};
+  assert.deepEqual(await readUatBAdoption(replacement,h.input),
+    {state:'ADOPTED',roundId:h.input.roundId,jobId:h.input.jobId,adoptionWorkerVersion:version});
+  assert.equal(await adoptUatReservedBPause(h.env,h.input),'NOT_READY');
+  assert.equal(h.pauseRead.mock.callCount(),1);
+  assert.deepEqual(h.blocked(),after);
+});
+
+
+for(const mode of ['accepted','lost','revoked'])test(`B DAILY adapter handles ${mode} and never sends a duplicate`,async t=>{
+  const sheet='รายวันต่อเนื่อง_แบบร่าง';
+  const h=await withOriginEvidence(t,{dailyName:sheet});
+  const {controlUatBDailySend:control}=require('../dist/uat/issue348-serial-b-daily-send.js');
+  const db=h.sqlite,roundId=h.roundId,{jobId,expenseId}=h.members[1];
+  const claim='8aaf9d53-b756-4c6d-9442-8703762ee9cc',lease='379e646d-1114-4c9f-91cb-07aad67bb162';
+  const adoptId='ad975088-4b51-42b0-a504-46ce084ac873',grantId='15605a6f-1d66-420d-8372-a850c15eaf54';
+  const audit='issue296:parked:synthetic-uat-origin',epoch='normal_pilot296_caf0967e-949f-4e2e-9176-290e3ead9cd7';
+  const writer='synthetic@isolated-348.iam.gserviceaccount.com',expiry=new Date(Date.now()+60000).toISOString();
+  const hash=label=>createHash('sha256').update(JSON.stringify(['malipang-issue348-serial-uat-v1',label,writer])).digest('hex');
+  const date=db.prepare('SELECT transaction_date FROM expense_events WHERE expense_id=?').get(expenseId).transaction_date;
+  const revision=db.prepare('SELECT revision FROM stable_source_revision').get().revision;
+  const month=date.slice(0,7),identity=JSON.stringify([1,'synthetic']),stamp='synthetic-stamp',style='e'.repeat(64);
+  const now=new Date().toISOString(),pacing=Date.now(),sourceDigest='f'.repeat(64);
+  for(const name of ['0033_issue348_uat_b_adoption.sql','0034_issue348_uat_b_daily_send.sql'])
+    db.exec(readFileSync(new URL(`../migrations-uat/${name}`,import.meta.url),'utf8'));
+  await runSerialUatIdentity('OPEN_ROUND',h.runnerEnv,h.fetch);
+  db.prepare(`INSERT INTO admin_audit (id,action,entity_key,reason,before_json,after_json,created_at)
+    VALUES(?,'ISSUE296_PAUSED_NOTICE_HANDOVER',?,?,?,?,?)`).run(audit,jobId,h.fingerprint,
+      JSON.stringify({book:workbook,oldToken:'synthetic-uat-origin',identity,stamp,style}),
+      JSON.stringify({roundId,epoch,token:claim,version}),now);
+  db.prepare(`UPDATE stable_workbook_claims SET operation_token=?,state='HELD',phase='PILOT_RESERVED',
+    notice_stamp=NULL,notice_identity=NULL,review_reason=NULL WHERE spreadsheet_id=?`).run(claim,workbook);
+  db.prepare('INSERT INTO issue348_uat_b_adoption_grants VALUES(?,?,?,?,?,?,?,?,?,?,?,NULL)').run(
+    adoptId,roundId,jobId,audit,claim,version,1,binding,hash('b-adoption-writer'),'a'.repeat(64),expiry);
+  db.prepare(`UPDATE sync_jobs SET status='PROCESSING',attempt_count=1,lease_token=?,lease_until=?,serial_lease_generation=1 WHERE job_id=?`).run(lease,expiry,jobId);
+  db.prepare(`INSERT INTO stable_recovery_epochs VALUES(?,?,'ARMED','EXPENSE',?,1,?,?)`).run(epoch,workbook,expenseId,now,now);
+  db.prepare(`INSERT INTO stable_recovery_operations VALUES(?,?,'ADMITTED',?,NULL)`).run(claim,epoch,now);
+  db.prepare('INSERT INTO stable_sheet_pacing VALUES(?,?,52,?,1)').run(workbook,Math.floor(pacing/60000),pacing);
+  db.prepare(`UPDATE stable_workbook_claims SET phase='PILOT_ADOPTED',notice_stamp=?,notice_identity=? WHERE operation_token=?`).run(stamp,identity,claim);
+  db.prepare('INSERT INTO issue348_uat_b_adoption_receipts VALUES(?,?,?,?,?,?,?,?,1,?,?)').run(adoptId,roundId,jobId,audit,claim,epoch,version,lease,pacing,now);
+  db.prepare('INSERT INTO issue348_uat_b_daily_send_grants VALUES(?,?,?,?,?,?,?,NULL)').run(grantId,adoptId,month,version,binding,hash('b-daily-send-writer'),expiry);
+  Object.assign(h.workerEnv,{ISSUE348_UAT_B_DAILY_SEND_ENABLED:'true',ISSUE348_UAT_GOOGLE_SERVICE_ACCOUNT_EMAIL:writer,
+    ISSUE348_UAT_GOOGLE_PRIVATE_KEY_BASE64:'synthetic-test-only',ISSUE348_UAT_CUTOVER_TABS:JSON.stringify({legacyDailyId:1,dailyId:2,rawId:3,detailId:4,legacyRawId:5,legacyDetailId:6,rawViewId:7,detailViewId:8})});
+  const input={roundId,jobId,binding,grantId,month};
+  let posts=0, fixtureError;
+  const source=require('../dist/sheets/stable-expense-source.js');
+  t.mock.method(source,'readStableExpenseSource',async()=>({revision,digest:sourceDigest,expense:{transaction_date:date}}));
+  const sheetId=2;
+  t.mock.method(require('../dist/sheets/insert-daily-writer.js'),'insertDailyExpenseUnderClaim',async(_env,job,token,operation,_source,title,id,_unused,_budget,guard)=>{
+    try{
+      assert.equal(job.entityKey,expenseId);assert.equal(token,lease);assert.equal(operation,claim);
+      assert.equal(title,sheet);assert.equal(id,sheetId);
+      if(!await guard.authorize())return;
+      assert.equal(await guard.authorizeDispatch(),false,'canonical journal does not exist yet');
+      await h.DB.batch([guard.intentGuard,...guard.reserveIntent,h.DB.prepare(`INSERT INTO stable_projection_writes VALUES(?,'EXPENSE',?,'DAILY',?,?,1,?,?,'IN_FLIGHT',?)`).bind(workbook,expenseId,sheetId,sheet,sourceDigest,claim,now)]);
+      const marker=`INSERT_${'a'.repeat(32)}`;
+      db.prepare('INSERT INTO atomic_daily_marker_reservations VALUES(?,?,?,?,1,?,?)').run(workbook,sheetId,marker,expenseId,claim,now);
+      db.prepare('INSERT INTO continuous_daily_write_evidence VALUES(?,?,?,?,1,?,?,?,5,8,29,?,?,?)').run(workbook,expenseId,sheetId,sheet,sourceDigest,claim,marker,'b'.repeat(64),'c'.repeat(64),now);
+      if(mode==='revoked'){
+        db.prepare("UPDATE issue348_uat_b_daily_send_grants SET revoked_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE grant_id=?").run(grantId);
+        assert.equal(await guard.authorizeDispatch(),false);
+        return;
+      }
+      assert.equal(await guard.authorizeDispatch(),true);posts++;
+      if(mode==='accepted')await guard.accepted();
+    }catch(error){fixtureError=error;throw error;}
+    throw Error(mode==='lost'?'synthetic provider ACK lost':'INSERT_DAILY_SNAPSHOT_UNVERIFIED');
+  });
+  const missing=await control(false,h.workerEnv,{...input,grantId:adoptId});
+  assert.equal(missing.state,'NOT_READY');assert.equal(posts,0);
+  const wrongMonth=await control(false,h.workerEnv,{...input,month:month==='2020-01'?'2020-02':'2020-01'});
+  assert.equal(wrongMonth.state,'NOT_READY');
+  const races=await Promise.all([control(false,h.workerEnv,input),control(false,h.workerEnv,input)]);
+  const first=await control(true,h.workerEnv,input);
+  assert.ifError(fixtureError);
+  assert.equal(first.state,mode==='accepted'?'ACCEPTED':'IN_FLIGHT');
+  assert.ok(races.some(result=>result.state===first.state));
+  assert.deepEqual(await control(false,h.workerEnv,input),first);
+  assert.deepEqual(await control(true,{...h.workerEnv,CF_VERSION_METADATA:{id:database}},input),first);
+  assert.equal(posts,mode==='revoked'?0:1);
+  assert.equal(db.prepare("SELECT count(*) AS n FROM admin_audit WHERE action='ISSUE296_SERIAL_EXPENSE_HANDOVER'").get().n,0);
+  assert.equal(db.prepare('SELECT count(*) AS n FROM issue348_uat_b_daily_sends WHERE finished_at IS NOT NULL').get().n,1);
+  assert.equal(db.prepare('SELECT operation_token FROM stable_workbook_claims').get().operation_token,claim);
+  if(mode==='lost'){
+    db.exec(readFileSync(new URL('../migrations-uat/0035_issue348_uat_b_daily_proof.sql',import.meta.url),'utf8'));
+    const proofGrant='bc3f7de1-6bce-45a9-9998-c56679c0a64b';
+    db.prepare('INSERT INTO issue348_uat_b_daily_proof_grants VALUES(?,?,?,?,?,?,NULL)')
+      .run(proofGrant,grantId,version,binding,hash('b-daily-proof-writer'),expiry);
+    const proofEnv={...h.runnerEnv,ISSUE348_UAT_B_JOB_ID:jobId,ISSUE348_UAT_B_DAILY_PROOF_GRANT_ID:proofGrant};
+    Object.assign(h.workerEnv,{ISSUE348_UAT_B_DAILY_PROOF_ENABLED:'true'});
+    t.mock.method(source,'readReviewedDailyExpenseSource',async()=>({revision,digest:sourceDigest,expense:{transaction_date:date}}));
+    t.mock.method(require('../dist/sheets/google-auth.js'),'createGoogleOAuthLease',async()=>({tokenFor:()=> 'synthetic'}));
+    t.mock.method(require('../dist/sheets/stable-edit-notice.js'),'stableNoticeStyleFingerprint',async()=>style);
+    let matches=false;
+    const prove=t.mock.method(require('../dist/sheets/exact-daily-provider-proof.js'),'proveDailyProviderPostimage',async()=>matches?
+      {snapshot:{formula:Array.from({length:5},()=>['modeled exact original B row']),effective:[]}}:null);
+    await assert.rejects(runSerialUatIdentity('SETTLE_B_DAILY',proofEnv,h.fetch),/B_DAILY_PROOF_UNKNOWN/);
+    assert.equal(db.prepare("SELECT status FROM sync_jobs WHERE job_id=?").get(jobId).status,'REVIEW');
+    assert.equal(db.prepare('SELECT COUNT(*) AS n FROM issue348_uat_b_daily_proofs').get().n,0);
+    assert.equal(db.prepare("SELECT COUNT(*) AS n FROM serial_pilot_reservation_snapshots WHERE round_id=?").get(roundId).n,1);
+    matches=true;
+    const fault=async (url,options)=>{
+      const answer=await h.fetch(url,options);
+      if(new URL(url).pathname==='/round-control/settle-b-daily'&&answer.ok)throw Error('modeled B proof response lost');
+      return answer;
+    };
+    const evidence=await runSerialUatIdentity('SETTLE_B_DAILY',proofEnv,fault);
+    assert.equal(evidence.state,'VERIFIED');
+    assert.deepEqual(await runSerialUatIdentity('READ_B_DAILY_PROOF',proofEnv,h.fetch),evidence);
+    assert.equal(prove.mock.callCount(),2);
+    assert.equal(posts,1);
+    assert.equal(db.prepare('SELECT state FROM stable_projection_writes WHERE operation_token=?').get(claim).state,'VERIFIED');
+    assert.equal(db.prepare('SELECT state FROM stable_workbook_claims WHERE operation_token=?').get(claim).state,'REVIEW');
+    assert.equal(db.prepare("SELECT COUNT(*) AS n FROM serial_pilot_reservation_snapshots WHERE round_id=?").get(roundId).n,1);
+    db.exec(readFileSync(new URL('../migrations-uat/0036_issue348_uat_b_daily_ready.sql',import.meta.url),'utf8'));
+    const readyGrant='4ee5f98f-25a9-40aa-94c3-b1dbadd67824',recoveryGrant='adc48165-a1b7-4a15-8d0d-a1cedc0cb56e';
+    const readyEnv={...proofEnv,ISSUE348_UAT_B_DAILY_READY_GRANT_ID:readyGrant};
+    const insertReady=db.prepare('INSERT INTO issue348_uat_b_daily_ready_grants VALUES(?,?,?,?,?,?,NULL,?)');
+    insertReady.run(readyGrant,proofGrant,version,binding,hash('b-daily-ready-writer'),expiry,null);
+    Object.assign(h.workerEnv,{ISSUE348_UAT_B_DAILY_READY_ENABLED:'true'});
+    let currentNotice='พักแก้ไฟล์',currentStamp=stamp,readyPosts=0;
+    const notice=require('../dist/sheets/stable-edit-notice.js');
+    notice.stableNoticeStyleFingerprint.mock.mockImplementation(async(_env,_identity,text,value)=>(
+      text===currentNotice&&value===currentStamp?style:null
+    ));
+    t.mock.method(require('../dist/sheets/client.js'),'batchUpdateSpreadsheetWithReply',async(_env,_requests,preflight)=>{
+      await preflight();
+      readyPosts++;
+      currentStamp=db.prepare('SELECT ready_stamp FROM issue348_uat_b_daily_ready_receipts').get().ready_stamp;
+      throw Error('modeled provider applied only the stamp and its response was lost');
+    });
+    const started=await runSerialUatIdentity('RELEASE_B_DAILY',readyEnv,h.fetch);
+    assert.equal(started.state,'IN_FLIGHT');
+    assert.deepEqual(await runSerialUatIdentity('RELEASE_B_DAILY',readyEnv,h.fetch),started);
+    assert.deepEqual(await runSerialUatIdentity('RECOVER_B_DAILY_READY',readyEnv,h.fetch),started);
+    assert.equal(readyPosts,1);
+    assert.equal(db.prepare('SELECT state FROM stable_workbook_claims WHERE operation_token=?').get(claim).state,'REVIEW');
+    assert.throws(()=>insertReady.run(recoveryGrant,proofGrant,version,binding,hash('b-daily-ready-writer'),expiry,currentStamp),
+      /grant invalid/);
+    db.prepare("UPDATE issue348_uat_b_daily_ready_grants SET revoked_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE grant_id=?").run(readyGrant);
+    insertReady.run(recoveryGrant,proofGrant,version,binding,hash('b-daily-ready-writer'),expiry,currentStamp);
+    currentNotice='พร้อมแก้ไข';
+    const scoped={...readyEnv,ISSUE348_UAT_B_DAILY_READY_GRANT_ID:recoveryGrant};
+    const released=await runSerialUatIdentity('RECOVER_B_DAILY_READY',scoped,h.fetch);
+    assert.equal(released.state,'RELEASED');
+    assert.deepEqual(await runSerialUatIdentity('READ_B_DAILY_READY',readyEnv,h.fetch),released);
+    assert.equal(db.prepare('SELECT status,last_error FROM sync_jobs WHERE job_id=?').get(jobId).status,'PENDING');
+    assert.equal(db.prepare('SELECT operation_token FROM stable_workbook_claims').get(),undefined);
+    assert.equal(db.prepare('SELECT state FROM stable_recovery_epochs WHERE epoch_id=?').get(epoch).state,'ARMED');
+    assert.equal(readyPosts,1);
+    assert.equal(db.prepare("SELECT COUNT(*) AS n FROM serial_pilot_reservation_snapshots WHERE round_id=?").get(roundId).n,1);
+  }
+});
+
+
+test('B adoption route recovers one committed claim after the Worker reply is lost',async t=>{
+  const h=await reservedBForAdoption(t);
+  Object.assign(h.workerEnv,h.env);
+  const runner={...h.runnerEnv,ISSUE348_UAT_B_JOB_ID:h.input.jobId,ISSUE348_UAT_B_ADOPTION_GRANT_ID:h.input.grantId,
+    ISSUE348_UAT_B_ADOPTION_ISOLATION_SHA256:h.input.isolationSha256,ISSUE348_UAT_B_ADOPTION_EXPIRES_AT:h.input.expiresAt};
+  await assert.rejects(runSerialUatIdentity('ADOPT_B',{...runner,ISSUE348_UAT_B_JOB_ID:h.members[2].jobId},h.fetch),/B_ADOPTION_NOT_READY/);
+  assert.equal(h.pauseRead.mock.callCount(),0);
+  const paths=[];
+  const drop=async (url,options)=>{
+    const route=new URL(url).pathname;paths.push(route);
+    const result=await h.fetch(url,options);
+    if(route==='/round-control/adopt-b'&&result.ok)throw Error('modeled Worker response lost');
+    return result;
+  };
+  const receipt=await runSerialUatIdentity('ADOPT_B',runner,drop);
+  assert.equal(receipt.state,'ADOPTION_RECORDED');
+  assert.deepEqual(paths.filter(route=>route.startsWith('/round-control/')),['/round-control/adopt-b','/round-control/read-b-adoption']);
+  assert.equal(h.pauseRead.mock.callCount(),1);
+  assert.equal(h.blocked().receipts,1);
+  assert.equal(h.blocked().jobC.attempt_count,0);
+  assert.deepEqual(await runSerialUatIdentity('RECOVER_B_ADOPTION',runner,h.fetch),receipt);
 });

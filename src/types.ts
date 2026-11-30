@@ -55,6 +55,7 @@ export interface Env {
   EXACT_DAILY_SETTLEMENT_ENABLED?: string;
   PRE_DISPATCH_DAILY_INCIDENT_SHA256?: string;
   NORMAL_NOTICE_429_RECOVERY_SHA256?: string;
+  NORMAL_RAW_TIMEOUT_RECOVERY_SHA256?: string;
   /** Independently reviewed, incident-specific hash for the read-only historical PROBE. */
   EXACT_DAILY_HISTORICAL_RECEIPT_SHA256?: string;
   /** Separate approval pin for an exact historical DAILY settlement. */

@@ -43,7 +43,8 @@ export async function batchGetExactSheetValues(env:Env,ranges:string[],mode:'FOR
  const query=new URLSearchParams({majorDimension:'ROWS',valueRenderOption:mode==='FORMULA'?'FORMULA':'UNFORMATTED_VALUE',
   dateTimeRenderOption:mode==='FORMULA'?'FORMATTED_STRING':'SERIAL_NUMBER'});
  for(const range of ranges)query.append('ranges',range);
- const timeout=numberEnv(env.EXTERNAL_API_TIMEOUT_MS,15000),deadline=Date.now()+timeout;
+ const baseTimeout=numberEnv(env.EXTERNAL_API_TIMEOUT_MS,15000);
+ const timeout=policy.postWriteRead?Math.max(baseTimeout,45_000):baseTimeout,deadline=Date.now()+timeout;
  policy.budget?.consumeRead();
  const label='Google Sheets exact range GET';
  const response=await fetchWithTimeout(`https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(book)}/values:batchGet?${query}`,{

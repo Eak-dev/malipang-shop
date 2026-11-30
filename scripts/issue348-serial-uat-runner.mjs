@@ -213,17 +213,21 @@ const canaryActions=new Map([
     'DUPLICATE_SEEN','DUPLICATE_VERIFIED','UNDOING','UNDONE','ARMED_UNDO','VERIFIED','ABORTED']}],
   ['PREPARE_CANARY_DAILY',{phase:'daily/prepare',after:['PAUSED']}],
   ['READ_CANARY_DAILY_PAUSE',{phase:'daily/read',after:['PAUSED']}],
+  ['DISPATCH_CANARY_DAILY',{phase:'daily/send',after:['ACCEPTED','IN_FLIGHT']}],
+  ['READ_CANARY_DAILY_SEND',{phase:'daily/read-send',after:['ACCEPTED','IN_FLIGHT']}],
 ]);
 
 async function runCanarySetup({phase,after},env,fetchImpl){
   const {origin,version,headers}=cutoverScope(env);
   const proof=env.ISSUE348_UAT_CUTOVER_FINAL_PROOF_SHA256;
   if(!digest.test(proof??''))throw new IdentityError('INPUT_INVALID');
-  const daily=phase.startsWith('daily/'),read=daily?'daily/read':'read';
-  const code=daily?'CANARY_DAILY':'CANARY_SETUP';
+  const send=phase==='daily/send'||phase==='daily/read-send';
+  const daily=phase.startsWith('daily/'),read=send?'daily/read-send':daily?'daily/read':'read';
+  const code=send?'CANARY_DAILY_SEND':daily?'CANARY_DAILY':'CANARY_SETUP';
   const request=async operation=>{
     const response=await fetchImpl(`${origin}/workbook-cutover/canary/${operation}`,{method:'POST',redirect:'error',
-      signal:AbortSignal.timeout(operation==='daily/prepare'?60000:15000),headers:{...headers,'x-uat-cutover-proof-sha256':proof}});
+      signal:AbortSignal.timeout(operation==='daily/send'?240000:operation==='daily/prepare'?60000:15000),
+      headers:{...headers,'x-uat-cutover-proof-sha256':proof}});
     if(response.status===401||response.status===403)throw new IdentityError('AUTH_DENIED');
     const result=await response.json();
     if(!response.ok){

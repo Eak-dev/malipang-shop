@@ -10,18 +10,18 @@ import {parseUatCutoverTabs,uatWorkbookCutoverEnv,type UatCutoverEnv} from './is
 export interface UatCanaryDailyEnv extends UatCutoverEnv {
   ISSUE348_UAT_CANARY_DAILY_ENABLED?: string;
 }
-type BoundCanary={db:D1Database;book:string;binding:string;claim:string;proof:string;version:string;
+export type UatCanaryCutoverContext={db:D1Database;book:string;binding:string;claim:string;proof:string;version:string;
   stable:()=>boolean;readySql:string;readyArgs:string[]};
 const unavailable={status:409,body:{error:'CANARY_DAILY_NOT_READY'}};
 const unknown={status:503,body:{error:'CANARY_DAILY_UNVERIFIED'}};
-const integrity=`(SELECT count(*) FROM sqlite_master WHERE type='trigger' AND (
+export const canaryDailyPauseIntegrity=`(SELECT count(*) FROM sqlite_master WHERE type='trigger' AND (
   (tbl_name='issue348_uat_canary_daily_grants' AND name IN ('issue348_uat_canary_daily_grant_insert',
     'issue348_uat_canary_daily_grant_revoke','issue348_uat_canary_daily_grant_no_delete')) OR
   (tbl_name='issue348_uat_canary_daily_pauses' AND name IN ('issue348_uat_canary_daily_pause_insert',
     'issue348_uat_canary_daily_pause_confirm','issue348_uat_canary_daily_pause_no_delete'))))=6`;
 const requireChange="SELECT CASE WHEN changes()=1 THEN 1 ELSE json_extract('invalid','$') END AS ok";
 
-export async function controlUatCanaryDaily(readOnly:boolean,env:UatCanaryDailyEnv,context:BoundCanary){
+export async function controlUatCanaryDaily(readOnly:boolean,env:UatCanaryDailyEnv,context:UatCanaryCutoverContext){
   const {db,book,binding,claim,proof,version,stable,readySql,readyArgs}=context;
   const paused={status:200,body:{state:'PAUSED',proofSha256:proof,workerVersion:version}};
   const confirmed=`FROM continuous_canary_operator c JOIN expense_events s ON s.expense_id=c.expense_id
@@ -49,7 +49,7 @@ export async function controlUatCanaryDaily(readOnly:boolean,env:UatCanaryDailyE
     JOIN stable_workbook_claims w ON w.spreadsheet_id=c.spreadsheet_id AND w.operation_token=p.operation_token AND w.state='HELD'
       AND w.notice_stamp=p.notice_stamp AND w.notice_identity=p.notice_identity
     JOIN stable_recovery_operations o ON o.operation_token=p.operation_token AND o.epoch_id=p.epoch_id AND o.state='ADMITTED'
-    WHERE ${target} AND ${integrity} AND j.status='PROCESSING' AND j.attempt_count=1 AND j.lease_token=p.lease_token
+    WHERE ${target} AND ${canaryDailyPauseIntegrity} AND j.status='PROCESSING' AND j.attempt_count=1 AND j.lease_token=p.lease_token
       AND j.lease_until>strftime('%Y-%m-%dT%H:%M:%fZ','now')`).bind(claim,binding,proof,book);
   const observe=async()=>{
     if(!stable())return false;
@@ -69,7 +69,7 @@ export async function controlUatCanaryDaily(readOnly:boolean,env:UatCanaryDailyE
       AND d.legacy_sheet_id=? AND d.continuous_sheet_id=? AND d.raw_sheet_id=? AND d.detail_sheet_id=?
     JOIN issue348_uat_canary_daily_grants g ON g.claim_token=d.claim_token AND g.job_id=j.job_id
     WHERE ${target} AND g.worker_version=? AND g.binding_sha256=? AND g.proof_sha256=? AND g.writer_sha256=?
-      AND g.revoked_at IS NULL AND strftime('%Y-%m-%dT%H:%M:%fZ','now')<g.expires_at AND ${integrity}
+      AND g.revoked_at IS NULL AND strftime('%Y-%m-%dT%H:%M:%fZ','now')<g.expires_at AND ${canaryDailyPauseIntegrity}
       AND NOT EXISTS(SELECT 1 FROM serial_pilot_rounds)
       AND NOT EXISTS(SELECT 1 FROM expense_events other WHERE other.expense_id<>c.expense_id)
       AND NOT EXISTS(SELECT 1 FROM sync_jobs other WHERE other.job_id<>j.job_id)

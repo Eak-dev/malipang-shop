@@ -3,14 +3,15 @@ import {operateContinuousCanary} from '../admin/continuous-canary-operator';
 import {pilotUuid} from '../admin/serial-pilot-identity';
 import {parseUatCutoverTabs,uatWorkbookCutoverEnv} from './issue348-serial-cutover-config';
 import {uatCutoverFinalReceiptSql} from './issue348-serial-cutover-finalize';
-import {controlUatCanaryDaily,type UatCanaryDailyEnv} from './issue348-serial-canary-daily';
+import {controlUatCanaryDaily,type UatCanaryCutoverContext} from './issue348-serial-canary-daily';
+import {controlUatCanaryDailySend,type UatCanaryDailySendEnv} from './issue348-serial-canary-send';
 
 type Phase='PREPARE'|'CONFIRM'|'RECONCILE_CONFIRM'|'ARM_CONFIRM';
-type Operation=Phase|'read'|'daily/prepare'|'daily/read';
-export interface UatCanarySetupEnv extends UatCanaryDailyEnv {
+type Operation=Phase|'read'|'daily/prepare'|'daily/read'|'daily/send'|'daily/read-send';
+export interface UatCanarySetupEnv extends UatCanaryDailySendEnv {
   ISSUE348_UAT_CANARY_SETUP_ENABLED?:string;
 }
-const path=/^\/workbook-cutover\/canary\/(read|PREPARE|CONFIRM|RECONCILE_CONFIRM|ARM_CONFIRM|daily\/(?:prepare|read))$/;
+const path=/^\/workbook-cutover\/canary\/(read|PREPARE|CONFIRM|RECONCILE_CONFIRM|ARM_CONFIRM|daily\/(?:prepare|read|send|read-send))$/;
 const sha=/^[0-9a-f]{64}$/;
 const integrity=`(SELECT count(*) FROM sqlite_master WHERE type='trigger' AND tbl_name='issue348_uat_canary_setup_grants'
   AND name IN ('issue348_uat_canary_setup_grant_insert','issue348_uat_canary_setup_grant_revoke','issue348_uat_canary_setup_grant_no_delete'))=3`;
@@ -48,8 +49,9 @@ export async function controlUatCanarySetup(phase:Operation,env:UatCanarySetupEn
     AND s.spreadsheet_id=? AND EXISTS(SELECT 1 FROM stable_sync_cutover WHERE singleton=1 AND state='ACTIVE')
     AND (${uatCutoverFinalReceiptSql})='RELEASED'`;
   const expected=[claim,namespace,proof,binding,book,binding,book,claim,'RELEASE',proof];
-  if(phase==='daily/prepare'||phase==='daily/read')return controlUatCanaryDaily(phase==='daily/read',env,
-    {db,book,binding,claim,proof,version,stable,readySql:`SELECT 1 ${base} WHERE ${pinned}`,readyArgs:expected});
+  const context:UatCanaryCutoverContext={db,book,binding,claim,proof,version,stable,readySql:`SELECT 1 ${base} WHERE ${pinned}`,readyArgs:expected};
+  if(phase==='daily/prepare'||phase==='daily/read')return controlUatCanaryDaily(phase==='daily/read',env,context);
+  if(phase==='daily/send'||phase==='daily/read-send')return controlUatCanaryDailySend(phase==='daily/read-send',env,context);
   const observe=()=>db.prepare(`SELECT COALESCE(w.state,'UNPREPARED') AS state,
     (w.state='DRAFT' AND EXISTS(SELECT 1 FROM continuous_canary_confirm_attempts x
       JOIN expense_documents d ON d.document_id=x.document_id AND d.expense_id=x.expense_id AND d.status='WAITING_CONFIRM'

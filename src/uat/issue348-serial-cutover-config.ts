@@ -35,3 +35,18 @@ export function uatWorkbookCutoverEnv(db:D1Database,book:string,writer:string,ke
     CONTINUOUS_DETAIL_SHEET:'DETAIL',CONTINUOUS_DETAIL_SHEET_ID:String(ids.detailId),
     CONTINUOUS_RAW_VIEW_ID:String(ids.rawViewId),CONTINUOUS_DETAIL_VIEW_ID:String(ids.detailViewId)} as Parameters<typeof captureContinuousReportInputs>[0];
 }
+
+/** Coalesce reads of the exact synthetic workbook. The caller still checks
+ * live D1 authority before obtaining OAuth and crossing a mutation boundary. */
+export function uatReadAuthorization(authorize:()=>Promise<boolean>,scope:()=>boolean,expiresAt:number){
+  let validThrough=0,refresh:Promise<boolean>|undefined;
+  return async()=>{
+    if(!scope()||Date.now()>=expiresAt)return false;
+    if(Date.now()<validThrough)return true;
+    refresh??=authorize().then(ok=>{
+      validThrough=ok?Math.min(Date.now()+2000,expiresAt):0;
+      return ok;
+    }).finally(()=>{refresh=undefined;});
+    return await refresh&&scope()&&Date.now()<expiresAt;
+  };
+}

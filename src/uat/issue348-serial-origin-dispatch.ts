@@ -7,7 +7,7 @@ import {holdStableSyncJob} from '../sheets/stable-phase1-dispatch';
 import {retainForReview,withStableWorkbookClaim} from '../sheets/stable-workbook-claim';
 import {claimSheetSyncJob} from '../sheets/sync';
 import type {SheetsSyncJob} from '../types';
-import {parseUatCutoverTabs,uatWorkbookCutoverEnv,type UatCutoverEnv} from './issue348-serial-cutover-config';
+import {parseUatCutoverTabs,uatReadAuthorization,uatWorkbookCutoverEnv,type UatCutoverEnv} from './issue348-serial-cutover-config';
 import {confirmedUatExpenseGuard,serialUatExpenseIdentity,serialUatExpenseProof} from './issue348-serial-seed';
 
 export interface UatOriginDispatchEnv extends UatCutoverEnv {
@@ -144,17 +144,7 @@ export async function dispatchUatOrigin(action:'prepare'|'prepared'|'dispatch',e
   if(ready[2]?.meta?.changes!==1)return unavailable;
   // Group concurrent reads of the fixed synthetic workbook. Transactions and
   // provider mutations still check current D1 authority at their boundaries.
-  const readExpiry=Date.parse(approve.expires_at);
-  let readUntil=0,refreshRead:Promise<boolean>|undefined;
-  const authorizeRead=async()=>{
-    if(!scope()||Date.now()>=readExpiry)return false;
-    if(Date.now()<readUntil)return true;
-    refreshRead??=authorize().then(ok=>{
-      readUntil=ok?Math.min(Date.now()+2000,readExpiry):0;
-      return ok;
-    }).finally(()=>{refreshRead=undefined;});
-    return await refreshRead&&scope()&&Date.now()<readExpiry;
-  };
+  const authorizeRead=uatReadAuthorization(authorize,scope,Date.parse(approve.expires_at));
   let accepted=false;
   try{
       const source=await readStableExpenseSource(sheets,job,leaseId,claim);

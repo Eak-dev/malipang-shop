@@ -3,6 +3,7 @@ import { failedDailyIncidentFingerprint, readFailedDailyIncidentEvidence } from 
 import { operateExactDailySettlement, verifiedHeldDailyGuard } from '../admin/exact-daily-settlement';
 import { pilotUuid } from '../admin/serial-pilot-identity';
 import type { Env } from '../types';
+import { uatReadAuthorization } from './issue348-serial-cutover-config';
 import { confirmedUatExpenseGuard, serialUatExpenseIdentity, serialUatExpenseProof } from './issue348-serial-seed';
 
 export interface UatOriginAuthorityEnv {
@@ -67,7 +68,8 @@ async function originProvider(env: UatOriginAuthorityEnv, { db, binding, workboo
     THEN 1 ELSE json_extract('invalid','$') END AS ok`).bind(...approvedArgs);
   const cutoverSql = `SELECT legacy_sheet_id,legacy_sheet_name,continuous_sheet_id,continuous_sheet_name,
     raw_sheet_id,raw_sheet_name,detail_sheet_id,detail_sheet_name FROM continuous_daily_cutovers WHERE spreadsheet_id=? AND state='ACTIVE'`;
-  return { valid, stillApproved, approvalGuard, writer, key, cutover: db.prepare(cutoverSql).bind(workbook), cutoverSql };
+  return { valid, stillApproved, authorizeRead:uatReadAuthorization(stillApproved,valid,expires),
+    approvalGuard, writer, key, cutover: db.prepare(cutoverSql).bind(workbook), cutoverSql };
 }
 
 export async function controlUatOrigin(action: OriginAction, env: UatOriginAuthorityEnv, context: Context) {
@@ -129,7 +131,8 @@ export async function controlUatOrigin(action: OriginAction, env: UatOriginAutho
   };
   const outcome = await operateExactDailySettlement(operatorEnv, operation, version, {
     expenseId: origin.expenseId, jobId: job.job_id, noticeSheetId: cutover.legacy_sheet_id, valid: provider.valid,
-    authorizeProvider: provider.stillApproved, settlementGuards: [readiness, provider.approvalGuard, targetGuard, sourceGuard],
+    authorizeProvider: provider.stillApproved, authorizeProviderRead:provider.authorizeRead,
+    settlementGuards: [readiness, provider.approvalGuard, targetGuard, sourceGuard],
   });
   if (!outcome.ok) return { error: action === 'settle' && outcome.outcome === 'UNCERTAIN' ? 'SETTLEMENT_UNVERIFIED' : 'ORIGIN_UNVERIFIED' };
   if (!await provider.stillApproved()) return { error: action === 'settle' ? 'SETTLEMENT_UNVERIFIED' : 'ORIGIN_NOT_READY' };

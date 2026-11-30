@@ -4,6 +4,7 @@ import {proveDailyProviderPostimage} from '../sheets/exact-daily-provider-proof'
 import {historicalDailyReceiptDigest,parseHistoricalDailyReceipt,type HistoricalDailyReceipt} from '../sheets/exact-daily-historical-receipt';
 import {SheetsHttpError,SheetsReadNetworkError} from '../sheets/client';
 import {ReviewRequestBudget,ReviewRequestBudgetError} from '../sheets/review-request-budget';
+import {createGoogleOAuthLease} from '../sheets/google-auth';
 import {OperationTimeoutError} from '../shared/async';
 import {stableNoticeStyleFingerprint} from '../sheets/stable-edit-notice';
 import {stableExpensePreimageStatement} from '../sheets/stable-expense-preimage';
@@ -21,6 +22,7 @@ interface ExactDailyRestrictions {
  noticeSheetId:number;
  valid:()=>boolean;
  authorizeProvider:()=>Promise<boolean>;
+ authorizeProviderRead?:()=>Promise<boolean>;
  settlementGuards:readonly D1PreparedStatement[];
 }
 type Operation =
@@ -235,7 +237,12 @@ export async function operateExactDailySettlement(env:IncidentEnv,operation:Oper
   stage='NOTICE';
   const budget=new ReviewRequestBudget(48,'invocation');
   const authorizeRead=restrictions?.authorizeProvider;
-  const policy={kind:'continuous-expense' as const,budget,...(authorizeRead?{authorizeRead}:{})};
+  const groupedReads=restrictions?.authorizeProviderRead;
+  if(groupedReads&&(!authorizeRead||!await authorizeRead()||!stable()))return held();
+  const oauthLease=groupedReads?await createGoogleOAuthLease(env,budget,60000):undefined;
+  if(groupedReads&&(!await authorizeRead!()||!stable()))return held();
+  const policyRead=groupedReads??authorizeRead;
+  const policy={kind:'continuous-expense' as const,budget,...(policyRead?{authorizeRead:policyRead}:{}),...(oauthLease?{oauthLease}:{})};
   const notice=async()=>{
    if(authorizeRead&&!await authorizeRead())return null;
    const style=await stableNoticeStyleFingerprint(env,e.notice_identity,'พักแก้ไฟล์',e.notice_stamp,budget,true,restrictions?.noticeSheetId,authorizeRead);

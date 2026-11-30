@@ -123,14 +123,19 @@ function allowOriginProvider(h, changes = {}) {
     VALUES(?,?,?,?,?)`).run(approval.version, binding, approval.writerDigest, approval.proof, approval.expiresAt);
 }
 
-function mockOriginProvider(t, h, afterNotice) {
+function mockOriginProvider(t, h, afterNotice, afterOAuth) {
   const source = require('../dist/sheets/stable-expense-source.js');
   const route = require('../dist/sheets/continuous-daily-route.js');
   const notice = require('../dist/sheets/stable-edit-notice.js');
+  const auth = require('../dist/sheets/google-auth.js');
   const proof = require('../dist/sheets/exact-daily-provider-proof.js');
   const row = Array(29).fill(null);
   t.mock.method(source, 'readObservedDailyIncidentSource', async () => ({ revision: h.evidence.source_revision, digest: h.evidence.source_digest }));
   t.mock.method(route, 'assertContinuousDailyActivated', async () => ({ sheet: 'daily', sheetId: 2 }));
+  const oauth = t.mock.method(auth,'createGoogleOAuthLease', async () => {
+    afterOAuth?.();
+    return {tokenFor(){return 'synthetic';}};
+  });
   t.mock.method(notice, 'stableNoticeStyleFingerprint', async (env, _identity, _state, _stamp, _budget, _strict, noticeSheet) => {
     assert.equal(env.GOOGLE_SPREADSHEET_ID, workbook);
     assert.equal(env.DB, h.DB);
@@ -141,7 +146,7 @@ function mockOriginProvider(t, h, afterNotice) {
   const provider = t.mock.method(proof, 'proveDailyProviderPostimage', async () => ({ snapshot: { formula: [[], [], [], [], row] } }));
   const preimageDigest = createHash('sha256').update(JSON.stringify(row)).digest('hex');
   h.runnerEnv.ISSUE348_UAT_ORIGIN_PREIMAGE_DIGEST = preimageDigest;
-  return { provider, preimageDigest };
+  return { provider, preimageDigest, oauth };
 }
 
 test('origin inspection reads the exact A receipt without provider access or settlement authority', async t => {
@@ -168,6 +173,19 @@ test('origin checks deployment authority before reading Google and matches the f
   });
   assert.equal(provider.mock.callCount(), 1);
   assert.equal(h.sqlite.prepare('SELECT state FROM stable_projection_writes').get().state, 'IN_FLIGHT');
+});
+
+test('the scoped A reader stops before Sheets if its grant is revoked while obtaining OAuth', async t => {
+  const h = await withOriginEvidence(t, { settled: false });
+  let notices=0;
+  const { provider, oauth } = mockOriginProvider(t, h, () => {notices++;}, () => {
+    h.sqlite.prepare("UPDATE issue348_uat_origin_approvals SET revoked_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE worker_version=?").run(version);
+  });
+  allowOriginProvider(h);
+  await assert.rejects(runSerialUatIdentity('PROBE_ORIGIN', h.runnerEnv, h.fetch), /ORIGIN_UNVERIFIED/);
+  assert.equal(oauth.mock.callCount(),1);
+  assert.equal(notices,0);
+  assert.equal(provider.mock.callCount(),0);
 });
 
 test('lost SETTLE acknowledgement reads the exact receipt, retains A and supplies OPEN', async t => {

@@ -54,7 +54,8 @@ function runnerIdentity(env) {
 }
 
 export async function runSerialUatIdentity(action, env, fetchImpl = fetch) {
-  const fixtureActions = ['SEED_FIXTURE', 'OPEN_ROUND', 'RECOVER_OPEN'];
+  const originActions = ['INSPECT_ORIGIN', 'PROBE_ORIGIN', 'SETTLE_ORIGIN', 'RECOVER_SETTLE'];
+  const fixtureActions = ['SEED_FIXTURE', 'OPEN_ROUND', 'RECOVER_OPEN', ...originActions];
   if (!['CLAIM_IDENTITY', 'RECOVER_IDENTITY', ...fixtureActions].includes(action)) throw new IdentityError('INPUT_INVALID');
   const { origin, headers } = runnerIdentity(env);
 
@@ -93,11 +94,52 @@ export async function runSerialUatIdentity(action, env, fetchImpl = fetch) {
     const { roundId } = await request('read');
     const requestHeaders = { ...headers, 'x-uat-worker-version': version, 'x-uat-round-id': roundId,
       'x-uat-run-id': runId, 'x-uat-case': caseId, 'x-uat-month': month };
-    const fixtureRequest = (path, extra) => fetchImpl(`${origin}${path}`, {
-      method: 'POST', redirect: 'error', signal: AbortSignal.timeout(15000), headers: { ...requestHeaders, ...extra },
+    const fixtureRequest = (path, extra, deadlineMs = 15000) => fetchImpl(`${origin}${path}`, {
+      method: 'POST', redirect: 'error', signal: AbortSignal.timeout(deadlineMs), headers: { ...requestHeaders, ...extra },
     });
     const validMember = (member, role) => member?.role === role && uuid.test(member?.jobId ?? '') &&
       /^exp_[a-f0-9]{32}_[a-f0-9-]{36}$/.test(member?.expenseId ?? '');
+
+    if (originActions.includes(action)) {
+      const { ISSUE348_UAT_ORIGIN_FINGERPRINT: fingerprint, ISSUE348_UAT_ORIGIN_PREIMAGE_DIGEST: preimage } = env;
+      const settle = action === 'SETTLE_ORIGIN', recover = action === 'RECOVER_SETTLE', inspect = action === 'INSPECT_ORIGIN';
+      if ((!inspect && !digest.test(fingerprint ?? '')) || ((settle || recover) && !digest.test(preimage ?? ''))) {
+        throw new IdentityError('INPUT_INVALID');
+      }
+      const originRequest = async (operation, expectedStates) => {
+        const extra = { ...(!inspect ? { 'x-uat-origin-fingerprint': fingerprint } : {}),
+          ...(settle || recover ? { 'x-uat-origin-preimage': preimage } : {}) };
+        const response = await fixtureRequest(`/round-origin/${operation}`, extra, operation === 'inspect' ? 15000 : 240000);
+        if (response.status === 401 || response.status === 403) throw new IdentityError('AUTH_DENIED');
+        const result = await response.json();
+        if (!response.ok) {
+          const code = result?.error;
+          const rejected = ['ORIGIN_NOT_READY', 'ORIGIN_UNVERIFIED', 'WORKER_VERSION_MISMATCH', 'BINDING_CONFLICT', 'SCOPE_CONFLICT'];
+          const knownRejection = [400, 409, 503].includes(response.status) && rejected.includes(code);
+          throw new IdentityError(knownRejection ? code : 'SETTLEMENT_UNVERIFIED');
+        }
+        const { state, fingerprint: observed, preimageDigest } = result ?? {};
+        if (result?.roundId !== roundId || result?.workerVersion !== version || !expectedStates.includes(state) ||
+            !digest.test(observed ?? '') || (!inspect && observed !== fingerprint) ||
+            (state === 'IN_FLIGHT' ? preimageDigest !== null : !digest.test(preimageDigest ?? '')) ||
+            ((settle || recover) && preimageDigest !== preimage)) throw new IdentityError('SETTLEMENT_UNVERIFIED');
+        return { roundId, state, fingerprint: observed, preimageDigest };
+      };
+      if (inspect || action === 'PROBE_ORIGIN') {
+        try { return inspect ? await originRequest('inspect', ['IN_FLIGHT', 'VERIFIED']) : await originRequest('probe', ['MATCHED']); }
+        catch (error) { throw error instanceof IdentityError && error.code !== 'SETTLEMENT_UNVERIFIED' ? error : new IdentityError('ORIGIN_UNVERIFIED'); }
+      }
+      if (settle) {
+        try { return await originRequest('settle', ['VERIFIED']); }
+        catch (error) { if (error instanceof IdentityError && error.code !== 'SETTLEMENT_UNVERIFIED') throw error; }
+      }
+      // A missing receipt can be an in-flight commit. Never repeat SETTLE.
+      try { return await originRequest('inspect', ['VERIFIED']); }
+      catch (error) {
+        if (error instanceof IdentityError && error.code !== 'SETTLEMENT_UNVERIFIED') throw error;
+        throw new IdentityError('SETTLEMENT_UNKNOWN');
+      }
+    }
 
     if (action !== 'SEED_FIXTURE') {
       const { ISSUE348_UAT_ORIGIN_FINGERPRINT: fingerprint, ISSUE348_UAT_ORIGIN_PREIMAGE_DIGEST: preimage } = env;

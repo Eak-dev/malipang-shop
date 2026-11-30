@@ -25,7 +25,8 @@ const binding = createHash('sha256').update(JSON.stringify(['malipang-issue348-s
 async function scenario(t, caseId, ready = false, month = '2026-11') {
   const h = expenseSqlite();
   t.after(() => h.close());
-  for (const file of ['0001_issue348_serial_uat_round_identity.sql', '0002_issue348_serial_uat_binding_guard.sql']) {
+  for (const file of ['0001_issue348_serial_uat_round_identity.sql', '0002_issue348_serial_uat_binding_guard.sql',
+    '0003_issue348_uat_origin_approval.sql']) {
     h.sqlite.exec(readFileSync(new URL(`../migrations-uat/${file}`, import.meta.url), 'utf8'));
   }
   h.sqlite.prepare('INSERT INTO issue348_uat_binding_guard VALUES (1, ?)').run(binding);
@@ -58,7 +59,8 @@ async function scenario(t, caseId, ready = false, month = '2026-11') {
   return { ...h, runnerEnv, workerEnv, fetch };
 }
 
-async function withOriginEvidence(t, { openEnabled = true, settledRole = 'A', extraSource = false, caseId = 'success', beforeProof } = {}) {
+async function withOriginEvidence(t, { openEnabled = true, settledRole = 'A', extraSource = false, caseId = 'success',
+  beforeProof, settled = true } = {}) {
   const month = new Date(Date.now() + 7 * 60 * 60_000).toISOString().slice(0, 7);
   const h = await scenario(t, caseId, true, month);
   const { members, roundId } = await runSerialUatIdentity('SEED_FIXTURE', h.runnerEnv, h.fetch);
@@ -79,9 +81,11 @@ async function withOriginEvidence(t, { openEnabled = true, settledRole = 'A', ex
   h.sqlite.prepare('INSERT INTO atomic_daily_marker_reservations VALUES(?,2,?,?,1,?,?)').run(workbook, marker, expenseId, claim, time);
   h.sqlite.prepare(`INSERT INTO continuous_daily_write_evidence VALUES(?,?,2,'daily',1,?,?,?,5,8,29,?,?,?)`)
     .run(workbook, expenseId, sourceDigest, claim, marker, 'c'.repeat(64), 'd'.repeat(64), time);
-  h.sqlite.prepare("UPDATE stable_projection_writes SET state='VERIFIED' WHERE operation_token=?").run(claim);
-  h.sqlite.prepare("INSERT INTO stable_expense_projection_preimages VALUES(?, 'EXPENSE',?,'DAILY',2,'daily',1,?,29,?,?)")
-    .run(workbook, expenseId, sourceDigest, preimageDigest, time);
+  if (settled) {
+    h.sqlite.prepare("UPDATE stable_projection_writes SET state='VERIFIED' WHERE operation_token=?").run(claim);
+    h.sqlite.prepare("INSERT INTO stable_expense_projection_preimages VALUES(?, 'EXPENSE',?,'DAILY',2,'daily',1,?,29,?,?)")
+      .run(workbook, expenseId, sourceDigest, preimageDigest, time);
+  }
   const { updated_at: updatedAt } = h.sqlite.prepare(`UPDATE sync_jobs SET status='REVIEW',attempt_count=1,last_error='STABLE_SYNC_REVIEW',
     updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE job_id=? RETURNING updated_at`).get(jobId);
   h.sqlite.prepare(`INSERT INTO failed_jobs(id,queue_name,trace_id,job_key,payload_json,error,status,attempt_count,created_at,updated_at)
@@ -94,8 +98,163 @@ async function withOriginEvidence(t, { openEnabled = true, settledRole = 'A', ex
   const fingerprint = await failedDailyIncidentFingerprint(evidence);
   Object.assign(h.runnerEnv, { ISSUE348_UAT_ORIGIN_FINGERPRINT: fingerprint, ISSUE348_UAT_ORIGIN_PREIMAGE_DIGEST: preimageDigest });
   h.workerEnv.ISSUE348_UAT_OPEN_ENABLED = String(openEnabled);
-  return { ...h, roundId, members, fingerprint };
+  return { ...h, roundId, members, fingerprint, evidence };
 }
+
+function allowOriginProvider(h, changes = {}) {
+  const writer = 'synthetic@isolated-348.iam.gserviceaccount.com';
+  Object.assign(h.workerEnv, { ISSUE348_UAT_ORIGIN_ENABLED: 'true', ISSUE348_UAT_GOOGLE_SERVICE_ACCOUNT_EMAIL: writer,
+    ISSUE348_UAT_GOOGLE_PRIVATE_KEY_BASE64: 'synthetic-test-only',
+  });
+  const writerDigest = createHash('sha256').update(JSON.stringify(['malipang-issue348-serial-uat-v1', 'origin-writer', writer])).digest('hex');
+  const approval = { version, writerDigest, proof: 'e'.repeat(64), expiresAt: new Date(Date.now() + 60_000).toISOString(), ...changes };
+  h.sqlite.prepare(`INSERT INTO issue348_uat_origin_approvals(worker_version,binding_sha256,writer_sha256,isolation_evidence_sha256,expires_at)
+    VALUES(?,?,?,?,?)`).run(approval.version, binding, approval.writerDigest, approval.proof, approval.expiresAt);
+}
+
+function mockOriginProvider(t, h, afterNotice) {
+  const source = require('../dist/sheets/stable-expense-source.js');
+  const route = require('../dist/sheets/continuous-daily-route.js');
+  const notice = require('../dist/sheets/stable-edit-notice.js');
+  const proof = require('../dist/sheets/exact-daily-provider-proof.js');
+  const row = Array(29).fill(null);
+  t.mock.method(source, 'readObservedDailyIncidentSource', async () => ({ revision: h.evidence.source_revision, digest: h.evidence.source_digest }));
+  t.mock.method(route, 'assertContinuousDailyActivated', async () => ({ sheet: 'daily', sheetId: 2 }));
+  t.mock.method(notice, 'stableNoticeStyleFingerprint', async (env, _identity, _state, _stamp, _budget, _strict, noticeSheet) => {
+    assert.equal(env.GOOGLE_SPREADSHEET_ID, workbook);
+    assert.equal(env.DB, h.DB);
+    assert.equal(noticeSheet, 1);
+    afterNotice?.();
+    return 'style';
+  });
+  const provider = t.mock.method(proof, 'proveDailyProviderPostimage', async () => ({ snapshot: { formula: [[], [], [], [], row] } }));
+  const preimageDigest = createHash('sha256').update(JSON.stringify(row)).digest('hex');
+  h.runnerEnv.ISSUE348_UAT_ORIGIN_PREIMAGE_DIGEST = preimageDigest;
+  return { provider, preimageDigest };
+}
+
+test('origin inspection reads the exact A receipt without provider access or settlement authority', async t => {
+  const h = await withOriginEvidence(t);
+  assert.deepEqual(await runSerialUatIdentity('INSPECT_ORIGIN', h.runnerEnv, h.fetch), {
+    roundId: h.roundId, state: 'VERIFIED', fingerprint: h.fingerprint, preimageDigest: 'b'.repeat(64),
+  });
+  const other = await withOriginEvidence(t, { settledRole: 'B' });
+  await assert.rejects(runSerialUatIdentity('INSPECT_ORIGIN', other.runnerEnv, other.fetch), /ORIGIN_UNVERIFIED/);
+});
+
+test('origin checks deployment authority before reading Google and matches the fixture A', async t => {
+  const h = await withOriginEvidence(t, { settled: false });
+  const { provider, preimageDigest } = mockOriginProvider(t, h);
+  await assert.rejects(runSerialUatIdentity('PROBE_ORIGIN', h.runnerEnv, h.fetch), /ORIGIN_NOT_READY/);
+  allowOriginProvider(h, { writerDigest: 'd'.repeat(64), proof: 'a'.repeat(64) });
+  await assert.rejects(runSerialUatIdentity('PROBE_ORIGIN', h.runnerEnv, h.fetch), /ORIGIN_NOT_READY/);
+  allowOriginProvider(h, { expiresAt: '2000-01-01T00:00:00.000Z', proof: 'b'.repeat(64) });
+  await assert.rejects(runSerialUatIdentity('PROBE_ORIGIN', h.runnerEnv, h.fetch), /ORIGIN_NOT_READY/);
+  assert.equal(provider.mock.callCount(), 0);
+  allowOriginProvider(h);
+  assert.deepEqual(await runSerialUatIdentity('PROBE_ORIGIN', h.runnerEnv, h.fetch), {
+    roundId: h.roundId, state: 'MATCHED', fingerprint: h.fingerprint, preimageDigest,
+  });
+  assert.equal(provider.mock.callCount(), 1);
+  assert.equal(h.sqlite.prepare('SELECT state FROM stable_projection_writes').get().state, 'IN_FLIGHT');
+});
+
+test('lost SETTLE acknowledgement reads the exact receipt, retains A and supplies OPEN', async t => {
+  const h = await withOriginEvidence(t, { settled: false });
+  const { provider, preimageDigest } = mockOriginProvider(t, h);
+  allowOriginProvider(h);
+  const paths = [];
+  const lostReply = async (url, options) => {
+    const path = new URL(url).pathname;
+    paths.push(path);
+    const response = await h.fetch(url, options);
+    if (path === '/round-origin/settle') {
+      assert.equal(response.status, 200);
+      h.workerEnv.ISSUE348_UAT_ORIGIN_ENABLED = 'false';
+      throw Error('synthetic lost settlement reply after commit');
+    }
+    return response;
+  };
+  assert.deepEqual(await runSerialUatIdentity('SETTLE_ORIGIN', h.runnerEnv, lostReply), {
+    roundId: h.roundId, state: 'VERIFIED', fingerprint: h.fingerprint, preimageDigest,
+  });
+  assert.deepEqual(paths, ['/round-identity/read', '/round-origin/settle', '/round-origin/inspect']);
+  assert.equal(provider.mock.callCount(), 1);
+  assert.equal(h.sqlite.prepare('SELECT state FROM stable_workbook_claims').get().state, 'REVIEW');
+  assert.equal(h.sqlite.prepare('SELECT count(*) AS n FROM stable_expense_projection_preimages').get().n, 1);
+  assert.equal((await runSerialUatIdentity('OPEN_ROUND', h.runnerEnv, h.fetch)).roundId, h.roundId);
+});
+
+test('an in-flight settlement is never redispatched by recovery', async t => {
+  const h = await withOriginEvidence(t, { settled: false });
+  const { provider, preimageDigest } = mockOriginProvider(t, h);
+  allowOriginProvider(h);
+  const paths = [];
+  let finishOriginal;
+  const delayed = async (url, options) => {
+    const path = new URL(url).pathname;
+    paths.push(path);
+    if (path !== '/round-origin/settle') return h.fetch(url, options);
+    finishOriginal = () => h.fetch(url, options);
+    throw Error('synthetic interruption while the original request is in flight');
+  };
+  await assert.rejects(runSerialUatIdentity('SETTLE_ORIGIN', h.runnerEnv, delayed), /SETTLEMENT_UNKNOWN/);
+  assert.deepEqual(paths, ['/round-identity/read', '/round-origin/settle', '/round-origin/inspect']);
+  await assert.rejects(runSerialUatIdentity('RECOVER_SETTLE', h.runnerEnv, h.fetch), /SETTLEMENT_UNKNOWN/);
+  assert.equal(provider.mock.callCount(), 0);
+  assert.equal((await finishOriginal()).status, 200);
+  assert.deepEqual(await runSerialUatIdentity('RECOVER_SETTLE', h.runnerEnv, h.fetch), {
+    roundId: h.roundId, state: 'VERIFIED', fingerprint: h.fingerprint, preimageDigest,
+  });
+  assert.equal(provider.mock.callCount(), 1);
+});
+
+test('D1 time prevents provider access even when the Worker clock is behind', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() - 120_000 });
+  const h = await withOriginEvidence(t, { settled: false });
+  const { provider } = mockOriginProvider(t, h);
+  allowOriginProvider(h);
+  await assert.rejects(runSerialUatIdentity('PROBE_ORIGIN', h.runnerEnv, h.fetch), /ORIGIN_NOT_READY/);
+  assert.equal(provider.mock.callCount(), 0);
+});
+
+test('replacing the Worker requires approval of its new version before provider access', async t => {
+  const h = await withOriginEvidence(t, { settled: false });
+  const { provider } = mockOriginProvider(t, h);
+  allowOriginProvider(h);
+  h.workerEnv.CF_VERSION_METADATA = { id: database };
+  const runner = { ...h.runnerEnv, ISSUE348_UAT_WORKER_VERSION: database };
+  await assert.rejects(runSerialUatIdentity('PROBE_ORIGIN', runner, h.fetch), /ORIGIN_NOT_READY/);
+  assert.equal(provider.mock.callCount(), 0);
+});
+
+test('revoking origin approval during the notice read stops the next Sheets proof', async t => {
+  const h = await withOriginEvidence(t, { settled: false });
+  const { provider } = mockOriginProvider(t, h, () => {
+    h.sqlite.prepare("UPDATE issue348_uat_origin_approvals SET revoked_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE worker_version=?").run(version);
+  });
+  allowOriginProvider(h);
+  await assert.rejects(runSerialUatIdentity('PROBE_ORIGIN', h.runnerEnv, h.fetch), /ORIGIN_UNVERIFIED/);
+  assert.equal(provider.mock.callCount(), 0);
+});
+
+test('revoking the approval before D1 commits leaves the original A held', async t => {
+  const h = await withOriginEvidence(t, { settled: false });
+  const { provider } = mockOriginProvider(t, h);
+  allowOriginProvider(h);
+  const batch = h.DB.batch.bind(h.DB);
+  h.DB.batch = statements => {
+    if (statements.some(s => s.sql.includes("UPDATE stable_projection_writes SET state='VERIFIED'"))) {
+      h.sqlite.prepare("UPDATE issue348_uat_origin_approvals SET revoked_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE worker_version=?").run(version);
+    }
+    return batch(statements);
+  };
+  await assert.rejects(runSerialUatIdentity('SETTLE_ORIGIN', h.runnerEnv, h.fetch), /SETTLEMENT_UNKNOWN/);
+  assert.equal(provider.mock.callCount(), 1);
+  assert.equal(h.sqlite.prepare('SELECT state FROM stable_projection_writes').get().state, 'IN_FLIGHT');
+  assert.equal(h.sqlite.prepare('SELECT count(*) AS n FROM stable_expense_projection_preimages').get().n, 0);
+  assert.equal(h.sqlite.prepare('SELECT state FROM stable_workbook_claims').get().state, 'REVIEW');
+});
 
 test('opening a UAT round seals exactly the eligible B and C against the verified held A', async t => {
   const h = await withOriginEvidence(t);
@@ -408,4 +567,14 @@ test('the Workerd D1 transaction opens once under two coordinators and leaves A 
   assert.equal((await db.prepare('SELECT COUNT(*) AS n FROM serial_pilot_rounds').first()).n, 1);
   assert.equal((await db.prepare('SELECT COUNT(*) AS n FROM admin_audit').first()).n, 0);
   assert.equal((await db.prepare('SELECT state FROM stable_workbook_claims').first()).state, 'REVIEW');
+});
+
+test('the Workerd route recovers only the pinned A settlement with provider access disabled', async t => {
+  const h = await withOriginEvidence(t);
+  const { dispatch } = await workerdFixture(t, h);
+  assert.deepEqual(await runSerialUatIdentity('RECOVER_SETTLE', h.runnerEnv, dispatch), {
+    roundId: h.roundId, state: 'VERIFIED', fingerprint: h.fingerprint, preimageDigest: 'b'.repeat(64),
+  });
+  const wrong = { ...h.runnerEnv, ISSUE348_UAT_ORIGIN_PREIMAGE_DIGEST: '0'.repeat(64) };
+  await assert.rejects(runSerialUatIdentity('RECOVER_SETTLE', wrong, dispatch), /ORIGIN_UNVERIFIED/);
 });

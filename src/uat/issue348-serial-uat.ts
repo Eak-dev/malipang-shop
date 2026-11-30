@@ -2,8 +2,9 @@ import { pilotUuid } from '../admin/serial-pilot-identity';
 import { buildSerialUatFixture, serialUatDigest, serialUatNamespace } from '../../scripts/issue348-serial-uat-plan.mjs';
 import { seedSerialUatExpense } from './issue348-serial-seed';
 import { controlUatFixtureRound } from './issue348-serial-round';
+import { controlUatOrigin, type OriginAction, type UatOriginAuthorityEnv } from './issue348-serial-origin';
 
-interface IdentityEnv {
+interface IdentityEnv extends UatOriginAuthorityEnv {
   UAT_DB: D1Database;
   ISSUE348_UAT_IDENTITY_ENABLED?: string;
   ISSUE348_UAT_IDENTITY_TOKEN?: string;
@@ -11,7 +12,6 @@ interface IdentityEnv {
   ISSUE348_UAT_OPEN_ENABLED?: string;
   ISSUE348_UAT_D1_ID?: string;
   ISSUE348_UAT_SPREADSHEET_ID?: string;
-  CF_VERSION_METADATA?: { id: string };
 }
 
 interface IdentityRow {
@@ -45,7 +45,11 @@ function identityResponse(row: IdentityRow, scope: string, state: 'FRESH' | 'EXI
   return reply(200, { state, roundId: row.round_id });
 }
 
-type FixtureAction = 'seed' | 'open' | 'read';
+type FixtureAction = 'seed' | 'open' | 'read' | OriginAction;
+const actions = new Map<string, FixtureAction>([
+  ['/round-fixture/seed', 'seed'], ['/round-control/open', 'open'], ['/round-control/read', 'read'],
+  ['/round-origin/inspect', 'inspect'], ['/round-origin/probe', 'probe'], ['/round-origin/settle', 'settle'],
+]);
 
 async function fixtureAction(action: FixtureAction, request: Request, env: IdentityEnv, runKey: string, scope: string,
   binding: string): Promise<Response> {
@@ -107,11 +111,21 @@ async function fixtureAction(action: FixtureAction, request: Request, env: Ident
 
   const fingerprint = request.headers.get('x-uat-origin-fingerprint') ?? '';
   const preimageDigest = request.headers.get('x-uat-origin-preimage');
-  if (!digest.test(fingerprint) || ((action === 'open' || preimageDigest !== null) && !digest.test(preimageDigest ?? ''))) {
+  if (((action !== 'inspect' || fingerprint || preimageDigest !== null) && !digest.test(fingerprint)) ||
+      ((action === 'open' || action === 'settle' || preimageDigest !== null) && !digest.test(preimageDigest ?? ''))) {
     return reply(400, { error: 'FIXTURE_INPUT_INVALID' });
   }
   const saved = await db.prepare(fixtureSql).bind(...readiness).first<{ namespace: string }>();
   if (!saved || !/^[0-9a-f]{32}$/.test(saved.namespace)) return failed('SCOPE_CONFLICT');
+  if (action === 'inspect' || action === 'probe' || action === 'settle') {
+    const expense = fixture.plan.expenses[0];
+    if (!expense || expense.role !== 'A') return failed('ORIGIN_UNVERIFIED');
+    const result = await controlUatOrigin(action, env, { db, binding, workbook, roundId, version,
+      namespace: saved.namespace, expense, ...(fingerprint ? { fingerprint } : {}),
+      ...(preimageDigest !== null ? { preimageDigest } : {}),
+      readiness: guard(readySql, saved.namespace) });
+    return 'receipt' in result ? reply(200, result.receipt) : failed(result.error);
+  }
   const openReadySql = `${readySql}
     AND EXISTS (SELECT 1 FROM serial_pilot_round_fence_activation WHERE singleton=1)
     AND NOT EXISTS (SELECT 1 FROM sqlite_master WHERE type='trigger' AND name='serial_pilot_fence_not_ready')
@@ -127,8 +141,7 @@ async function fixtureAction(action: FixtureAction, request: Request, env: Ident
 export default {
   async fetch(request: Request, env: IdentityEnv): Promise<Response> {
     const path = new URL(request.url).pathname;
-    const action = path === '/round-fixture/seed' ? 'seed' : path === '/round-control/open' ? 'open' :
-      path === '/round-control/read' ? 'read' : null;
+    const action = actions.get(path);
     if (!action && !['/round-identity/claim', '/round-identity/read'].includes(path)) {
       return reply(404, { error: 'NOT_FOUND' });
     }
@@ -180,7 +193,9 @@ export default {
       }
       return identityResponse(row, scope, changes === 1 ? 'FRESH' : 'EXISTING');
     } catch {
-      return reply(503, { error: action === 'seed' ? 'SEED_UNVERIFIED' : action ? 'OPEN_UNVERIFIED' : 'IDENTITY_UNVERIFIED' });
+      const error = action === 'seed' ? 'SEED_UNVERIFIED' : action === 'open' || action === 'read' ? 'OPEN_UNVERIFIED' :
+        action === 'settle' ? 'SETTLEMENT_UNVERIFIED' : action ? 'ORIGIN_UNVERIFIED' : 'IDENTITY_UNVERIFIED';
+      return reply(503, { error });
     }
   },
 };

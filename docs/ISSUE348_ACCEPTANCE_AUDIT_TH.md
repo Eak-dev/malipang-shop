@@ -57,6 +57,34 @@ sequenceDiagram
 
 ชุด regression ที่รวมการยืนยันค่าใช้จ่ายและ provenance ผ่าน 83 กรณี `npm run check` ผ่าน 2,861 กรณี ข้าม 6 และไม่มีผลล้มเหลว Wrangler dry-run ผ่านทั้งโปรไฟล์หลักและโปรไฟล์ UAT แยก
 
+### ตรวจและบันทึกหลักฐานของ A สำหรับ UAT
+
+`INSPECT_ORIGIN` ใช้ round identity เดิมเพื่ออ่านหลักฐาน A จาก D1 แล้วคืน fingerprint และสถานะ `IN_FLIGHT` หรือ `VERIFIED` เท่าที่ตรวจได้ `PROBE_ORIGIN` ใช้ fingerprint นั้นตรวจป้ายพักและแถวที่ Google ด้วยตัวตรวจ canonical โดยยอมรับกริดที่เพิ่มหนึ่งแถวหรือเพิ่มสองแถวเมื่อแถวท้ายว่าง ผล `MATCHED` ให้ preimage digest สำหรับ `SETTLE_ORIGIN` ซึ่งอ่าน Google ซ้ำก่อนบันทึก `VERIFIED` และ preimage ใน D1 แล้วคง claim และงาน A ใน `REVIEW`
+
+`PROBE_ORIGIN` และ `SETTLE_ORIGIN` ใช้ `ISSUE348_UAT_ORIGIN_ENABLED` ที่ปิดไว้ตามค่าเริ่มต้น พร้อมบัญชีบริการของ UAT และแถวอนุมัติรุ่น Worker ใน `issue348_uat_origin_approvals` ผู้ตรวจคนละคนกับตัวรันต้องตรวจ binding, ACL และหลักฐานการแยกผู้เขียนก่อนบันทึก digest ของหลักฐานกับเวลาหมดอายุ Worker อ้างเวลา UTC ของ D1 ตรวจสิทธิ์หลัง OAuth ก่อนอ่านป้าย กริด และรายงาน และตรวจสิทธิ์พร้อมหลักฐาน A ซ้ำในธุรกรรมบันทึก ผลการอ่านจาก Worker เพียงอย่างเดียวใช้ยืนยันการแยกผู้เขียนไม่ได้
+
+เมื่อคำตอบ `SETTLE_ORIGIN` หาย ตัวรันอ่านจาก D1 ด้วย round, fingerprint และ preimage เดิมเพียงครั้งเดียว ถ้า `VERIFIED` ตรงจึงใช้เปิดรอบได้ หากยังอ่านยืนยันไม่ได้ให้เก็บ `SETTLEMENT_UNKNOWN` และใช้ `RECOVER_SETTLE` อ่านคู่เดิมต่อ คำสั่งกู้อ่านได้แม้ปิดการเข้าถึง Google และรุ่น Worker เปลี่ยน หลังผู้ใช้ตรึงรุ่นที่รับคำขอใหม่แล้ว
+
+ผลในเครื่อง `npm run check` ผ่าน 2,883 กรณี ข้าม 6 ชุดตรวจเฉพาะผ่าน 69 กรณี และเทสต์ตัวตรวจ A ผ่าน 3 กรณีทั้งในชุดปกติและเมื่อใช้ release schema ทดสอบการถอนสิทธิ์ระหว่าง OAuth แล้ว Worker หยุดก่อนอ่านกริด ส่วน checksum ของตัวตรวจกริด #296 ตรงค่าเดิม Wrangler dry-run ผ่านทั้งโปรไฟล์หลักและโปรไฟล์ UAT
+
+```mermaid
+sequenceDiagram
+    participant R as ตัวรัน UAT
+    participant W as Worker แยก
+    participant D as D1 UAT
+    participant S as Google Sheets UAT
+    R->>W: INSPECT_ORIGIN ด้วย round identity เดิม
+    W->>D: อ่าน A ใน fixture กับหลักฐานการพัก
+    R->>W: PROBE_ORIGIN และ SETTLE_ORIGIN เมื่อ digest ตรง
+    W->>D: ตรวจ approval รุ่น Worker และเวลา UTC
+    W->>S: อ่านป้ายพักและแถวเดิมของ A
+    W->>D: ตรวจซ้ำและบันทึก VERIFIED กับ preimage ใน batch
+    opt คำตอบขาดหาย
+        R->>W: อ่านคืนด้วย fingerprint และ preimage เดิม
+        W->>D: อ่านใบรับของ A หรือรายงาน SETTLEMENT_UNKNOWN
+    end
+```
+
 ### เปิดรอบ UAT จากหลักฐานของ A
 
 `OPEN_ROUND` ใช้ round identity เดิมและตรึงรุ่น Worker ที่รับคำขอ รับ fingerprint กับ preimage digest จากผล `SETTLE` ของ A ผ่าน `ISSUE348_UAT_ORIGIN_FINGERPRINT` และ `ISSUE348_UAT_ORIGIN_PREIMAGE_DIGEST` Worker ผูกรหัส A กับ fixture จาก D1 และต้องพบ DAILY ที่ `VERIFIED` คู่กับ claim ที่ `REVIEW` และ preimage เดิม ใน D1 batch เดียวกัน Worker ตรวจค่าใช้จ่าย เอกสาร และ DETAIL กับ fixture แล้วเทียบงานทั้งหมดที่เข้าเกณฑ์ตามลำดับกับ B เป็นต้นไปก่อนบันทึกสมาชิก `SEED_FIXTURE` ใช้ลำดับของงานก่อนหน้าจาก D1 เพื่อรักษาลำดับตามกติกาคิวแม้เวลาเขียนตรงกัน ผล `OPEN` ยืนยันการบันทึกชุดงาน การจองสิทธิ์ต้องผ่านขั้นถัดไป
@@ -93,7 +121,13 @@ sequenceDiagram
 
 เวลา 10:13 ICT อ่านกลับหลังปรับชื่อแท็บ `DAILY` ของไฟล์ UAT เป็น `รายวันต่อเนื่อง_แบบร่าง` เพื่อให้ตัวเขียน ตัวอ่านผล และ report cutover ใช้ชื่อที่ตรวจอยู่แล้ว รหัสแท็บและโครงแท็บทั้ง 10 ตรงเดิม ตัวอย่าง 8 ช่วงเทียบสูตร 145 เซลล์ ค่าที่คำนวณ และรูปแบบตัวเลขได้ตรงกัน named ranges `MLP_DAILY_STATUS` และ `MLP_DAILY_STATUS_TIME` ยังชี้ B1 และ C1 ในแท็บเดิม `รายวัน` ตามลำดับ หลักฐานนี้มาจากบัญชีเจ้าของชีตและครอบคลุมการเตรียมเทมเพลต ผู้เขียน UAT ยังต้องยืนยันแยก [Sheets API สำหรับแก้คุณสมบัติแท็บ](https://developers.google.com/workspace/sheets/api/reference/rest/v4/spreadsheets/request#updatesheetpropertiesrequest)
 
-เพิ่มแท็บรายงานสังเคราะห์ `04_OWNER_MONTH_CLOSE`, `98_FORMULA_REVIEW`, `34_OWNER_DAILY_CASH`, `35_EXPENSE_FLOW_CHECK` และ `30_RECON_DAILY` เพื่อเตรียม preimage สำหรับตัวตรวจ report cutover สูตร 250 เซลล์ผ่านตัววางแผน canonical ในเครื่องและอ่านตรงทุกเซลล์จาก Sheets API โดยค่าที่คำนวณไม่มี error Workbook มี 15 แท็บ และการอ่าน `97_EXPENSE_CLEAN` ยังได้ตัวอย่างเดิม ขั้น `VIEWS`, `DAILY_J` และ `REPORTS` ที่จะให้ D1 ยืนยันยังรอ Worker UAT โดยเฉพาะต้องเตรียม preimage ของ `97_EXPENSE_CLEAN` ให้ผ่านตัววางแผน ซึ่งสูตรสังเคราะห์ปัจจุบันอ่านรวมจาก `V52_EXPENSE_RAW_ALL` โดยตรง [ตัวตรวจ report cutover](../src/sheets/report-cutover-controller.ts)
+เพิ่มแท็บรายงานสังเคราะห์ `04_OWNER_MONTH_CLOSE`, `98_FORMULA_REVIEW`, `34_OWNER_DAILY_CASH`, `35_EXPENSE_FLOW_CHECK` และ `30_RECON_DAILY` เพื่อเตรียม preimage สำหรับตัวตรวจ report cutover สูตร 250 เซลล์ผ่านตัววางแผน canonical ในเครื่องและอ่านตรงทุกเซลล์จาก Sheets API โดยค่าที่คำนวณไม่มี error Workbook มี 15 แท็บ
+
+เตรียม preimage ที่ `97_EXPENSE_CLEAN!A2` และ `H2` แล้ว บัญชีเจ้าของชีตทดสอบข้อมูลสมมติหนึ่งแถวด้วยสูตรตั้งต้นและผลแปลง canonical ผลทั้งแปดคอลัมน์ตรงกันทั้งวันที่ รหัส ยอด 12.34 บาท แหล่งเงิน หมวด สถานะ และฐาน add-back Google ตัดเครื่องหมาย quote รอบชื่อแท็บ ASCII ที่รู้จัก จึงใช้ตัวตรวจเดียวกันในขั้น bootstrap และ report health ตรวจสูตรเทียบหลักฐาน หลังอ่านผลแล้วล้างแถวสมมติ คืนสูตรตั้งต้น และอ่านยืนยันว่ารายงานว่าง ขั้น `VIEWS`, `DAILY_J` และ `REPORTS` ที่จะให้ D1 ยืนยันยังรอ Worker UAT [ตัวตรวจ report cutover](../src/sheets/report-cutover-controller.ts)
+
+บัญชีเจ้าของชีตอ่านข้อมูลแบบสูตรและค่าที่คำนวณของ `RAW` และ `DETAIL` ครบแท็บละ 1,000 แถว พบสูตรตรงตัวสร้าง canonical 16,983 และ 19,980 เซลล์ตามลำดับ หัวตารางตรง ค่าที่คำนวณจากแถวข้อมูลว่าง และมี marker ว่างตรงเลขแถวรวม 1,998 ค่าไม่ซ้ำ สูตร VIEW ทั้งคู่ตรงกับตัวสร้าง canonical แต่ละ VIEW มีสูตรหนึ่งเซลล์ ให้หัวตารางครบ และไม่มีค่าที่คำนวณใต้หัวตาราง ขั้นรับแท็บที่เตรียมไว้เข้า D1 ต้องให้ Worker ตรวจเต็มแท็บอีกครั้งและเก็บหลักฐาน `VIEWS` ขณะถือ claim ของไฟล์ทดสอบ
+
+ติดตั้ง migration `0003_issue348_uat_origin_approval.sql` บน D1 UAT แยกแล้ว การอ่านกลับพบ approval เป็นศูนย์ ตัวกั้น serial ยังครบ 17 ตัว release ledger ยังเป็น 65 migration และจำนวนงานกับ cutover เป็นศูนย์ การตรวจ D1 ผ่าน `quick_check` ขั้นนี้ติดตั้งโครงสำหรับบันทึกการอนุมัติเท่านั้น รอสิทธิ์ Worker Scripts Write และบัญชีบริการที่เขียนได้เฉพาะชีตทดสอบก่อนใช้บริการจริง
 
 ### ข้อมูลสมมติและหลักฐานที่ผู้ตรวจต้องเก็บ
 

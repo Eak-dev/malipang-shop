@@ -15,6 +15,14 @@ import {
 
 type IncidentEnv = Env & {CONTINUOUS_CANARY_OPERATOR_ENABLED?:string; CONTINUOUS_NORMAL_EXPENSE_RECOVERY_ENABLED?:string};
 type SettlementObservations={fingerprint:string;preimageDigest:string;externalWritersFenced:true;ownerSupervising:true};
+interface ExactDailyRestrictions {
+ expenseId:string;
+ jobId:string;
+ noticeSheetId:number;
+ valid:()=>boolean;
+ authorizeProvider:()=>Promise<boolean>;
+ settlementGuards:readonly D1PreparedStatement[];
+}
 type Operation =
  | {action:'INSPECT'}
  | {action:'INSPECT_HISTORICAL';fingerprint:string}
@@ -159,14 +167,14 @@ export function verifiedHeldDailyGuard(e:FailedDailyIncidentEvidence,preimageDig
 /** D1-only settlement of a previously dispatched projection. The claim, source, failed job
  * and sync job stay held. The immutable preimage and original one-way journal transition
  * commit together. An uncertain acknowledgment is reconciled using INSPECT. */
-export async function operateExactDailySettlement(env:IncidentEnv,operation:Operation,expectedVersion:string){
+export async function operateExactDailySettlement(env:IncidentEnv,operation:Operation,expectedVersion:string,restrictions?:ExactDailyRestrictions){
  const db=env.DB,book=env.GOOGLE_SPREADSHEET_ID;
  const receiptPin=env.EXACT_DAILY_HISTORICAL_RECEIPT_SHA256;
  const probeOnly=receiptPin!==undefined;
  const settlementPin=env.EXACT_DAILY_HISTORICAL_SETTLEMENT_SHA256;
  const checkOnly=operation.action==='CHECK_HISTORICAL_SETTLEMENT';
  const scope=()=>dailyIncidentScope(env);
- const initial=scope(),stable=()=>env.DB===db&&scope()===initial;
+ const initial=scope(),stable=()=>env.DB===db&&scope()===initial&&(!restrictions||restrictions.valid());
  let stage='CONFIG',dispatched=false;
  const historicalFinalRead=()=>probeOnly&&stage.startsWith('FINAL_');
  const held=(reason?:string)=>({ok:false,outcome:dispatched?'UNCERTAIN' as const:'HELD' as const,stage,...(reason?{reason}:{})});
@@ -204,7 +212,7 @@ export async function operateExactDailySettlement(env:IncidentEnv,operation:Oper
   }
   stage='INCIDENT';
   const e=await readFailedDailyIncidentEvidence(env,operation.action==='INSPECT'?undefined:operation.fingerprint);
-  if(!e||!stable())return held();
+  if(!e||!stable()||restrictions&&(e.entity_id!==restrictions.expenseId||e.job_id!==restrictions.jobId))return held();
   const fingerprint=await failedDailyIncidentFingerprint(e);
   const args=[book,e.entity_id,e.sheet_id,e.sheet_name,e.source_version,e.source_digest,e.before_columns];
   const prior=await db.prepare(storedPreimage).bind(...args).first<{preimage_digest:string}>();
@@ -225,12 +233,18 @@ export async function operateExactDailySettlement(env:IncidentEnv,operation:Oper
   const source=await readSource(),target=await assertContinuousDailyActivated(env);
   if(!source||source.revision!==e.source_revision||source.digest!==e.source_digest||!target||target.sheetId!==e.sheet_id||target.sheet!==e.sheet_name||!stable())return held();
   stage='NOTICE';
-  const budget=new ReviewRequestBudget(48,'invocation'),policy={kind:'continuous-expense' as const,budget};
-  const notice=()=>stableNoticeStyleFingerprint(env,e.notice_identity,'พักแก้ไฟล์',e.notice_stamp,budget,true);
+  const budget=new ReviewRequestBudget(48,'invocation');
+  const authorizeRead=restrictions?.authorizeProvider;
+  const policy={kind:'continuous-expense' as const,budget,...(authorizeRead?{authorizeRead}:{})};
+  const notice=async()=>{
+   if(authorizeRead&&!await authorizeRead())return null;
+   const style=await stableNoticeStyleFingerprint(env,e.notice_identity,'พักแก้ไฟล์',e.notice_stamp,budget,true,restrictions?.noticeSheetId,authorizeRead);
+   return authorizeRead&&!await authorizeRead()?null:style;
+  };
   const style=await notice();
   if(!style||!stable())return held();
   const proof=await proveDailyProviderPostimage(env,job,e.claim_token,{...e,operation_token:e.claim_token},source,target,policy,
-   stable,readSource,async()=>await notice()===style,true,next=>{stage=next},true,historical?{fingerprint,receipt:historical}:undefined);
+   stable,readSource,async()=>await notice()===style,restrictions&&!historical?'either':true,next=>{stage=next},true,historical?{fingerprint,receipt:historical}:undefined);
   if(!proof||!stable())return held(historicalFinalRead()?'PROOF_UNVERIFIED':undefined);
   stage='PREIMAGE';
   const row=proof.snapshot.formula[e.target_row-1];
@@ -259,10 +273,11 @@ export async function operateExactDailySettlement(env:IncidentEnv,operation:Oper
   const historicalProof=operation.action==='SETTLE_HISTORICAL'&&receiptPin&&settlementPin?
    {receiptDigest:receiptPin,settlementDigest:settlementPin}:undefined;
   const {statements,audit}=prepareExactDailySettlementBatch(db,e,preimage,preimageDigest,historicalProof);
+  const guards=restrictions?.settlementGuards??[];
   dispatched=true;
-  const result=await db.batch<{ok?:number;changed?:number}>(statements);
-  if(!stable() || result.length!==statements.length || !result.every(x=>x.success===true) ||
-    result[0]?.results?.length!==1 || result.at(-1)?.results?.[0]?.ok!==1)return held();
+  const result=await db.batch<{ok?:number;changed?:number}>([...guards,...statements]);
+  if(!stable() || result.length!==guards.length+statements.length || !result.every(x=>x.success===true) ||
+    result[guards.length]?.results?.length!==1 || result.at(-1)?.results?.[0]?.ok!==1)return held();
   stage='READBACK';
   const after=await readFailedDailyIncidentEvidence(env,fingerprint);
   const receipt=await db.prepare(storedPreimage).bind(...args).first<{preimage_digest:string}>();

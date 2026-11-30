@@ -8,6 +8,7 @@ import { migrationFiles } from './helpers/migration-files.mjs';
 
 const migration = new URL('../migrations-uat/0001_issue348_serial_uat_round_identity.sql', import.meta.url);
 const bindingMigration = new URL('../migrations-uat/0002_issue348_serial_uat_binding_guard.sql', import.meta.url);
+const originApprovalMigration = new URL('../migrations-uat/0003_issue348_uat_origin_approval.sql', import.meta.url);
 const checkScript = fileURLToPath(new URL('../scripts/issue348-serial-uat-schema.mjs', import.meta.url));
 const runKey = 'a'.repeat(64);
 const otherKey = 'b'.repeat(64);
@@ -67,7 +68,7 @@ test('UAT schema check validates the full order and closed barriers purely in me
   assert.deepEqual(JSON.parse(invocation.stdout), {
     releaseMigrations: migrationFiles({ draft: false }).length,
     draftMigrations: 12,
-    uatMigrations: 2,
+    uatMigrations: 3,
     closedBarriers: 17,
     integrity: 'ok',
     foreignKeyViolations: 0,
@@ -75,6 +76,26 @@ test('UAT schema check validates the full order and closed barriers purely in me
   const extraArgument = spawnSync(process.execPath, [checkScript, '--remote'], { encoding: 'utf8' });
   assert.equal(extraArgument.status, 1);
   assert.match(extraArgument.stderr, /ISSUE348_UAT_SCHEMA_ARGUMENTS_UNSUPPORTED/);
+});
+
+test('UAT origin approvals freeze the binding, Worker version, writer and proof but allow one-way revocation', t => {
+  const db = withReleaseSchema(t);
+  db.exec(readFileSync(bindingMigration, 'utf8'));
+  db.exec(readFileSync(originApprovalMigration, 'utf8'));
+  db.prepare('INSERT INTO issue348_uat_binding_guard VALUES(1,?)').run(runKey);
+  const sql = `INTO issue348_uat_origin_approvals(worker_version,binding_sha256,writer_sha256,isolation_evidence_sha256,expires_at)
+    VALUES(?,?,?,?,?)`;
+  const bind = (operation, args) => db.prepare(`${operation} ${sql}`).run(...args);
+  const row = [round, runKey, otherKey, scope, '2026-12-01T00:00:00.000Z'];
+  assert.throws(() => bind('INSERT', [round, otherKey, otherKey, scope, row[4]]), /approval invalid/);
+  assert.throws(() => bind('INSERT', [round, runKey, otherKey, `${scope}\0suffix`, row[4]]), /CHECK constraint failed/);
+  bind('INSERT', row);
+  assert.throws(() => bind('INSERT OR REPLACE', row), /approval invalid/);
+  assert.throws(() => db.exec("UPDATE issue348_uat_origin_approvals SET expires_at='2026-12-02T00:00:00.000Z'"), /approval retained/);
+  db.exec("UPDATE issue348_uat_origin_approvals SET revoked_at='2026-11-30T00:00:00.000Z'");
+  assert.throws(() => db.exec('UPDATE issue348_uat_origin_approvals SET revoked_at=NULL'), /approval retained/);
+  assert.throws(() => db.exec('DELETE FROM issue348_uat_origin_approvals'), /approval retained/);
+  assert.equal(db.prepare('SELECT revoked_at FROM issue348_uat_origin_approvals').get().revoked_at, '2026-11-30T00:00:00.000Z');
 });
 
 test('an approved UAT workbook binding can be provisioned once and never remapped', t => {

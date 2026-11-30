@@ -24,10 +24,10 @@ const integrity=`(SELECT count(*) FROM sqlite_schema WHERE type='trigger' AND
 
 export function undoDailyPauseScope(context:UatCanaryCutoverContext,
   identity:{preimage:string;finalProof:string;duplicateEpoch:string;undoEpoch:string},
-  ids:NonNullable<ReturnType<typeof parseUatCutoverTabs>>){
+  ids:NonNullable<ReturnType<typeof parseUatCutoverTabs>>,retained=false){
   const {version,binding}=context;
   const {preimage,finalProof,duplicateEpoch,undoEpoch}=identity;
-  const stage=armedUndo(context,{preimage,finalProof,duplicateEpoch,undoEpoch},ids,true);
+  const stage=armedUndo(context,{preimage,finalProof,duplicateEpoch,undoEpoch},ids,retained?'retained-daily':'daily');
   const pause=`SELECT j.*,p.operation_token,p.lease_token AS pause_lease,p.notice_stamp,p.notice_identity,
     grant.expires_at AS pause_expiry,grant.revoked_at AS pause_revoked,grant.writer_sha256 AS pause_writer
     FROM (${stage.sql}) j JOIN issue348_uat_canary_undo_pauses p ON p.undo_epoch_id=j.undo_epoch_id

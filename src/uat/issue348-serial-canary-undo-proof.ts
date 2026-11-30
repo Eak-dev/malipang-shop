@@ -21,6 +21,27 @@ const integrity=`(SELECT count(*) FROM sqlite_schema WHERE type='trigger' AND
   name IN ('issue348_uat_canary_undo_proof_grant_insert','issue348_uat_canary_undo_proof_grant_revoke','issue348_uat_canary_undo_proof_grant_no_delete',
     'issue348_uat_canary_undo_daily_proof_insert','issue348_uat_canary_undo_daily_proof_no_update','issue348_uat_canary_undo_daily_proof_no_delete'))=6`;
 
+export function undoDailyProofEvidence(context:UatCanaryCutoverContext,
+  identity:{preimage:string;finalProof:string;duplicateEpoch:string;undoEpoch:string},
+  ids:NonNullable<ReturnType<typeof parseUatCutoverTabs>>,retained=false){
+  const {book,binding,version}=context;
+  const {preimage,finalProof,duplicateEpoch,undoEpoch}=identity;
+  const stage=undoDailyPauseScope(context,{preimage,finalProof,duplicateEpoch,undoEpoch},ids,retained);
+  const evidence=`WITH paused AS (${stage.pause}) SELECT p.*,s.accepted_at,w.state AS journal_state,c.source_fingerprint,
+    c.original_digest,c.masked_before_digest,c.tombstone FROM paused p
+    JOIN issue348_uat_canary_undo_daily_sends s ON s.operation_token=p.operation_token AND s.worker_version=?
+    JOIN issue348_uat_canary_undo_send_grants a ON a.operation_token=s.operation_token AND a.worker_version=s.worker_version
+      AND a.isolation_sha256=s.isolation_sha256 AND a.binding_sha256=?
+    JOIN stable_expense_cancellation_writes w ON w.spreadsheet_id=? AND w.operation_token=p.operation_token
+      AND w.entity_type='EXPENSE' AND w.entity_id=p.expense_id AND w.projection='DAILY'
+      AND w.cancellation_version=2 AND w.previous_version=1 AND w.state IN ('IN_FLIGHT','VERIFIED')
+    JOIN continuous_daily_cancel_evidence c ON c.spreadsheet_id=w.spreadsheet_id AND c.operation_token=w.operation_token
+      AND c.entity_id=w.entity_id AND c.cancellation_version=w.cancellation_version AND c.previous_version=w.previous_version
+      AND c.source_revision=p.source_revision AND c.original_digest=w.preimage_digest AND c.sheet_id=?
+    WHERE ${integrity}`;
+  return {evidence,evidenceArgs:[...stage.bound,version,binding,book,ids.dailyId]};
+}
+
 export async function controlUatCanaryUndoProof(readOnly:boolean,env:UatCanaryUndoProofEnv,context:UatCanaryCutoverContext,
   projection:string|null,preimage:string|null,finalProof:string|null,duplicateEpoch:string|null,undoEpoch:string|null){
   if(projection!=='DAILY'||!preimage||!sha.test(preimage)||!finalProof||!sha.test(finalProof)||!duplicateEpoch||
@@ -35,20 +56,7 @@ export async function controlUatCanaryUndoProof(readOnly:boolean,env:UatCanaryUn
   const cutover=()=>db.prepare(readySql).bind(...readyArgs);
   const guard=(sql:string,args:unknown[])=>db.prepare(`SELECT CASE WHEN EXISTS(${sql}) THEN 1 ELSE json_extract('invalid','$') END AS ok`).bind(...args);
   const cutoverGuard=()=>guard(readySql,readyArgs);
-  const stage=undoDailyPauseScope(context,{preimage,finalProof,duplicateEpoch,undoEpoch},ids);
-  const evidence=`WITH paused AS (${stage.pause}) SELECT p.*,s.accepted_at,w.state AS journal_state,c.source_fingerprint,
-    c.original_digest,c.masked_before_digest,c.tombstone FROM paused p
-    JOIN issue348_uat_canary_undo_daily_sends s ON s.operation_token=p.operation_token AND s.worker_version=?
-    JOIN issue348_uat_canary_undo_send_grants a ON a.operation_token=s.operation_token AND a.worker_version=s.worker_version
-      AND a.isolation_sha256=s.isolation_sha256 AND a.binding_sha256=?
-    JOIN stable_expense_cancellation_writes w ON w.spreadsheet_id=? AND w.operation_token=p.operation_token
-      AND w.entity_type='EXPENSE' AND w.entity_id=p.expense_id AND w.projection='DAILY'
-      AND w.cancellation_version=2 AND w.previous_version=1 AND w.state IN ('IN_FLIGHT','VERIFIED')
-    JOIN continuous_daily_cancel_evidence c ON c.spreadsheet_id=w.spreadsheet_id AND c.operation_token=w.operation_token
-      AND c.entity_id=w.entity_id AND c.cancellation_version=w.cancellation_version AND c.previous_version=w.previous_version
-      AND c.source_revision=p.source_revision AND c.original_digest=w.preimage_digest AND c.sheet_id=?
-    WHERE ${integrity}`;
-  const evidenceArgs=[...stage.bound,version,binding,book,ids.dailyId];
+  const {evidence,evidenceArgs}=undoDailyProofEvidence(context,{preimage,finalProof,duplicateEpoch,undoEpoch},ids);
   const read=async()=>{
     if(!sameScope())return null;
     const receipt=db.prepare(`WITH active AS (${evidence}) SELECT q.proof_sha256 FROM active a

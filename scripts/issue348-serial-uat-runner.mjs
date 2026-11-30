@@ -450,18 +450,26 @@ const canaryFollowupActions=new Map([
     failureCode:'CANARY_UNDO_PROOF',states:['VERIFIED'],withCancellationProof:true}],
   ['READ_CANARY_UNDO_DAILY_PROOF',{lifecycle:'undo-projection',phase:'read-proof',readPhase:'read-proof',
     failureCode:'CANARY_UNDO_PROOF',states:['VERIFIED'],withCancellationProof:true}],
+  ['RELEASE_CANARY_UNDO_DAILY',{lifecycle:'undo-projection',phase:'release',readPhase:'read-release',
+    failureCode:'CANARY_UNDO_RELEASE',states:['RELEASED','IN_FLIGHT'],requiresCancellationProof:true}],
+  ['RECOVER_CANARY_UNDO_DAILY_RELEASE',{lifecycle:'undo-projection',phase:'recover-release',readPhase:'read-release',
+    failureCode:'CANARY_UNDO_RELEASE',states:['RELEASED','IN_FLIGHT'],requiresCancellationProof:true}],
+  ['READ_CANARY_UNDO_DAILY_RELEASE',{lifecycle:'undo-projection',phase:'read-release',readPhase:'read-release',
+    failureCode:'CANARY_UNDO_RELEASE',states:['RELEASED','IN_FLIGHT'],requiresCancellationProof:true}],
 ]);
 
-async function runCanaryAfterFinal({lifecycle='duplicate',phase,states,readPhase='read',failureCode,withCancellationProof=false},env,fetchImpl){
+async function runCanaryAfterFinal({lifecycle='duplicate',phase,states,readPhase='read',failureCode,withCancellationProof=false,requiresCancellationProof=false},env,fetchImpl){
   const {origin,version,headers}=cutoverScope(env);
   const proof=env.ISSUE348_UAT_CUTOVER_FINAL_PROOF_SHA256,preimage=env.ISSUE348_UAT_CANARY_DAILY_PREIMAGE_DIGEST;
   const finalProofDigest=env.ISSUE348_UAT_CANARY_FINAL_PROOF_SHA256,epoch=env.ISSUE348_UAT_CANARY_DUPLICATE_EPOCH;
   const stage=lifecycle==='undo-projection',undo=lifecycle==='undo'||stage;
   const expectedUndo=undo?env.ISSUE348_UAT_CANARY_UNDO_EPOCH:undefined;
   const projection=stage?env.ISSUE348_UAT_CANARY_PROJECTION:undefined;
+  const expectedCancellation=requiresCancellationProof?env.ISSUE348_UAT_CANARY_UNDO_DAILY_PROOF_SHA256:undefined;
   if(!digest.test(proof??'')||!digest.test(preimage??'')||!digest.test(finalProofDigest??'')||
     ((undo||epoch!==undefined||phase==='deliver'||phase==='verify')&&!canaryDuplicateEpoch.test(epoch??''))||
-    ((stage||expectedUndo!==undefined)&&!canaryUndoEpoch.test(expectedUndo??''))||(stage&&projection!=='DAILY'))
+    ((stage||expectedUndo!==undefined)&&!canaryUndoEpoch.test(expectedUndo??''))||(stage&&projection!=='DAILY')||
+    (requiresCancellationProof&&!digest.test(expectedCancellation??'')))
     throw new IdentityError('INPUT_INVALID');
   const code=failureCode??(stage?'CANARY_UNDO_PAUSE':undo?'CANARY_UNDO':'CANARY_DUPLICATE');
   const request=async operation=>{
@@ -469,7 +477,8 @@ async function runCanaryAfterFinal({lifecycle='duplicate',phase,states,readPhase
       signal:AbortSignal.timeout(operation===readPhase||phase==='deliver'||(undo&&phase==='arm')?15000:120000),
       headers:{...headers,'x-uat-cutover-proof-sha256':proof,'x-uat-canary-daily-preimage':preimage,
         'x-uat-canary-final-digest':finalProofDigest,...(epoch?{'x-uat-canary-duplicate-epoch':epoch}:{}),
-        ...(expectedUndo?{'x-uat-canary-undo-epoch':expectedUndo}:{}),...(projection?{'x-uat-canary-projection':projection}:{})}});
+        ...(expectedUndo?{'x-uat-canary-undo-epoch':expectedUndo}:{}),...(projection?{'x-uat-canary-projection':projection}:{}),
+        ...(expectedCancellation?{'x-uat-canary-undo-daily-proof':expectedCancellation}:{})}});
     if(response.status===401||response.status===403)throw new IdentityError('AUTH_DENIED');
     const result=await response.json().catch(()=>null);
     if(!response.ok){
@@ -482,9 +491,10 @@ async function runCanaryAfterFinal({lifecycle='duplicate',phase,states,readPhase
         !canaryDuplicateEpoch.test(duplicateEpoch??'')||(epoch&&epoch!==duplicateEpoch))||
       (stage||state==='ARMED_UNDO'?(!canaryUndoEpoch.test(undoEpoch??'')||(expectedUndo&&undoEpoch!==expectedUndo)):
         undoEpoch!==undefined||expectedUndo!==undefined)||(stage&&result.projection!==projection)||
-      (withCancellationProof&&!digest.test(cancellationProofDigest??'')))throw new IdentityError(`${code}_UNVERIFIED`);
+      (withCancellationProof&&!digest.test(cancellationProofDigest??''))||
+      (expectedCancellation&&cancellationProofDigest!==expectedCancellation))throw new IdentityError(`${code}_UNVERIFIED`);
     return {state,proofSha256:proof,finalProofDigest,...(duplicateEpoch?{duplicateEpoch}:{}),...(undoEpoch?{undoEpoch}:{}),
-      ...(projection?{projection}:{}),...(withCancellationProof?{cancellationProofDigest}:{})};
+      ...(projection?{projection}:{}),...(withCancellationProof||requiresCancellationProof?{cancellationProofDigest}:{})};
   };
   if(phase!==readPhase){
     try{return await request(phase);}

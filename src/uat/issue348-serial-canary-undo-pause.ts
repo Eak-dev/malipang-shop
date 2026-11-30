@@ -27,8 +27,9 @@ type Identity={preimage:string;finalProof:string;duplicateEpoch:string;undoEpoch
 type Observation='PAUSED'|'IN_FLIGHT';
 
 export function armedUndo(context:UatCanaryCutoverContext,identity:Identity,ids:NonNullable<ReturnType<typeof parseUatCutoverTabs>>,
- dailySend=false){
+ stage:'before-daily'|'daily'|'retained-daily'='before-daily'){
   const {book}=context;
+  const retained=stage==='retained-daily';
   const v1=canaryV1DuplicateReceipt(context,identity.preimage,identity.finalProof);
   const sql=`WITH confirmed AS (${v1.scope})
     SELECT r.undo_epoch_id,r.undo_job_id,r.source_revision,c.expense_id,c.trace_id,j.status,j.attempt_count,
@@ -39,26 +40,27 @@ export function armedUndo(context:UatCanaryCutoverContext,identity:Identity,ids:
       AND r.duplicate_epoch_id=c.duplicate_epoch_id AND r.undo_epoch_id=? AND r.armed_at IS NOT NULL
     JOIN continuous_daily_cutovers cut ON cut.spreadsheet_id=? AND cut.claim_token=? AND cut.state='ACTIVE'
       AND cut.legacy_sheet_id=? AND cut.continuous_sheet_id=? AND cut.raw_sheet_id=? AND cut.detail_sheet_id=?
-    JOIN stable_source_revision s ON s.singleton=1 AND s.revision=r.source_revision
+    ${retained?'':'JOIN stable_source_revision s ON s.singleton=1 AND s.revision=r.source_revision'}
     JOIN sync_jobs j ON j.job_id=r.undo_job_id AND j.entity_key=c.expense_id AND j.trace_id=c.trace_id
       AND j.entity_type='EXPENSE' AND j.entity_version=2 AND j.serial_provenance_version=0 AND j.serial_lease_generation=0
     JOIN stable_recovery_epochs e ON e.epoch_id=r.undo_epoch_id AND e.spreadsheet_id=?
-      AND e.target_type=j.entity_type AND e.target_key=j.entity_key AND e.target_version=j.entity_version AND e.state='ARMED'
+      AND e.target_type=j.entity_type AND e.target_key=j.entity_key AND e.target_version=j.entity_version AND e.state IN (${retained?"'ARMED','COMPLETE','CLOSED'":"'ARMED'"})
     JOIN expense_events x ON x.expense_id=c.expense_id AND x.trace_id=c.trace_id AND x.status='CANCELLED'
       AND x.version=2 AND x.serial_source_namespace IS NULL
     JOIN expense_audit_log a ON a.audit_id=r.audit_id AND a.expense_id=x.expense_id AND a.action='UNDO' AND a.created_at=x.updated_at
-    WHERE c.state='ARMED_UNDO' AND c.duplicate_epoch_id=? AND c.duplicate_state='COMPLETE' AND ${integrity}
+    WHERE c.state IN (${retained?"'ARMED_UNDO','VERIFIED'":"'ARMED_UNDO'"})
+      AND c.duplicate_epoch_id=? AND c.duplicate_state='COMPLETE' AND ${integrity}
       AND NOT EXISTS(SELECT 1 FROM stable_recovery_operations o WHERE o.epoch_id=c.duplicate_epoch_id)
-      AND NOT EXISTS(SELECT 1 FROM serial_pilot_rounds)
+      ${retained?'':`AND NOT EXISTS(SELECT 1 FROM serial_pilot_rounds)
       AND NOT EXISTS(SELECT 1 FROM expense_events z WHERE z.expense_id<>x.expense_id)
       AND NOT EXISTS(SELECT 1 FROM sync_jobs z WHERE z.job_id IS NOT c.job_id AND z.job_id IS NOT r.undo_job_id)
       AND NOT EXISTS(SELECT 1 FROM stable_expense_cancellation_writes w
-        ${dailySend?`WHERE NOT (w.spreadsheet_id=cut.spreadsheet_id AND w.entity_type='EXPENSE' AND w.entity_id=c.expense_id
+        ${stage==='daily'?`WHERE NOT (w.spreadsheet_id=cut.spreadsheet_id AND w.entity_type='EXPENSE' AND w.entity_id=c.expense_id
           AND w.projection='DAILY' AND w.cancellation_version=2 AND w.previous_version=1 AND EXISTS(
             SELECT 1 FROM issue348_uat_canary_undo_pauses p WHERE p.undo_epoch_id=r.undo_epoch_id AND p.operation_token=w.operation_token))`:''})
       AND NOT EXISTS(SELECT 1 FROM failed_jobs f WHERE f.queue_name='malipang-jobs'
         AND f.job_key IN ('EXPENSE:'||c.expense_id||':1','EXPENSE:'||c.expense_id||':2')
-        AND f.status='OPEN' AND f.error='DEAD_LETTER_MAX_RETRIES')`;
+        AND f.status='OPEN' AND f.error='DEAD_LETTER_MAX_RETRIES')`}`;
   return {sql,args:[...v1.bound,identity.undoEpoch,book,context.claim,ids.legacyDailyId,ids.dailyId,ids.rawId,ids.detailId,
     book,identity.duplicateEpoch]};
 }

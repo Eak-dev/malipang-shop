@@ -74,3 +74,20 @@ test('Undo DAILY proof resolves a missing settlement reply from the same durable
   assert.deepEqual(calls,[path+'settle',path+'read-proof']);
   assert.deepEqual(result,reached);
 });
+
+test('Undo DAILY Ready release sends the verified digest and recovers only by its own receipt',async()=>{
+  const cancellationProofDigest='c'.repeat(64),calls=[];
+  const releaseScope={...env,ISSUE348_UAT_CANARY_UNDO_DAILY_PROOF_SHA256:cancellationProofDigest};
+  const released={...response,state:'RELEASED',cancellationProofDigest};
+  const result=await runSerialUatIdentity('RELEASE_CANARY_UNDO_DAILY',releaseScope,async(url,options)=>{
+    const route=new URL(url).pathname;
+    calls.push(route);
+    assert.equal(new Request(url,options).headers.get('x-uat-canary-undo-daily-proof'),cancellationProofDigest);
+    if(route===path+'release')throw Error('lost Ready response');
+    return Response.json({...released,workerVersion:env.ISSUE348_UAT_WORKER_VERSION});
+  });
+  assert.deepEqual(calls,[path+'release',path+'read-release']);
+  assert.deepEqual(result,released);
+  await assert.rejects(runSerialUatIdentity('RECOVER_CANARY_UNDO_DAILY_RELEASE',env,()=>assert.fail('unexpected request')),
+    {code:'INPUT_INVALID'});
+});

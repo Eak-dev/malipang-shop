@@ -370,6 +370,14 @@ flowchart LR
 
 ขั้นนี้จบที่ `ARMED_UNDO` งานรุ่น 2 ยัง `PENDING` การยกเลิกแถวชีตและการพิสูจน์ canary `VERIFIED` เป็นขั้นที่ต้องครบก่อน seed
 
+วันที่ 30 พฤศจิกายน 2569 ติดตั้งเฉพาะ schema `0021` สำหรับ grant และใบรับ Undo บน D1 UAT ที่ยืนยันแล้ว พบสองตารางและหก trigger ยังไม่มี grant หรือใบรับ ตัวกั้น serial ทั้ง 17 ตัวยังปิด `quick_check` ผ่านและไม่พบ foreign key violation
+
+### พักชีตก่อนยกเลิก DAILY ของ canary
+
+หลัง `ARMED_UNDO` ใช้ `PREPARE_CANARY_UNDO_PROJECTION` ระบุ `DAILY` และใช้ digest กับ duplicate epoch และ Undo epoch จากใบรับเดิม Worker ตรวจ grant ของสมุด UAT ชุดแท็บ รุ่น Worker และผู้เขียน รวมถึง revision หลัง Undo และเวลาพักระหว่างช่วงงานตาม pacing แล้วจอง intent และ lease ในธุรกรรมเดียว
+
+ก่อนส่ง Google ให้ตรงกับป้ายพร้อมจากใบรับ FINAL ทั้งค่า B1:C1 อัตลักษณ์ช่วงและรูปแบบเซลล์ ตรวจซ้ำว่า D1 มีเพียง claim และ operation ของคำขอนี้ เมื่อเปลี่ยนป้ายและอ่านกลับตรงจึงเก็บใบรับ `PAUSED` เมื่อคำตอบหายใช้ `READ_CANARY_UNDO_PROJECTION_PAUSE` อ่าน intent เดิม ถ้าพบ `IN_FLIGHT` ให้คงหลักฐานไว้เพื่อตรวจต่อ ขั้นพักชีตยังไม่มีการยกเลิกแถว DAILY
+
 ### จอง B จากรอบ UAT ที่เปิดแล้ว
 
 ในการรันบริการจริง ให้เก็บผล canary ของสมุด UAT ที่ `VERIFIED` หลังเปิด provenance และก่อน seed งาน A, B และ C ระบบจองงานตามปกติใช้หลักฐาน canary นี้และยังคงตรวจเงื่อนไขเดิมใน D1 ขั้นตอนให้ Worker UAT เขียนและยืนยัน canary ครบวงจรยังอยู่ระหว่างเตรียม

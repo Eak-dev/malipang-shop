@@ -24,11 +24,11 @@
     },
     {
       "issue": 348,
-      "mode": "MANAGED",
-      "primary_branch": "codex/issue348-sealed-advance-receipt",
+      "mode": "MIGRATION_PENDING",
+      "primary_branch": "codex/issue348-round-close-2fe2cfb",
       "target_branch": "main",
-      "coordination_chat": "MaliPang #348 Sheets acknowledgement recovery (Codex)",
-      "reason": "Main contains PR #365 for read-only interrupted recovery. The active follow-up verifies a v2 predecessor receipt for sealed reservations, with separate QA and CI. Code-only scope; Production activation is separate."
+      "coordination_chat": "MaliPang #348 ส่งสิทธิ์ B ไป C และ UAT แยก",
+      "reason": "The local primary integrates the #348 UAT handoff and canonical #296 DETAIL recovery under DEV_OWNED. This coordination chat owns the pre-merge check. Production approval is separate."
     },
     {
       "issue": 285,
@@ -103,6 +103,39 @@
     }
   ],
   "branches": [
+    {
+      "scope": "local",
+      "source": "issue348-round-close-2fe2cfb",
+      "branch": "codex/issue348-round-close-2fe2cfb",
+      "source_sha": "2fe2cfb793799bc47038464954caaf340344cf4b",
+      "issues": [348],
+      "pull_requests": [],
+      "status": "PENDING_INTEGRATION",
+      "observed_at": "2026-12-01T00:35:00Z",
+      "reason": "Observed the new local branch at canonical #399 before integrating the retained round-close candidate. Pre-merge testing covers #296 DETAIL and FINAL together with #348."
+    },
+    {
+      "scope": "local",
+      "source": "issue348-round-close-main",
+      "branch": "codex/issue348-round-close-main",
+      "source_sha": "39ca8e20dc5755ff9c89e0cac72efeefaa79839c",
+      "issues": [348],
+      "pull_requests": [],
+      "status": "PENDING_INTEGRATION",
+      "observed_at": "2026-12-01T00:34:18Z",
+      "reason": "Retained the first local close candidate after canonical main advanced from #398 to #399."
+    },
+    {
+      "scope": "local",
+      "source": "issue348-work-5e29c8c",
+      "branch": "codex/issue348-serial-uat-5e29c8c",
+      "source_sha": "5e29c8c2e03b6489ca0ae1b803dae532b5277edf",
+      "issues": [348],
+      "pull_requests": [],
+      "status": "PENDING_INTEGRATION",
+      "observed_at": "2026-11-30T09:47:23Z",
+      "reason": "Verified canonical base and replayed the isolated UAT branch after PR #390. Earlier worktrees retain the prior commits and evidence."
+    },
     {
       "scope": "remote",
       "source": "canonical-github",
@@ -636,14 +669,14 @@
       "scope": "remote",
       "source": "canonical-github",
       "branch": "codex/issue348-sealed-advance-receipt",
-      "source_sha": "d75cd59a173df5ec4bafa6e77e18a9425c768574",
+      "source_sha": "996f8261f05345e3f5ae5be6cd67ee73dc51d066",
       "issues": [
         348
       ],
-      "pull_requests": [],
-      "status": "ACTIVE",
-      "observed_at": "2026-11-28T13:32:39Z",
-      "reason": "Observed implementation head before the registry commit. Target main from the identical tested #365 merge tree. Code-only follow-up."
+      "pull_requests": [369],
+      "status": "INTEGRATED",
+      "observed_at": "2026-11-30T01:44:04Z",
+      "reason": "PR #369 shows head 996f826 and a merge commit on canonical main. The SHA records the PR head and does not claim a live remote ref or a deployment."
     },
     {
       "scope": "remote",

@@ -1,22 +1,26 @@
-import {continuousSheetsReadPolicy} from './client';
+import {continuousSheetsReadPolicy,type ContinuousSheetsReadPolicy} from './client';
 import type {Env} from '../types';
 import {batchGetSheetEffectiveSerialValues,batchGetSheetFormulaValues,batchGetSheetValues,batchUpdateSpreadsheetWithReply,getSpreadsheetSheetProperties} from './client';
+import {withProviderReadAuthority} from './approved-sheet-read';
+import {batchGetExactSheetValues} from './exact-range-read';
 import {stableWorkbookClaimOwned} from './stable-workbook-claim';
 import {ledgerCarrierBootstrapRequests,ledgerCarrierFormulas,rawCarrierHeaders,detailCarrierHeaders,type CarrierLedger} from './atomic-expense-ledger-template';
 import {combinedLedgerSpillFormulas} from '../../scripts/combined-ledger-report-formulas.mjs';
+import {knownProviderFormulaEquivalent as viewFormulaEquivalent} from './provider-formula-variants';
 
 type ReportEnv=Env & {CONTINUOUS_REPORT_CUTOVER_ENABLED?:string;CONTINUOUS_RAW_VIEW_ID?:string;CONTINUOUS_DETAIL_VIEW_ID?:string};
 type Sheet={sheetId:number;title:string;rowCount:number;columnCount:number};
 const rawView='V52_EXPENSE_RAW_ALL',detailView='V52_PURCHASE_DETAIL_ALL',count=1000,viewCapacity=9999;
+const preparedTargets=[
+ {title:'RAW',rowCount:count,columnCount:26,lastColumn:'Z'},
+ {title:'DETAIL',rowCount:count,columnCount:26,lastColumn:'Z'},
+ {title:rawView,rowCount:viewCapacity,columnCount:18,lastColumn:'R'},
+ {title:detailView,rowCount:viewCapacity,columnCount:20,lastColumn:'T'},
+] as const;
 const quote=(s:string)=>`'${s.replace(/'/g,"''")}'`;
 const hash=async(s:string)=>Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',new TextEncoder().encode(s))),x=>x.toString(16).padStart(2,'0')).join('');
 const blank=(x:unknown)=>x===undefined||x===null||x==='';
-/** Google canonicalizes quoted ASCII-only tab names without changing meaning.
- * Allow only this exact provider normalization, not arbitrary formula changes. */
-const canonicalizeKnownProviderSheetQuotes=(value:string)=>value.replace(/'(V52_EXPENSE_RAW|V52_EXPENSE_RAW_ALL|V52_PURCHASE_DETAIL_ALL)'!/g,'$1!');
-export function viewFormulaEquivalent(observed:unknown,expected:string):boolean{
- return typeof observed==='string'&&canonicalizeKnownProviderSheetQuotes(observed)===canonicalizeKnownProviderSheetQuotes(expected);
-}
+export {viewFormulaEquivalent};
 const triggerIntegrity="(SELECT count(*) FROM sqlite_master WHERE type='trigger' AND tbl_name='continuous_report_cutover_attempts' AND name IN ('continuous_report_attempt_insert','continuous_report_attempt_transition','continuous_report_attempt_no_delete','continuous_report_attempt_no_replace'))=4";
 const identifier=(v:string|undefined):number=>{if(!v||!/^(0|[1-9]\d*)$/.test(v)||!Number.isSafeInteger(Number(v))||Number(v)>2147483647)throw Error('REPORT_VIEW_TARGET_INVALID');return Number(v);};
 function sameSheet(a:Sheet,b:Sheet|undefined):boolean{return !!b&&a.sheetId===b.sheetId&&a.title===b.title&&a.rowCount===b.rowCount&&a.columnCount===b.columnCount;}
@@ -34,6 +38,88 @@ export function verifyEmptyLedger(formula:unknown[][],effective:unknown[][],proj
   for(let c=0;c<25;c++)if(Object.hasOwn(template,c)){if(f[c]!==template[c]||!blank(e[c]))return false;}else if(!blank(f[c])||!blank(e[c]))return false;
  }
  return true;
+}
+
+type PreparedViewsReadback={
+ targets:readonly Sheet[];
+ legacyRawRows:number;
+ legacyDetailRows:number;
+ formula:unknown[][][];
+ effective:unknown[][][];
+};
+type PreparedViewIds={rawId:number;detailId:number;rawViewId:number;detailViewId:number;
+ legacyRawId:number;legacyDetailId:number;dailyId:number};
+
+function matchesPreparedTarget(sheet:Sheet,i:number):boolean{
+ const target=preparedTargets[i]!;
+ return sheet.title===target.title&&sheet.columnCount===target.columnCount&&sheet.rowCount===target.rowCount&&
+  Number.isSafeInteger(sheet.sheetId)&&sheet.sheetId>=0&&sheet.sheetId<=2147483647;
+}
+
+/** Match an already prepared UAT workbook against the canonical VIEWS plan.
+ * The returned digests describe the observed template. This proof has no
+ * provider side effects and confers no authority to record a receipt. */
+export async function preparedReportViewManifest({targets,legacyRawRows,legacyDetailRows,formula,effective}:PreparedViewsReadback){
+ if(targets.length!==4||new Set(targets.map(target=>target.sheetId)).size!==4||
+  !targets.every(matchesPreparedTarget)||
+  [legacyRawRows,legacyDetailRows].some(n=>!Number.isSafeInteger(n)||n<2||n>4000)||formula.length!==4||effective.length!==4)return null;
+
+ const views=combinedLedgerSpillFormulas({rawNew:'RAW',detailNew:'DETAIL',rawCombined:rawView,detailCombined:detailView,
+  rawOldRows:legacyRawRows,detailOldRows:legacyDetailRows,rawNewRows:count,detailNewRows:count});
+ const headers=[[...rawCarrierHeaders,'Sales_Addback_Basis'],detailCarrierHeaders];
+ const projections=['EXPENSE_RAW','DETAIL'] as const,seen=new Set<string>(),requests:unknown[]=[];
+ for(const [i,projection] of projections.entries()){
+  const f=formula[i]!,e=effective[i]!,viewFormula=formula[i+2]!,viewEffective=effective[i+2]!,header=headers[i]!;
+  if(f.length!==count||e.length!==count||[f[0]!,e[0]!].some(cells=>cells.length>26||cells.slice(header.length).some(v=>!blank(v)))||
+   viewFormula.length!==1||viewFormula[0]?.length!==1||
+   !viewFormulaEquivalent(viewFormula[0][0],i===0?views.raw:views.detail)||viewEffective.length!==1||
+   viewEffective[0]?.length!==header.length||header.some((cell,col)=>viewEffective[0]![col]!==cell))return null;
+
+  const markers:string[]=[];
+  for(let row=2;row<=count;row++){
+   const cell=f[row-1]?.[25];
+   if(typeof cell!=='string')return null;
+   const uid=new RegExp(`^MPL1_EMPTY_${row}_([0-9a-f]{32})$`).exec(cell)?.[1];
+   if(!uid||seen.has(uid))return null;
+   seen.add(uid);markers.push(cell);
+  }
+  if(!verifyEmptyLedger(f,e,projection,markers))return null;
+  const {sheetId,title}=targets[i]!;
+  requests.push(ledgerCarrierBootstrapRequests(projection,sheetId,title,count,markers));
+ }
+ requests.push(views.raw,views.detail);
+ return Promise.all(targets.map(async({sheetId,title},i)=>({sheetId,title,kind:i<2?'LEDGER':'VIEW',
+  requestDigest:await hash(JSON.stringify(requests[i]))})));
+}
+
+/** Read exact provider response identities and the full prepared tabs while
+ * the caller supplies authority for the isolated cutover claim. */
+export async function readPreparedReportViewManifest(env:Env,ids:PreparedViewIds,policy:ContinuousSheetsReadPolicy){
+ const checkApproval=policy.authorizeRead;
+ if(!checkApproval)throw Error('SHEETS_READ_AUTHORITY_EXPIRED');
+ const book=env.GOOGLE_SPREADSHEET_ID,db=env.DB,stable=()=>env.DB===db&&env.GOOGLE_SPREADSHEET_ID===book;
+ const authorizeRead=async()=>stable()&&await checkApproval()&&stable();
+ const expected=[ids.rawId,ids.detailId,ids.rawViewId,ids.detailViewId,ids.legacyRawId,ids.legacyDetailId,ids.dailyId];
+ if(!book||new Set(expected).size!==expected.length||expected.some(id=>!Number.isSafeInteger(id)||id<0||id>2147483647))return null;
+ const read=<T>(op:(policy:ContinuousSheetsReadPolicy)=>Promise<T>)=>withProviderReadAuthority(env,{...policy,authorizeRead},op);
+ const metadata=()=>read(p=>getSpreadsheetSheetProperties(env,p));
+ const before=await metadata(),destinations=expected.slice(0,4).map(id=>before.find(s=>s.sheetId===id));
+ const targets=destinations.filter((sheet):sheet is Sheet=>sheet!==undefined);
+ const legacyRaw=before.find(s=>s.sheetId===ids.legacyRawId&&s.title==='V52_EXPENSE_RAW');
+ const legacyDetail=before.find(s=>s.sheetId===ids.legacyDetailId&&s.title==='รายละเอียดการซื้อ');
+ const daily=before.find(s=>s.sheetId===ids.dailyId&&s.title==='รายวันต่อเนื่อง_แบบร่าง');
+ if(targets.length!==4||!targets.every(matchesPreparedTarget)||!legacyRaw||!legacyDetail||!daily||
+  [legacyRaw.rowCount,legacyDetail.rowCount].some(n=>n<2||n>4000)||legacyRaw.columnCount<18||legacyDetail.columnCount<20||
+  daily.rowCount<4||daily.rowCount>5000||daily.columnCount<29||!stable())return null;
+ const ranges=preparedTargets.map(t=>`${quote(t.title)}!A1:${t.lastColumn}${t.rowCount}`);
+ const formula=await read(p=>batchGetExactSheetValues(env,ranges,'FORMULA',p));
+ if(!stable())return null;
+ const effective=await read(p=>batchGetExactSheetValues(env,ranges,'EFFECTIVE',p));
+ if(!stable())return null;
+ const after=await metadata();
+ if(!stable()||!before.every(sheet=>sameSheet(sheet,after.find(s=>s.sheetId===sheet.sheetId)))||before.length!==after.length)return null;
+ const manifest=await preparedReportViewManifest({targets,legacyRawRows:legacyRaw.rowCount,legacyDetailRows:legacyDetail.rowCount,formula,effective});
+ return manifest&&await authorizeRead()?manifest:null;
 }
 
 /** Create the four NEW carrier/view tabs in one provider request. Existing

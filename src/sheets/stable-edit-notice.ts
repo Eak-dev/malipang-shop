@@ -2,7 +2,7 @@ import type {Env} from '../types';
 import type {ReviewRequestBudget} from './review-request-budget';
 import type {GoogleOAuthLease} from './google-auth';
 import {getGoogleAccessToken} from './google-auth';
-import {batchWriteValues,batchWriteContinuousNoticeValues,parseRetryAfterSeconds,retryIdempotentRead,SheetsHttpError,SheetsReadNetworkError} from './client';
+import {batchWriteValues,batchWriteContinuousNoticeValues,batchUpdateSpreadsheetWithReply,parseRetryAfterSeconds,retryIdempotentRead,SheetsHttpError,SheetsReadNetworkError} from './client';
 import {readSheetsBody} from './bounded-response';
 import {fetchWithTimeout} from '../shared/async';
 import {numberEnv} from '../shared/env';
@@ -20,9 +20,10 @@ function overlaps(a:Range,r:Record<string,unknown>):boolean{
  if(!integer(sr)||!integer(sc)||!integer(er)||!integer(ec)||sr>=er||sc>=ec)throw Error('STABLE_NOTICE_STRUCTURE');
  return a.row>=sr&&a.row<er&&a.column>=sc&&a.column<ec;
 }
-async function get(env:Env,path:string,budget?:ReviewRequestBudget,oauthLease?:GoogleOAuthLease):Promise<unknown>{
+async function get(env:Env,path:string,budget?:ReviewRequestBudget,oauthLease?:GoogleOAuthLease,authorizeRead?:()=>Promise<boolean>):Promise<unknown>{
  const token=await getGoogleAccessToken(env,budget,oauthLease),timeout=numberEnv(env.EXTERNAL_API_TIMEOUT_MS,15000);let deadline=0,res:Response;
- try{res=await retryIdempotentRead(()=>{oauthLease?.tokenFor(env);budget?.consumeRead();deadline=Date.now()+timeout;return fetchWithTimeout(`https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(env.GOOGLE_SPREADSHEET_ID)}${path}`,{headers:{authorization:`Bearer ${token}`},...(budget?{redirect:'manual' as RequestRedirect}:{})},timeout,'Stable notice read');},env.STABLE_SHEETS_PACING_ENABLED!=='true',true);}
+ try{res=await retryIdempotentRead(async()=>{if(authorizeRead&&!await authorizeRead())throw Error('SHEETS_READ_AUTHORITY_EXPIRED');
+  oauthLease?.tokenFor(env);budget?.consumeRead();deadline=Date.now()+timeout;return fetchWithTimeout(`https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(env.GOOGLE_SPREADSHEET_ID)}${path}`,{headers:{authorization:`Bearer ${token}`},...(budget?{redirect:'manual' as RequestRedirect}:{})},timeout,'Stable notice read');},env.STABLE_SHEETS_PACING_ENABLED!=='true',true);}
  catch(error){if(error instanceof TypeError)throw new SheetsReadNetworkError();throw error;}
  // Keep the HTTP status for diagnostics; the message stays a stable code.
  if(!res.ok){try{await Promise.race([res.body?.cancel().catch(()=>{}),new Promise<void>(resolve=>setTimeout(resolve,0))]);}catch{}throw new SheetsHttpError(res.status,'STABLE_NOTICE_READ',parseRetryAfterSeconds(res.headers.get('Retry-After')));}
@@ -39,13 +40,13 @@ function parseStructure(env:Env,x:Structure):[Range,Range]{
  for(const a of ranges){for(const r of sheet.merges||[])if(r.sheetId!==undefined&&r.sheetId!==p.sheetId||overlaps(a,r))throw Error('STABLE_NOTICE_STRUCTURE');for(const pRange of sheet.protectedRanges||[])if(!pRange.range||pRange.unprotectedRanges!==undefined||pRange.range.sheetId!==undefined&&pRange.range.sheetId!==p.sheetId||overlaps(a,pRange.range))throw Error('STABLE_NOTICE_STRUCTURE');}
  return ranges;
 }
-async function structure(env:Env,budget?:ReviewRequestBudget,oauthLease?:GoogleOAuthLease):Promise<[Range,Range]>{
+async function structure(env:Env,budget?:ReviewRequestBudget,oauthLease?:GoogleOAuthLease,authorizeRead?:()=>Promise<boolean>):Promise<[Range,Range]>{
  const query=new URLSearchParams({fields:structureFields});
- return parseStructure(env,await get(env,`?${query}`,budget,oauthLease) as Structure);
+ return parseStructure(env,await get(env,`?${query}`,budget,oauthLease,authorizeRead) as Structure);
 }
-async function snapshot(env:Env,budget?:ReviewRequestBudget,oauthLease?:GoogleOAuthLease):Promise<Snapshot>{
- const ranges=await structure(env,budget,oauthLease),query=new URLSearchParams({fields:'spreadsheetId,namedRanges(namedRangeId,name,range),sheets(properties(sheetId,title,gridProperties(rowCount,columnCount,frozenRowCount)),merges,protectedRanges,data(startRow,startColumn,rowData(values(userEnteredValue,userEnteredFormat,note,dataValidation,textFormatRuns,chipRuns))))'});for(const name of names)query.append('ranges',name);
- const x=await get(env,`?${query}`,budget,oauthLease) as Structure;
+async function snapshot(env:Env,budget?:ReviewRequestBudget,oauthLease?:GoogleOAuthLease,authorizeRead?:()=>Promise<boolean>):Promise<Snapshot>{
+ const ranges=await structure(env,budget,oauthLease,authorizeRead),query=new URLSearchParams({fields:'spreadsheetId,namedRanges(namedRangeId,name,range),sheets(properties(sheetId,title,gridProperties(rowCount,columnCount,frozenRowCount)),merges,protectedRanges,data(startRow,startColumn,rowData(values(userEnteredValue,userEnteredFormat,note,dataValidation,textFormatRuns,chipRuns))))'});for(const name of names)query.append('ranges',name);
+ const x=await get(env,`?${query}`,budget,oauthLease,authorizeRead) as Structure;
  const sheets=(x.sheets||[]).filter(s=>s.properties?.sheetId===ranges[0].sheetId&&s.properties.title===env.SHEET_EXPENSE_DAILY);if(x.spreadsheetId!==env.GOOGLE_SPREADSHEET_ID||sheets.length!==1||!Array.isArray(sheets[0]!.data))throw Error('STABLE_NOTICE_READ');
  const cells=ranges.map(range=>{const found=sheets[0]!.data!.filter(d=>(d.startRow??0)===range.row&&(d.startColumn??0)===range.column);if(found.length!==1||found[0]!.rowData&&found[0]!.rowData!.length>1||found[0]!.rowData?.[0]?.values&&found[0]!.rowData![0]!.values!.length>1)throw Error('STABLE_NOTICE_READ');const c=found[0]!.rowData?.[0]?.values?.[0]??{};return{value:c.userEnteredValue??null,note:c.note??null,validation:c.dataValidation??null,format:c.userEnteredFormat??null,textRuns:c.textFormatRuns??null,chips:c.chipRuns??null};}) as [Cell,Cell];
  if(encode(ranges)!==encode(parseStructure(env,x))||cells.some(c=>c.note!==null||c.validation!==null||c.textRuns!==null&&encode(c.textRuns)!=='[]'||c.chips!==null&&encode(c.chips)!=='[]'))throw Error('STABLE_NOTICE_CHANGED');return{ranges,cells};
@@ -53,6 +54,17 @@ async function snapshot(env:Env,budget?:ReviewRequestBudget,oauthLease?:GoogleOA
 const syncingReady=(value:string|null):boolean=>typeof value==='string'&&/^พร้อมแก้ไข • กำลังซิงก์(?: • มีรายการรอตรวจ)? • รหัส [a-f0-9]{32}$/u.test(value);
 function text(cell:Cell):string|null{if(cell.value===null)return null;const value=cell.value as {stringValue?:unknown};if(typeof value!=='object'||Array.isArray(value)||Object.keys(value).length!==1||typeof value.stringValue!=='string')throw Error('STABLE_NOTICE_CELL');return value.stringValue;}
 function stamp():string{const parts=new Intl.DateTimeFormat('en-GB',{timeZone:'Asia/Bangkok',year:'numeric',month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',second:'2-digit',hourCycle:'h23'}).formatToParts(new Date()),value=(type:string)=>parts.find(p=>p.type===type)?.value;return `${value('year')}-${value('month')}-${value('day')} ${value('hour')}:${value('minute')}:${value('second')}`;}
+export {stamp as stableNoticeTimestamp};
+
+export function stableNoticeCompareAndSwapRequests(sheetId:number,previous:readonly [string,string],next:readonly [string,string]){
+ return [1,2].map((column,index)=>({findReplace:{range:{sheetId,startRowIndex:0,endRowIndex:1,startColumnIndex:column,endColumnIndex:column+1},
+  find:previous[index]!,replacement:next[index]!,matchCase:true,matchEntireCell:true,searchByRegex:false,includeFormulas:false}}));
+}
+
+export function stableNoticeCompareAndSwapAcknowledged(reply:unknown):boolean{
+ const replies=reply&&typeof reply==='object'?(reply as {replies?:Array<{findReplace?:{valuesChanged?:unknown;occurrencesChanged?:unknown}}>}).replies:undefined;
+ return Array.isArray(replies)&&replies.length===2&&replies.every(row=>row?.findReplace?.valuesChanged===1&&row.findReplace.occurrencesChanged===1);
+}
 const unchanged=(a:Snapshot,b:Snapshot)=>encode(a.ranges)===encode(b.ranges)&&a.cells.every((c,i)=>encode(c.format)===encode(b.cells[i]!.format)&&c.note===b.cells[i]!.note&&c.validation===b.cells[i]!.validation&&encode(c.textRuns)===encode(b.cells[i]!.textRuns)&&encode(c.chips)===encode(b.cells[i]!.chips));
 const identity=(x:Snapshot)=>encode([x.ranges[0].sheetId,x.ranges[0].namedRangeId,x.ranges[1].namedRangeId]);
 async function claim(env:Env,token:string):Promise<{notice_stamp:string|null;notice_identity:string|null}|null>{return env.DB.prepare("SELECT notice_stamp,notice_identity FROM stable_workbook_claims WHERE spreadsheet_id=? AND operation_token=? AND state='HELD'").bind(env.GOOGLE_SPREADSHEET_ID,token).first<{notice_stamp:string|null;notice_identity:string|null}>();}
@@ -72,8 +84,8 @@ async function noticeStyleDigest(x:Snapshot):Promise<string>{
  const digest=await crypto.subtle.digest('SHA-256',new TextEncoder().encode(JSON.stringify(styles)));
  return Array.from(new Uint8Array(digest),b=>b.toString(16).padStart(2,'0')).join('');
 }
-const originalNoticeCells=(x:Snapshot)=>x.ranges[0].sheetId===1815870717&&x.ranges[0].row===0&&x.ranges[0].column===1&&
- x.ranges[1].sheetId===1815870717&&x.ranges[1].row===0&&x.ranges[1].column===2;
+const originalNoticeCells=(x:Snapshot,sheetId=1815870717)=>x.ranges[0].sheetId===sheetId&&x.ranges[0].row===0&&x.ranges[0].column===1&&
+ x.ranges[1].sheetId===sheetId&&x.ranges[1].row===0&&x.ranges[1].column===2;
 
 /** Read an unrecorded pause only at the original cells and within the exact
  * claim/acquisition window. The caller still owns the D1 admission guard. */
@@ -89,52 +101,90 @@ export async function readOriginalPauseInWindow(env:Env,earliest:string,latest:s
 }
 
 /** Sanitized read-only G6b evidence. Never returns sheet values or identifiers. */
-export async function stableNoticeStyleFingerprint(env:Env,identityValue:string,expectedStatus:string,expectedTime:string,budget?:ReviewRequestBudget,strict=false):Promise<string|null>{
+export async function stableNoticeStyleFingerprint(env:Env,identityValue:string,expectedStatus:string,expectedTime:string,budget?:ReviewRequestBudget,strict=false,noticeSheetId?:number,authorizeRead?:()=>Promise<boolean>,oauthLease?:GoogleOAuthLease):Promise<string|null>{
  try{
-  const db=env.DB,initial=scope(env),x=await snapshot(env,budget);
+  const db=env.DB,initial=scope(env),x=await snapshot(env,budget,oauthLease,authorizeRead);
   // The G6b operator writes the existing รายวัน B1:C1 explicitly.  A named
   // range may move while retaining its ID; do not attest a different location.
-  if(env.DB!==db||scope(env)!==initial||identity(x)!==identityValue||!originalNoticeCells(x)||text(x.cells[0])!==expectedStatus||text(x.cells[1])!==expectedTime)return null;
+  if(env.DB!==db||scope(env)!==initial||identity(x)!==identityValue||!originalNoticeCells(x,noticeSheetId)||text(x.cells[0])!==expectedStatus||text(x.cells[1])!==expectedTime)return null;
   const digest=await noticeStyleDigest(x);
   return env.DB===db&&scope(env)===initial?digest:null;
  }catch(error){if(strict)throw error;return null;}
 }
 export type StablePauseDispatch = {beforeDigest:string;postimageDigest:string;stamp:string;identity:string};
-export async function beginStableNotice(env:Env,token:string,wait:(ms:number)=>Promise<void>=ms=>new Promise(resolve=>setTimeout(resolve,ms)),onMutationAuthorized:()=>void|Promise<void>=()=>{},boundedMutation=false,budget?:ReviewRequestBudget,allowPacedReadbackRetry=false,
- onPauseMutationAuthorized?:(observation:StablePauseDispatch)=>Promise<void>):Promise<void>{
+export type ScopedNoticeAuthority={sheetId:number;authorize:()=>Promise<boolean>;authorizeMutation?:()=>Promise<boolean>;
+ expectedReady?:{stamp:string;identity:string;style:string}};
+export type VerifiedPause={stamp:string;identity:string};
+export async function beginStableNotice(env:Env,token:string,wait:(ms:number)=>Promise<void>=ms=>new Promise(resolve=>setTimeout(resolve,ms)),onMutationAuthorized:()=>void|Promise<void>=()=>{},boundedMutation=false,budget?:ReviewRequestBudget,authorityOrRetry?:ScopedNoticeAuthority|boolean,
+ onPauseMutationAuthorized?:(observation:StablePauseDispatch)=>Promise<void>):Promise<VerifiedPause|void>{
+ const authority=typeof authorityOrRetry==='object'?authorityOrRetry:undefined;
+ const allowPacedReadbackRetry=authorityOrRetry===true;
  // The pre-image is read inside the dispatch fence, after authentication, so
  // a single read both proves the ready state and guards the write.
  const db=env.DB,initial=scope(env),stable=()=>env.DB===db&&scope(env)===initial,seen:{before?:Snapshot}={},time=stamp();
+ const scoped=()=>stable()&&env.STABLE_SHEETS_PACING_ENABLED==='true';
+ const allowed=async()=>scoped()&&await (authority?.authorize()??false)&&scoped();
+ const verifyAuthority=async(mutation=false)=>{
+  const permit=mutation?authority?.authorizeMutation:undefined;
+  if(authority&&(!boundedMutation||env.STABLE_SHEETS_PACING_ENABLED!=='true'||!integer(authority.sheetId)||
+    !(permit?scoped()&&await permit()&&scoped():await allowed())))throw Error('STABLE_NOTICE_AUTHORITY_EXPIRED');
+ };
+ const read=async()=>{
+  if(authority)await verifyAuthority();
+  return snapshot(env,budget,undefined,authority?allowed:undefined);
+ };
+ if(authority)await verifyAuthority();
  if(budget&&(!boundedMutation||budget.remaining<9||!budget.reservePost(5)))throw Error('STABLE_NOTICE_BUDGET');
  if(budget&&!budget.reserveMutation()){budget.releasePost();throw Error('STABLE_NOTICE_BUDGET');}
- const beforeDispatch=async()=>{const latest=await snapshot(env,budget),prior=text(latest.cells[0]),priorTime=text(latest.cells[1]);if(!stable()||!await claim(env,token)||!stable()||!(prior===null||prior==='พร้อมแก้ไข'||prior==='พร้อมแก้ไข • มีรายการรอตรวจ'||prior==='พร้อมแก้ไข • กำลังซิงก์'||prior==='พร้อมแก้ไข • กำลังซิงก์ • มีรายการรอตรวจ'||syncingReady(prior))||prior===null&&priorTime!==null)throw Error('STABLE_NOTICE_PREIMAGE');seen.before=latest;await onMutationAuthorized();
- if(onPauseMutationAuthorized){
+ const beforeDispatch=async()=>{const latest=await read(),prior=text(latest.cells[0]),priorTime=text(latest.cells[1]);if(!stable()||!await claim(env,token)||!stable()||authority&&!originalNoticeCells(latest,authority.sheetId)||!(prior===null||prior==='พร้อมแก้ไข'||prior==='พร้อมแก้ไข • มีรายการรอตรวจ'||prior==='พร้อมแก้ไข • กำลังซิงก์'||prior==='พร้อมแก้ไข • กำลังซิงก์ • มีรายการรอตรวจ'||syncingReady(prior))||prior===null&&priorTime!==null)throw Error('STABLE_NOTICE_PREIMAGE');const expected=authority?.expectedReady;
+  if(expected&&(prior!=='พร้อมแก้ไข'||priorTime!==expected.stamp||identity(latest)!==expected.identity||
+   await noticeStyleDigest(latest)!==expected.style))throw Error('STABLE_NOTICE_PREIMAGE');
+  seen.before=latest;await onMutationAuthorized(); if(onPauseMutationAuthorized){
   await onPauseMutationAuthorized({
    beforeDigest:await stableNoticePostimageDigest(latest),postimageDigest:await plannedStableNoticeDigest(latest,'พักแก้ไฟล์',time),
    stamp:time,identity:identity(latest)
   });
   if(!stable())throw Error('STABLE_NOTICE_CHANGED');
- }};
- try{if(boundedMutation)await batchWriteContinuousNoticeValues(env,[{range:names[0],values:[['พักแก้ไฟล์']]},{range:names[1],values:[[time]]}],beforeDispatch,budget);else await batchWriteValues(env,[{range:names[0],values:[['พักแก้ไฟล์']]},{range:names[1],values:[[time]]}],beforeDispatch);}finally{budget?.releaseMutation();budget?.releasePost();}
+ }
+  if(authority)await verifyAuthority(true);};
+ try{
+  if(authority){
+   // The provider resolves named ranges when executing a request. Give this
+   // scoped mutation its original tab and cells even if an alias moves.
+   const range={sheetId:authority.sheetId,startRowIndex:0,endRowIndex:1,startColumnIndex:1,endColumnIndex:3};
+   const values=['พักแก้ไฟล์',time].map(stringValue=>({userEnteredValue:{stringValue}}));
+   const result=await batchUpdateSpreadsheetWithReply(env,[{updateCells:{range,rows:[{values}],fields:'userEnteredValue'}}],beforeDispatch,budget);
+   const replies=(result as {replies?:unknown[]}|null)?.replies;
+   if(!Array.isArray(replies)||replies.length!==1)throw Error('STABLE_NOTICE_UNVERIFIED');
+  }else if(boundedMutation)await batchWriteContinuousNoticeValues(env,[{range:names[0],values:[['พักแก้ไฟล์']]},{range:names[1],values:[[time]]}],beforeDispatch,budget);
+  else await batchWriteValues(env,[{range:names[0],values:[['พักแก้ไฟล์']]},{range:names[1],values:[[time]]}],beforeDispatch);
+ }finally{budget?.releaseMutation();budget?.releasePost();}
  // A successful pause POST may exhaust Google's read quota for this window.
  // Keep the same claim and retry only the post-write GET after one cooldown.
  const pacedReadback=()=>stable()&&env.STABLE_SHEETS_PACING_ENABLED==='true'&&env.STABLE_RECOVERY_GATE_ENABLED==='false';
  let after:Snapshot;
- try{after=await snapshot(env,budget);}
+ try{after=await read();}
  catch(error){
   if(!allowPacedReadbackRetry||!boundedMutation||!pacedReadback()||
      !(error instanceof SheetsHttpError)||error.status!==429||(error.retryAfterSeconds??0)>65||
      (budget&&budget.remaining<5)||!await claim(env,token))throw error;
   await wait(65_000);
   if(!pacedReadback()||!await claim(env,token)||!pacedReadback())throw Error('STABLE_NOTICE_UNVERIFIED');
-  after=await snapshot(env,budget);
+  after=await read();
  }
  const before=seen.before;if(!before||!stable()||!unchanged(before,after)||text(after.cells[0])!=='พักแก้ไฟล์'||text(after.cells[1])!==time)throw Error('STABLE_NOTICE_UNVERIFIED');
+ if(authority)await verifyAuthority();
  const saved=await env.DB.prepare("UPDATE stable_workbook_claims SET notice_stamp=?,notice_identity=?,updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE spreadsheet_id=? AND operation_token=? AND state='HELD' AND notice_stamp IS NULL AND notice_identity IS NULL").bind(time,identity(after),env.GOOGLE_SPREADSHEET_ID,token).run();if(saved.success!==true||Number(saved.meta?.changes)!==1)throw Error('STABLE_NOTICE_UNCERTAIN');
  await wait(15000);
  if(!stable()||!(await claim(env,token))||!stable())throw Error('STABLE_NOTICE_UNVERIFIED');
  let paused=false;
- try{paused=await stableNoticePaused(env,time,identity(after),budget,undefined,true);}
+ try{
+  if(authority){
+   const quiet=await read();
+   await verifyAuthority();
+   paused=unchanged(after,quiet)&&text(quiet.cells[0])==='พักแก้ไฟล์'&&text(quiet.cells[1])===time;
+  }else paused=await stableNoticePaused(env,time,identity(after),budget,undefined,true);
+ }
  catch(error){
   console.error('stable-notice-quiet-check',{result:stableFaultReason(error)});
   throw Error('STABLE_NOTICE_UNVERIFIED');
@@ -143,6 +193,7 @@ export async function beginStableNotice(env:Env,token:string,wait:(ms:number)=>P
   console.error('stable-notice-quiet-check',{result:paused?'SCOPE_CHANGED':'PAUSE_MISMATCH'});
   throw Error('STABLE_NOTICE_UNVERIFIED');
  }
+ if(authority)return {stamp:time,identity:identity(after)};
 }
 async function stableNoticePostimageDigest(x:Snapshot):Promise<string>{
  const bytes=await crypto.subtle.digest('SHA-256',new TextEncoder().encode(JSON.stringify(['MALIPANG_NOTICE_POSTIMAGE_V1',x])));

@@ -1,6 +1,7 @@
 import {continuousSheetsReadPolicy,type ContinuousSheetsReadPolicy} from './client';
+import {withProviderReadAuthority} from './approved-sheet-read';
 import type {Env,SheetsSyncJob} from '../types';
-import {batchGetSheetEffectiveSerialValues,batchGetSheetFormulaValues,getSheetGridInfo} from './client';
+import {batchGetSheetEffectiveSerialValues,batchGetSheetFormulaValues,getSheetGridInfo,getSpreadsheetSheetProperties} from './client';
 import {columnName} from './daily-expense';
 import {readLegacyDailyCoverage} from './legacy-daily-coverage';
 import {verifyMixedDailyAccounting,type DailyPublicationAccountingEvidence} from './mixed-daily-accounting';
@@ -36,11 +37,31 @@ export async function verifyStableCancellationFinal(env:Env,job:SheetsSyncJob,pr
  for(const p of projections){const w=writeIndex.get(JSON.stringify([p.entity_id,p.projection]))!;if(p.state!=='VERIFIED'||p.source_version!==job.entityVersion-1||w.state!=='VERIFIED'||w.cancellation_version!==job.entityVersion||w.previous_version!==p.source_version||!/^[0-9a-f]{64}$/.test(w.preimage_digest))throw Error('CANCEL_FINAL_JOURNAL');}
  const daily=projections.filter(p=>p.projection==='DAILY');if(daily.length!==1||daily[0]!.entity_id!==job.entityKey)throw Error('CANCEL_FINAL_DAILY');
  const names=[...new Set(projections.map(p=>p.sheet_name))];if(names.length>3||names.some(x=>!x))throw Error('CANCEL_FINAL_TARGET');
- const grids=snapshots?names.map(n=>{const s=snapshots.before.metadata.find(x=>x.title===n);if(!s)throw Error('CANCEL_FINAL_GRID');return{sheetId:s.sheetId,rowCount:s.rowCount,columnCount:s.columnCount};}):await Promise.all(names.map(n=>getSheetGridInfo(env,n,policy)));
+ const read=<T>(operation:(approved:ContinuousSheetsReadPolicy)=>Promise<T>)=>withProviderReadAuthority(env,policy,operation);
+ const readGrid=(name:string)=>read(approved=>getSheetGridInfo(env,name,approved));
+ const readGrids=async()=>{
+  if(!policy.authorizeRead)return Promise.all(names.map(readGrid));
+  // Pin all target grids in one workbook-identified provider response.
+  const sheets=await read(approved=>getSpreadsheetSheetProperties(env,approved));
+  return names.map(name=>{
+   const sheet=sheets.find(entry=>entry.title===name);
+   if(!sheet)throw Error('CANCEL_FINAL_GRID');
+   return {sheetId:sheet.sheetId,rowCount:sheet.rowCount,columnCount:sheet.columnCount};
+  });
+ };
+ const grids=snapshots?names.map(n=>{const s=snapshots.before.metadata.find(x=>x.title===n);if(!s)throw Error('CANCEL_FINAL_GRID');return{sheetId:s.sheetId,rowCount:s.rowCount,columnCount:s.columnCount};}):await readGrids();
  if(grids.some(g=>g.rowCount>5000||g.columnCount>100)||new Set(grids.map(g=>g.sheetId)).size!==names.length)throw Error('CANCEL_FINAL_GRID');
  for(const p of projections)if(grids[names.indexOf(p.sheet_name)]?.sheetId!==p.sheet_id)throw Error('CANCEL_FINAL_GRID');
  const ranges=names.map((name,i)=>`'${name.replace(/'/g,"''")}'!A1:${columnName(grids[i]!.columnCount)}${grids[i]!.rowCount}`);
- const take=async(group?:PublicationBatchSnapshot):Promise<Snapshot[]>=>{const f=group?grids.map(g=>publicationSnapshotRange(group,g.sheetId,1,g.rowCount,1,g.columnCount,'FORMULA')):await batchGetSheetFormulaValues(env,ranges,policy),e=group?grids.map(g=>publicationSnapshotRange(group,g.sheetId,1,g.rowCount,1,g.columnCount,'EFFECTIVE')):await batchGetSheetEffectiveSerialValues(env,ranges,policy),after=group?names.map(n=>{const s=group.metadata.find(x=>x.title===n);return s?{sheetId:s.sheetId,rowCount:s.rowCount,columnCount:s.columnCount}:null;}):await Promise.all(names.map(n=>getSheetGridInfo(env,n,policy)));if(env.DB!==db||env.GOOGLE_SPREADSHEET_ID!==book||f.length!==names.length||e.length!==names.length||JSON.stringify(grids)!==JSON.stringify(after)||f.some((rows,i)=>rows.length>grids[i]!.rowCount||rows.some(r=>!Array.isArray(r)||r.length>grids[i]!.columnCount))||e.some((rows,i)=>rows.length>grids[i]!.rowCount||rows.some(r=>!Array.isArray(r)||r.length>grids[i]!.columnCount)))throw Error('CANCEL_FINAL_READ');return names.map((_,i)=>({formula:f[i]!,effective:e[i]!}));};
+ const take=async(group?:PublicationBatchSnapshot):Promise<Snapshot[]>=>{
+  const f=group?grids.map(g=>publicationSnapshotRange(group,g.sheetId,1,g.rowCount,1,g.columnCount,'FORMULA')):
+   await read(approved=>batchGetSheetFormulaValues(env,ranges,approved));
+  const e=group?grids.map(g=>publicationSnapshotRange(group,g.sheetId,1,g.rowCount,1,g.columnCount,'EFFECTIVE')):
+   await read(approved=>batchGetSheetEffectiveSerialValues(env,ranges,approved));
+  const after=group?names.map(n=>{const s=group.metadata.find(x=>x.title===n);return s?{sheetId:s.sheetId,rowCount:s.rowCount,columnCount:s.columnCount}:null;}):await readGrids();
+  if(env.DB!==db||env.GOOGLE_SPREADSHEET_ID!==book||f.length!==names.length||e.length!==names.length||JSON.stringify(grids)!==JSON.stringify(after)||f.some((rows,i)=>rows.length>grids[i]!.rowCount||rows.some(r=>!Array.isArray(r)||r.length>grids[i]!.columnCount))||e.some((rows,i)=>rows.length>grids[i]!.rowCount||rows.some(r=>!Array.isArray(r)||r.length>grids[i]!.columnCount)))throw Error('CANCEL_FINAL_READ');
+  return names.map((_,i)=>({formula:f[i]!,effective:e[i]!}));
+ };
  const before=await take(snapshots?.before);
  const dailyWrite=writeIndex.get(JSON.stringify([job.entityKey,'DAILY']))!;
  const meta=await db.prepare(`SELECT m.sheet_id,m.sheet_name,m.posting_year,m.posting_month FROM stable_daily_cancellation_metadata m WHERE m.spreadsheet_id=? AND m.entity_type='EXPENSE' AND m.entity_id=? AND m.projection='DAILY' AND m.cancellation_version=? AND m.operation_token=?`).bind(book,job.entityKey,job.entityVersion,dailyWrite.operation_token).first<{sheet_id:number;sheet_name:string;posting_year:number;posting_month:number}>();

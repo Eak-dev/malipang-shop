@@ -128,6 +128,37 @@ async function fixture(preCutover=false,createAdmission=true,claim='claim',inclu
  return {...h,job,source,legacy,legacyNeighbor,claim,realBatchUpdate:saved.batchUpdateSpreadsheetWithReply,formula:()=>f,effective:()=>e,rawFormula:()=>rawF,rawEffective:()=>rawE,detailFormula:()=>detailF,detailEffective:()=>detailE,writes:()=>writes,setMode:x=>{mode=x;},async run(){return insertDailyExpenseUnderClaim(h.env,job,'lease',claim,source,dailySheet,2);},close(){Object.assign(client,saved);route.continuousDailyTarget=originalRoute;claimApi.stableWorkbookClaimOwned=originalOwned;coverage.readLegacyDailyCoverage=originalCoverage;h.close();}};
 }
 
+test('scoped UAT origin retains the original DAILY evidence when the accepted response is held before readback',async t=>{
+ const h=await fixture(),{ReviewRequestBudget}=require('../dist/sheets/review-request-budget.js');
+ try{
+  h.env.APP_ENV='uat';h.env.STABLE_SHEETS_PACING_ENABLED='true';
+  t.mock.method(googleAuth,'createGoogleOAuthLease',async()=>({tokenFor(){return 'synthetic';}}));
+  let accepted=0;
+  const authority={authorize:async()=>true,intentGuard:h.DB.prepare('SELECT 1 AS ok'),
+   accepted:async()=>{assert.equal(h.writes(),1);accepted++;}};
+  await assert.rejects(insertDailyExpenseUnderClaim(h.env,h.job,'lease',h.claim,h.source,'draft',2,undefined,
+   new ReviewRequestBudget(36,'invocation'),authority),/INSERT_DAILY_SNAPSHOT_UNVERIFIED/);
+  assert.equal(accepted,1);assert.equal(h.writes(),1);
+  assert.equal(h.sqlite.prepare("SELECT state FROM stable_projection_writes WHERE projection='DAILY'").get().state,'IN_FLIGHT');
+  assert.equal(h.sqlite.prepare("SELECT count(*) AS n FROM stable_expense_projection_preimages").get().n,0);
+ }finally{h.close();}
+});
+
+test('scoped UAT DAILY rejects a changed named pause after journal reservation without sending',async t=>{
+ const h=await fixture(),{ReviewRequestBudget}=require('../dist/sheets/review-request-budget.js');
+ try{
+  h.env.APP_ENV='uat';h.env.STABLE_SHEETS_PACING_ENABLED='true';
+  t.mock.method(googleAuth,'createGoogleOAuthLease',async()=>({tokenFor(){return 'synthetic';}}));
+  const pause=async()=>h.sqlite.prepare("SELECT count(*) AS n FROM stable_projection_writes WHERE state='IN_FLIGHT'").get().n===0;
+  await assert.rejects(insertDailyExpenseUnderClaim(h.env,h.job,'lease',h.claim,h.source,'draft',2,undefined,
+   new ReviewRequestBudget(48,'invocation'),{authorize:async()=>true,ownsPause:pause,
+    authorizeDispatch:async()=>true,intentGuard:h.DB.prepare('SELECT 1 AS ok'),accepted:async()=>assert.fail('POST accepted')}),
+   /INSERT_DAILY_PRE_DISPATCH_CHANGED/);
+  assert.equal(h.writes(),0);
+  assert.equal(h.sqlite.prepare("SELECT state FROM stable_projection_writes WHERE projection='DAILY'").get().state,'IN_FLIGHT');
+ }finally{h.close();}
+});
+
 test('monthly operator projects one record without replaying original incident or changing business data',async t=>{
  t.mock.timers.enable({apis:['Date'],now:new Date('2026-11-21T12:00:00.000Z')});
  for(const mode of ['ok','lost-provider','post-tamper','unrelated-before','incident-child','multi']){const h=await fixture(false,true,'claim-token-recovery',false,'รายวันต่อเนื่อง_แบบร่าง'),originalRead=client.readMonthlyReportGrid,originalInfo=client.getSheetGridInfo,originalPost=client.batchUpdateSpreadsheetWithReply,originalNotice=notice.stableNoticePaused,originalLease=googleAuth.createGoogleOAuthLease;let posts=0;try{
@@ -1787,6 +1818,61 @@ async function failedDailyProbeFixture(dailySheet,pilotJobId){
   return h;
  }catch(error){h.close();throw error;}
 }
+
+test('scoped exact DAILY proof accepts both writer grid shapes and rejects extra growth', async t=>{
+ const daily='รายวันต่อเนื่อง_แบบร่าง',version='aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee';
+ const {operateExactDailySettlement}=require('../dist/admin/exact-daily-settlement.js');
+ t.mock.method(googleAuth,'createGoogleOAuthLease',async()=>({tokenFor:()=> 'synthetic-sheets-token'}));
+ for(const growth of [1,2,3]){
+  const h=await failedDailyProbeFixture(daily),oldStyle=notice.stableNoticeStyleFingerprint;
+  try{
+   Object.assign(h.env,{CF_VERSION_METADATA:{id:version},EXACT_DAILY_SETTLEMENT_ENABLED:'true',
+    STABLE_RECOVERY_GATE_ENABLED:'true',STABLE_SHEETS_PACING_ENABLED:'true'});
+   notice.stableNoticeStyleFingerprint=async()=> 'a'.repeat(64);
+   const row=await readFailedDailyIncidentEvidence(h.env);
+   assert.ok(row);
+   assert.equal(h.formula().length,row.before_rows+1);
+   for(let extra=1;extra<growth;extra++){h.formula().push([]);h.effective().push([]);}
+   const request={action:'PROBE',fingerprint:await failedDailyIncidentFingerprint(row)};
+   const restriction={expenseId:row.entity_id,jobId:row.job_id,noticeSheetId:1,valid:()=>true,
+    authorizeProvider:async()=>true,settlementGuards:[]};
+   const result=await operateExactDailySettlement(h.env,request,version,restriction);
+   assert.equal(result.outcome,growth===3?'HELD':'MATCHED',JSON.stringify(result));
+   if(growth===1){
+    const standard=await operateExactDailySettlement(h.env,request,version);
+    assert.equal(standard.outcome,'HELD');
+    assert.equal(standard.stage,'GRID');
+   }
+   assert.equal(h.writes(),1);
+  }finally{notice.stableNoticeStyleFingerprint=oldStyle;h.close();}
+ }
+});
+
+test('scoped exact DAILY proof checks authority again after OAuth and before the grid request',async t=>{
+ const daily='รายวันต่อเนื่อง_แบบร่าง',version='aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee';
+ const h=await failedDailyProbeFixture(daily);
+ let approved=true;
+ try{
+  Object.assign(h.env,{CF_VERSION_METADATA:{id:version},EXACT_DAILY_SETTLEMENT_ENABLED:'true',
+   STABLE_RECOVERY_GATE_ENABLED:'true',STABLE_SHEETS_PACING_ENABLED:'true'});
+  t.mock.method(notice,'stableNoticeStyleFingerprint',async()=> 'a'.repeat(64));
+  const auth=t.mock.method(googleAuth,'createGoogleOAuthLease',async()=>{
+   approved=false;
+   return {tokenFor:()=> 'synthetic-sheets-token'};
+  });
+  const grid=t.mock.method(client,'getSheetGridInfo');
+  const row=await readFailedDailyIncidentEvidence(h.env);
+  assert.ok(row);
+  const result=await operateExactDailySettlement(h.env,{action:'PROBE',fingerprint:await failedDailyIncidentFingerprint(row)},version,{
+   expenseId:row.entity_id,jobId:row.job_id,noticeSheetId:1,valid:()=>true,
+   authorizeProvider:async()=>approved,settlementGuards:[],
+  });
+  assert.equal(result.outcome,'HELD');
+  assert.equal(result.stage,'GRID');
+  assert.equal(auth.mock.callCount(),1);
+  assert.equal(grid.mock.callCount(),0);
+ }finally{h.close();}
+});
 
 function seedPilotCutoverPrerequisites(sqlite){
  sqlite.exec(`INSERT INTO continuous_cutover_operator(spreadsheet_id,operation_token,origin,state,created_at,updated_at) VALUES('book','claim-token-recovery','NEW','STARTING','now','now');

@@ -77,7 +77,7 @@ export async function failedDailyIncidentFingerprint(e:FailedDailyIncidentEviden
  const digest=await crypto.subtle.digest('SHA-256',new TextEncoder().encode(JSON.stringify(values)));
  return Array.from(new Uint8Array(digest),v=>v.toString(16).padStart(2,'0')).join('');
 }
-export async function readFailedDailyIncidentEvidence(env:Env,fingerprint?:string):Promise<FailedDailyIncidentEvidence|null>{
+export async function readFailedDailyIncidentEvidence(env:Pick<Env,'DB'|'GOOGLE_SPREADSHEET_ID'>,fingerprint?:string):Promise<FailedDailyIncidentEvidence|null>{
  const db=env.DB,book=env.GOOGLE_SPREADSHEET_ID;if(!book||(fingerprint!==undefined&&!/^[0-9a-f]{64}$/.test(fingerprint)))return null;
  const rows=await db.prepare(DAILY_FAILED_INCIDENT_EVIDENCE_SQL).bind(book).all<FailedDailyIncidentEvidence>();
  if(env.DB!==db||env.GOOGLE_SPREADSHEET_ID!==book||rows.success!==true||rows.results?.length!==1)return null;

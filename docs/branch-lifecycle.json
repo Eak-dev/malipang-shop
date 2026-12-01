@@ -76,15 +76,6 @@
       "reason": "Reuse the pacing parity cases in both test profiles while retaining separate processes and candidate-only retry cases. DEV_OWNED scope for a separate test-tooling PR."
     },
     {
-      "issue": 296,
-      "title": "Recover the normal expense held before its first DETAIL write",
-      "mode": "MANAGED",
-      "primary_branch": "codex/issue296-detail-preflight",
-      "target_branch": "main",
-      "coordination_chat": "MaliPang #348 ปิดผลรอบ D1 และทดสอบร่วม #296",
-      "reason": "Owner-approved DEV_OWNED repair for the single December 1 12:16 ICT expense. Separate approval governs merge and Production recovery."
-    },
-    {
       "issue": 299,
       "title": "Gated migrate/deploy/rollback_worker workflow for the #296 release",
       "mode": "MANAGED",
@@ -172,16 +163,41 @@
       "scope": "remote",
       "source": "canonical-github",
       "branch": "codex/issue296-detail-preflight",
-      "source_sha": "e2fd05b3897d2634a19eb2ed521d923bcbebd569",
+      "source_sha": "74c184de447f387f7436eead0b1cf72fc4f030f0",
       "issues": [
         296
       ],
       "pull_requests": [
         403
       ],
-      "status": "ACTIVE",
-      "observed_at": "2026-12-01T09:31:30Z",
-      "reason": "Observed PR #403 head before synchronizing with canonical main. This snapshot records the remote ref before the synchronization commit."
+      "status": "DELETE_READY",
+      "observed_at": "2026-12-01T12:06:26.772Z",
+      "reason": "Owner approved deletion of this GitHub ref after integration and verified backup. The local branch and its worktree are retained.",
+      "active_writer": false,
+      "uncommitted_work": false,
+      "readiness": {
+        "source_sha": "74c184de447f387f7436eead0b1cf72fc4f030f0",
+        "target_sha": "f97f90b3fe6ccebeb0a2377aa77d94208a3dbd89",
+        "target_branch": "main",
+        "checked_by": "Codex, Issue #296 branch cleanup",
+        "checked_at": "2026-12-01T12:06:26.772Z",
+        "integration_verified": true,
+        "integration_evidence": "https://github.com/Eak-dev/malipang-shop/pull/403 squash-merged; exact source and target trees both e49309bbdcb483195a611434c85acf2fac385bdb.",
+        "target_pushed": true,
+        "checks_passed": true,
+        "checks_evidence": "https://github.com/Eak-dev/malipang-shop/actions/runs/46620223839 passed on the exact main commit, including release-schema checks and the Wrangler dry run.",
+        "worktrees_clear": true,
+        "worktree_evidence": "PR author handed off completed work and retained the source checkout. Its exact HEAD matched the remote and Git reported no tracked or untracked changes. The local branch and worktree are outside the deletion scope.",
+        "dependencies_clear": true,
+        "dependency_evidence": "Live open PR inventory found no use as a head or base. In the fetched GitHub heads only the candidate contains its exact source commit.",
+        "external_refs_reviewed": true,
+        "external_refs_evidence": "No branch references in canonical workflows or scripts, active branch runs, GitHub repository hooks, release targets or tags pointing to the source. The production environment targets main. The two MaliPang Workers have no Builds triggers, and no connected Cloudflare Pages project names the branch.",
+        "backup": {
+          "source_sha": "74c184de447f387f7436eead0b1cf72fc4f030f0",
+          "verified": true,
+          "reference": "private:issue296-pr403-74c184d.gCSu4N; git bundle SHA-256 1e7009f65dab731c787471b967ee62c1732af48df4f9de82917459b74f66ac03; exact ref independently restored and checked with git fsck."
+        }
+      }
     },
     {
       "scope": "remote",

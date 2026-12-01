@@ -8574,14 +8574,16 @@
       "scope": "remote",
       "source": "canonical-github",
       "branch": "codex/fix-payroll-sheet-row-408",
-      "source_sha": "38021700a9810c5b5da2081fef8f1c79b8873cf1",
+      "source_sha": "3340260ee2e0adb995a2acaf5d8753728d0dc089",
       "issues": [
         408
       ],
-      "pull_requests": [],
+      "pull_requests": [
+        411
+      ],
       "status": "ACTIVE",
-      "observed_at": "2026-12-01T12:58:14Z",
-      "reason": "Code tip verified on origin before the registry commit and draft PR. Production activation is separate."
+      "observed_at": "2026-12-01T13:13:53Z",
+      "reason": "Observed on origin after the probe compatibility follow-up for draft PR #411. This is the code tip before this registry update."
     }
   ],
   "canonical_main_observed_at": "2026-12-01T09:31:30Z",

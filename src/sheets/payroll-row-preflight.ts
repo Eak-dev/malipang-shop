@@ -1,7 +1,7 @@
 import type { Env, SheetsSyncJob } from "../types";
 import { queueRetryDelaySeconds } from "../shared/retry";
 import { isIsoDate } from "../shared/time";
-import { readVerifiedSheetFormulaRanges, SheetsHttpError, SheetsReadNetworkError } from "./client";
+import { sheetsFetch, SheetsHttpError, SheetsReadNetworkError } from "./client";
 
 type PayrollBlockReason =
   | "PAYROLL_SHEET_ROW_CONFLICT"
@@ -25,6 +25,42 @@ function payrollTargetRow(rows: unknown[][], width: number): unknown[] {
   if (rows.length > 1 || row.length > width) throw new PayrollSheetWriteBlocked("PAYROLL_SHEET_READ_UNVERIFIED");
   if (row.some(isFormula)) throw new PayrollSheetWriteBlocked("PAYROLL_SHEET_FORMULA_CONFLICT");
   return row;
+}
+
+interface FormulaRange {
+  range?: string;
+  majorDimension?: string;
+  values?: unknown[][];
+}
+
+async function readVerifiedSheetFormulaRanges(env: Env, sheet: string, coordinates: string[]): Promise<unknown[][][]> {
+  const query = new URLSearchParams({ valueRenderOption: "FORMULA", dateTimeRenderOption: "FORMATTED_STRING" });
+  const quoted = coordinates.map(cells => `'${sheet.replace(/'/g, "''")}'!${cells}`);
+  for (const range of quoted) query.append("ranges", range);
+  const response = await sheetsFetch(
+    env, `/values:batchGet?${query.toString()}`, { method: "GET" },
+    false, undefined, false, { kind: "payroll-preflight" }
+  );
+  const data = await response.json() as { spreadsheetId?: string; valueRanges?: FormulaRange[] } | null;
+  const ranges = data?.valueRanges;
+  if (data?.spreadsheetId !== env.GOOGLE_SPREADSHEET_ID || !Array.isArray(ranges) || ranges.length !== coordinates.length) {
+    throw new PayrollSheetWriteBlocked("PAYROLL_SHEET_READ_UNVERIFIED");
+  }
+  return coordinates.map((cells, index) => {
+    const range = ranges[index];
+    const returned = range?.range;
+    // Sheets may omit quotes or resolve an open range to the grid's last row.
+    const matches = (requested: string) => returned === requested ||
+      (/:[A-Z]+$/.test(cells) && typeof returned === "string" &&
+        returned.startsWith(requested) && /^[1-9]\d*$/.test(returned.slice(requested.length)));
+    const rows = range?.values === undefined ? [] : range.values;
+    if (range?.majorDimension !== "ROWS" || !(matches(quoted[index]!) || matches(`${sheet}!${cells}`)) ||
+      !Array.isArray(rows) || !rows.every(row => Array.isArray(row) &&
+        row.every(cell => cell === null || ["string", "number", "boolean"].includes(typeof cell)))) {
+      throw new PayrollSheetWriteBlocked("PAYROLL_SHEET_READ_UNVERIFIED");
+    }
+    return rows;
+  });
 }
 
 async function inspectPayrollRow(env: Env, sheet: string, rowNumber: number, rowRange: string, values: unknown[], weekly: boolean) {

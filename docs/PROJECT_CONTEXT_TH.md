@@ -6,7 +6,9 @@
 
 ทุกงานให้อ่าน [แผนผังระบบและคิวรายงาน](system-flow/README.md) ก่อนเริ่ม พร้อมอัปเดตส่วนที่เปลี่ยนใน PR เดียวกัน
 
-งาน UAT แยกของ #348 สำหรับคิวค่าใช้จ่ายใช้ [round identity และการเตรียม fixture ใน D1](ISSUE348_ACCEPTANCE_AUDIT_TH.md#เตรียม-uat-แยก--30-พฤศจิกายน-2569) ตัวรันตรวจ binding และตรึงรุ่น Worker ก่อนยืนยันค่าใช้จ่ายสมมติทีละงานและสร้าง outbox เดิมหลังรีสตาร์ต โปรไฟล์ Worker แยกปิด route, identity และ seed โดยปริยาย การซ้อม Workerd กู้ผล DAILY ของ B เมื่อคำตอบ Google หายและกู้ป้ายพร้อมหลังเปลี่ยน Worker ได้ D1 UAT มี schema ถึง `0036` และยังรอสิทธิ์ Worker กับผู้เขียน Google Sheets เพื่อทดสอบบริการจริง
+งาน UAT แยกของ #348 สำหรับคิวค่าใช้จ่ายใช้ [round identity และการเตรียม fixture ใน D1](ISSUE348_ACCEPTANCE_AUDIT_TH.md#เตรียม-uat-แยก--30-พฤศจิกายน-2569) ตัวรันตรวจ binding และตรึงรุ่น Worker ก่อนยืนยันค่าใช้จ่ายสมมติทีละงานและสร้าง outbox เดิมหลังรีสตาร์ต โปรไฟล์ Worker แยกปิด route, identity และ seed โดยปริยาย การซ้อม Workerd กู้ผล DAILY ของ B เมื่อคำตอบ Google หายและกู้ป้ายพร้อมหลังเปลี่ยน Worker ได้ การทดสอบบริการจริงใช้ Worker และบัญชีบริการ Google Sheets เฉพาะ UAT
+
+เมนู LINE `รายการค้าง` สำหรับเจ้าของที่มีสิทธิ์แสดงเอกสารค่าใช้จ่ายทุกประเภทที่อยู่ใน `WAITING_REVIEW` พร้อมเหตุที่ค้างและสิ่งที่ต้องตรวจ แบ่งหน้าละ 8 เอกสาร Online Order เปิดหน้าตรวจเดิมได้จากรายการ ส่วนเอกสารประเภทอื่นเป็นข้อมูลอ่านอย่างเดียว ดู [คู่มือ LINE](05_LINE_FLEX_FLOW_TH.md#pending-expense-documents), [แผนผังหน้า 2](system-flow/system-map.html#p2) และ [Issue #401](https://github.com/Eak-dev/malipang-shop/issues/401)
 
 ชุด migration ที่ปล่อยจริงคือ `migrations/` (จบที่ `0068_issue296_historical_daily_audit.sql`) ส่วน schema serial ทดลอง 0068–0079 อยู่ที่ `migrations-draft/` สำหรับ local และเทสต์เท่านั้น ดู [README ข้อ 15](../README.md#draft-schema-local-only) และ [#356](https://github.com/Eak-dev/malipang-shop/pull/356)
 

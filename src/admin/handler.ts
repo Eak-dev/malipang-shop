@@ -4,7 +4,7 @@ import {isPilotJobId} from './serial-pilot-identity';
 import {operateSerialHeldRawRecovery,parseSerialHeldRawRecovery,serialHeldRawPath} from './serial-held-raw-recovery';
 import {exactUndoRecoveryPath,operateExactUndoRecovery,parseExactUndoRecovery} from './exact-pre-cutover-undo-operation';
 import {operatePreDispatchDailyRecovery,preDispatchDailyRecoveryPath} from './pre-dispatch-daily-recovery';
-import {operateNormalCompletedNoticeRecovery,operateNormalExpiredDetailRecovery,operateNormalNotice429Recovery,operateNormalRawPreflight429Recovery,operateNormalRawTimeoutRecovery} from './normal-notice-429-recovery';
+import {operateNormalCompletedNoticeRecovery,operateNormalDetailPreflightRecovery,operateNormalExpiredDetailRecovery,operateNormalNotice429Recovery,operateNormalRawPreflight429Recovery,operateNormalRawTimeoutRecovery} from './normal-notice-429-recovery';
 import {historicalExpenseRecoveryPath,operateHistoricalExpenseRecovery} from './historical-expense-recovery';
 import {historicalAnchorRawPath,operateHistoricalAnchorRaw} from './historical-anchor-raw';
 import {closeUnverifiedSerialRound,findOpenSerialRounds,findRecentSerialRounds,observeSerialRound,openSerialRound,readRoundReservations,readSerialRound,serialSelectionGuard} from './serial-round-store';
@@ -269,6 +269,7 @@ export async function handleAdmin(request:Request,env:Env,_ctx:ExecutionContext)
       const body=await request.json().catch(()=>null) as {fingerprint?:unknown}|null;
       const pin=body?.fingerprint;
       const operate=pin&&pin===env.NORMAL_COMPLETED_NOTICE_RECOVERY_SHA256?operateNormalCompletedNoticeRecovery:
+        pin&&pin===env.NORMAL_DETAIL_PREFLIGHT_RECOVERY_SHA256?operateNormalDetailPreflightRecovery:
         pin&&pin===env.NORMAL_EXPIRED_DETAIL_RECOVERY_SHA256?operateNormalExpiredDetailRecovery:
         pin&&pin===env.NORMAL_RAW_PREFLIGHT_429_RECOVERY_SHA256?operateNormalRawPreflight429Recovery:
         pin&&pin===env.NORMAL_RAW_TIMEOUT_RECOVERY_SHA256?operateNormalRawTimeoutRecovery:

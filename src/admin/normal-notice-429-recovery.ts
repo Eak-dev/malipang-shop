@@ -4,6 +4,7 @@ import {batchUpdateSpreadsheetWithReply,continuousSheetsReadPolicy,getSheetGridI
 import {assertContinuousDailyActivated} from '../sheets/continuous-daily-route';
 import {continuousAdmissionIntegrity,continuousDailyCutoverIntegrity,continuousReportCutoverIntegrity} from '../sheets/continuous-daily-cutover';
 import {readContinuousReportHealth} from '../sheets/continuous-report-health';
+import {assertContinuousNoticeActivation} from '../sheets/continuous-notice-activation';
 import {stableSourceIntegrity} from '../sheets/stable-source-cutover';
 import {columnName} from '../sheets/daily-expense';
 import {batchGetExactSheetValues} from '../sheets/exact-range-read';
@@ -16,9 +17,12 @@ import {readOriginalPauseInWindow,stableNoticeStyleFingerprint} from '../sheets/
 import {noticeReplace,noticeWasAccepted,stampedNonce} from './exact-pre-cutover-undo-operation';
 import {normalRawTimeoutEvidenceSql,normalRawTimeoutFingerprint,proveNormalRawTimeout,type NormalDailyEvidence,type NormalRawTimeoutEvidence} from './normal-raw-timeout-evidence';
 import {normalExpiredDetailEvidenceSql,normalExpiredDetailFingerprint,proveNormalExpiredDetail,type NormalExpiredDetailEvidence} from './normal-expired-detail-evidence';
-import {normalCompletedNoticeEvidenceSql,normalCompletedNoticeFingerprint,proveNormalCompletedNotice,type NormalCompletedNoticeEvidence} from './normal-completed-notice-evidence';
+import {detailPreflightReason,normalCompletedNoticeEvidenceSql,normalCompletedNoticeFingerprint,normalDetailPreflightEvidenceSql,
+ normalDetailPreflightFingerprint,proveNormalCompletedNotice,proveNormalDetailPreflightLedgers,
+ type NormalCompletedNoticeEvidence,type NormalDetailPreflightEvidence} from './normal-completed-notice-evidence';
 export {normalExpiredDetailFingerprint} from './normal-expired-detail-evidence';
 export {normalCompletedNoticeFingerprint} from './normal-completed-notice-evidence';
+export {normalDetailPreflightFingerprint} from './normal-completed-notice-evidence';
 
 const oldMain='fd24a198340632aa96a5d21c250ef2068909b0de';
 const reason='STABLE_NOTICE_READ:HTTP_429';
@@ -30,7 +34,7 @@ const checkOne="SELECT CASE WHEN changes()=1 THEN 1 ELSE json_extract('invalid n
 type Action='PROBE'|'WRITE_NOTICE'|'INSPECT'|'FINALIZE';
 type Receipt={worker:string;identity:string;style:string;stamp:string};
 type Evidence=NormalDailyEvidence&{earliest:string;latest:string;notice_stamp:string|null;notice_identity:string|null};
-type RecoveryEvidence=Evidence|NormalRawTimeoutEvidence|NormalExpiredDetailEvidence|NormalCompletedNoticeEvidence;
+type RecoveryEvidence=Evidence|NormalRawTimeoutEvidence|NormalExpiredDetailEvidence|NormalCompletedNoticeEvidence|NormalDetailPreflightEvidence;
 
 // The ordinary queue has no recovery epoch. Match one retained claim to the
 // only job which entered REVIEW within its exact hold window and pin the pair.
@@ -111,6 +115,8 @@ const cases={notice:{sql:dailyOnlyEvidenceSql(false),key:'normal-notice-429',aud
   phase:'OPERATION',reason:rawPreflightReason,pin:'NORMAL_RAW_PREFLIGHT_429_RECOVERY_SHA256'},
  detail:{sql:normalExpiredDetailEvidenceSql,key:'normal-expired-detail',audit:'ISSUE296_NORMAL_EXPIRED_DETAIL',
   phase:null,reason:null,pin:'NORMAL_EXPIRED_DETAIL_RECOVERY_SHA256'},
+ detailPreflight:{sql:normalDetailPreflightEvidenceSql,key:'normal-detail-preflight',audit:'ISSUE296_NORMAL_DETAIL_PREFLIGHT',
+  phase:'OPERATION',reason:detailPreflightReason,pin:'NORMAL_DETAIL_PREFLIGHT_RECOVERY_SHA256'},
  completed:{sql:normalCompletedNoticeEvidenceSql,key:'normal-completed-notice',audit:'ISSUE296_NORMAL_COMPLETED_NOTICE',
   phase:null,reason:null,pin:'NORMAL_COMPLETED_NOTICE_RECOVERY_SHA256'}} as const;
 type Incident=typeof cases[keyof typeof cases];
@@ -141,6 +147,10 @@ export function readNormalExpiredDetailEvidence(env:Env):Promise<NormalExpiredDe
 
 export function readNormalCompletedNoticeEvidence(env:Env):Promise<NormalCompletedNoticeEvidence|null>{
  return readEvidence<NormalCompletedNoticeEvidence>(env,cases.completed);
+}
+
+export function readNormalDetailPreflightEvidence(env:Env):Promise<NormalDetailPreflightEvidence|null>{
+ return readEvidence<NormalDetailPreflightEvidence>(env,cases.detailPreflight);
 }
 
 export function normalNotice429Fingerprint(e:Evidence):Promise<string>{
@@ -259,6 +269,10 @@ export function operateNormalCompletedNoticeRecovery(env:Env,body:unknown,served
  return operateNormalClaimRecovery(env,body,served,cases.completed);
 }
 
+export function operateNormalDetailPreflightRecovery(env:Env,body:unknown,served:string):Promise<string>{
+ return operateNormalClaimRecovery(env,body,served,cases.detailPreflight);
+}
+
 // Send only the nonce-stamped notice, preserve the original job, and read
 // the exact durable receipt if a response is lost.
 async function operateNormalClaimRecovery(env:Env,body:unknown,served:string,incident:Incident):Promise<string>{
@@ -276,19 +290,23 @@ async function operateNormalClaimRecovery(env:Env,body:unknown,served:string,inc
   pinFor()===pin&&env.APP_ENV==='production'&&env.RUNTIME_MODE==='production'&&
   env.SHEETS_SYNC_ENABLED==='true'&&env.STABLE_PHASE1_ENABLED==='true'&&env.STABLE_SHEETS_PACING_ENABLED==='true'&&
   env.STABLE_CANCELLATION_PREIMAGE_ENABLED==='true'&&env.STABLE_RECOVERY_GATE_ENABLED==='false'&&
-  env.STABLE_REDRIVE_HOLD_ENABLED==='true'&&env.CONTINUOUS_NORMAL_QUEUE_PILOT_ENABLED!=='true'&&env.CONTINUOUS_PUBLICATION_ENABLED!=='true';
+  env.STABLE_REDRIVE_HOLD_ENABLED==='true'&&env.CONTINUOUS_NORMAL_QUEUE_PILOT_ENABLED!=='true'&&env.CONTINUOUS_PUBLICATION_ENABLED!=='true'&&
+  (incident!==cases.detailPreflight||env.CONTINUOUS_NORMAL_NOTICE_HANDOFF_ENABLED!=='true');
  if(!book||!stable())return 'HELD';
  try{
   if(await released(env,incident,pin)&&stable())return 'RELEASED';
   const read=()=>readEvidence<RecoveryEvidence>(env,incident);
   const e=await read();
   if(!e||!/^exp_[a-zA-Z0-9_-]{1,128}$/.test(e.entity_id))return 'HELD';
+  const detailPreflight='verified_raw_token' in e&&'raw_preimage_digest' in e;
   const fingerprint='completed_at' in e?normalCompletedNoticeFingerprint(e):
    'raw_sheet_id' in e?normalRawTimeoutFingerprint(e):
    'detail_entity_id' in e?normalExpiredDetailFingerprint(e):
+   detailPreflight?normalDetailPreflightFingerprint(e):
    incident===cases.rawPreflight?normalRawPreflight429Fingerprint(e):normalNotice429Fingerprint(e);
   if(await fingerprint!==pin||!stable())return 'HELD';
   const job:SheetsSyncJob={kind:'SHEETS_SYNC',entityType:'EXPENSE',entityKey:e.entity_id,entityVersion:e.version,traceId:e.trace_id};
+  if(detailPreflight)await assertContinuousNoticeActivation(env,job);
   const existing=await receipt(env,incident,pin),budget=new ReviewRequestBudget(40);
   if(existing?.worker&&existing.worker!==served)return 'HELD';
   const fresh=async()=>{
@@ -306,10 +324,12 @@ async function operateNormalClaimRecovery(env:Env,body:unknown,served:string,inc
   if(!source)return 'HELD';
   if(completed){
    if(!await proveNormalCompletedNotice(env,e,job,source,policy))return 'HELD';
-  }else if(!await verifyDaily(env,e,job,source,budget,detailWritten))return 'HELD';
+  }else if(!await verifyDaily(env,e,job,source,budget,detailWritten||detailPreflight))return 'HELD';
   if(!detailWritten){
-   const itemIds=incident===cases.rawPreflight?await readHistoricalExpenseItemIds(env,source):[];
-   if(!await verifyAbsentLedgers(env,e,budget,rawWritten||completed,itemIds))return 'HELD';
+   const itemIds=incident===cases.rawPreflight||detailPreflight?await readHistoricalExpenseItemIds(env,source):[];
+   if(detailPreflight&&!itemIds.length||
+      !await verifyAbsentLedgers(env,e,budget,rawWritten||completed||detailPreflight,itemIds))return 'HELD';
+   if(detailPreflight&&!await proveNormalDetailPreflightLedgers(env,e,job,source,itemIds,policy))return 'HELD';
   }
   const preimage=rawWritten?await proveNormalRawTimeout(env,e,job,source,policy):
    detailWritten?await proveNormalExpiredDetail(env,e,job,source,policy):null;

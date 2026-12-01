@@ -1,5 +1,6 @@
 import { displayOwnerDate,reviewReasonLabels,type OrderReviewView,type ReviewReason } from "./online-order-review";
 import { isoDateInBangkok } from "../shared/time";
+import { heldExpenseDetails, type PendingExpenseReview, type PendingReviewCursor } from "./pending-expense-review";
 
 const brown="#795548";
 const text=(value:string,bold=false)=>({type:"text",text:value,wrap:true,size:"sm",...(bold?{weight:"bold"}:{})});
@@ -45,13 +46,49 @@ export function buildOnlineOrderEditFlex(view:OrderReviewView){
   ]);
 }
 export interface ReviewQueueSummary{total:number;actionable:number;blocked:number;oldestAgeHours:number;reasons:Partial<Record<ReviewReason,number>>;}
-export function buildOnlineOrderQueueFlex(views:OrderReviewView[],summary:ReviewQueueSummary,nextCursor:string|null){
-  const body:unknown[]=[text(`คำสั่งซื้อรอตรวจ ${summary.total} รายการ`,true),text(`เติมข้อมูลได้ ${summary.actionable} • ต้องตรวจแยก ${summary.blocked}`),text(`ค้างนานสุด ${summary.oldestAgeHours} ชั่วโมง`)];
-  for(const [reason,count] of Object.entries(summary.reasons))body.push(text(`${reviewReasonLabels[reason as ReviewReason]}: ${count}`));
-  for(const view of views){
-    body.push({type:"separator"},text(`${view.description||view.vendor||"คำสั่งซื้อออนไลน์"} • ${money(view.amountSatang)}`),
-      button(view.blocked.length?"ดูเหตุผลที่ค้าง":"ตรวจและเติมข้อมูล",`a=order_review_open&id=${encodeURIComponent(view.documentId)}`));
+export function buildPendingExpenseQueueFlex(
+  entries: PendingExpenseReview[],
+  summary: ReviewQueueSummary,
+  otherCount: number,
+  nextCursor: PendingReviewCursor | null,
+  hasCursor: boolean,
+) {
+  const total = summary.total + otherCount;
+  const body: unknown[] = [text(`เอกสารค่าใช้จ่ายรอตรวจ ${total} รายการ`, true)];
+  if (summary.total) {
+    body.push(text(`คำสั่งซื้อออนไลน์ ${summary.total} รายการ • เติมข้อมูลได้ ${summary.actionable} • ต้องตรวจแยก ${summary.blocked}`));
+    body.push(text(`คำสั่งซื้อค้างนานสุด ${summary.oldestAgeHours} ชั่วโมง`));
+    for (const [reason, count] of Object.entries(summary.reasons)) {
+      body.push(text(`${reviewReasonLabels[reason as ReviewReason]}: ${count}`));
+    }
   }
-  if(!summary.total)body.push(text("ไม่มีคำสั่งซื้อค้างตรวจ"));
-  return flex("รายการคำสั่งซื้อที่รอตรวจ",body,nextCursor?[button("รายการถัดไป",`a=order_review_list&after=${encodeURIComponent(nextCursor)}`)]:[]);
+
+  for (const entry of entries) {
+    body.push({ type: "separator" });
+    if (entry.kind === "order") {
+      const { view } = entry;
+      const reasons = [...new Set([...view.reasons, ...view.blocked])].map(reason => reviewReasonLabels[reason]);
+      body.push(text("คำสั่งซื้อออนไลน์", true), text(`${view.description || view.vendor || "คำสั่งซื้อออนไลน์"} • ${money(view.amountSatang)}`));
+      body.push(text(`เหตุที่ค้าง: ${reasons.join(" • ") || "รอตรวจข้อมูลก่อนดำเนินการ"}`));
+      body.push(button(view.blocked.length ? "ดูเหตุผลที่ค้าง" : "ตรวจและเติมข้อมูล", `a=order_review_open&id=${encodeURIComponent(view.documentId)}`));
+    } else {
+      const { document } = entry;
+      const details = heldExpenseDetails(document);
+      const receivedAt = new Date(document.created_at);
+      const received = Number.isFinite(receivedAt.getTime()) ? ` • รับ ${displayOwnerDate(isoDateInBangkok(receivedAt))}` : "";
+      body.push(text(`${details.type}${received}`, true));
+      body.push(text(document.vendor || `เอกสาร ${document.document_id.slice(-8)}`));
+      body.push(text(`เหตุที่ค้าง: ${details.reason}`), text(`ตรวจต่อ: ${details.next}`));
+    }
+  }
+  if (!total) body.push(text("ไม่มีเอกสารค่าใช้จ่ายค้างตรวจ"));
+  else if (!entries.length) body.push(text("ไม่มีเอกสารในหน้านี้ กรุณากลับหน้าแรก"));
+
+  const footer = [];
+  if (nextCursor) {
+    const data = new URLSearchParams({ a: "order_review_list", after: nextCursor.documentId, afterAt: nextCursor.createdAt ?? "" });
+    footer.push(button("รายการถัดไป", data.toString()));
+  }
+  if (hasCursor) footer.push(button("หน้าแรก", "a=order_review_list"));
+  return flex("รายการเอกสารค่าใช้จ่ายที่รอตรวจ", body, footer);
 }

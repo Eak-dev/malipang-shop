@@ -24,11 +24,11 @@
     },
     {
       "issue": 348,
-      "mode": "MIGRATION_PENDING",
+      "mode": "MANAGED",
       "primary_branch": "codex/issue348-round-close-2fe2cfb",
       "target_branch": "main",
       "coordination_chat": "MaliPang #348 ส่งสิทธิ์ B ไป C และ UAT แยก",
-      "reason": "The local primary integrates the #348 UAT handoff and canonical #296 DETAIL recovery under DEV_OWNED. This coordination chat owns the pre-merge check. Production approval is separate."
+      "reason": "The primary branch is in Draft PR #400 under DEV_OWNED. Pre-merge checks cover isolated round close and #296 DETAIL/FINAL compatibility. Production approval is separate."
     },
     {
       "issue": 285,
@@ -107,19 +107,40 @@
       "scope": "local",
       "source": "issue348-round-close-2fe2cfb",
       "branch": "codex/issue348-round-close-2fe2cfb",
-      "source_sha": "2fe2cfb793799bc47038464954caaf340344cf4b",
-      "issues": [348],
-      "pull_requests": [],
-      "status": "PENDING_INTEGRATION",
-      "observed_at": "2026-12-01T00:35:00Z",
-      "reason": "Observed the new local branch at canonical #399 before integrating the retained round-close candidate. Pre-merge testing covers #296 DETAIL and FINAL together with #348."
+      "source_sha": "3e1711b885c4c10b36ba0df7dc1b7815aa712798",
+      "issues": [
+        348
+      ],
+      "pull_requests": [
+        400
+      ],
+      "status": "ACTIVE",
+      "observed_at": "2026-12-01T04:48:41Z",
+      "reason": "Observed the locally tested code at the exact SHA first pushed to Draft PR #400. Snapshot precedes this registry-only commit."
+    },
+    {
+      "scope": "remote",
+      "source": "canonical-github",
+      "branch": "codex/issue348-round-close-2fe2cfb",
+      "source_sha": "3e1711b885c4c10b36ba0df7dc1b7815aa712798",
+      "issues": [
+        348
+      ],
+      "pull_requests": [
+        400
+      ],
+      "status": "ACTIVE",
+      "observed_at": "2026-12-01T04:48:41Z",
+      "reason": "Observed on GitHub as the initial Draft PR #400 head targeting main. This snapshot precedes the registry-only commit. UAT and merge approval are pending."
     },
     {
       "scope": "local",
       "source": "issue348-round-close-main",
       "branch": "codex/issue348-round-close-main",
       "source_sha": "39ca8e20dc5755ff9c89e0cac72efeefaa79839c",
-      "issues": [348],
+      "issues": [
+        348
+      ],
       "pull_requests": [],
       "status": "PENDING_INTEGRATION",
       "observed_at": "2026-12-01T00:34:18Z",
@@ -130,7 +151,9 @@
       "source": "issue348-work-5e29c8c",
       "branch": "codex/issue348-serial-uat-5e29c8c",
       "source_sha": "5e29c8c2e03b6489ca0ae1b803dae532b5277edf",
-      "issues": [348],
+      "issues": [
+        348
+      ],
       "pull_requests": [],
       "status": "PENDING_INTEGRATION",
       "observed_at": "2026-11-30T09:47:23Z",
@@ -141,7 +164,9 @@
       "source": "canonical-github",
       "branch": "codex/fix-issue296-completed-notice-claim",
       "source_sha": "e5e849c48082f7d7de65308689e6ac63f89b388c",
-      "issues": [296],
+      "issues": [
+        296
+      ],
       "pull_requests": [],
       "status": "ACTIVE",
       "observed_at": "2026-11-30T23:59:15.746Z",
@@ -152,8 +177,12 @@
       "source": "canonical-github",
       "branch": "codex/fix-issue296-expired-detail-readback",
       "source_sha": "e456d2ab8b6feb9e328eea049441a72bd47b9eb6",
-      "issues": [296],
-      "pull_requests": [398],
+      "issues": [
+        296
+      ],
+      "pull_requests": [
+        398
+      ],
       "status": "INTEGRATED",
       "observed_at": "2026-11-30T23:12:56Z",
       "reason": "PR 398 merged to 2f33c2c8d4ee5492862d6a7ee0732c2a6c16c574. Protected Production receipts verified the original DETAIL and released its job."
@@ -163,8 +192,12 @@
       "source": "canonical-github",
       "branch": "codex/fix-issue296-raw-preflight-429-recovery",
       "source_sha": "27f53cf7a1010e35310137e0e7ef1fa316567b17",
-      "issues": [296],
-      "pull_requests": [397],
+      "issues": [
+        296
+      ],
+      "pull_requests": [
+        397
+      ],
       "status": "INTEGRATED",
       "observed_at": "2026-11-30T21:53:57Z",
       "reason": "PR 397 merged to d9aa30c9c1868a346f57cbf1460df10afd15a07c. Protected Production receipt verified the exact RAW claim release."
@@ -174,8 +207,12 @@
       "source": "canonical-github",
       "branch": "codex/fix-issue296-resume-historical-preflight",
       "source_sha": "4b7839a84f2ffe2051c385023861f79d95359012",
-      "issues": [296],
-      "pull_requests": [396],
+      "issues": [
+        296
+      ],
+      "pull_requests": [
+        396
+      ],
       "status": "INTEGRATED",
       "observed_at": "2026-11-30T20:42:10Z",
       "reason": "PR 396 merged into canonical main at fbcdd660ec4e8b7eaf0d8fcd8c04e92dc0fb4268 with the verified tree. Awaiting protected Production release and exact receipt."
@@ -185,8 +222,12 @@
       "source": "canonical-github",
       "branch": "codex/fix-issue296-historical-anchor-raw",
       "source_sha": "ea3270301dd316c6a1a74bd87f3aaebec2828640",
-      "issues": [296],
-      "pull_requests": [395],
+      "issues": [
+        296
+      ],
+      "pull_requests": [
+        395
+      ],
       "status": "INTEGRATED",
       "observed_at": "2026-11-30T19:34:53Z",
       "reason": "PR 395 squash-merged into canonical main at 66e75bd98dc0e3f6c02c22c8b10cea0cd8f9f2f3 with the verified source tree. The production RAW repair still needs its protected release and exact sheet readback."
@@ -196,8 +237,12 @@
       "source": "canonical-github",
       "branch": "codex/fix-issue296-raw-timeout-readback",
       "source_sha": "6cb7f0fa4e680ee8aa851390d631ae2521163b44",
-      "issues": [296],
-      "pull_requests": [394],
+      "issues": [
+        296
+      ],
+      "pull_requests": [
+        394
+      ],
       "status": "INTEGRATED",
       "observed_at": "2026-11-30T17:15:31Z",
       "reason": "PR #394 was squash-merged to canonical 632829647f73519f2c604739e28538271e099ac5 with the same tree and its exact RAW release reached COMPLETED."
@@ -207,8 +252,12 @@
       "source": "canonical-github",
       "branch": "codex/fix-issue296-normal-notice-429",
       "source_sha": "18c47289b52f2a2a109858d2e4c15bbbdb0410da",
-      "issues": [296],
-      "pull_requests": [393],
+      "issues": [
+        296
+      ],
+      "pull_requests": [
+        393
+      ],
       "status": "INTEGRATED",
       "observed_at": "2026-11-30T16:19:20Z",
       "reason": "PR #393 was squash-merged to canonical 4b6039e596d75a031b8fa48605700d5f520ff24d with the same tree. The exact notice lock release was verified independently."
@@ -218,8 +267,12 @@
       "source": "canonical-github",
       "branch": "codex/fix-issue296-before-dispatch-daily-recovery",
       "source_sha": "90cddec2894eb1e528225cc8e9f484801ac89ca5",
-      "issues": [296],
-      "pull_requests": [392],
+      "issues": [
+        296
+      ],
+      "pull_requests": [
+        392
+      ],
       "status": "INTEGRATED",
       "observed_at": "2026-11-30T12:35:00Z",
       "reason": "PR #392 merged to canonical fd24a198340632aa96a5d21c250ef2068909b0de and HEAD trees matched. Live claim completion is a separate condition before historical activation."
@@ -258,7 +311,9 @@
       "issues": [
         296
       ],
-      "pull_requests": [391],
+      "pull_requests": [
+        391
+      ],
       "status": "INTEGRATED",
       "observed_at": "2026-11-30T15:19:35Z",
       "reason": "PR #391 was merged to canonical 355a02fe5c03c801756dafc149f7c7d13d160752 with the same tree. Historical admission remains gated on reconciling the current queue."
@@ -534,8 +589,12 @@
       "source": "canonical-github",
       "branch": "codex/issue296-live-probe-config-after-rollback",
       "source_sha": "cc33f0685573fd4732b2d896d58927a1bd9a3549",
-      "issues": [296],
-      "pull_requests": [375],
+      "issues": [
+        296
+      ],
+      "pull_requests": [
+        375
+      ],
       "status": "INTEGRATED",
       "observed_at": "2026-11-29T03:17:06Z",
       "reason": "Remote head matches the head of PR #375, merged to ec839778034e1f1ba2760bd96c2d9d344b34e2fe. Preserve the ref pending lifecycle audit."
@@ -545,7 +604,9 @@
       "source": "issue348-sealed-advance-receipt",
       "branch": "codex/issue296-live-probe-config-after-rollback",
       "source_sha": "43b36a7f0858d96139e6434450d6f45b65863bbe",
-      "issues": [296],
+      "issues": [
+        296
+      ],
       "pull_requests": [],
       "status": "ACTIVE",
       "observed_at": "2026-11-29T02:51:03Z",
@@ -556,8 +617,12 @@
       "source": "canonical-github",
       "branch": "codex/issue296-historical-settle-readonly-check",
       "source_sha": "798c81d2be68a28383e2a589ff62350e3bd682d7",
-      "issues": [296],
-      "pull_requests": [374],
+      "issues": [
+        296
+      ],
+      "pull_requests": [
+        374
+      ],
       "status": "INTEGRATED",
       "observed_at": "2026-11-29T02:51:03Z",
       "reason": "Remote head matches the head of PR #374, merged to d8ee332ba35e0d7a8c724395885714915251e787. Preserve the ref pending lifecycle audit."
@@ -567,7 +632,9 @@
       "source": "issue348-sealed-advance-receipt",
       "branch": "codex/issue296-historical-settle-readonly-check",
       "source_sha": "999bb566987ec8cc3dcdd35a2e453dde71bcf7cd",
-      "issues": [296],
+      "issues": [
+        296
+      ],
       "pull_requests": [],
       "status": "ACTIVE",
       "observed_at": "2026-11-29T02:23:11Z",
@@ -578,8 +645,12 @@
       "source": "canonical-github",
       "branch": "codex/issue296-historical-settle-diagnostics",
       "source_sha": "9679e3f100f70897accfe7bf9437c7199c310efa",
-      "issues": [296],
-      "pull_requests": [373],
+      "issues": [
+        296
+      ],
+      "pull_requests": [
+        373
+      ],
       "status": "INTEGRATED",
       "observed_at": "2026-11-29T02:23:11Z",
       "reason": "Remote head matches the head of PR #373, merged to d2ec912240c7feca7f576bb88dd79795d75948c0. Preserve the ref pending lifecycle audit."
@@ -589,7 +660,9 @@
       "source": "issue348-sealed-advance-receipt",
       "branch": "codex/issue296-historical-settle-diagnostics",
       "source_sha": "fcedac63d269541352764378ca7d5b322ec8283c",
-      "issues": [296],
+      "issues": [
+        296
+      ],
       "pull_requests": [],
       "status": "ACTIVE",
       "observed_at": "2026-11-29T01:54:00Z",
@@ -600,8 +673,12 @@
       "source": "canonical-github",
       "branch": "codex/issue296-historical-settlement-release",
       "source_sha": "a20175b677d0fdeed875ad3094338c3489f3610c",
-      "issues": [296],
-      "pull_requests": [372],
+      "issues": [
+        296
+      ],
+      "pull_requests": [
+        372
+      ],
       "status": "INTEGRATED",
       "observed_at": "2026-11-29T01:54:00Z",
       "reason": "Remote head matches the head of PR #372, merged to 22ae329571ff7baa956444cf6bca276623e1e379. Preserve the ref pending lifecycle audit."
@@ -611,7 +688,9 @@
       "source": "issue296-historical-settlement-release",
       "branch": "codex/issue296-historical-settlement-release",
       "source_sha": "704e709634e8e670e79c1858de4f5ce03f337cda",
-      "issues": [296],
+      "issues": [
+        296
+      ],
       "pull_requests": [],
       "status": "ACTIVE",
       "observed_at": "2026-11-29T00:21:35Z",
@@ -622,8 +701,12 @@
       "source": "canonical-github",
       "branch": "codex/issue296-historical-pilot-handover",
       "source_sha": "4e6999ae500d5ef242509bfaae2fd1abe440ce81",
-      "issues": [296],
-      "pull_requests": [371],
+      "issues": [
+        296
+      ],
+      "pull_requests": [
+        371
+      ],
       "status": "INTEGRATED",
       "observed_at": "2026-11-29T00:25:32Z",
       "reason": "Verified remote head and merged tree of PR #371 at 704e709. Preserve the ref pending lifecycle audit."
@@ -633,7 +716,9 @@
       "source": "issue296-historical-pilot-handover",
       "branch": "codex/issue296-historical-pilot-handover",
       "source_sha": "c53bcd4fd9baaf5b3a07b65690063e95abc20945",
-      "issues": [296],
+      "issues": [
+        296
+      ],
       "pull_requests": [],
       "status": "ACTIVE",
       "observed_at": "2026-11-28T19:56:49Z",
@@ -647,7 +732,9 @@
       "issues": [
         296
       ],
-      "pull_requests": [370],
+      "pull_requests": [
+        370
+      ],
       "status": "INTEGRATED",
       "observed_at": "2026-11-28T20:14:16Z",
       "reason": "Verified source ref and squash merge #370 at c53bcd4. Preserve the ref pending lifecycle audit."
@@ -673,7 +760,9 @@
       "issues": [
         348
       ],
-      "pull_requests": [369],
+      "pull_requests": [
+        369
+      ],
       "status": "INTEGRATED",
       "observed_at": "2026-11-30T01:44:04Z",
       "reason": "PR #369 shows head 996f826 and a merge commit on canonical main. The SHA records the PR head and does not claim a live remote ref or a deployment."
@@ -683,8 +772,12 @@
       "source": "canonical-github",
       "branch": "codex/issue348-sheets-ack-recovery",
       "source_sha": "a218c11b4e28141ad2f803ede37b75d7ae3fab31",
-      "issues": [348],
-      "pull_requests": [365],
+      "issues": [
+        348
+      ],
+      "pull_requests": [
+        365
+      ],
       "status": "INTEGRATED",
       "observed_at": "2026-11-28T13:32:39Z",
       "reason": "PR #365 merged to d01aee31561cef8f1ea0f21d2b39f2f0f67d7c9c. Final live head verified; branch retained for dependency and lifecycle review."
@@ -697,7 +790,9 @@
       "issues": [
         296
       ],
-      "pull_requests": [368],
+      "pull_requests": [
+        368
+      ],
       "status": "INTEGRATED",
       "observed_at": "2026-11-28T14:07:14Z",
       "reason": "PR #368 merged to 00ae0ceb767a5510742c32981b01d29d8f2591c3. Final ref verified; retained for audit and rollback provenance."
@@ -733,7 +828,9 @@
       "source": "issue348-interrupted-round-readback",
       "branch": "codex/issue348-interrupted-round-readback",
       "source_sha": "ce3f77b3c59cb440e471ec18f60b3d71215ee55a",
-      "issues": [348],
+      "issues": [
+        348
+      ],
       "pull_requests": [],
       "status": "PENDING_INTEGRATION",
       "observed_at": "2026-11-28T03:29:39Z",
@@ -744,7 +841,9 @@
       "source": "issue348-slip-category",
       "branch": "codex/issue348-slip-category-confirm",
       "source_sha": "b744af1010be5b4619000a03d4a9a281027f5bfb",
-      "issues": [348],
+      "issues": [
+        348
+      ],
       "pull_requests": [],
       "status": "PENDING_INTEGRATION",
       "observed_at": "2026-11-28T01:55:40Z",
@@ -755,8 +854,12 @@
       "source": "canonical-github",
       "branch": "codex/348-attendance-uat-selection",
       "source_sha": "84968732f1ac81d1b828eba8532727dac05defe7",
-      "issues": [348],
-      "pull_requests": [363],
+      "issues": [
+        348
+      ],
+      "pull_requests": [
+        363
+      ],
       "status": "INTEGRATED",
       "observed_at": "2026-11-28T13:17:36Z",
       "reason": "PR #363 merged to ce3f77b3c59cb440e471ec18f60b3d71215ee55a. Its head matches the live remote branch and main contains the merge. Retain the branch."
@@ -766,8 +869,12 @@
       "source": "canonical-github",
       "branch": "codex/issue348-reader-json-diagnostic",
       "source_sha": "e6a7632f4ccf558d8363cae567894511155194fc",
-      "issues": [348],
-      "pull_requests": [361],
+      "issues": [
+        348
+      ],
+      "pull_requests": [
+        361
+      ],
       "status": "INTEGRATED",
       "observed_at": "2026-11-28T01:48:57Z",
       "reason": "PR #361 merged into main as b744af1. Source SHA is a historical head observation. No declaration of deletion readiness or live run."
@@ -777,7 +884,9 @@
       "source": "issue348-reader-json-work",
       "branch": "codex/issue348-reader-json-diagnostic",
       "source_sha": "8b554ed382241d5dbf259cd6a14a307876483642",
-      "issues": [348],
+      "issues": [
+        348
+      ],
       "pull_requests": [],
       "status": "ACTIVE",
       "observed_at": "2026-11-27T05:49:00Z",
@@ -788,8 +897,12 @@
       "source": "canonical-github",
       "branch": "claude/issue348-photo07-staging-diagnostic-20261126",
       "source_sha": "3d7db6dc0dcecc48a5c4c9d7f7d416a3e7dad469",
-      "issues": [348],
-      "pull_requests": [360],
+      "issues": [
+        348
+      ],
+      "pull_requests": [
+        360
+      ],
       "status": "INTEGRATED",
       "observed_at": "2026-11-26T13:20:20Z",
       "reason": "PR #360 squash-merged to main as 8b554ed on 2026-11-26; source SHA is an earlier observation; no deletion authorization."
@@ -799,8 +912,12 @@
       "source": "canonical-github",
       "branch": "claude/issue348-timestamp-integrity-20261125",
       "source_sha": "984e86d6aacf6033aa47a381c89536d22b81b681",
-      "issues": [348],
-      "pull_requests": [358],
+      "issues": [
+        348
+      ],
+      "pull_requests": [
+        358
+      ],
       "status": "INTEGRATED",
       "observed_at": "2026-11-26T13:20:20Z",
       "reason": "PR #358 (reviewed head 984e86d) squash-merged into main as e1f0dd4 on 26 Nov 2026 per the GitHub PR record; the remote ref still exists at 984e86d. This record carries no deletion readiness. Deployment of e1f0dd4 is recorded in the Production Change, not implied by this record."
@@ -810,8 +927,12 @@
       "source": "canonical-github",
       "branch": "claude/issue348-photo07-diagnostic-20261125",
       "source_sha": "e8997de5bc12cd066f85132e5b2b884c3e2ca1da",
-      "issues": [348],
-      "pull_requests": [355],
+      "issues": [
+        348
+      ],
+      "pull_requests": [
+        355
+      ],
       "status": "INTEGRATED",
       "observed_at": "2026-11-25T07:30:35Z",
       "reason": "PR #355 (reviewed head b44879c) squash-merged into main as a6acf4b on 25 Nov 2026. Recorded SHA is the earlier observation; this record carries no deletion readiness. No release is implied."
@@ -821,8 +942,12 @@
       "source": "issue348-queue-regression",
       "branch": "codex/issue348-queue-regression-20261124",
       "source_sha": "e5519dffe2705f0a9e40b890ea51227247428713",
-      "issues": [348],
-      "pull_requests": [350],
+      "issues": [
+        348
+      ],
+      "pull_requests": [
+        350
+      ],
       "status": "ACTIVE",
       "observed_at": "2026-11-24T07:25:26Z",
       "reason": "Primary local branch observed before this registry commit; draft PR #350 is open. Snapshot is not a live ref."
@@ -832,8 +957,12 @@
       "source": "canonical-github",
       "branch": "codex/issue348-queue-regression-20261124",
       "source_sha": "e5519dffe2705f0a9e40b890ea51227247428713",
-      "issues": [348],
-      "pull_requests": [350],
+      "issues": [
+        348
+      ],
+      "pull_requests": [
+        350
+      ],
       "status": "INTEGRATED",
       "observed_at": "2026-11-25T00:00:00Z",
       "reason": "PR #350 (reviewed head 7c13954) squash-merged into main as 0b426d3 on 25 Nov 2026; the remote ref was then removed after a separate check. Recorded SHA is the earlier observation; this record carries no deletion readiness. No release is implied."
@@ -843,7 +972,9 @@
       "source": "issue348-work",
       "branch": "codex/issue348-fixture-contract-20261124",
       "source_sha": "90bcb62c2cab662a7799e5a4699787f61fda9ae7",
-      "issues": [348],
+      "issues": [
+        348
+      ],
       "pull_requests": [],
       "status": "PENDING_INTEGRATION",
       "observed_at": "2026-11-24T07:11:33Z",
@@ -854,7 +985,9 @@
       "source": "issue348-work",
       "branch": "codex/issue348-serial-handover",
       "source_sha": "0ec5ed24f4f60f767e2b66a78f054d86cc15974e",
-      "issues": [348],
+      "issues": [
+        348
+      ],
       "pull_requests": [],
       "status": "NEEDS_AUDIT",
       "observed_at": "2026-11-24T07:11:33Z",
@@ -881,7 +1014,9 @@
       "issues": [
         348
       ],
-      "pull_requests": [349],
+      "pull_requests": [
+        349
+      ],
       "status": "NEEDS_AUDIT",
       "observed_at": "2026-11-24T07:26:20Z",
       "reason": "PR #349 is merged and the remote ref remains; preserve it pending separate dependency, writer and deletion audit."
@@ -8339,7 +8474,9 @@
       "source": "macbook-air-malipang-shop",
       "branch": "codex/issue296-preview-diagnostics-20261121",
       "source_sha": "2f1ed10413ea58ec9d2eb547f2f7e37ae42bd9d7",
-      "issues": [296],
+      "issues": [
+        296
+      ],
       "pull_requests": [],
       "status": "PENDING_INTEGRATION",
       "observed_at": "2026-11-21T16:00:29Z",
@@ -8350,7 +8487,9 @@
       "source": "macbook-air-malipang-shop",
       "branch": "codex/issue296-preview-safe-diagnostics-20261121",
       "source_sha": "2edef502c3dab4bc4a3891b2deed06b248b9b589",
-      "issues": [296],
+      "issues": [
+        296
+      ],
       "pull_requests": [],
       "status": "PENDING_INTEGRATION",
       "observed_at": "2026-11-21T16:01:15Z",
@@ -8361,7 +8500,9 @@
       "source": "macbook-air-malipang-shop",
       "branch": "codex/issue296-grid-error-diagnostics-20261121",
       "source_sha": "0edbb608f59766a3fb560915cadcfc614ab30b52",
-      "issues": [296],
+      "issues": [
+        296
+      ],
       "pull_requests": [],
       "status": "PENDING_INTEGRATION",
       "observed_at": "2026-11-21T16:10:38Z",
@@ -8372,7 +8513,9 @@
       "source": "macbook-air-malipang-shop",
       "branch": "codex/issue296-exact-held-proof-20261122",
       "source_sha": "0c08c6cad5c74589d7ca4ce31cca6ea84e391ce7",
-      "issues": [296],
+      "issues": [
+        296
+      ],
       "pull_requests": [],
       "status": "PENDING_INTEGRATION",
       "observed_at": "2026-11-21T23:49:12Z",
@@ -8383,7 +8526,9 @@
       "source": "macbook-air-malipang-shop",
       "branch": "codex/issue296-pilot-expiry",
       "source_sha": "1801b93dc6ed5d72ff3ecebdcecdda4e51c10422",
-      "issues": [296],
+      "issues": [
+        296
+      ],
       "pull_requests": [],
       "status": "PENDING_INTEGRATION",
       "observed_at": "2026-11-21T23:55:31Z",
@@ -8394,7 +8539,9 @@
       "source": "macbook-air-malipang-shop",
       "branch": "codex/issue296-pilot-readback-tests",
       "source_sha": "d07a9a68e44e221815d2b057f2e96fe27d1473f6",
-      "issues": [296],
+      "issues": [
+        296
+      ],
       "pull_requests": [],
       "status": "PENDING_INTEGRATION",
       "observed_at": "2026-11-21T23:59:50Z",
@@ -8405,7 +8552,9 @@
       "source": "macbook-air-malipang-shop",
       "branch": "codex/issue296-parked-notice-release-20261122",
       "source_sha": "353d2547e0ad3f919216fceda4500bf25fdcf668",
-      "issues": [296],
+      "issues": [
+        296
+      ],
       "pull_requests": [],
       "status": "PENDING_INTEGRATION",
       "observed_at": "2026-11-22T00:06:24Z",
@@ -8416,7 +8565,9 @@
       "source": "macbook-air-malipang-shop",
       "branch": "codex/issue296-finish-review-flows",
       "source_sha": "7c5c91d588e7c6faff360000cac3a612e27af907",
-      "issues": [296],
+      "issues": [
+        296
+      ],
       "pull_requests": [],
       "status": "PENDING_INTEGRATION",
       "observed_at": "2026-11-22T01:28:44.033098+00:00",
@@ -8528,8 +8679,13 @@
       "source": "canonical-github",
       "branch": "claude/issue348-n1-no-migration-20261125",
       "source_sha": "19fcae757e0e79d9464e3c606e20baf680424dab",
-      "issues": [296, 354],
-      "pull_requests": [356],
+      "issues": [
+        296,
+        354
+      ],
+      "pull_requests": [
+        356
+      ],
       "status": "INTEGRATED",
       "observed_at": "2026-11-28T13:04:14Z",
       "reason": "PR #356 merged to ccd9c738bea85aadff5a0975da803632c9ba7d8b. Its final head matches the live branch ref. Keep the ref for stacked dependencies and separate lifecycle review."

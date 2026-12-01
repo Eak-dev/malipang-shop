@@ -126,9 +126,9 @@
       "pull_requests": [
         403
       ],
-      "status": "DELETE_READY",
-      "observed_at": "2026-12-01T12:06:26.772Z",
-      "reason": "Owner approved deletion of this GitHub ref after integration and verified backup. The local branch and its worktree are retained.",
+      "status": "DELETED",
+      "observed_at": "2026-12-01T12:23:45Z",
+      "reason": "Owner-approved removal of only the GitHub ref using an exact SHA lease. The remote ref is absent and the local branch and worktree remain available.",
       "active_writer": false,
       "uncommitted_work": false,
       "readiness": {
@@ -153,6 +153,11 @@
           "verified": true,
           "reference": "private:issue296-pr403-74c184d.gCSu4N; git bundle SHA-256 1e7009f65dab731c787471b967ee62c1732af48df4f9de82917459b74f66ac03; exact ref independently restored and checked with git fsck."
         }
+      },
+      "deletion": {
+        "verified_at": "2026-12-01T12:23:45Z",
+        "absence_verified": true,
+        "evidence": "PR #405 recorded the readiness. Exact-SHA GitHub deletion succeeded; independent git ls-remote returned no matching ref, main was unchanged, and local show-ref returned 74c184d. Private: issue296-pr403-74c184d.gCSu4N/deletion-receipt.json."
       }
     },
     {

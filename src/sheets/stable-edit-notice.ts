@@ -58,7 +58,7 @@ const identity=(x:Snapshot)=>encode([x.ranges[0].sheetId,x.ranges[0].namedRangeI
 async function claim(env:Env,token:string):Promise<{notice_stamp:string|null;notice_identity:string|null}|null>{return env.DB.prepare("SELECT notice_stamp,notice_identity FROM stable_workbook_claims WHERE spreadsheet_id=? AND operation_token=? AND state='HELD'").bind(env.GOOGLE_SPREADSHEET_ID,token).first<{notice_stamp:string|null;notice_identity:string|null}>();}
 
 /** Read-only provider readiness; never grants permission to write. */
-export async function stableNoticeReady(env:Env):Promise<boolean>{try{const db=env.DB,initial=scope(env),x=await snapshot(env),status=text(x.cells[0]),time=text(x.cells[1]);return env.DB===db&&scope(env)===initial&&(status===null&&time===null||status==='พร้อมแก้ไข'||status==='พร้อมแก้ไข • มีรายการรอตรวจ'||status==='พร้อมแก้ไข • กำลังซิงก์'||status==='พร้อมแก้ไข • กำลังซิงก์ • มีรายการรอตรวจ'||syncingReady(status));}catch{return false;}}
+export async function stableNoticeReady(env:Env,budget?:ReviewRequestBudget):Promise<boolean>{try{const db=env.DB,initial=scope(env),x=await snapshot(env,budget),status=text(x.cells[0]),time=text(x.cells[1]);return env.DB===db&&scope(env)===initial&&(status===null&&time===null||status==='พร้อมแก้ไข'||status==='พร้อมแก้ไข • มีรายการรอตรวจ'||status==='พร้อมแก้ไข • กำลังซิงก์'||status==='พร้อมแก้ไข • กำลังซิงก์ • มีรายการรอตรวจ'||syncingReady(status));}catch{return false;}}
 /** Read the paused notice without relying on a prior D1 snapshot. The caller
  * must bind these values to its current claim after this provider read. */
 export async function readStablePausedNotice(env:Env,budget?:ReviewRequestBudget,oauthLease?:GoogleOAuthLease):Promise<{stamp:string;identity:string}|null>{
@@ -77,8 +77,8 @@ const originalNoticeCells=(x:Snapshot)=>x.ranges[0].sheetId===1815870717&&x.rang
 
 /** Read an unrecorded pause only at the original cells and within the exact
  * claim/acquisition window. The caller still owns the D1 admission guard. */
-export async function readOriginalPauseInWindow(env:Env,earliest:string,latest:string):Promise<{stamp:string;identity:string;style:string}|null>{
- const db=env.DB,initial=scope(env),x=await snapshot(env),time=text(x.cells[1]);
+export async function readOriginalPauseInWindow(env:Env,earliest:string,latest:string,budget?:ReviewRequestBudget):Promise<{stamp:string;identity:string;style:string}|null>{
+ const db=env.DB,initial=scope(env),x=await snapshot(env,budget),time=text(x.cells[1]);
  const stable=()=>env.DB===db&&scope(env)===initial;
  if(!stable()||!originalNoticeCells(x)||text(x.cells[0])!=='พักแก้ไฟล์'||time===null||
    !/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/.test(time)||time<earliest||time>latest)return null;
@@ -99,15 +99,37 @@ export async function stableNoticeStyleFingerprint(env:Env,identityValue:string,
   return env.DB===db&&scope(env)===initial?digest:null;
  }catch(error){if(strict)throw error;return null;}
 }
-export async function beginStableNotice(env:Env,token:string,wait:(ms:number)=>Promise<void>=ms=>new Promise(resolve=>setTimeout(resolve,ms)),onMutationAuthorized:()=>void|Promise<void>=()=>{},boundedMutation=false,budget?:ReviewRequestBudget):Promise<void>{
+export type StablePauseDispatch = {beforeDigest:string;postimageDigest:string;stamp:string;identity:string};
+export async function beginStableNotice(env:Env,token:string,wait:(ms:number)=>Promise<void>=ms=>new Promise(resolve=>setTimeout(resolve,ms)),onMutationAuthorized:()=>void|Promise<void>=()=>{},boundedMutation=false,budget?:ReviewRequestBudget,allowPacedReadbackRetry=false,
+ onPauseMutationAuthorized?:(observation:StablePauseDispatch)=>Promise<void>):Promise<void>{
  // The pre-image is read inside the dispatch fence, after authentication, so
  // a single read both proves the ready state and guards the write.
  const db=env.DB,initial=scope(env),stable=()=>env.DB===db&&scope(env)===initial,seen:{before?:Snapshot}={},time=stamp();
  if(budget&&(!boundedMutation||budget.remaining<9||!budget.reservePost(5)))throw Error('STABLE_NOTICE_BUDGET');
  if(budget&&!budget.reserveMutation()){budget.releasePost();throw Error('STABLE_NOTICE_BUDGET');}
- const beforeDispatch=async()=>{const latest=await snapshot(env,budget),prior=text(latest.cells[0]),priorTime=text(latest.cells[1]);if(!stable()||!await claim(env,token)||!stable()||!(prior===null||prior==='พร้อมแก้ไข'||prior==='พร้อมแก้ไข • มีรายการรอตรวจ'||prior==='พร้อมแก้ไข • กำลังซิงก์'||prior==='พร้อมแก้ไข • กำลังซิงก์ • มีรายการรอตรวจ'||syncingReady(prior))||prior===null&&priorTime!==null)throw Error('STABLE_NOTICE_PREIMAGE');seen.before=latest;await onMutationAuthorized();};
+ const beforeDispatch=async()=>{const latest=await snapshot(env,budget),prior=text(latest.cells[0]),priorTime=text(latest.cells[1]);if(!stable()||!await claim(env,token)||!stable()||!(prior===null||prior==='พร้อมแก้ไข'||prior==='พร้อมแก้ไข • มีรายการรอตรวจ'||prior==='พร้อมแก้ไข • กำลังซิงก์'||prior==='พร้อมแก้ไข • กำลังซิงก์ • มีรายการรอตรวจ'||syncingReady(prior))||prior===null&&priorTime!==null)throw Error('STABLE_NOTICE_PREIMAGE');seen.before=latest;await onMutationAuthorized();
+ if(onPauseMutationAuthorized){
+  await onPauseMutationAuthorized({
+   beforeDigest:await stableNoticePostimageDigest(latest),postimageDigest:await plannedStableNoticeDigest(latest,'พักแก้ไฟล์',time),
+   stamp:time,identity:identity(latest)
+  });
+  if(!stable())throw Error('STABLE_NOTICE_CHANGED');
+ }};
  try{if(boundedMutation)await batchWriteContinuousNoticeValues(env,[{range:names[0],values:[['พักแก้ไฟล์']]},{range:names[1],values:[[time]]}],beforeDispatch,budget);else await batchWriteValues(env,[{range:names[0],values:[['พักแก้ไฟล์']]},{range:names[1],values:[[time]]}],beforeDispatch);}finally{budget?.releaseMutation();budget?.releasePost();}
- const before=seen.before,after=await snapshot(env,budget);if(!before||!stable()||!unchanged(before,after)||text(after.cells[0])!=='พักแก้ไฟล์'||text(after.cells[1])!==time)throw Error('STABLE_NOTICE_UNVERIFIED');
+ // A successful pause POST may exhaust Google's read quota for this window.
+ // Keep the same claim and retry only the post-write GET after one cooldown.
+ const pacedReadback=()=>stable()&&env.STABLE_SHEETS_PACING_ENABLED==='true'&&env.STABLE_RECOVERY_GATE_ENABLED==='false';
+ let after:Snapshot;
+ try{after=await snapshot(env,budget);}
+ catch(error){
+  if(!allowPacedReadbackRetry||!boundedMutation||!pacedReadback()||
+     !(error instanceof SheetsHttpError)||error.status!==429||(error.retryAfterSeconds??0)>65||
+     (budget&&budget.remaining<5)||!await claim(env,token))throw error;
+  await wait(65_000);
+  if(!pacedReadback()||!await claim(env,token)||!pacedReadback())throw Error('STABLE_NOTICE_UNVERIFIED');
+  after=await snapshot(env,budget);
+ }
+ const before=seen.before;if(!before||!stable()||!unchanged(before,after)||text(after.cells[0])!=='พักแก้ไฟล์'||text(after.cells[1])!==time)throw Error('STABLE_NOTICE_UNVERIFIED');
  const saved=await env.DB.prepare("UPDATE stable_workbook_claims SET notice_stamp=?,notice_identity=?,updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE spreadsheet_id=? AND operation_token=? AND state='HELD' AND notice_stamp IS NULL AND notice_identity IS NULL").bind(time,identity(after),env.GOOGLE_SPREADSHEET_ID,token).run();if(saved.success!==true||Number(saved.meta?.changes)!==1)throw Error('STABLE_NOTICE_UNCERTAIN');
  await wait(15000);
  if(!stable()||!(await claim(env,token))||!stable())throw Error('STABLE_NOTICE_UNVERIFIED');
@@ -122,17 +144,40 @@ export async function beginStableNotice(env:Env,token:string,wait:(ms:number)=>P
   throw Error('STABLE_NOTICE_UNVERIFIED');
  }
 }
-export async function endStableNotice(env:Env,token:string,boundedMutation=false,beforeReady?:()=>Promise<void>,expectedStyle?:string,capturePostimage=false):Promise<{postimageDigest:string;observedAt:string}|void>{
+async function stableNoticePostimageDigest(x:Snapshot):Promise<string>{
+ const bytes=await crypto.subtle.digest('SHA-256',new TextEncoder().encode(JSON.stringify(['MALIPANG_NOTICE_POSTIMAGE_V1',x])));
+ return [...new Uint8Array(bytes)].map(x=>x.toString(16).padStart(2,'0')).join('');
+}
+
+function plannedStableNoticeDigest(before:Snapshot,status:string,time:string):Promise<string>{
+ const cells:[Cell,Cell]=[{...before.cells[0],value:{stringValue:status}},{...before.cells[1],value:{stringValue:time}}];
+ return stableNoticePostimageDigest({...before,cells});
+}
+
+/** Read only. A dispatch receipt pins both notice cells and their style. */
+export async function readStableNoticePostimage(env:Env,budget?:ReviewRequestBudget):Promise<string|null>{
+ const db=env.DB,initial=scope(env),current=await snapshot(env,budget),digest=await stableNoticePostimageDigest(current);
+ return env.DB===db&&scope(env)===initial?digest:null;
+}
+
+export async function endStableNotice(env:Env,token:string,boundedMutation=false,beforeReady?:()=>Promise<void>,expectedStyle?:string,capturePostimage=false,
+ onReadyMutationAuthorized?:(postimageDigest:string)=>Promise<void>,budget?:ReviewRequestBudget):Promise<{postimageDigest:string;observedAt:string}|void>{
  const db=env.DB,initial=scope(env),stable=()=>env.DB===db&&scope(env)===initial,current=await claim(env,token);if(!current?.notice_stamp||!current.notice_identity||!stable())throw Error('STABLE_NOTICE_UNVERIFIED');
  const reviews=await db.prepare("SELECT count(*) AS n FROM sync_jobs WHERE status='REVIEW'").first<{n:number}>();if(!reviews||!Number.isSafeInteger(reviews.n)||reviews.n<0||!stable())throw Error('STABLE_NOTICE_UNVERIFIED');
  // As in beginStableNotice, the paused pre-image is read inside the fence.
- const ready=reviews.n?'พร้อมแก้ไข • มีรายการรอตรวจ':'พร้อมแก้ไข',time=stamp(),seen:{before?:Snapshot}={};await (boundedMutation?batchWriteContinuousNoticeValues:batchWriteValues)(env,[{range:names[0],values:[[ready]]},{range:names[1],values:[[time]]}],async()=>{const latest=await snapshot(env),again=await claim(env,token);if(!stable()||!again||again.notice_stamp!==current.notice_stamp||again.notice_identity!==current.notice_identity||identity(latest)!==current.notice_identity||text(latest.cells[0])!=='พักแก้ไฟล์'||text(latest.cells[1])!==current.notice_stamp)throw Error('STABLE_NOTICE_CHANGED');if(expectedStyle&&(latest.ranges[0].sheetId!==1815870717||latest.ranges[0].row!==0||latest.ranges[0].column!==1||latest.ranges[1].row!==0||latest.ranges[1].column!==2||await noticeStyleDigest(latest)!==expectedStyle))throw Error('PILOT_NOTICE_STYLE_CHANGED');if(beforeReady)await beforeReady();seen.before=latest;});
- const before=seen.before,after=await snapshot(env);if(!before||!stable()||!unchanged(before,after)||text(after.cells[0])!==ready||text(after.cells[1])!==time)throw Error('STABLE_NOTICE_UNVERIFIED');
+ const ready=reviews.n?'พร้อมแก้ไข • มีรายการรอตรวจ':'พร้อมแก้ไข',time=stamp(),seen:{before?:Snapshot}={};
+ if(budget&&(!boundedMutation||!budget.reserveMutation()))throw Error('STABLE_NOTICE_BUDGET');
+ try{await (boundedMutation?batchWriteContinuousNoticeValues:batchWriteValues)(env,[{range:names[0],values:[[ready]]},{range:names[1],values:[[time]]}],async()=>{const latest=await snapshot(env,budget),again=await claim(env,token);if(!stable()||!again||again.notice_stamp!==current.notice_stamp||again.notice_identity!==current.notice_identity||identity(latest)!==current.notice_identity||text(latest.cells[0])!=='พักแก้ไฟล์'||text(latest.cells[1])!==current.notice_stamp)throw Error('STABLE_NOTICE_CHANGED');if(expectedStyle&&(latest.ranges[0].sheetId!==1815870717||latest.ranges[0].row!==0||latest.ranges[0].column!==1||latest.ranges[1].row!==0||latest.ranges[1].column!==2||await noticeStyleDigest(latest)!==expectedStyle))throw Error('PILOT_NOTICE_STYLE_CHANGED');if(beforeReady)await beforeReady();seen.before=latest;
+ if(onReadyMutationAuthorized){
+  await onReadyMutationAuthorized(await plannedStableNoticeDigest(latest,ready,time));
+  if(!stable())throw Error('STABLE_NOTICE_CHANGED');
+ }},budget);}finally{budget?.releaseMutation();}
+ const before=seen.before,after=await snapshot(env,budget);if(!before||!stable()||!unchanged(before,after)||text(after.cells[0])!==ready||text(after.cells[1])!==time)throw Error('STABLE_NOTICE_UNVERIFIED');
  if(!capturePostimage)return;
  const observedAt=new Date().toISOString();
  // Digest the complete validated readback without exposing its content. It is
  // an observation, not proof of a continuing external writer fence.
- const bytes=await crypto.subtle.digest('SHA-256',new TextEncoder().encode(JSON.stringify(['MALIPANG_NOTICE_POSTIMAGE_V1',after])));
+ const postimageDigest=await stableNoticePostimageDigest(after);
  if(!stable())throw Error('STABLE_NOTICE_UNVERIFIED');
- return {postimageDigest:[...new Uint8Array(bytes)].map(x=>x.toString(16).padStart(2,'0')).join(''),observedAt};
+ return {postimageDigest,observedAt};
 }

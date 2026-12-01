@@ -69,12 +69,12 @@
     },
     {
       "issue": 296,
-      "title": "Recover the exact existing workbook claim for the pre-cutover Undo",
+      "title": "Release the retained notice after the completed normal FINAL",
       "mode": "MANAGED",
-      "primary_branch": "codex/fix-issue296-exact-undo-claim-recovery",
+      "primary_branch": "codex/fix-issue296-completed-notice-claim",
       "target_branch": "main",
       "coordination_chat": "[ผู้ประสานงาน] MaliPang ทีม Dev/QA",
-      "reason": "Scoped #296 AUTO_RELEASE. PR #382 merged containment, and PR #383 is the single primary for the separately verified recovery of the retained claim."
+      "reason": "Owner-authorized #296 follow-up for the single completed FINAL with a retained notice. Anchor RAW and one preflight resume remain pending Production steps."
     },
     {
       "issue": 299,
@@ -106,6 +106,94 @@
     {
       "scope": "remote",
       "source": "canonical-github",
+      "branch": "codex/fix-issue296-completed-notice-claim",
+      "source_sha": "e5e849c48082f7d7de65308689e6ac63f89b388c",
+      "issues": [296],
+      "pull_requests": [],
+      "status": "ACTIVE",
+      "observed_at": "2026-11-30T23:59:15.746Z",
+      "reason": "Exact pushed repair for the completed confirmation which retained its workbook notice. PR creation follows this observation."
+    },
+    {
+      "scope": "remote",
+      "source": "canonical-github",
+      "branch": "codex/fix-issue296-expired-detail-readback",
+      "source_sha": "e456d2ab8b6feb9e328eea049441a72bd47b9eb6",
+      "issues": [296],
+      "pull_requests": [398],
+      "status": "INTEGRATED",
+      "observed_at": "2026-11-30T23:12:56Z",
+      "reason": "PR 398 merged to 2f33c2c8d4ee5492862d6a7ee0732c2a6c16c574. Protected Production receipts verified the original DETAIL and released its job."
+    },
+    {
+      "scope": "remote",
+      "source": "canonical-github",
+      "branch": "codex/fix-issue296-raw-preflight-429-recovery",
+      "source_sha": "27f53cf7a1010e35310137e0e7ef1fa316567b17",
+      "issues": [296],
+      "pull_requests": [397],
+      "status": "INTEGRATED",
+      "observed_at": "2026-11-30T21:53:57Z",
+      "reason": "PR 397 merged to d9aa30c9c1868a346f57cbf1460df10afd15a07c. Protected Production receipt verified the exact RAW claim release."
+    },
+    {
+      "scope": "remote",
+      "source": "canonical-github",
+      "branch": "codex/fix-issue296-resume-historical-preflight",
+      "source_sha": "4b7839a84f2ffe2051c385023861f79d95359012",
+      "issues": [296],
+      "pull_requests": [396],
+      "status": "INTEGRATED",
+      "observed_at": "2026-11-30T20:42:10Z",
+      "reason": "PR 396 merged into canonical main at fbcdd660ec4e8b7eaf0d8fcd8c04e92dc0fb4268 with the verified tree. Awaiting protected Production release and exact receipt."
+    },
+    {
+      "scope": "remote",
+      "source": "canonical-github",
+      "branch": "codex/fix-issue296-historical-anchor-raw",
+      "source_sha": "ea3270301dd316c6a1a74bd87f3aaebec2828640",
+      "issues": [296],
+      "pull_requests": [395],
+      "status": "INTEGRATED",
+      "observed_at": "2026-11-30T19:34:53Z",
+      "reason": "PR 395 squash-merged into canonical main at 66e75bd98dc0e3f6c02c22c8b10cea0cd8f9f2f3 with the verified source tree. The production RAW repair still needs its protected release and exact sheet readback."
+    },
+    {
+      "scope": "remote",
+      "source": "canonical-github",
+      "branch": "codex/fix-issue296-raw-timeout-readback",
+      "source_sha": "6cb7f0fa4e680ee8aa851390d631ae2521163b44",
+      "issues": [296],
+      "pull_requests": [394],
+      "status": "INTEGRATED",
+      "observed_at": "2026-11-30T17:15:31Z",
+      "reason": "PR #394 was squash-merged to canonical 632829647f73519f2c604739e28538271e099ac5 with the same tree and its exact RAW release reached COMPLETED."
+    },
+    {
+      "scope": "remote",
+      "source": "canonical-github",
+      "branch": "codex/fix-issue296-normal-notice-429",
+      "source_sha": "18c47289b52f2a2a109858d2e4c15bbbdb0410da",
+      "issues": [296],
+      "pull_requests": [393],
+      "status": "INTEGRATED",
+      "observed_at": "2026-11-30T16:19:20Z",
+      "reason": "PR #393 was squash-merged to canonical 4b6039e596d75a031b8fa48605700d5f520ff24d with the same tree. The exact notice lock release was verified independently."
+    },
+    {
+      "scope": "remote",
+      "source": "canonical-github",
+      "branch": "codex/fix-issue296-before-dispatch-daily-recovery",
+      "source_sha": "90cddec2894eb1e528225cc8e9f484801ac89ca5",
+      "issues": [296],
+      "pull_requests": [392],
+      "status": "INTEGRATED",
+      "observed_at": "2026-11-30T12:35:00Z",
+      "reason": "PR #392 merged to canonical fd24a198340632aa96a5d21c250ef2068909b0de and HEAD trees matched. Live claim completion is a separate condition before historical activation."
+    },
+    {
+      "scope": "remote",
+      "source": "canonical-github",
       "branch": "codex/refactor-unused-time-helpers",
       "source_sha": "c86cb20bbcec6bc7bbf668cd038e67e26466e66b",
       "issues": [
@@ -132,32 +220,58 @@
     {
       "scope": "remote",
       "source": "canonical-github",
+      "branch": "codex/fix-issue296-historical-report-recovery",
+      "source_sha": "d449cc8c037d772f5f571415074b1cce618d9272",
+      "issues": [
+        296
+      ],
+      "pull_requests": [391],
+      "status": "INTEGRATED",
+      "observed_at": "2026-11-30T15:19:35Z",
+      "reason": "PR #391 was merged to canonical 355a02fe5c03c801756dafc149f7c7d13d160752 with the same tree. Historical admission remains gated on reconciling the current queue."
+    },
+    {
+      "scope": "local",
+      "source": "issue348-sealed-advance-receipt",
+      "branch": "codex/fix-issue296-historical-report-recovery",
+      "source_sha": "052fc69e92fae97b4b3450af8e97a247d4ca5e51",
+      "issues": [
+        296
+      ],
+      "pull_requests": [],
+      "status": "ACTIVE",
+      "observed_at": "2026-11-30T10:57:13Z",
+      "reason": "Code commit observed on the canonical remote and in the coordination worktree before this registration. Integrate through a dedicated PR to main after CI and owner review."
+    },
+    {
+      "scope": "remote",
+      "source": "canonical-github",
       "branch": "codex/fix-issue296-exact-undo-claim-recovery",
-      "source_sha": "f75c9debf390eeb1754d28a86606df10bb72cedf",
+      "source_sha": "840690c70e0e830fd78ad097eae018f27f35a079",
       "issues": [
         296
       ],
       "pull_requests": [
         383
       ],
-      "status": "ACTIVE",
-      "observed_at": "2026-11-29T21:49:49Z",
-      "reason": "Observed PR #383 for the retained Undo claim from canonical main e3fe230510c654f77d7183dc9d36843cf5c265f3; for this SHA release still needs CI, UAT gates and a current owner fence."
+      "status": "INTEGRATED",
+      "observed_at": "2026-11-30T12:09:00Z",
+      "reason": "Observed canonical ref 840690c and PR #383 merged into main at 9c79d9077c0d60e7d068836be1a7a0c93cbc6493. Preserve the branch for separate lifecycle review."
     },
     {
       "scope": "local",
       "source": "issue348-sealed-advance-receipt",
       "branch": "codex/fix-issue296-exact-undo-claim-recovery",
-      "source_sha": "f75c9debf390eeb1754d28a86606df10bb72cedf",
+      "source_sha": "840690c70e0e830fd78ad097eae018f27f35a079",
       "issues": [
         296
       ],
       "pull_requests": [
         383
       ],
-      "status": "ACTIVE",
-      "observed_at": "2026-11-29T21:49:49Z",
-      "reason": "Observed PR #383 for the retained Undo claim from canonical main e3fe230510c654f77d7183dc9d36843cf5c265f3; for this SHA release still needs CI, UAT gates and a current owner fence."
+      "status": "INTEGRATED",
+      "observed_at": "2026-11-30T10:57:13Z",
+      "reason": "Observed exact PR #383 head integrated by 9c79d9077c0d60e7d068836be1a7a0c93cbc6493. The branch retains its source commit."
     },
     {
       "scope": "remote",

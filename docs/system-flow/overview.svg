@@ -106,7 +106,8 @@
 <rect x="48" y="927" width="624" height="108" rx="12" fill="#fff0eb" stroke="#aa4c38" stroke-width="1.8"/>
 <text x="64" y="962" fill="#1d374c" font-size="24" font-weight="700" text-anchor="start">ล็อกไฟล์ REVIEW</text>
 <text x="64" y="992" fill="#1d374c" font-size="19" font-weight="400" text-anchor="start">cron งดส่งงาน • ข้อความที่มาถึงถูก ACK เมื่อ BLOCKED</text>
-<text x="64" y="1018" fill="#1d374c" font-size="19" font-weight="400" text-anchor="start">งานอื่นยังอยู่ใน D1 และรอการกู้ตามเงื่อนไข</text>
+<text x="64" y="1018" fill="#1d374c" font-size="19" font-weight="400" text-anchor="start">DAILY หยุดก่อนส่ง ป้ายพักอ่านล้ม หรือ RAW อ่านหมดเวลา → ตรวจผลก่อนคืนคิว</text>
+<text x="64" y="1099" fill="#1d374c" font-size="19" font-weight="400" text-anchor="start">#296 ค่าใช้จ่ายที่พักก่อนย้ายแท็บ → PROBE → ADMIT คืน PENDING → คืนโปรไฟล์ปกติ → ตรวจและซิงค์</text>
 <rect x="44" y="1119" width="1352" height="46" rx="6" fill="#173c50"/>
 <text x="64" y="1150" fill="#fff" font-size="24" font-weight="700" text-anchor="start">3   พิสูจน์ DAILY ของงานเดิม</text>
 <text x="1373" y="1150" fill="#deebf0" font-size="17" font-weight="500" text-anchor="end">ขั้นตอนผู้ดูแล #296 • recovery gate ปิดใน wrangler.jsonc บน main</text>

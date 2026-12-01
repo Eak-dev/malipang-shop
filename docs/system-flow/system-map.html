@@ -7,6 +7,7 @@ header{font:600 15px/1.4 -apple-system,'Thonburi',sans-serif;letter-spacing:.045
 .notes{gap:23px;margin:18px 0 0;border-top:1px solid var(--line);padding:12px 0 0}.notes>div,.split>div,.metric>div{flex:1;min-width:0}h4{font-size:16px}.notes p,.split p{margin-top:4px;color:var(--mid);font-size:14px}.metric{gap:10px;margin:0 0 18px}.metric>div{background:#edf4f5;padding:7px 15px;border-radius:6px}.metric strong{font:650 38px/1.32 -apple-system,Arial,sans-serif;display:block}.metric span{font-size:14px}.metric .amber{background:#fff3d9;color:#795007}.metric .red,.alert{background:#f9ece8}.metric .red{color:#943c32}.split{gap:32px;margin:12px 0 15px}.alert{padding:12px 16px;border-left:4px solid #b65345;border-radius:4px;line-height:1.55;font-size:15px;margin-top:14px}.micro{font-size:13px;color:#536a77;margin-top:11px}.lanetop,.lane{align-items:center;gap:12px}.lanetop{background:#183b50;color:white;border-radius:6px 6px 0 0;padding:8px 15px;font-size:14px;display:grid;grid-template-columns:20% 39% auto}.lane{padding:9px 13px;min-height:62px;border-bottom:1px solid var(--line);font-size:14px}.lane strong{width:16%;font-size:16px}.lane div{flex:1}.lane.focus{background:#eef7f4}.tinyarr{color:#6b8797;font:17px Arial}table{width:100%;border-collapse:collapse;font-size:14px}td,th{padding:9px 11px;text-align:left;vertical-align:top;border-bottom:1px solid var(--line)}th{background:#183b50;color:white}td:nth-child(1){font-weight:600;width:27%}td:nth-child(2){width:36%;font-size:14px}a{color:#215f80;text-underline-offset:3px}code{font: .94em/1.35 ui-monospace,monospace;overflow-wrap:anywhere}footer{position:absolute;left:42px;right:42px;bottom:17px;border-top:1px solid var(--line);padding-top:7px;font-size:12px;color:#586f7c}.page{scroll-margin-top:55px}
 @page{size:A4 landscape;margin:0}@media print{nav{display:none}body{background:#fff;-webkit-print-color-adjust:exact;print-color-adjust:exact}.page{margin:0;width:297mm;height:209.8mm;min-height:0;box-shadow:none;break-after:page}.page:last-child{break-after:auto}}
 @media screen and (max-width:1140px){.page{margin:16px 0}main{overflow-x:auto}nav{position:static}}
+#p3 .micro{margin-top:4px}
 </style><nav aria-label="เลือกแผนผัง"><a href="#p1">ภาพรวม</a><a href="#p2">สายงาน</a><a href="#p3">เส้นทางค่าใช้จ่าย</a><a href="#p4">จุดติดขัด</a><a href="#p5">จบงานเดิม</a><a href="#p6">จบงานทดลอง</a><a href="#p7">แผนที่โค้ด</a><a href="#p8">รอบจำลอง #348</a></nav><main>
 <section id="p1" class="page">
 <header><span>MaliPang Backend V5.2</span><span>22 พ.ย. 2569 &nbsp; / &nbsp; 01</span></header>
@@ -75,7 +76,7 @@ header{font:600 15px/1.4 -apple-system,'Thonburi',sans-serif;letter-spacing:.045
 <footer><span>หลักฐาน &nbsp; <a href="https://github.com/Eak-dev/malipang-shop/blob/05fd3ebd3a0b04ab62e2eee85cfa8f4179315537/src/router/process-event.ts">ตัวแยกเหตุการณ์</a> · <a href="https://github.com/Eak-dev/malipang-shop/blob/05fd3ebd3a0b04ab62e2eee85cfa8f4179315537/src/vision/service.ts">การอ่านรูป</a> · <a href="https://github.com/Eak-dev/malipang-shop/blob/05fd3ebd3a0b04ab62e2eee85cfa8f4179315537/src/attendance/service.ts">ตัวจัดลำดับลงเวลา</a> · <a href="https://github.com/Eak-dev/malipang-shop/blob/05fd3ebd3a0b04ab62e2eee85cfa8f4179315537/docs/02_SHEET_MAPPING_TH.md">ผังแท็บ</a></span><span>2 / 8</span></footer>
 </section>
 <section id="p3" class="page">
-<header><span>MaliPang Backend V5.2</span><span>22 พ.ย. 2569 &nbsp; / &nbsp; 03</span></header>
+<header><span>MaliPang Backend V5.2</span><span>30 พ.ย. 2569 &nbsp; / &nbsp; 03</span></header>
 <h1>ค่าใช้จ่ายหนึ่งรายการเดินทางอย่างไร</h1><p class="lead">ตัวส่งคิวปกติแบบ stable ทำทีละขั้น แล้วคืนงานเดิมเข้าคิวจนตรวจครบทุกแถวที่ต้องเขียน</p>
 <div class="flow">
 <div class="row"><article class="node ">
@@ -96,7 +97,7 @@ header{font:600 15px/1.4 -apple-system,'Thonburi',sans-serif;letter-spacing:.045
 <div class="drop left">↓</div>
 <div class="row"><article class="node external">
 <h3>อ่านผลจากชีต</h3>
-<div>Worker อ่านสูตร ค่าที่แสดง และตัวระบุแถว เพื่อตรวจว่าเป็นค่าใช้จ่ายรายการนั้น</div></article> <b class="arrow">→</b> <article class="node db">
+<div>ตรวจสูตร ค่า และรหัสแถว อ่านซ้ำหนึ่งครั้งเมื่อป้ายพักได้ 429 หรือเมื่ออ่าน RAW หมดเวลาหลัง Google ตอบรับ</div></article> <b class="arrow">→</b> <article class="node db">
 <h3>เทียบกับ D1</h3>
 <div>เมื่อขั้นที่เขียนตรงกับ D1 ให้บันทึกผล แล้วส่งงานเดิมกลับคิวอีก 90 วินาที (CONTINUE)</div></article> <b class="arrow">→</b> <article class="node ">
 <h3>กลับมารับงานเดิม</h3>
@@ -109,6 +110,8 @@ header{font:600 15px/1.4 -apple-system,'Thonburi',sans-serif;letter-spacing:.045
 <div>
 <h4>แท็บรายละเอียดซื้อ</h4><p>รายละเอียดการซื้อ_ต่อเนื่อง</p></div></div>
 <p class="micro">#296 · ถ้า Undo ก่อน cutover ถือ claim ค้างอยู่ ตัวกู้ตรวจ D1 และชีต ส่งป้ายหนึ่งครั้ง อ่านผลกลับ แล้วพักรุ่น 1 และปิด claim ใน D1 batch เดียว ดู sequence 10</p>
+<p class="micro">#296 · DAILY ใช้ marker เดิม • RAW 429 ตรวจ RAW ว่าง • RAW หรือ DETAIL ค้างให้อ่านแถวเดิม • FINAL จบแต่ป้ายค้างให้ตรวจแถวและคืนป้าย</p>
+<p class="micro">#296 · PROBE → ADMIT → คืนคิวปกติ ถ้าพักอีกก่อนเขียน ใช้ REPROBE ตรวจใหม่แล้ว RESUME คืนงานเดิมครั้งเดียว การตรวจใบรับใช้ INSPECT หรือ RESUME_STATUS ตามขั้น</p>
 <footer><span>หลักฐาน &nbsp; <a href="https://github.com/Eak-dev/malipang-shop/blob/05fd3ebd3a0b04ab62e2eee85cfa8f4179315537/src/expense/confirm.ts">การยืนยันค่าใช้จ่าย</a> · <a href="https://github.com/Eak-dev/malipang-shop/blob/05fd3ebd3a0b04ab62e2eee85cfa8f4179315537/src/sheets/stable-expense-job.ts">ตัวส่งงาน</a> · <a href="https://github.com/Eak-dev/malipang-shop/blob/05fd3ebd3a0b04ab62e2eee85cfa8f4179315537/src/sheets/insert-daily-writer.ts">การเขียน DAILY</a></span><span>3 / 8</span></footer>
 </section>
 <section id="p4" class="page">
@@ -196,7 +199,7 @@ header{font:600 15px/1.4 -apple-system,'Thonburi',sans-serif;letter-spacing:.045
 <div class="notes">
 <div><h4>ตรวจ SETTLE แบบอ่านอย่างเดียว</h4><p><code>CHECK_HISTORICAL_SETTLEMENT_PAIRED</code> ส่ง PROBE ก่อน เมื่อ MATCHED และรุ่นเดิมจึงส่ง CHECK หนึ่งครั้ง. แบบครั้งเดียวส่ง CHECK ได้ทันที. HELD ช่วงอ่านยืนยันแสดงขั้นย่อยและเหตุผลที่อนุญาต</p></div>
 <div><h4>ซ้อม batch บนสำเนาแยก</h4><p>ดึง backup ส่วนตัวจาก R2 แล้วรัน SQL ของ Worker บน SQLite ตรวจผลและ rollback. VERIFIED_ON_COPY ยืนยันเฉพาะสำเนา</p></div></div>
-<aside class="alert"><b>SETTLE_HISTORICAL</b> หลังได้ MATCHED สด รอ 65 วินาที แล้วตรวจ main, Worker และอายุ backup ซ้ำก่อนส่งครั้งเดียว. Worker ตรวจกริดใหม่ครบทุกขั้น แล้วใช้ INSPECT_HISTORICAL ยืนยัน VERIFIED, preimage และ audit แม้คำตอบหาย. คง claim A ก่อนจอง B</aside>
+<aside class="alert"><b>SETTLE_HISTORICAL</b> MATCHED → รอ 65 วินาที → ส่งครั้งเดียว → INSPECT_HISTORICAL ยืนยัน preimage และ audit<br><b>RAW ของ A</b> PROBE → MIRROR ครั้งเดียว → VERIFY และปล่อย claim • ABORTED เมื่อยังไม่ส่ง RAW</aside>
 <footer><span>หลักฐาน &nbsp; <a href="https://github.com/Eak-dev/malipang-shop/blob/main/docs/ISSUE296_EXACT_HELD_DAILY_TH.md#ตรวจความพร้อมก่อน-batch-แบบอ่านอย่างเดียว">ขั้นตรวจแบบอ่านอย่างเดียว</a> · <a href="https://github.com/Eak-dev/malipang-shop/blob/main/docs/ISSUE296_EXACT_HELD_DAILY_TH.md#ซ้อม-batch-บนสำเนาแยก">ขั้นซ้อม batch</a> · <a href="https://github.com/Eak-dev/malipang-shop/blob/main/docs/ISSUE296_EXACT_HELD_DAILY_TH.md#การบันทึกผลย้อนหลังใน-d1">ขั้นบันทึกย้อนหลัง</a> · <a href="https://github.com/Eak-dev/malipang-shop/blob/05fd3ebd3a0b04ab62e2eee85cfa8f4179315537/src/admin/exact-daily-settlement.ts">การพิสูจน์และอ่านผล DAILY</a> · <a href="https://github.com/Eak-dev/malipang-shop/blob/05fd3ebd3a0b04ab62e2eee85cfa8f4179315537/src/admin/parked-expense-handover.ts">การส่งมอบล็อก</a> · <a href="https://github.com/Eak-dev/malipang-shop/blob/05fd3ebd3a0b04ab62e2eee85cfa8f4179315537/scripts/prod-normal-queue-pilot.mjs">คำสั่งผู้ดูแล</a></span><span>5 / 8</span></footer>
 </section>
 <section id="p6" class="page">

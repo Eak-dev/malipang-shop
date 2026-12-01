@@ -236,3 +236,20 @@ test('lost ready notice acknowledgement retains claim and does not repeat the wr
   assert.equal(h.sqlite.prepare('SELECT state FROM stable_workbook_claims').get().state,'REVIEW');
  }finally{h.close();}
 });
+
+
+test('the exact READY notice receipt can recover a lost acknowledgement and rejects style drift',async()=>{
+ const h=fixture();
+ try{
+  h.sqlite.exec("INSERT INTO stable_workbook_claims(spreadsheet_id,operation_token,state,created_at,updated_at) VALUES('book','claim','HELD','now','now')");
+  await notice.beginStableNotice(h.env,'claim');
+  h.lose();
+  let intended;
+  await assert.rejects(notice.endStableNotice(h.env,'claim',false,undefined,undefined,true,async digest=>{intended=digest;}),/lost response/);
+  assert.match(intended,/^[a-f0-9]{64}$/);
+  assert.equal(await notice.readStableNoticePostimage(h.env),intended);
+  h.restyle();
+  assert.notEqual(await notice.readStableNoticePostimage(h.env),intended);
+  assert.equal(h.writes,2);
+ }finally{h.close();}
+});

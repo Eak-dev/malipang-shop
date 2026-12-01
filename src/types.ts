@@ -53,6 +53,12 @@ export interface Env {
   CONTINUOUS_DAILY_ENABLED?: string;
   /** Temporary, default-off exact DAILY settlement operator. */
   EXACT_DAILY_SETTLEMENT_ENABLED?: string;
+  PRE_DISPATCH_DAILY_INCIDENT_SHA256?: string;
+  NORMAL_NOTICE_429_RECOVERY_SHA256?: string;
+  NORMAL_RAW_TIMEOUT_RECOVERY_SHA256?: string;
+  NORMAL_RAW_PREFLIGHT_429_RECOVERY_SHA256?: string;
+  NORMAL_EXPIRED_DETAIL_RECOVERY_SHA256?: string;
+  NORMAL_COMPLETED_NOTICE_RECOVERY_SHA256?: string;
   /** Independently reviewed, incident-specific hash for the read-only historical PROBE. */
   EXACT_DAILY_HISTORICAL_RECEIPT_SHA256?: string;
   /** Separate approval pin for an exact historical DAILY settlement. */
@@ -61,6 +67,10 @@ export interface Env {
   /** Temporary pin for one release-schema serial job held before its RAW stage. */
   SERIAL_HELD_RAW_RECOVERY_SHA256?: string;
   PRE_CUTOVER_UNDO_RECOVERY_SHA256?: string;
+  HISTORICAL_EXPENSE_RECOVERY_SHA256?: string;
+  /** Separate, default-off approval pin for the Nov 21 historical RAW mirror. */
+  ISSUE296_HISTORICAL_ANCHOR_RAW_SHA256?: string;
+  CONTINUOUS_NORMAL_EXPENSE_RECOVERY_ENABLED?: string;
   /** Temporary, default-off one-item monthly report operator. */
   MONTHLY_REPORT_OPERATOR_ENABLED?: string;
   CONTINUOUS_NORMAL_QUEUE_PILOT_ENABLED?: string;

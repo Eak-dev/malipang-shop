@@ -236,6 +236,33 @@ test('pre-cutover Undo deploy enables only the exact historical recovery scope a
  assert.deepEqual(JSON.parse(w.r2.get(`${BUCKET}/release-versions/44300000001.json`)),{sha:SHA,prior:V0,deployed:V1});
 });
 
+test('historical expense admission requires an idle host and deploys only the pinned recovery profile',async()=>{
+ const pin='e'.repeat(64),binding='HISTORICAL_EXPENSE_RECOVERY_SHA256';
+ const config={...undoConfig,vars:{...undoConfig.vars,STABLE_REDRIVE_HOLD_ENABLED:'true'}};
+ const options={...undoOptions,config,env:{
+  GITHUB_SHA:SHA,GITHUB_REF:'refs/heads/main',GITHUB_TOKEN:'fixture',EXPECTED_WORKER_VERSION_SHA256:sha256Hex(V0),BACKUP_RUN_ID:'1234',
+  [binding]:pin,HISTORICAL_EXPENSE_OWNER_AND_FENCE:'true',
+ }};
+ const make=claims=>{
+  const w=settlementWorld({liveVars:{...config.vars}}),run=w.run;
+  w.run=(args,opt)=>args[0]==='d1'&&args[1]==='execute'&&args.at(-1).includes(' AS cutovers')?
+   JSON.stringify([{success:true,results:[{claims,epochs:0,processing:0,cutovers:1}]}]):run(args,opt);
+  return w;
+ };
+ const confirmation=`DEPLOY ${S} CHANGES ${binding},MONTHLY_REPORT_OPERATOR_ENABLED,STABLE_RECOVERY_GATE_ENABLED`;
+ const idle=make(0),busy=make(1);
+ assert.equal(await idle.go('preflight',`PREFLIGHT ${S}`,options),0,idle.text());
+ assert.equal(await idle.go('deploy',confirmation,options),0,idle.text());
+ assert.ok(idle.calls.some(call=>call.includes(`--var ${binding}:${pin}`)));
+ assert.ok(!idle.text().includes(pin));
+ assert.equal(await busy.go('deploy',confirmation,options),1,busy.text());
+ assert.match(busy.text(),/HISTORICAL_EXPENSE_RECOVERY_STATE_UNVERIFIED/);
+ assert.equal(busy.deployed,false);
+ const mixed=make(0);
+ assert.equal(await mixed.go('deploy',confirmation,{...options,env:{...options.env,HISTORICAL_DAILY_PILOT:'true'}}),1,mixed.text());
+ assert.deepEqual(mixed.calls,[]);
+});
+
 test('pre-cutover Undo deploy refuses ambiguous or changed evidence, approval, bindings and backup',async()=>{
  for(const [w,options,code] of [
   [undoWorld([]),undoOptions,'STATE_UNVERIFIED'],
@@ -865,6 +892,7 @@ test('release workflow is manual-only, main-only, gated, pinned and scopes the t
    'historical_daily_settlement','historical_daily_pilot','historical_daily_serial_bridge',
    'historical_bridge_owner_and_fence','serial_held_raw_recovery_sha256','serial_held_raw_owner_and_fence',
    'pre_cutover_undo_recovery_sha256','pre_cutover_undo_owner_and_fence',
+   'historical_expense_recovery_sha256','historical_expense_owner_and_fence',
    'expected_worker_version_sha256','backup_run_id']);
   assert.match(wf,/permissions:\n {2}contents: read\n {2}actions: read/);
   assert.match(wf,/name: Verify current main for historical activation\n\s+if: inputs\.historical_daily_settlement \|\| inputs\.historical_daily_pilot \|\| inputs\.historical_daily_serial_bridge \|\| inputs\.serial_held_raw_recovery_sha256 != ''[\s\S]+git ls-remote origin refs\/heads\/main/);

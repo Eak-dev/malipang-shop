@@ -5,7 +5,7 @@ import {continuousDailyCutoverIntegrity} from './continuous-daily-cutover';
 import {legacySourceWallet,resolvePayment} from './daily-expense';
 import {paymentOptionForPair} from '../expense/document';
 
-type Current={entityId:string;operationToken:string;payload:string};
+type Current={entityId:string;operationToken:string;payload:string}|{entityId:string;operationToken:string;absent:true};
 export type ReviewedRevokeDaily={expenseId:string;version:number;claim:string;transitionId:string};
 /** This SQL is only enabled for the exact positively recovered REVOKE. */
 function reviewedRevokePredicate(env:Env,input?:ReviewedRevokeDaily):{sql:string;args:unknown[]}{
@@ -21,7 +21,8 @@ async function digest(values:unknown[]):Promise<string>{return Array.from(new Ui
 /** Require a bijection between all projected daily expenses and sheet rows.
  * An active row must retain its immutable VERIFIED journal, reservation and
  * exact full-row preimage; a tombstone must match the VERIFIED cancellation.
- * Only the caller's exact current IN_FLIGHT payload is allowed after dispatch. */
+ * Only the caller's exact IN_FLIGHT reservation may be absent before dispatch
+ * or carry the expected payload after dispatch. */
 export async function verifyDailyCarrierEvidence(env:Env,sheet:string,sheetId:number,columnCount:number,formula:unknown[][],current?:Current,pendingAllowed?:ReadonlySet<string>,cancelling?:CancellingDailyCarrier,reviewed?:ReviewedRevokeDaily):Promise<boolean>{
  const db=env.DB,book=env.GOOGLE_SPREADSHEET_ID;if(!book||!sheet||!Number.isSafeInteger(sheetId)||sheetId<0||!Number.isSafeInteger(columnCount)||columnCount<29||columnCount>100||!Array.isArray(formula))return false;
  const reviewedGuard=reviewedRevokePredicate(env,reviewed);
@@ -46,11 +47,14 @@ export async function verifyDailyCarrierEvidence(env:Env,sheet:string,sheetId:nu
   if(typeof value==='string'&&/^MPD1_CANCELLED_[0-9a-f]{64}$/.test(value)){if(tombs.has(value))return false;tombs.add(value);}
  }
  const expectedTombs=new Set<string>();
+ const absent=current&&'absent' in current?current:undefined;
+ if(absent&&byId.get(absent.entityId)?.state!=='IN_FLIGHT')return false;
  for(const [entityId,r] of byId){
   const row=active.get(entityId);
   if(row){const marker=decodeAtomicDailyPayload(row[24])?.operationMarker;if(marker&&marker!==r.marker_value)return false;}
   if(r.state==='IN_FLIGHT'){
-   if(!current||current.entityId!==entityId||current.operationToken!==r.operation_token||!row||row[24]!==current.payload||r.cancel_state!==null||r.expense_status!=='CONFIRMED'||r.expense_version!==r.source_version)return false;
+   if(!current||current.entityId!==entityId||current.operationToken!==r.operation_token||r.cancel_state!==null||r.expense_status!=='CONFIRMED'||r.expense_version!==r.source_version)return false;
+   if('absent' in current?row!==undefined:row?.[24]!==current.payload)return false;
    continue;
   }
   if(r.state!=='VERIFIED'||!r.preimage_digest||r.preimage_width!==columnCount)return false;
@@ -69,7 +73,7 @@ export async function verifyDailyCarrierEvidence(env:Env,sheet:string,sheetId:nu
   if(!payload||!date||typeof r.payment_key!=='string'||typeof r.source_wallet!=='string'||!paymentOptionForPair(r.payment_key,r.source_wallet)||payload.description!==String(r.description??'').trim()||payload.category!==String(r.category??'').trim()||payload.amountSatang!==r.amount_satang||payload.wallet!==legacySourceWallet(r.payment_key,r.source_wallet))return false;
   try{const payment=resolvePayment(formula.slice(0,3),r.payment_key,Number(date[1]),Number(date[2]),Number(date[3]));if(payload.amountColumn!==payment.amountColumn||payload.postingYear!==payment.postingYear||payload.postingMonth!==payment.postingMonth||payload.postingDay!==payment.postingDay)return false;}catch{return false;}
  }
- if(active.size!==[...byId.values()].filter(r=>r.cancel_state===null).length||expectedTombs.size!==tombs.size)return false;
+ if(active.size!==[...byId.values()].filter(r=>r.cancel_state===null).length-(absent?1:0)||expectedTombs.size!==tombs.size)return false;
  return env.DB===db&&env.GOOGLE_SPREADSHEET_ID===book;
 }
 

@@ -59,7 +59,7 @@ export async function verifyInstalledReportFormulas(env:Env,allSheets:SheetPrope
  if(env.DB!==db||env.GOOGLE_SPREADSHEET_ID!==book)throw Error('REPORT_HEALTH_READ');return grouped.map(g=>g.sheet);
 }
 export type ReportRows={clean:unknown[][];rawIds:unknown[][];detailIds:unknown[][]};
-export type ReportExpectation={expenseId:string;transactionDate:string;amountSatang:number;wallet:string;category:string;itemIds:string[]}|{expenseId:string;absent:true;absentFromViews?:boolean};
+export type ReportExpectation={expenseId:string;transactionDate:string;amountSatang:number;wallet:string;category:string;itemIds:string[];canonicalRawDescription?:string;requireUniqueItemIdsAcrossView?:true}|{expenseId:string;absent:true;absentFromViews?:boolean;itemIds?:string[]};
 
 /** Verify normalized report contents without guessing identity from amount. */
 export function verifyContinuousReportRows(rows:ReportRows,expected?:ReportExpectation):'OK'|'CAPACITY'|'INVALID'{
@@ -74,16 +74,25 @@ export function verifyContinuousReportRows(rows:ReportRows,expected?:ReportExpec
  if(!expected)return 'OK';
  const target=rows.clean.filter((row,i)=>i>0&&row[1]===expected.expenseId);
  if('absent' in expected){
-  if(expected.absentFromViews&&(rows.rawIds.some((r,i)=>!Array.isArray(r)||r.length>1||i>0&&(r.some(error)||r[0]===expected.expenseId))||rows.detailIds.some((r,i)=>!Array.isArray(r)||r.length>2||i>0&&(r.some(error)||r[1]===expected.expenseId))))return 'INVALID';
+  const items=new Set(expected.itemIds);
+  if(expected.absentFromViews&&(rows.rawIds.some((r,i)=>!Array.isArray(r)||r.length>1||i>0&&(r.some(error)||r[0]===expected.expenseId))||rows.detailIds.some((r,i)=>!Array.isArray(r)||r.length>2||i>0&&(r.some(error)||r[1]===expected.expenseId||typeof r[0]==='string'&&items.has(r[0].trim())))))return 'INVALID';
   return target.length===0?'OK':'INVALID';
  }
  const m=/^(\d{4})-(\d{2})-(\d{2})$/.exec(expected.transactionDate);if(target.length!==1||!m||!Number.isSafeInteger(expected.amountSatang))return 'INVALID';
  const date=new Date(Date.UTC(Number(m[1]),Number(m[2])-1,Number(m[3])));if(date.getUTCFullYear()!==Number(m[1])||date.getUTCMonth()+1!==Number(m[2])||date.getUTCDate()!==Number(m[3]))return 'INVALID';
  const serial=Math.floor((date.getTime()-Date.UTC(1899,11,30))/86400000),r=target[0]!;
  if(r[0]!==serial||typeof r[3]!=='number'||Math.abs(r[3]*100-expected.amountSatang)>0.001||r[4]!==expected.wallet||r[5]!==expected.category.trim().toLowerCase())return 'INVALID';
+ if(expected.canonicalRawDescription!==undefined&&
+    (r[2]!==expected.canonicalRawDescription||r[6]!=='V52_CONFIRMED'||!blank(r[7])||
+     rows.rawIds.some(row=>row.length>1||row.some(error))||rows.detailIds.some(row=>row.length>2||row.some(error))))return 'INVALID';
  if(rows.rawIds.filter((row,i)=>i>0&&row[0]===expected.expenseId).length!==1)return 'INVALID';
  const details=rows.detailIds.filter((row,i)=>i>0&&row[1]===expected.expenseId).map(row=>row[0]);
  if(details.length!==expected.itemIds.length||new Set(expected.itemIds).size!==expected.itemIds.length||expected.itemIds.some(item=>details.filter(x=>x===item).length!==1))return 'INVALID';
+ if(expected.requireUniqueItemIdsAcrossView){
+  const items=new Set(expected.itemIds);
+  if(rows.detailIds.some((row,i)=>i>0&&(row.length>2||row.some(error)||typeof row[0]==='string'&&
+     items.has(row[0].trim())&&row[1]!==expected.expenseId)))return 'INVALID';
+ }
  return 'OK';
 }
 

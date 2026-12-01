@@ -36,8 +36,10 @@ const SETTLEMENT_PIN='EXACT_DAILY_HISTORICAL_SETTLEMENT_SHA256';
 const BRIDGE_PIN='HISTORICAL_SERIAL_ROOT_WORKER_VERSION';
 const HELD_RAW_PIN='SERIAL_HELD_RAW_RECOVERY_SHA256';
 const UNDO_PIN='PRE_CUTOVER_UNDO_RECOVERY_SHA256';
+const EXPENSE_ADMISSION_PIN='HISTORICAL_EXPENSE_RECOVERY_SHA256';
 const undoProfileFlags={MONTHLY_REPORT_OPERATOR_ENABLED:'false',STABLE_RECOVERY_GATE_ENABLED:'true'};
 const undoChanges=[UNDO_PIN,...Object.keys(undoProfileFlags)].sort().join(',');
+const expenseAdmissionChanges=[EXPENSE_ADMISSION_PIN,...Object.keys(undoProfileFlags)].sort().join(',');
 const require=createRequire(import.meta.url);
 const settlementFlags={EXACT_DAILY_SETTLEMENT_ENABLED:'true',MONTHLY_REPORT_OPERATOR_ENABLED:'false',STABLE_RECOVERY_GATE_ENABLED:'true'};
 const settlementChanges=[SETTLEMENT_PIN,...Object.keys(settlementFlags)].sort().join(',');
@@ -171,10 +173,12 @@ function verifyProbeLedger(applied,local){
   if(applied.length!==local.length||applied.some((name,i)=>name!==local[i]))stop('HISTORICAL_PROBE_LEDGER_MISMATCH');
 }
 
-const activationError=(activation,suffix)=>`${isHeldRaw(activation)||isUndoRecovery(activation)?'':'HISTORICAL_'}${activation.mode.toUpperCase()}_${suffix}`;
+const activationError=(activation,suffix)=>`${isHeldRaw(activation)||isUndoRecovery(activation)||isExpenseAdmission(activation)?'':'HISTORICAL_'}${activation.mode.toUpperCase()}_${suffix}`;
 const isBridge=activation=>activation?.mode==='serial_bridge';
 const isHeldRaw=activation=>activation?.mode==='serial_held_raw_recovery';
 const isUndoRecovery=activation=>activation?.mode==='pre_cutover_undo_recovery';
+const isExpenseAdmission=activation=>activation?.mode==='historical_expense_recovery';
+const isFencedRecovery=activation=>isUndoRecovery(activation)||isExpenseAdmission(activation);
 const canonicalTime=value=>typeof value==='string'&&
   /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/.test(value)&&
   Number.isFinite(Date.parse(value))&&new Date(value).toISOString()===value;
@@ -219,6 +223,19 @@ function verifyActivationLedger(applied,local,activation){
 async function verifyActivationState(run,activation,readBridgeProof=true){
   if(isHeldRaw(activation)){verifyHeldRawState(run,activation);return;}
   if(isUndoRecovery(activation)){await verifyUndoRecoveryState(run,activation);return;}
+  if(isExpenseAdmission(activation)){
+    const sql=`SELECT (SELECT count(*) FROM stable_workbook_claims) AS claims,
+      (SELECT count(*) FROM stable_recovery_epochs WHERE state IN ('ARMED','REVIEW')) AS epochs,
+      (SELECT count(*) FROM sync_jobs WHERE status='PROCESSING') AS processing,
+      (SELECT count(*) FROM continuous_daily_cutovers WHERE state='ACTIVE') AS cutovers`;
+    let result;
+    try{result=JSON.parse(run(['d1','execute',DB,'--remote','--json','--command',sql]));}
+    catch{stop(activationError(activation,'STATE_UNVERIFIED'));}
+    const row=result?.[0]?.results?.[0];
+    if(!Array.isArray(result)||result.length!==1||result[0]?.success!==true||result[0].results?.length!==1||
+       row?.claims!==0||row.epochs!==0||row.processing!==0||row.cutovers!==1)stop(activationError(activation,'STATE_UNVERIFIED'));
+    return;
+  }
   const {mode,inspect}=activation;
   const pilot=mode==='pilot',bridge=isBridge(activation);
   const invalid=activationError(activation,'STATE_UNVERIFIED');
@@ -244,8 +261,8 @@ function verifyActivationBindings(live,vars,changes,activation){
     if(changes.join(',')!==HELD_RAW_PIN)stop(activationError(activation,'CONFIG_DRIFT'));
     return;
   }
-  if(isUndoRecovery(activation)){
-    if(changes.join(',')!==undoChanges)stop(activationError(activation,'CONFIG_DRIFT'));
+  if(isFencedRecovery(activation)){
+    if(changes.join(',')!==(isUndoRecovery(activation)?undoChanges:expenseAdmissionChanges))stop(activationError(activation,'CONFIG_DRIFT'));
     return;
   }
   const pilot=activation.mode==='pilot',bridge=isBridge(activation);
@@ -309,15 +326,19 @@ async function verifyUndoRecoveryState(run,activation){
   }catch{stop(invalid);}
 }
 
-function withUndoRecoveryBinding(run,config,live,activation){
+function withFencedRecoveryBinding(run,config,live,activation){
   const vars=config.vars??{},invalid=activationError(activation,'CONFIG_DRIFT');
-  if(Object.hasOwn(vars,UNDO_PIN)||varChanges(live,vars).length!==0||vars.STABLE_RECOVERY_GATE_ENABLED!=='false'||
+  const pin=isUndoRecovery(activation)?UNDO_PIN:EXPENSE_ADMISSION_PIN;
+  const value=isUndoRecovery(activation)?activation.undoPin:activation.expensePin;
+  if(!DIGEST.test(value??'')||Object.hasOwn(vars,UNDO_PIN)||Object.hasOwn(vars,EXPENSE_ADMISSION_PIN)||
+     varChanges(live,vars).length!==0||vars.STABLE_RECOVERY_GATE_ENABLED!=='false'||
      vars.MONTHLY_REPORT_OPERATOR_ENABLED!=='true'||
+     (isExpenseAdmission(activation)&&vars.STABLE_REDRIVE_HOLD_ENABLED!=='true')||
      [...competingOperators,...pilotCompetingOperators,SETTLEMENT_PIN,BRIDGE_PIN,HELD_RAW_PIN,HISTORICAL_DAILY_PIN]
         .some(name=>live.has(name)&&live.get(name)!=='false')||
      ['SHEETS_SYNC_ENABLED','STABLE_PHASE1_ENABLED','STABLE_SCOPED_REVIEW_ENABLED','STABLE_SHEETS_PACING_ENABLED',
       'STABLE_CANCELLATION_PREIMAGE_ENABLED','CONTINUOUS_DAILY_ENABLED'].some(name=>vars[name]!=='true'))stop(invalid);
-  const overrides={...undoProfileFlags,[UNDO_PIN]:activation.undoPin};
+  const overrides={...undoProfileFlags,[pin]:value};
   const flags=Object.entries(overrides).flatMap(([key,value])=>['--var',`${key}:${value}`]);
   return {
     config:{...config,vars:{...vars,...overrides}},
@@ -371,7 +392,8 @@ export async function liveVars(api,version,activation){
   let body;try{body=await api(path);}catch{stop('LIVE_SETTINGS_UNREADABLE');}
   const bindings=version?body?.result?.resources?.bindings:body?.result?.bindings;
   if(body?.success!==true||!Array.isArray(bindings)||(version&&body.result.id!==version))stop('LIVE_SETTINGS_UNREADABLE');
-  const forbidden=isBridge(activation)?BRIDGE_PIN:isHeldRaw(activation)?HELD_RAW_PIN:isUndoRecovery(activation)?UNDO_PIN:null;
+  const forbidden=isBridge(activation)?BRIDGE_PIN:isHeldRaw(activation)?HELD_RAW_PIN:isUndoRecovery(activation)?UNDO_PIN:
+    isExpenseAdmission(activation)?EXPENSE_ADMISSION_PIN:null;
   if(forbidden&&bindings.some(binding=>binding?.name===forbidden))stop(activationError(activation,'CONFIG_DRIFT'));
   const vars=new Map();
   for(const b of bindings)if(b?.type==='plain_text'){if(typeof b.name!=='string'||typeof b.text!=='string')stop('LIVE_SETTINGS_UNREADABLE');vars.set(b.name,b.text);}
@@ -427,9 +449,9 @@ export async function preflight({run,api,sha,confirmation,local,config,runId,say
     verifyActivationWorker(live,activation);
     ({run,config}=withHeldRawBinding(run,config,vars,live,activation));
   }
-  if(isUndoRecovery(activation)){
+  if(isFencedRecovery(activation)){
     verifyActivationWorker(live,activation);
-    ({run,config}=withUndoRecoveryBinding(run,config,vars,activation));
+    ({run,config}=withFencedRecoveryBinding(run,config,vars,activation));
   }
   const changes=varChanges(vars,config.vars);say(`- config_changes: ${changes.join(',')||'NONE'}`);
   if(probeOnly&&(auditPending?changes.length!==0:changes.some(name=>name!==HISTORICAL_DAILY_PIN)))stop('HISTORICAL_PROBE_CONFIG_DRIFT');
@@ -508,9 +530,9 @@ export async function deploy({run,api,sleep,sha,confirmation,local,config,runId,
     verifyActivationWorker(prior,activation);
     ({run,config}=withHeldRawBinding(run,config,vars,prior,activation));
   }
-  if(isUndoRecovery(activation)){
+  if(isFencedRecovery(activation)){
     verifyActivationWorker(prior,activation);
-    ({run,config}=withUndoRecoveryBinding(run,config,vars,activation));
+    ({run,config}=withFencedRecoveryBinding(run,config,vars,activation));
   }
   const changes=varChanges(vars,config.vars);
   say(`- config_changes: ${changes.join(',')||'NONE'}`);
@@ -540,7 +562,7 @@ export async function deploy({run,api,sleep,sha,confirmation,local,config,runId,
     if(!historicalBackupFresh(backupCreatedAt))stop(activationError(activation,'BACKUP_UNVERIFIED'));
     if(bridge)say('- historical_serial_bridge_state: MATCH');
     if(isHeldRaw(activation))say('- serial_held_raw_recovery_state: MATCH');
-    if(isUndoRecovery(activation))await activation.verifyMain();
+    if(isFencedRecovery(activation))await activation.verifyMain();
   }
   let ackLost=false,deployLog;
   try{deployLog=run(['deploy']);}catch(error){ackLost=true;deployLog=error?.stdout;}
@@ -600,16 +622,21 @@ export async function runOperation(op,{run=wrangler,api=cloudflare,send=fetch,ve
     const heldRaw=heldRawPin!==''||env.SERIAL_HELD_RAW_OWNER_AND_FENCE==='true';
     const undoPin=env.PRE_CUTOVER_UNDO_RECOVERY_SHA256??'';
     const undo=undoPin!==''||env.PRE_CUTOVER_UNDO_OWNER_AND_FENCE==='true';
-    const mode=undo?'pre_cutover_undo_recovery':heldRaw?'serial_held_raw_recovery':bridge?'serial_bridge':pilot?'pilot':settle?'settlement':null;
+    const expensePin=env.HISTORICAL_EXPENSE_RECOVERY_SHA256??'';
+    const expenseAdmission=expensePin!==''||env.HISTORICAL_EXPENSE_OWNER_AND_FENCE==='true';
+    const mode=expenseAdmission?'historical_expense_recovery':undo?'pre_cutover_undo_recovery':
+      heldRaw?'serial_held_raw_recovery':bridge?'serial_bridge':pilot?'pilot':settle?'settlement':null;
     const invalidBridge=bridge&&(env.HISTORICAL_BRIDGE_OWNER_AND_FENCE!=='true'||env.GITHUB_REF!=='refs/heads/main'||
       env.EXPECTED_SHA!==env.GITHUB_SHA);
     const invalidHeldRaw=heldRaw&&(!DIGEST.test(heldRawPin)||env.SERIAL_HELD_RAW_OWNER_AND_FENCE!=='true'||
       env.GITHUB_REF!=='refs/heads/main'||env.EXPECTED_SHA!==env.GITHUB_SHA);
     const invalidUndo=undo&&(!DIGEST.test(undoPin)||env.PRE_CUTOVER_UNDO_OWNER_AND_FENCE!=='true'||
       env.GITHUB_REF!=='refs/heads/main'||env.EXPECTED_SHA!==env.GITHUB_SHA);
-    if(mode&&([probeOnly,settle,pilot,bridge,heldRaw,undo].filter(Boolean).length!==1||!['preflight','deploy'].includes(op)||
+    const invalidExpense=expenseAdmission&&(!DIGEST.test(expensePin)||env.HISTORICAL_EXPENSE_OWNER_AND_FENCE!=='true'||
+      env.GITHUB_REF!=='refs/heads/main'||env.EXPECTED_SHA!==env.GITHUB_SHA);
+    if(mode&&([probeOnly,settle,pilot,bridge,heldRaw,undo,expenseAdmission].filter(Boolean).length!==1||!['preflight','deploy'].includes(op)||
        env.GITHUB_RUN_ATTEMPT!=='1'||!DIGEST.test(env.EXPECTED_WORKER_VERSION_SHA256??'')||
-       invalidBridge||invalidHeldRaw||invalidUndo))stop(activationError({mode},'MODE_INVALID'));
+       invalidBridge||invalidHeldRaw||invalidUndo||invalidExpense))stop(activationError({mode},'MODE_INVALID'));
     if(probeOnly&&op!=='preflight'&&op!=='deploy')stop('HISTORICAL_PROBE_OPERATION_INVALID');
     if(op==='preflight'||op==='deploy'){
       let effective=cfg(),releaseRun=run;
@@ -620,8 +647,9 @@ export async function runOperation(op,{run=wrangler,api=cloudflare,send=fetch,ve
       };
       const activation=mode?{mode,workerHash:env.EXPECTED_WORKER_VERSION_SHA256,backup}:undefined;
       if(heldRaw)activation.heldRawPin=heldRawPin;
-      if(undo){
-        activation.undoPin=undoPin;
+      if(undo)activation.undoPin=undoPin;
+      if(expenseAdmission)activation.expensePin=expensePin;
+      if(undo||expenseAdmission){
         activation.verifyMain=async()=>{
           const url='https://api.github.com/repos/Eak-dev/malipang-shop/git/ref/heads/main';
           let ref;
@@ -634,7 +662,7 @@ export async function runOperation(op,{run=wrangler,api=cloudflare,send=fetch,ve
             stop(activationError(activation,'MAIN_CHANGED'));
         };
       }
-      if(probeOnly||mode&&!heldRaw&&!undo){
+      if(probeOnly||mode&&!heldRaw&&!undo&&!expenseAdmission){
         const evidence=parseProbeEvidence(env.MALIPANG_HISTORICAL_DAILY_PROBE);
         if(!evidence)stop('HISTORICAL_PROBE_EVIDENCE_INVALID');
         const overrides={[HISTORICAL_DAILY_PIN]:evidence.pin};

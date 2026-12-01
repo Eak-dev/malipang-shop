@@ -14,7 +14,7 @@ import {readPublicationAccountingEvidence,type PublicationAccountingTarget} from
 import {encodePublicationCarrier} from './continuous-publication-template';
 import {readLegacyDailyCoverage,type VerifiedLegacyCoverage} from './legacy-daily-coverage';
 import {planStableExpenseProjections} from './stable-expense-projection-plan';
-import {readStableExpenseSource,type StableExpenseSource} from './stable-expense-source';
+import {readHistoricalExpenseItemIds,readStableExpenseSource,type StableExpenseSource} from './stable-expense-source';
 import {newStableSourcePredicate,stableSourceIntegrity} from './stable-source-cutover';
 import {continuousAdmissionIntegrity,continuousDailyCutoverIntegrity,continuousReportCutoverIntegrity} from './continuous-daily-cutover';
 import {stableWorkbookClaimOwned} from './stable-workbook-claim';
@@ -27,6 +27,7 @@ import {dailyPaddingStart,dailyPayloadDigest,dailySnapshotDigest,matchesCommitte
 import {capturePublicationBatchSnapshot,publicationSnapshotRange,type PublicationBatchSnapshot,type PublicationSnapshotSpec} from './publication-batch-snapshot';
 import {planPublicationSnapshot} from './publication-snapshot-plan';
 import {ReviewRequestBudget} from './review-request-budget';
+import {readEvidenceRange,type EvidenceRangeReadPolicy} from './exact-range-read';
 
 type Snapshot={formula:unknown[][];effective:unknown[][]};
 type Grid={sheetId:number;rowCount:number;columnCount:number};
@@ -67,8 +68,12 @@ async function verifyInsertedNumberFormats(env:Env,sheet:string,sheetId:number,r
 
 /** Formula cells in legacy X may evaluate to an ID even when their formula
  * text contains no ID. Return null for duplicates or unresolved values. */
-export async function readVerifiedLegacyDailyIds(env:Env,range:string,rowCount:number,entityKey:string,policy:ContinuousSheetsReadPolicy=continuousSheetsReadPolicy,captured?:{snapshot:PublicationBatchSnapshot;sheetId:number}):Promise<{formula:unknown[][];effective:unknown[][]}|null>{
- const [formula,effective]=captured?[[publicationSnapshotRange(captured.snapshot,captured.sheetId,1,rowCount,24,24,'FORMULA')],[publicationSnapshotRange(captured.snapshot,captured.sheetId,1,rowCount,24,24,'EFFECTIVE')]]:await Promise.all([batchGetSheetFormulaValues(env,[range],policy),batchGetSheetEffectiveSerialValues(env,[range],policy)]);
+export async function readVerifiedLegacyDailyIds(env:Env,range:string,rowCount:number,entityKey:string,policy:EvidenceRangeReadPolicy=continuousSheetsReadPolicy,captured?:{snapshot:PublicationBatchSnapshot;sheetId:number}):Promise<{formula:unknown[][];effective:unknown[][]}|null>{
+ const [formula,effective]=captured?[[publicationSnapshotRange(captured.snapshot,captured.sheetId,1,rowCount,24,24,'FORMULA')],[publicationSnapshotRange(captured.snapshot,captured.sheetId,1,rowCount,24,24,'EFFECTIVE')]]:await Promise.all([readEvidenceRange(env,[range],'FORMULA',policy),readEvidenceRange(env,[range],'EFFECTIVE',policy)]);
+ return inspectLegacyDailyIds(formula,effective,rowCount,entityKey);
+}
+
+export function inspectLegacyDailyIds(formula:unknown[][][],effective:unknown[][][],rowCount:number,entityKey:string):{formula:unknown[][];effective:unknown[][]}|null{
  const valid=(data:unknown[][][]):boolean=>Array.isArray(data)&&data.length===1&&Array.isArray(data[0])&&data[0]!.length<=rowCount&&data[0]!.every(r=>Array.isArray(r)&&r.length<=1&&(r[0]===undefined||r[0]===null||typeof r[0]==='string'||typeof r[0]==='boolean'||typeof r[0]==='number'&&Number.isFinite(r[0])));
  if(!Number.isSafeInteger(rowCount)||rowCount<1||!valid(formula)||!valid(effective))return null;
  const f=formula[0]!,e=effective[0]!,key=stableDailyExpenseKey(entityKey);
@@ -131,7 +136,37 @@ export function verifyInsertedDailyTransform(before:Snapshot,after:Snapshot,oldR
 /** Single atomic insert in the EXISTING draft. The caller must have proven
  * old provider requests and non-cooperating writers are fenced. A lost reply
  * leaves IN_FLIGHT and must never be replayed. This candidate is not routed. */
-export async function insertDailyExpenseUnderClaim(env:Env,job:SheetsSyncJob,lease:string,claim:string,source:StableExpenseSource,sheet:string,sheetId:number,publication?:PublicationAccountingTarget,budget?:ReviewRequestBudget):Promise<void>{
+export function assertDailyInsertOpening(formula:unknown[][],year:number,month:number,legacy:VerifiedLegacyCoverage):void{
+ const openings=formula.slice(3,243).filter(r=>r[26]===year&&r[27]===month);
+ if(openings.length>1||openings.length===0&&legacy.openingSatang===null||openings.length===1&&(typeof openings[0]![28]!=='number'||!Number.isFinite(openings[0]![28])||Number(openings[0]![28])<0))throw new InsertDailyDefiniteFailure('MONTH_OPENING');
+}
+
+/** The same read-only placement check runs at admission and immediately before writing. */
+export function planDailyInsertPlacement(before:Snapshot,grid:Grid,expenseId:string,publication?:PublicationAccountingTarget):{key:string;row:number;blankTail:boolean}{
+ if(grid.rowCount>=5000)throw new InsertDailyDefiniteFailure('CAPACITY');
+ const key=stableDailyExpenseKey(expenseId);let last=3;
+ for(let i=3;i<grid.rowCount;i++){
+  const f=before.formula[i]??[],e=before.effective[i]??[],carrier=decodeAtomicDailyPayload(f[24]);
+  if(carrier?.expenseId===expenseId||e[23]===key)throw Error('INSERT_DAILY_DUPLICATE_ID');
+  if(carrier||Array.from({length:25},(_,c)=>c).some(c=>!helper.has(c)&&!blank(f[c])))last=i+1;
+ }
+ const row=Math.max(5,last+1);if(row>grid.rowCount)throw new InsertDailyDefiniteFailure('CAPACITY');
+ // Prove the whole shifted tail has only known blank template formulas.
+ const upgradedJ=appendDailyRowFormulas(publication)[9],shiftedColumns=publication?26:25;
+ const paddingStart=dailyPaddingStart(before,grid.rowCount,shiftedColumns);
+ const blankTail=paddingStart<grid.rowCount;
+ // Padding can result in two new rows. Reject before intent if that would
+ // exceed the supported maximum even when the provider grows the grid twice.
+ if(blankTail&&grid.rowCount>4998)throw new InsertDailyDefiniteFailure('CAPACITY');
+ for(let i=row-1;i<paddingStart;i++)for(let c=0;c<shiftedColumns;c++){
+  const f=before.formula[i]?.[c],e=before.effective[i]?.[c];
+  if(helper.has(c)){if(!blank(e))throw Error('INSERT_DAILY_TAIL_UNVERIFIED');if(f!==continuousDailyHelperFormulas(i+1)[c]&&(c!==9||f!==upgradedJ))throw new InsertDailyDefiniteFailure('ROW_FORMULA');}
+  else if(!blank(f)||!blank(e))throw Error('INSERT_DAILY_TAIL_UNVERIFIED');
+ }
+ return {key,row,blankTail};
+}
+
+export async function insertDailyExpenseUnderClaim(env:Env,job:SheetsSyncJob,lease:string,claim:string,source:StableExpenseSource,sheet:string,sheetId:number,publication?:PublicationAccountingTarget,budget?:ReviewRequestBudget,historicalAdmission=false):Promise<void>{
  const target=await assertContinuousDailyActivated(env);if(!target||target.sheet!==sheet||target.sheetId!==sheetId)throw Error('INSERT_DAILY_DISABLED');
  const db=env.DB,book=env.GOOGLE_SPREADSHEET_ID,identity=JSON.stringify([job.kind,job.entityType,job.entityKey,job.entityVersion]);
  const scope=()=>JSON.stringify([env.GOOGLE_SPREADSHEET_ID,env.SHEET_EXPENSE_DAILY,env.GOOGLE_SERVICE_ACCOUNT_EMAIL,env.GOOGLE_PRIVATE_KEY_BASE64,env.STABLE_PHASE1_ENABLED,env.STABLE_CANCELLATION_PREIMAGE_ENABLED,env.CONTINUOUS_DAILY_ENABLED,env.CONTINUOUS_DAILY_SHEET,env.CONTINUOUS_DAILY_SHEET_ID,env.APP_ENV,env.RUNTIME_MODE]);const initial=scope();
@@ -182,8 +217,7 @@ export async function insertDailyExpenseUnderClaim(env:Env,job:SheetsSyncJob,lea
  }
  const legacyIdRange=`'${env.SHEET_EXPENSE_DAILY.replace(/'/g,"''")}'!X1:X${legacy.grid.rowCount}`,legacyIds=await beforeIntentRead(()=>readVerifiedLegacyDailyIds(env,legacyIdRange,legacy.grid.rowCount,job.entityKey,policy,beforeBatch?{snapshot:beforeBatch,sheetId:legacy.grid.sheetId}:undefined));
  if(!legacyIds)throw Error('INSERT_DAILY_LEGACY_ID_UNVERIFIED');
- const openings=before.formula.slice(3,243).filter(r=>r[26]===payment.postingYear&&r[27]===payment.postingMonth);
- if(openings.length>1||openings.length===0&&legacy.coverage.openingSatang===null||openings.length===1&&(typeof openings[0]![28]!=='number'||!Number.isFinite(openings[0]![28])||Number(openings[0]![28])<0))throw new InsertDailyDefiniteFailure('MONTH_OPENING');
+ assertDailyInsertOpening(before.formula,payment.postingYear,payment.postingMonth,legacy.coverage);
  const publicationBefore=publication?await beforeIntentRead(()=>readPublicationAccountingEvidence(env,publication,policy,beforeBatch)):undefined;
  const publicationPre=publicationBefore?{...publicationBefore,allowAbsentStaged:job.entityKey}:undefined;
  const evidenceFingerprint=(p:DailyPublicationAccountingEvidence)=>JSON.stringify([p.sheet,p.rows,[...p.markers.entries()].sort(([a],[b])=>a.localeCompare(b))]);
@@ -194,30 +228,13 @@ export async function insertDailyExpenseUnderClaim(env:Env,job:SheetsSyncJob,lea
   if(pending.size&&await verifyDailyCarrierEvidence(env,sheet,sheetId,grid.columnCount,before.formula,undefined,pending))throw new InsertDailyPendingCancellationError([...pending][0]!);
   throw Error('INSERT_DAILY_ACCOUNTING_UNVERIFIED');
  }
- const reportExpected=publication?{expenseId:job.entityKey,absent:true as const,absentFromViews:true}:undefined,reportPublication=publication?{dailySheet:sheet}:undefined;
+ const reportExpected=publication||historicalAdmission?{expenseId:job.entityKey,absent:true as const,absentFromViews:true,
+  ...(historicalAdmission?{itemIds:await readHistoricalExpenseItemIds(env,source)}:{})}:undefined,reportPublication=publication?{dailySheet:sheet}:undefined;
  try{if(await beforeIntentRead(()=>readContinuousReportHealth(env,reportExpected,reportPublication,policy,beforeBatch))==='CAPACITY')throw new InsertDailyDefiniteFailure('CAPACITY');}catch(error){
   if(error instanceof Error&&/^REPORT_HEALTH_[A-Z_]+$/.test(error.message))throw new InsertDailyPreflightReviewError(error.message);
   throw error;
  }
- const key=stableDailyExpenseKey(job.entityKey);let last=3;
- for(let i=3;i<grid.rowCount;i++){
-  const f=before.formula[i]??[],e=before.effective[i]??[],carrier=decodeAtomicDailyPayload(f[24]);
-  if(carrier?.expenseId===job.entityKey||e[23]===key)throw Error('INSERT_DAILY_DUPLICATE_ID');
-  if(carrier||Array.from({length:25},(_,c)=>c).some(c=>!helper.has(c)&&!blank(f[c])))last=i+1;
- }
- const row=Math.max(5,last+1);if(row>grid.rowCount)throw new InsertDailyDefiniteFailure('CAPACITY');
- // Prove the whole shifted tail has only known blank template formulas.
- const upgradedJ=appendDailyRowFormulas(publication)[9],shiftedColumns=publication?26:25;
- const paddingStart=dailyPaddingStart(before,grid.rowCount,shiftedColumns);
- const blankTail=paddingStart<grid.rowCount;
- // Padding can result in two new rows. Reject before intent if that would
- // exceed the supported maximum even when the provider grows the grid twice.
- if(blankTail&&grid.rowCount>4998)throw new InsertDailyDefiniteFailure('CAPACITY');
- for(let i=row-1;i<paddingStart;i++)for(let c=0;c<shiftedColumns;c++){
-  const f=before.formula[i]?.[c],e=before.effective[i]?.[c];
-  if(helper.has(c)){if(!blank(e))throw Error('INSERT_DAILY_TAIL_UNVERIFIED');if(f!==continuousDailyHelperFormulas(i+1)[c]&&(c!==9||f!==upgradedJ))throw new InsertDailyDefiniteFailure('ROW_FORMULA');}
-  else if(!blank(f)||!blank(e))throw Error('INSERT_DAILY_TAIL_UNVERIFIED');
- }
+ const {key,row,blankTail}=planDailyInsertPlacement(before,grid,job.entityKey,publication);
  const marker=`INSERT_${crypto.randomUUID().replaceAll('-','').toLowerCase()}`;
  const payload=encodeAtomicDailyPayload({expenseId:job.entityKey,postingYear:payment.postingYear,postingMonth:payment.postingMonth,postingDay:payment.postingDay,description:record.description.trim(),amountColumn:payment.amountColumn,amountSatang:Number(source.expense.amount_satang),category:record.category.trim(),wallet:legacySourceWallet(record.paymentKey,record.sourceWallet),operationMarker:marker,...publication?{publicationVersion:job.entityVersion}:{}});
  const evidenceCoords={sheetId,row,rowCount:grid.rowCount,columnCount:grid.columnCount};

@@ -199,7 +199,7 @@ export async function withStableWorkbookClaim<T>(env:Env,operation:(token:string
         // MUST be the last instruction before returning to mutation dispatch:
         // a lost POST acknowledgement must never look like a safe read defer.
         beginNoticeMayHaveWritten=true;
-      },boundedNotice,invocationBudget);
+      },boundedNotice,invocationBudget,true);
     }
     if(env.DB!==db||env.GOOGLE_SPREADSHEET_ID!==book||env.STABLE_PHASE1_ENABLED!==flag||continuation&&!mockStable())throw new Error('STABLE_WORKBOOK_SCOPE_CHANGED');
     phase='OPERATION';

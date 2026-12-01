@@ -2,10 +2,16 @@ import type {Env} from '../types';
 import {fetchWithTimeout} from '../shared/async';
 import {numberEnv} from '../shared/env';
 import {readSheetsBody} from './bounded-response';
-import type {ContinuousSheetsReadPolicy} from './client';
+import {batchGetSheetEffectiveSerialValues,batchGetSheetFormulaValues,type ContinuousSheetsReadPolicy} from './client';
 import {getGoogleAccessToken} from './google-auth';
 
 type BatchSheetValues={spreadsheetId?:string;valueRanges?:Array<{range?:string;majorDimension?:string;values?:unknown[][]}>};
+export type EvidenceRangeReadPolicy=ContinuousSheetsReadPolicy&{readonly exactRanges?:true};
+
+export function readEvidenceRange(env:Env,ranges:string[],mode:'FORMULA'|'EFFECTIVE',policy?:EvidenceRangeReadPolicy):Promise<unknown[][][]>{
+ if(policy?.exactRanges)return batchGetExactSheetValues(env,ranges,mode,policy);
+ return mode==='FORMULA'?batchGetSheetFormulaValues(env,ranges,policy):batchGetSheetEffectiveSerialValues(env,ranges,policy);
+}
 
 function normalizeSheetRange(value:unknown):string|null{
  if(typeof value!=='string')return null;
@@ -37,7 +43,8 @@ export async function batchGetExactSheetValues(env:Env,ranges:string[],mode:'FOR
  const query=new URLSearchParams({majorDimension:'ROWS',valueRenderOption:mode==='FORMULA'?'FORMULA':'UNFORMATTED_VALUE',
   dateTimeRenderOption:mode==='FORMULA'?'FORMATTED_STRING':'SERIAL_NUMBER'});
  for(const range of ranges)query.append('ranges',range);
- const timeout=numberEnv(env.EXTERNAL_API_TIMEOUT_MS,15000),deadline=Date.now()+timeout;
+ const baseTimeout=numberEnv(env.EXTERNAL_API_TIMEOUT_MS,15000);
+ const timeout=policy.postWriteRead?Math.max(baseTimeout,45_000):baseTimeout,deadline=Date.now()+timeout;
  policy.budget?.consumeRead();
  const label='Google Sheets exact range GET';
  const response=await fetchWithTimeout(`https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(book)}/values:batchGet?${query}`,{

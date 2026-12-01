@@ -12,24 +12,73 @@ import {decodeLedgerCarrier,ledgerCarrierAppendFormulas,ledgerCarrierDisplay,led
 import {verifiedInsertDailyPayment} from './insert-daily-writer';
 import {paymentOptionForPair} from '../expense/document';
 
-type Snapshot={formula:unknown[][];effective:unknown[][];rowCount:number;columnCount:number};
+export type AdmissionSnapshot={formula:unknown[][];effective:unknown[][];rowCount:number;columnCount:number};
 const blank=(v:unknown)=>v===undefined||v===null||v==='';
 const idKey=(id:string)=>`MALIPANG_EXPENSE:${id}`;
-const day=(v:unknown):string|null=>{
+export const admissionDate=(v:unknown):string|null=>{
  if(typeof v==='string'&&/^\d{4}-\d{2}-\d{2}$/.test(v)){const d=new Date(`${v}T00:00:00.000Z`);return Number.isFinite(d.getTime())&&d.toISOString().slice(0,10)===v?v:null;}
  if(typeof v==='number'&&Number.isInteger(v)&&v>0){const d=new Date(Date.UTC(1899,11,30)+v*86400000);if(Number.isFinite(d.getTime()))return d.toISOString().slice(0,10);}
  return null;
 };
 
+const expenseKey=/^exp_[A-Za-z0-9_-]{1,128}$/;
+
+function effectiveProjectionKey(sheet:number,e:unknown[]):string|null{
+ const expense=sheet<2&&typeof e[23]==='string'&&e[23].startsWith('MALIPANG_EXPENSE:')
+  ?e[23].slice('MALIPANG_EXPENSE:'.length):sheet>=2?e[sheet<4?0:1]:null;
+ if(typeof expense!=='string'||!expenseKey.test(expense))return null;
+ if(sheet<4)return expense;
+ const item=e[0];
+ return typeof item==='string'&&/^item_[A-Za-z0-9_-]{1,128}$/.test(item)?`${expense}|${item}`:null;
+}
+
+/** Require the written identity as well as its effective value. A handwritten
+ * lookalike or a formula that fabricates an old ID cannot clear a neighbor. */
+export function admissionProjectionKey(sheet:number,f:unknown[],e:unknown[]):string|null{
+ const key=effectiveProjectionKey(sheet,e);
+ if(!key)return null;
+ if(sheet===0)return f[23]===e[23]?key:null;
+ if(sheet===1)return f[24]===e[24]&&decodeAtomicDailyPayload(f[24])?.expenseId===key?key:null;
+ if(sheet===2)return f[0]===key?key:null;
+ if(sheet===4)return f[0]===e[0]&&f[1]===e[1]?key:null;
+ const payload=decodeLedgerCarrier(f[25]);
+ if(!payload||f[25]!==e[25])return null;
+ return (sheet===3&&payload.projection==='EXPENSE_RAW'&&payload.expenseId===key||
+  sheet===5&&payload.projection==='DETAIL'&&`${payload.expenseId}|${payload.itemId}`===key)?key:null;
+}
+
 /** Conservative first-attempt reconciliation: identity absence alone is not
  * enough. Any same-day financial row, missing financial date, or identifiable
- * document blocks admission, including rows without stable IDs. */
-export function inspectUnwrittenPreCutover(input:{expenseId:string;sourceDate:string;postingDate:string;documentIds:string[];snapshots:Snapshot[]}):{status:'CLEAR'}|{status:'HOLD';reason:string}{
- const hold=(reason:string)=>({status:'HOLD' as const,reason}),{expenseId,sourceDate,postingDate,documentIds,snapshots}=input;
- if(!/^exp_[A-Za-z0-9_-]{1,128}$/.test(expenseId)||!day(sourceDate)||!day(postingDate)||!Array.isArray(snapshots)||snapshots.length!==6||!Array.isArray(documentIds))return hold('INVALID_INPUT');
- const dates=new Set([sourceDate,postingDate]),months=new Set([sourceDate.slice(5,7),postingDate.slice(5,7)]),key=idKey(expenseId);
+ * document blocks admission unless the exact other row has independent proof. */
+export function inspectUnwrittenPreCutover(input:{expenseId:string;sourceDate:string;postingDate:string;legacyPostingDate?:string;documentIds:string[];itemIds?:string[];snapshots:AdmissionSnapshot[];verifiedNeighborRows?:ReadonlySet<string>}):{status:'CLEAR'}|{status:'HOLD';reason:string}{
+ const hold=(reason:string)=>({status:'HOLD' as const,reason}),{expenseId,sourceDate,postingDate,legacyPostingDate,documentIds,itemIds,snapshots,verifiedNeighborRows}=input;
+ if(!expenseKey.test(expenseId)||!admissionDate(sourceDate)||!admissionDate(postingDate)||!Array.isArray(snapshots)||snapshots.length!==6||!Array.isArray(documentIds))return hold('INVALID_INPUT');
+ const dates=new Set([sourceDate,postingDate]);
+ if(legacyPostingDate!==undefined){
+  if(!admissionDate(legacyPostingDate))return hold('INVALID_INPUT');
+  dates.add(legacyPostingDate);
+ }
+ const months=new Set([...dates].map(d=>d.slice(5,7))),key=idKey(expenseId),docs=new Set(documentIds),items=new Set(itemIds);
+ const contains=(value:unknown,id:string)=>typeof value==='string'&&value.trim()===id;
+ const knownDocument=(value:unknown)=>typeof value==='string'&&docs.has(value.trim());
+ const knownItem=(value:unknown)=>typeof value==='string'&&items.has(value.trim());
+ const counts=new Map<string,number>();
+ const counterKey=(sheet:number,id:string)=>`${Math.floor(sheet/2)}:${id}`;
  for(let s=0;s<snapshots.length;s++){
-  const snap=snapshots[s]!;if(!Number.isSafeInteger(snap.rowCount)||snap.rowCount<1||snap.rowCount>5000||!Number.isSafeInteger(snap.columnCount)||snap.columnCount<(s<2?25:s<4?17:20)||snap.columnCount>100||snap.formula.length>snap.rowCount||snap.effective.length>snap.rowCount||[...snap.formula,...snap.effective].some(r=>!Array.isArray(r)||r.length>snap.columnCount))return hold('INCOMPLETE_SNAPSHOT');
+  const snap=snapshots[s]!;
+  if(!snap||!Array.isArray(snap.formula)||!Array.isArray(snap.effective)||!Number.isSafeInteger(snap.rowCount)||snap.rowCount<1||snap.rowCount>5000||!Number.isSafeInteger(snap.columnCount)||snap.columnCount<(s<2?25:s<4?17:20)||snap.columnCount>100||snap.formula.length>snap.rowCount||snap.effective.length>snap.rowCount||[...snap.formula,...snap.effective].some(r=>!Array.isArray(r)||r.length>snap.columnCount))return hold('INCOMPLETE_SNAPSHOT');
+  if(verifiedNeighborRows?.size)for(const row of snap.effective){
+   const id=effectiveProjectionKey(s,row);
+   if(id){const k=counterKey(s,id);counts.set(k,(counts.get(k)??0)+1);}
+  }
+ }
+ const known=(s:number,f:unknown[],e:unknown[]):boolean=>{
+  if(!verifiedNeighborRows?.size)return false;
+  const id=admissionProjectionKey(s,f,e);
+  return !!id&&verifiedNeighborRows.has(`${s}:${id}`)&&counts.get(counterKey(s,id))===1;
+ };
+ for(let s=0;s<snapshots.length;s++){
+  const snap=snapshots[s]!;
   for(let i=s<2?3:1;i<snap.rowCount;i++){
    const f=snap.formula[i]??[],e=snap.effective[i]??[];
    if(s===3||s===5){
@@ -38,21 +87,21 @@ export function inspectUnwrittenPreCutover(input:{expenseId:string;sourceDate:st
     if(!payload||payload.projection!==projection||e[25]!==v||![ledgerCarrierFormulas(projection,i+1),ledgerCarrierAppendFormulas(projection)].some(t=>Object.entries(t).every(([c,x])=>f[Number(c)]===x))||ledgerCarrierDisplay(payload).some((x,c)=>!(blank(x)&&blank(e[c])||x===e[c])))return hold('HELPER_ROW_UNVERIFIED');
    }
    if(s<2){
-    if(f[23]===key||e[23]===key||decodeAtomicDailyPayload(f[24])?.expenseId===expenseId||typeof f[24]==='string'&&f[24].includes(key))return hold('IDENTITY_PRESENT');
+    if(contains(f[23],key)||contains(e[23],key)||decodeAtomicDailyPayload(f[24])?.expenseId===expenseId||typeof f[24]==='string'&&f[24].includes(key))return hold('IDENTITY_PRESENT');
     if(typeof f[24]==='string'&&f[24].startsWith('MPD1')&&!decodeAtomicDailyPayload(f[24])&&!/^MPD1_CANCELLED_[0-9a-f]{64}$/.test(f[24]))return hold('DAILY_CARRIER_UNVERIFIED');
     const moneyCols=[5,6,7,8,10,11,12,13,14,15,16];if(moneyCols.some(c=>!blank(e[c])&&(typeof e[c]!=='number'||!Number.isFinite(e[c]))))return hold('FINANCIAL_VALUE_UNVERIFIED');
     const financial=moneyCols.some(c=>typeof e[c]==='number'&&Number.isFinite(e[c])&&e[c]!==0);
     if(!financial||e[0]==='รวม'||e[3]==='รายรับทั้งหมดในบัญชี')continue;
-    const full=day(e[20]);if(full&&dates.has(full))return hold('SAME_DAY_FINANCIAL_ROW');
+    const full=admissionDate(e[20]);if(full&&dates.has(full)&&!known(s,f,e))return hold('SAME_DAY_FINANCIAL_ROW');
     if(!full){const m=Number(e[1]);if(!Number.isInteger(m)||months.has(String(m).padStart(2,'0')))return hold('UNDATED_FINANCIAL_ROW');}
    }else if(s<4){
-    if(f[0]===expenseId||e[0]===expenseId)return hold('IDENTITY_PRESENT');
+    if(contains(f[0],expenseId)||contains(e[0],expenseId)||knownDocument(f[12])||knownDocument(e[12]))return hold('IDENTITY_PRESENT');
     if(blank(e[0])&&blank(e[3])&&blank(e[2])){if([...f.slice(0,17),...e.slice(0,17)].some(v=>!blank(v)))return hold('RAW_ROW_UNVERIFIED');continue;}
-    const d=day(e[1]);if(!d)return hold('UNDATED_RAW_ROW');if(dates.has(d))return hold('SAME_DAY_RAW_ROW');
+    const d=admissionDate(e[1]);if(!d)return hold('UNDATED_RAW_ROW');if(dates.has(d)&&!known(s,f,e))return hold('SAME_DAY_RAW_ROW');
    }else{
-    if(f[1]===expenseId||e[1]===expenseId||documentIds.includes(String(f[2]??''))||documentIds.includes(String(e[2]??'')))return hold('IDENTITY_PRESENT');
+    if(contains(f[1],expenseId)||contains(e[1],expenseId)||knownDocument(f[2])||knownDocument(e[2])||knownItem(f[0])||knownItem(e[0]))return hold('IDENTITY_PRESENT');
     if(blank(e[0])&&blank(e[6])&&blank(e[11])){if([...f.slice(0,20),...e.slice(0,20)].some(v=>!blank(v)))return hold('DETAIL_ROW_UNVERIFIED');continue;}
-    const d=day(e[3]);if(!d)return hold('UNDATED_DETAIL_ROW');if(dates.has(d))return hold('SAME_DAY_DETAIL_ROW');
+    const d=admissionDate(e[3]);if(!d)return hold('UNDATED_DETAIL_ROW');if(dates.has(d)&&!known(s,f,e))return hold('SAME_DAY_DETAIL_ROW');
    }
   }
  }

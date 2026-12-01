@@ -210,6 +210,32 @@ sequenceDiagram
 
 PARKED หมายถึง B ถูกพักและมี mock handoff ที่บันทึกไว้ ไม่ยืนยันว่า C สำเร็จ; VERIFIED เป็นผลที่ Worker บันทึก ณ เวลาตรวจ ไม่ยืนยันสถานะชีตปัจจุบัน. NOT_STARTED ต้องมี positive birth/lease provenance และไม่มี intent ที่เกี่ยวข้อง; legacy หรือข้อมูลขัดกันเป็น RECONCILE. การปล่อยจริงและเขียน Google/D1 จริงต้องผ่าน authority และ external-writer fence ของ #296 แยกต่างหาก. [Acceptance audit](../ISSUE348_ACCEPTANCE_AUDIT_TH.md) · [ตรวจและโอนสิทธิ์จำลอง](../../src/admin/serial-attested-handoff.ts) · [ทดสอบหลักฐาน B](../../tests/helpers/serial-handoff-b-predicates.mjs) · [รหัสปิดรอบ](../../src/admin/serial-expense-handover.ts)
 
+### ปิดผลทั้งรอบใน Worker UAT แยก
+
+```mermaid
+sequenceDiagram
+    participant R as ตัวรัน UAT
+    participant W as Worker UAT
+    participant D as D1 UAT
+    R->>W: CLOSE_ROUND ด้วย round identity และ fingerprint ของ A
+    W->>D: อ่านสมาชิก ใบจอง ใบรับ FINAL และ claim
+    alt มี lease หรือหลักฐานขัดกัน
+        D-->>W: ยังปิดไม่ได้
+        W-->>R: เก็บรอบ OPEN และคง claim
+    else ตรวจหลักฐานครบ
+        W->>D: ตรวจซ้ำและบันทึกผลทั้งรอบในธุรกรรมเดียว
+        D-->>W: CLOSED และกั้นการจองใหม่
+        W-->>R: หนึ่งสถานะต่อสมาชิก
+    end
+    opt คำตอบขาดหรือ Worker เปลี่ยนรุ่น
+        R->>W: READ_ROUND_EVIDENCE
+        W->>D: อ่านผลที่บันทึกไว้ของรอบเดิม
+        D-->>R: ผลเดิม หรือ OPEN ให้ตรวจหลักฐานต่อ
+    end
+```
+
+`RECONCILE` คง claim ที่ยืนยันว่าตรง epoch ของงานที่จองและเก็บ journal สำหรับกู้เฉพาะขั้น คำสั่งปิดรอบไม่มีคำขอไปยัง Sheets ผู้ตรวจเทียบผลที่เก็บกับแถวจริงในชีต UAT แยก [คู่มือปิดรอบ](../ISSUE348_ACCEPTANCE_AUDIT_TH.md#ปิดผลทั้งรอบใน-d1-uat)
+
 ## 7. กู้ DAILY ย้อนหลังแล้วจอง B หนึ่งรายการ
 
 ### ซ้อม batch บนสำเนาแยก

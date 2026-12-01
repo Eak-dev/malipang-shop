@@ -911,3 +911,36 @@ test('B adoption route recovers one committed claim after the Worker reply is lo
   assert.equal(h.blocked().jobC.attempt_count,0);
   assert.deepEqual(await runSerialUatIdentity('RECOVER_B_ADOPTION',runner,h.fetch),receipt);
 });
+
+test('the UAT Worker recovers the sealed D1 round after a lost reply and exposes CLOSED to RECOVER_OPEN', async t => {
+  const h = await withOriginEvidence(t);
+  const opened = await runSerialUatIdentity('OPEN_ROUND', h.runnerEnv, h.fetch);
+  assert.equal(opened.state, 'OPEN');
+  const folder = new URL('../migrations-uat/', import.meta.url);
+  for (const name of readdirSync(folder).filter(name => name.endsWith('.sql')).sort()) {
+    h.sqlite.exec(readFileSync(new URL(name, folder), 'utf8'));
+  }
+  h.sqlite.exec('DELETE FROM stable_workbook_claims');
+  h.sqlite.prepare("UPDATE sync_jobs SET status='REVIEW',attempt_count=1 WHERE job_id=?").run(opened.members[0].jobId);
+  await assert.rejects(runSerialUatIdentity('CLOSE_ROUND', h.runnerEnv, h.fetch), /ROUND_CLOSE_NOT_READY/);
+  h.workerEnv.ISSUE348_UAT_ROUND_CLOSE_ENABLED = 'true';
+  let attempted = 0;
+  const loseCloseReply = async (url, options) => {
+    const result = await h.fetch(url, options);
+    if (new URL(url).pathname === '/round-control/close') {
+      attempted++;
+      assert.equal(result.status, 200, await result.clone().text());
+      throw Error('synthetic Worker acknowledgement loss');
+    }
+    return result;
+  };
+  const closed = await runSerialUatIdentity('CLOSE_ROUND', h.runnerEnv, loseCloseReply);
+  assert.equal(attempted, 1);
+  assert.deepEqual(closed.counts, { VERIFIED: 0, PARKED: 0, RECONCILE: 1, NOT_STARTED: 1 });
+  const replacement = '47ab663a-ae8c-4985-b832-c7c6e6a080a1';
+  h.workerEnv.CF_VERSION_METADATA = { id: replacement };
+  const replacementEnv = { ...h.runnerEnv, ISSUE348_UAT_WORKER_VERSION: replacement };
+  assert.deepEqual(await runSerialUatIdentity('READ_ROUND_EVIDENCE', replacementEnv, h.fetch), closed);
+  assert.equal((await runSerialUatIdentity('RECOVER_OPEN', replacementEnv, h.fetch)).state, 'CLOSED');
+  assert.equal(h.sqlite.prepare('SELECT count(*) AS n FROM issue348_uat_round_closes').get().n, 1);
+});

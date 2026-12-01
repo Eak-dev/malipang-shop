@@ -121,10 +121,7 @@ export async function readRoundReservations(db:Env['DB'],roundId:string,snap:Non
  return {status:'OBSERVED',jobIds:rows.map(x=>x.job_id),workerVersion:first?.version??null};
 }
 
-/** Read current D1 observations without converting them to a success proof. */
-export async function observeSerialRound(db:Env['DB'],roundId:string){
- if(!id.test(roundId))return null;
- const result=await db.prepare(`SELECT i.job_id,j.status AS job_state,CASE WHEN j.last_error IN ('SERIAL_PILOT_B_REVIEW','SERIAL_EXPIRED_PROVIDER_UNCERTAIN') THEN j.last_error ELSE NULL END AS hold_reason,j.serial_provenance_version AS provenance_version,j.serial_lease_generation AS lease_generation,
+export const serialRoundObservationSql=`SELECT i.job_id,j.status AS job_state,CASE WHEN j.last_error IN ('SERIAL_PILOT_B_REVIEW','SERIAL_EXPIRED_PROVIDER_UNCERTAIN') THEN j.last_error ELSE NULL END AS hold_reason,j.serial_provenance_version AS provenance_version,j.serial_lease_generation AS lease_generation,
    (SELECT count(*) FROM admin_audit a WHERE a.action IN ('ISSUE296_PAUSED_NOTICE_HANDOVER','ISSUE296_SERIAL_EXPENSE_HANDOVER') AND a.entity_key=i.job_id AND json_extract(a.after_json,'$.roundId')=i.round_id) AS reservations,
    (SELECT ep.state FROM admin_audit a JOIN stable_recovery_epochs ep ON ep.epoch_id=json_extract(a.after_json,'$.epoch') AND ep.spreadsheet_id=(SELECT spreadsheet_id FROM serial_pilot_round_bindings WHERE round_id=i.round_id) AND ep.target_type=j.entity_type AND ep.target_key=j.entity_key AND ep.target_version=j.entity_version WHERE a.action IN ('ISSUE296_PAUSED_NOTICE_HANDOVER','ISSUE296_SERIAL_EXPENSE_HANDOVER') AND a.entity_key=i.job_id AND json_extract(a.before_json,'$.book')=ep.spreadsheet_id AND json_extract(a.after_json,'$.roundId')=i.round_id LIMIT 1) AS epoch_state,
    (SELECT count(*) FROM admin_audit a JOIN stable_recovery_operations o ON o.epoch_id=json_extract(a.after_json,'$.epoch') JOIN stable_recovery_epochs ep ON ep.epoch_id=o.epoch_id AND ep.spreadsheet_id=(SELECT spreadsheet_id FROM serial_pilot_round_bindings WHERE round_id=i.round_id) AND ep.target_type=j.entity_type AND ep.target_key=j.entity_key AND ep.target_version=j.entity_version WHERE a.action IN ('ISSUE296_PAUSED_NOTICE_HANDOVER','ISSUE296_SERIAL_EXPENSE_HANDOVER') AND a.entity_key=i.job_id AND json_extract(a.before_json,'$.book')=ep.spreadsheet_id AND json_extract(a.after_json,'$.roundId')=i.round_id AND o.state='ADMITTED') AS admitted_operations,
@@ -138,8 +135,13 @@ export async function observeSerialRound(db:Env['DB'],roundId:string){
    (SELECT c.state FROM serial_pilot_round_bindings b JOIN stable_workbook_claims c ON c.spreadsheet_id=b.spreadsheet_id WHERE b.round_id=i.round_id LIMIT 1) AS workbook_claim,
    (SELECT CASE WHEN c.phase IN ('PILOT_RESERVED','PILOT_TAKEN','SERIAL_PILOT_ADOPTED','SERIAL_CONTINUATION','SERIAL_FINAL_RELEASE') THEN c.phase ELSE 'UNKNOWN' END FROM serial_pilot_round_bindings b JOIN stable_workbook_claims c ON c.spreadsheet_id=b.spreadsheet_id WHERE b.round_id=i.round_id LIMIT 1) AS workbook_claim_phase,
    (SELECT CASE WHEN substr(c.review_reason,1,length('SHEETS_MUTATION_OUTCOME_UNKNOWN:'))='SHEETS_MUTATION_OUTCOME_UNKNOWN:' THEN 'SHEETS_MUTATION_OUTCOME_UNKNOWN' WHEN c.review_reason IN ('SERIAL_FINAL_COMPLETION_NOT_READY','SERIAL_CONTINUATION_UNVERIFIED','SERIAL_CONTINUATION_FENCE_UNVERIFIED','ATTESTED_PILOT_RELEASE_UNVERIFIED','PILOT_TAKE_PREIMAGE','PILOT_TAKE_UNCERTAIN') THEN c.review_reason ELSE 'UNKNOWN' END FROM serial_pilot_round_bindings b JOIN stable_workbook_claims c ON c.spreadsheet_id=b.spreadsheet_id WHERE b.round_id=i.round_id LIMIT 1) AS workbook_claim_reason
-  FROM serial_pilot_round_items i LEFT JOIN sync_jobs j ON j.job_id=i.job_id WHERE i.round_id=? ORDER BY i.ordinal`).bind(roundId)
-  .all<{job_id:string;job_state:string|null;hold_reason:'SERIAL_PILOT_B_REVIEW'|'SERIAL_EXPIRED_PROVIDER_UNCERTAIN'|null;provenance_version:number|null;lease_generation:number|null;reservations:number;epoch_state:string|null;admitted_operations:number;claim_relationship:'NO_CLAIM'|'EXACT_EPOCH_OPERATION'|'UNKNOWN';verified_stages:number;unresolved_stages:number;last_verified_at:string|null;last_verified_stage:string|null;workbook_claim:string|null;workbook_claim_phase:string|null;workbook_claim_reason:string|null}>();
+  FROM serial_pilot_round_items i LEFT JOIN sync_jobs j ON j.job_id=i.job_id WHERE i.round_id=?1 ORDER BY i.ordinal`;
+export type SerialRoundObservation={job_id:string;job_state:string|null;hold_reason:'SERIAL_PILOT_B_REVIEW'|'SERIAL_EXPIRED_PROVIDER_UNCERTAIN'|null;provenance_version:number|null;lease_generation:number|null;reservations:number;epoch_state:string|null;admitted_operations:number;claim_relationship:'NO_CLAIM'|'EXACT_EPOCH_OPERATION'|'UNKNOWN';verified_stages:number;unresolved_stages:number;last_verified_at:string|null;last_verified_stage:string|null;workbook_claim:string|null;workbook_claim_phase:string|null;workbook_claim_reason:string|null};
+
+/** Read current D1 observations without converting them to a success proof. */
+export async function observeSerialRound(db:Env['DB'],roundId:string){
+ if(!id.test(roundId))return null;
+ const result=await db.prepare(serialRoundObservationSql).bind(roundId).all<SerialRoundObservation>();
  if(result.success!==true||!result.results||result.results.some(x=>x.reservations>1))return null;
  return result.results;
 }

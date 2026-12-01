@@ -25,10 +25,10 @@
     {
       "issue": 348,
       "mode": "MIGRATION_PENDING",
-      "primary_branch": "codex/issue348-serial-uat-5e29c8c",
+      "primary_branch": "codex/issue348-round-close-main",
       "target_branch": "main",
       "coordination_chat": "MaliPang #348 ส่งสิทธิ์ B ไป C และ UAT แยก",
-      "reason": "PRs #365 and #369 are integrated. The new local primary prepares isolated synthetic UAT from canonical main under DEV_OWNED. Production authority remains separate."
+      "reason": "The local primary integrates the #348 UAT handoff and canonical #296 DETAIL recovery under DEV_OWNED. This coordination chat owns the pre-merge check. Production approval is separate."
     },
     {
       "issue": 285,
@@ -103,6 +103,17 @@
     }
   ],
   "branches": [
+    {
+      "scope": "local",
+      "source": "issue348-round-close-main",
+      "branch": "codex/issue348-round-close-main",
+      "source_sha": "a4b88ef9b2dab5779be4d911f31c05ce7c47e891",
+      "issues": [348],
+      "pull_requests": [],
+      "status": "PENDING_INTEGRATION",
+      "observed_at": "2026-12-01T00:16:36Z",
+      "reason": "Observed integration of canonical main 2f33c2c (#398) and isolated UAT handoff 30f1afc. Scope is local D1 close and shared DETAIL/FINAL checks before merge."
+    },
     {
       "scope": "local",
       "source": "issue348-work-5e29c8c",

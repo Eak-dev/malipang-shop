@@ -14,7 +14,7 @@
 
 - `DEV_OWNED` for changes to code and tests. The owner approved synthetic UAT resources and tests for #348. Production release and issue closure have separate gates.
 - High risk for changes to write authority. Keep release migrations, Production deploy profiles and localhost mock gates outside the change. Use dedicated UAT bindings and credentials.
-- Continue from canonical `main` at `b870e868bbd6a04c3e311a0717c30034709c201e` on `codex/issue348-serial-uat-b870e86` after PR #388. Keep the canonical TypeScript test source glob and retain the original local checkout for the earlier evidence. Record the exact source SHA for each UAT deployment.
+- For round close, use canonical `main` at `2f33c2c8d4ee5492862d6a7ee0732c2a6c16c574` on `codex/issue348-round-close-main` after PR #398. Integrate the #348 handoff at `30f1afc` and retain the prior local checkout. Record the exact source SHA for each UAT deployment.
 - Read the system-flow overview, pages 3–8 and sequence 3–6. Update the affected flow, published diagrams, project context and operator documentation in the same change when runtime behavior changes.
 - Keep local and live UAT evidence distinct. Do not store credentials, private resource IDs, real expense records or provider payloads in the repo.
 
@@ -88,7 +88,8 @@
   - [x] Install and read back the empty initial A dispatch schema on the approved isolated D1. Confirm all 17 readiness barriers and the PREPARED stable baseline remain unchanged.
   - [x] Reduce D1 operations in A's readback and settlement. Workerd measured 35 D1 calls for `MATCHED` and 38 for `VERIFIED` with modeled Google, down from 98 and 101. The test revokes the grant during OAuth and verifies that Sheets is never called. Keep the immediate D1 check after OAuth and atomic settlement guard. The steps, claim handoff and recovery outcomes keep the order shown in the published flow.
   - [ ] Run initial A on the authorized deployed Worker and exact UAT Google workbook. Keep the B dropped-provider-ACK case separate.
-  - The current `CLOSE_MOCK_PARKED` path is limited to `APP_ENV=test` with mock classification enabled. The actual four-status case needs a separate evidence-backed close path for PARKED, VERIFIED, RECONCILE and NOT_STARTED. Test each positive predicate and ensure the real path rejects mock attestations.
+  - [x] Add UAT-only `CLOSE_ROUND` with immutable evidence, atomic drift detection, claim retention and a reservation fence. Keep the canonical barriers installed and use the isolated D1 close receipt for readback after an interrupted close.
+  - [ ] Verify the four-status closed result against the deployed UAT Worker and actual synthetic Sheets readback.
 
 ### 3. Prepare the workbook and verify actual-service acceptance
 

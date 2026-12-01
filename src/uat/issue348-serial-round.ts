@@ -56,17 +56,25 @@ export async function controlUatFixtureRound(input: FixtureRound, readiness?: D1
     if (pin?.preimage_digest !== preimageDigest) return { error: 'ORIGIN_UNVERIFIED' };
   }
   const jobs = selected.map(row => row.jobId);
-  const matchingReceipt = (snap: Awaited<ReturnType<typeof readSerialRound>>): OpenReceipt | null => {
+  const matchingReceipt = async (snap: Awaited<ReturnType<typeof readSerialRound>>): Promise<OpenReceipt | null> => {
     if (!snap || (snap.round.state !== 'OPEN' && snap.round.state !== 'CLOSED') || snap.round.recovery_of !== null ||
         snap.binding?.spreadsheet_id !== workbook || snap.binding.fingerprint !== fingerprint ||
         snap.round.selected_count !== jobs.length || snap.items.length !== jobs.length ||
         snap.items.some((item, index) => item.ordinal !== index || item.job_id !== jobs[index])) return null;
-    return { state: snap.round.state, roundId, members: selected };
+    // The isolated close retains its own result ledger so the canonical draft
+    // barriers still apply. Older UAT schemas have no close ledger.
+    const closeInstalled = snap.round.state === 'OPEN' && await db.prepare(
+      "SELECT 1 AS installed FROM sqlite_schema WHERE type='table' AND name='issue348_uat_round_closes'",
+    ).first();
+    const closed = closeInstalled && await db.prepare(`SELECT 1 AS closed FROM issue348_uat_round_closes
+      WHERE round_id=? AND spreadsheet_id=? AND fingerprint=? AND member_expenses=json(?)`)
+      .bind(roundId, workbook, fingerprint, JSON.stringify(selected.map(member => member.expenseId))).first();
+    return { state: closed ? 'CLOSED' : snap.round.state, roundId, members: selected };
   };
 
   const previous = await readSerialRound(db, roundId);
   if (previous || !readiness) {
-    const receipt = matchingReceipt(previous);
+    const receipt = await matchingReceipt(previous);
     return receipt ? { receipt } : { error: 'OPEN_UNVERIFIED' };
   }
 
@@ -84,6 +92,6 @@ export async function controlUatFixtureRound(input: FixtureRound, readiness?: D1
     undefined, [readiness, held, sameMapping, ...sameSources, serialSelectionGuard(db, workbook, jobs)]);
   if (opened) return { receipt: { state: 'OPEN', roundId, members: selected } };
   // Only the sealed snapshot can resolve an ambiguous batch acknowledgement.
-  const receipt = matchingReceipt(await readSerialRound(db, roundId));
+  const receipt = await matchingReceipt(await readSerialRound(db, roundId));
   return receipt ? { receipt } : { error: 'OPEN_UNVERIFIED' };
 }

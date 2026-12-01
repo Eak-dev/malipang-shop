@@ -1,5 +1,5 @@
 import {pilotUuid} from '../admin/serial-pilot-identity';
-import {observeSerialRound,readSerialRound} from '../admin/serial-round-store';
+import {readSerialRound,serialRoundObservationSql,type SerialRoundObservation} from '../admin/serial-round-store';
 
 interface Scope {
   db:D1Database;
@@ -22,99 +22,62 @@ interface ReceiptRow {
   b_reserved:number;
   audit_count:number;
   claim_count:number;
+  source_revision:number;
+  claim_identity:string|null;
+  lease_present:number;
+  category:'VERIFIED'|'PARKED'|'RECONCILE'|'NOT_STARTED';
   uncertain_projection:'DAILY'|'EXPENSE_RAW'|'DETAIL'|null;
 }
 
 const digest=/^[a-f0-9]{64}$/;
 
-export async function readUatRoundEvidence({db,roundId,workbook,binding,fingerprint,month,memberExpenses}:Scope){
-  const [stored,observed]=await Promise.all([readSerialRound(db,roundId),observeSerialRound(db,roundId)]);
-  if(!stored||!observed||!['OPEN','CLOSED'].includes(stored.round.state)||stored.round.recovery_of!==null||
+const receiptSql=`SELECT * FROM issue348_uat_round_member_evidence
+    WHERE binding_sha256=? AND round_id=? AND spreadsheet_id=? AND fingerprint=?
+      AND expense_id=json_extract(?,'$['||ordinal||']') AND fixture_month=?
+    ORDER BY ordinal LIMIT 101`;
+
+const receiptKeys = [
+  'job_id', 'parked_proof', 'lease_present', 'final_proof', 'final_worker', 'successor',
+  'reservation_month', 'audit_count', 'claim_count', 'source_revision', 'claim_identity', 'b_reserved', 'uncertain_projection', 'fresh', 'category',
+] as const satisfies readonly (keyof ReceiptRow)[];
+
+const observationKeys = [
+  'job_id', 'job_state', 'hold_reason', 'provenance_version', 'lease_generation', 'reservations',
+  'epoch_state', 'admitted_operations', 'claim_relationship', 'verified_stages', 'unresolved_stages',
+  'last_verified_at', 'last_verified_stage', 'workbook_claim', 'workbook_claim_phase', 'workbook_claim_reason',
+] as const satisfies readonly (keyof SerialRoundObservation)[];
+
+const receiptArgs = ({binding,roundId,workbook,fingerprint,memberExpenses,month}:Scope) =>
+  [binding,roundId,workbook,fingerprint,JSON.stringify(memberExpenses),month];
+
+async function inspectOpenRound(scope:Scope){
+  const {db,roundId,workbook,fingerprint,month,memberExpenses}=scope;
+  const stored=await readSerialRound(db,roundId);
+  if(!stored||stored.round.state!=='OPEN'||stored.round.recovery_of!==null||stored.results.length||
     stored.binding?.spreadsheet_id!==workbook||stored.binding.fingerprint!==fingerprint||
     stored.items.length!==memberExpenses.length||stored.round.selected_count!==memberExpenses.length||
-    observed.length!==memberExpenses.length||stored.items.some((item,i)=>item.ordinal!==i))return null;
-
-  const result=await db.prepare(`WITH transfer AS (
-      SELECT b.job_id AS predecessor,c.job_id AS successor,c.audit_id,t.proof_sha256 AS parked_proof
-      FROM issue348_uat_parked_b_transfers t
-      JOIN issue348_uat_parked_b_transfer_grants permit ON permit.grant_id=t.grant_id AND permit.binding_sha256=?1
-      JOIN serial_pilot_reservation_snapshots b ON b.audit_id=t.b_audit_id AND b.round_id=t.round_id
-      JOIN serial_pilot_reservation_snapshots c ON c.audit_id=t.c_audit_id AND c.round_id=t.round_id
-      JOIN stable_recovery_epochs prior ON prior.epoch_id=b.epoch_id AND prior.state='CLOSED'
-      JOIN sync_jobs j ON j.job_id=b.job_id AND j.status='REVIEW' AND j.last_error='SERIAL_PILOT_B_REVIEW'
-        AND j.attempt_count=0 AND j.serial_lease_generation=0 AND j.lease_token IS NULL AND j.lease_until IS NULL
-      WHERE t.round_id=?2
-      UNION ALL
-      SELECT permit.predecessor_job_id,permit.successor_job_id,r.successor_audit_id,NULL
-      FROM issue348_uat_c_reservations r
-      JOIN issue348_uat_c_reservation_grants permit ON permit.grant_id=r.grant_id AND permit.binding_sha256=?1
-      WHERE r.round_id=?2
-    ), final AS (
-      SELECT born.job_id,step.epoch_id,receipt.operation_token,receipt.proof_sha256,grant.worker_version
-      FROM issue348_uat_b_final_closes receipt
-      JOIN issue348_uat_b_final_close_grants grant ON grant.grant_id=receipt.grant_id AND grant.binding_sha256=?1
-      JOIN issue348_uat_b_projection_steps step ON step.operation_token=receipt.operation_token
-      JOIN issue348_uat_b_adoption_receipts born ON born.claim_token=step.daily_token AND born.epoch_id=step.epoch_id
-      WHERE born.round_id=?2 AND receipt.verified_at IS NOT NULL
-      UNION ALL
-      SELECT born.job_id,step.epoch_id,receipt.operation_token,receipt.proof_sha256,grant.worker_version
-      FROM issue348_uat_c_final_closes receipt
-      JOIN issue348_uat_c_final_close_grants grant ON grant.grant_id=receipt.grant_id AND grant.binding_sha256=?1
-      JOIN issue348_uat_c_projection_steps step ON step.operation_token=receipt.operation_token
-      JOIN issue348_uat_c_projection_roots born ON born.daily_token=step.daily_token AND born.epoch_id=step.epoch_id
-        AND born.binding_sha256=grant.binding_sha256
-      WHERE born.round_id=?2 AND receipt.verified_at IS NOT NULL
-    )
-    SELECT i.job_id,transfer.parked_proof,
-      CASE WHEN j.status='COMPLETED' AND epoch.state='COMPLETE' AND op.state='VERIFIED' AND j.lease_token IS NULL
-        AND j.lease_until IS NULL AND NOT EXISTS(SELECT 1 FROM stable_workbook_claims c WHERE c.operation_token=final.operation_token)
-        THEN final.proof_sha256 END AS final_proof,final.worker_version AS final_worker,
-      transfer.successor,substr(s.transaction_date,1,7) AS reservation_month,
-      (SELECT count(*) FROM serial_pilot_reservation_snapshots other WHERE other.round_id=i.round_id AND other.job_id=i.job_id) AS audit_count,
-      (SELECT count(*) FROM stable_workbook_claims c WHERE c.spreadsheet_id=b.spreadsheet_id) AS claim_count,
-      EXISTS(SELECT 1 FROM admin_audit a WHERE a.id=s.audit_id AND a.action='ISSUE296_PAUSED_NOTICE_HANDOVER') AS b_reserved,
-      (SELECT p.projection FROM stable_projection_writes p
-       JOIN stable_recovery_operations operation ON operation.operation_token=p.operation_token AND operation.epoch_id=s.epoch_id
-       WHERE p.spreadsheet_id=b.spreadsheet_id AND p.entity_type='EXPENSE' AND (p.entity_id=j.entity_key OR
-         substr(p.entity_id,1,length(j.entity_key)+1)=j.entity_key||'|') AND p.state<>'VERIFIED'
-       ORDER BY p.updated_at DESC,p.projection,p.entity_id LIMIT 1) AS uncertain_projection,
-      (j.status='PENDING' AND j.attempt_count=0 AND j.serial_provenance_version=1 AND j.serial_lease_generation=0
-       AND j.lease_token IS NULL AND j.lease_until IS NULL AND s.audit_id IS NULL
-       AND NOT EXISTS(SELECT 1 FROM stable_recovery_epochs other WHERE other.target_type=j.entity_type AND other.target_key=j.entity_key)
-       AND NOT EXISTS(SELECT 1 FROM stable_projection_writes p WHERE p.entity_type=j.entity_type AND
-         (p.entity_id=j.entity_key OR substr(p.entity_id,1,length(j.entity_key)+1)=j.entity_key||'|'))
-       AND NOT EXISTS(SELECT 1 FROM admin_audit a WHERE a.entity_key IN (j.job_id,j.entity_key))
-       AND NOT EXISTS(SELECT 1 FROM failed_jobs f WHERE f.queue_name='malipang-jobs' AND f.job_key='EXPENSE:'||j.entity_key||':1')
-       AND NOT EXISTS(SELECT 1 FROM stable_expense_projection_preimages p WHERE p.entity_type=j.entity_type AND
-         (p.entity_id=j.entity_key OR substr(p.entity_id,1,length(j.entity_key)+1)=j.entity_key||'|'))) AS fresh
-    FROM serial_pilot_round_items i
-    JOIN serial_pilot_rounds r ON r.round_id=i.round_id AND r.state=?7
-    JOIN serial_pilot_round_bindings b ON b.round_id=i.round_id AND b.spreadsheet_id=?3 AND b.fingerprint=?4
-    JOIN issue348_uat_binding_guard guard ON guard.singleton=1 AND guard.binding_sha256=?1
-    JOIN sync_jobs j ON j.job_id=i.job_id AND j.entity_type='EXPENSE' AND j.entity_version=1
-      AND j.entity_key=json_extract(?5,'$['||i.ordinal||']')
-    JOIN expense_events e ON e.expense_id=j.entity_key AND e.version=j.entity_version AND e.status='CONFIRMED'
-      AND substr(e.transaction_date,1,7)=?6
-    LEFT JOIN serial_pilot_reservation_snapshots s ON s.round_id=i.round_id AND s.job_id=i.job_id AND s.spreadsheet_id=b.spreadsheet_id
-    LEFT JOIN transfer ON transfer.predecessor=i.job_id
-    LEFT JOIN final ON final.job_id=i.job_id AND final.epoch_id=s.epoch_id
-    LEFT JOIN stable_recovery_epochs epoch ON epoch.epoch_id=s.epoch_id AND epoch.spreadsheet_id=b.spreadsheet_id
-      AND epoch.target_type=j.entity_type AND epoch.target_key=j.entity_key AND epoch.target_version=j.entity_version
-    LEFT JOIN stable_recovery_operations op ON op.operation_token=final.operation_token AND op.epoch_id=epoch.epoch_id
-    WHERE i.round_id=?2 ORDER BY i.ordinal LIMIT 101`).bind(
-      binding,roundId,workbook,fingerprint,JSON.stringify(memberExpenses),month,stored.round.state).all<ReceiptRow>();
-  const rows=result.results;
-  if(!result.success||!rows||rows.length!==stored.items.length||
+    stored.items.some((item,i)=>item.ordinal!==i))return null;
+  const [receipts,observations]=await db.batch<ReceiptRow|SerialRoundObservation>([
+    db.prepare(receiptSql).bind(...receiptArgs(scope)),
+    db.prepare(serialRoundObservationSql).bind(roundId),
+  ]);
+  const rows=receipts?.results as ReceiptRow[]|undefined;
+  const observed=observations?.results as SerialRoundObservation[]|undefined;
+  if(!receipts?.success||!observations?.success||!rows||!observed||rows.length!==stored.items.length||
+    observed.length!==rows.length||
     rows.some((row,index)=>row.job_id!==stored.items[index]?.job_id||row.job_id!==observed[index]?.job_id||!pilotUuid.test(row.job_id)||
       row.audit_count!==observed[index]?.reservations||row.audit_count>1||row.claim_count>1||
       (row.reservation_month!==null&&row.reservation_month!==month)||
-      (row.successor!==null&&row.successor!==stored.items[index+1]?.job_id)))return null;
+      (row.successor!==null&&row.successor!==stored.items[index+1]?.job_id)||
+      (row.category==='VERIFIED'&&(!digest.test(row.final_proof??'')||!pilotUuid.test(row.final_worker??'')||observed[index]?.epoch_state!=='COMPLETE'))||
+      (row.category==='PARKED'&&(!digest.test(row.parked_proof??'')||row.successor===null||observed[index]?.hold_reason!=='SERIAL_PILOT_B_REVIEW'))||
+      (index===0?row.audit_count!==row.b_reserved:row.audit_count!==(rows[index-1]?.successor===row.job_id?1:0))))return null;
 
   const members=rows.map((row,index)=>{
     const job=observed[index]!;
-    const verified=!!row.final_proof&&digest.test(row.final_proof)&&pilotUuid.test(row.final_worker??'')&&job.epoch_state==='COMPLETE';
-    const parked=!!row.parked_proof&&digest.test(row.parked_proof)&&job.hold_reason==='SERIAL_PILOT_B_REVIEW'&&row.successor!==null;
-    const category=verified?'VERIFIED':parked?'PARKED':row.fresh===1?'NOT_STARTED':'RECONCILE';
+    const {category}=row;
+    const verified=category==='VERIFIED';
+    const parked=category==='PARKED';
     const missing=verified||parked?null:category==='NOT_STARTED'?'NO_RESERVATION':
       row.uncertain_projection?'EXACT_PROJECTION_READBACK':'FINAL_RECEIPT';
     const safeRead=verified?(index===0?'READ_B_FINAL_CLOSE':'READ_C_FINAL_CLOSE'):
@@ -122,7 +85,6 @@ export async function readUatRoundEvidence({db,roundId,workbook,binding,fingerpr
         row.uncertain_projection?'READ_B_PROJECTION_PROOF':'RECOVER_B_RESERVATION':
         index===1&&row.audit_count?row.uncertain_projection==='DAILY'?'READ_C_DAILY_PROOF':
           row.uncertain_projection?'READ_C_PROJECTION_PROOF':rows[0]?.parked_proof?'RECOVER_C_AFTER_PARK_B':'RECOVER_C_RESERVATION':null;
-    const closedResult=stored.results.find(entry=>entry.job_id===row.job_id);
     return {jobId:row.job_id,ordinal:index,category,missing,nextRead:safeRead,
       reservation:row.audit_count===1?'RECORDED':'NO_RECORDED_RESERVATION',successorJobId:row.successor,
       jobState:job.job_state,epochState:job.epoch_state,lastVerifiedStage:job.last_verified_stage,
@@ -130,11 +92,83 @@ export async function readUatRoundEvidence({db,roundId,workbook,binding,fingerpr
       unresolvedStage:row.uncertain_projection,unresolvedStages:job.unresolved_stages,
       claim:job.claim_relationship,claimState:job.workbook_claim,
       proofSha256:verified?row.final_proof:parked?row.parked_proof:null,
-      proofWorkerVersion:verified?row.final_worker:null,closedCategory:closedResult?.category??null} as const;
+      proofWorkerVersion:verified?row.final_worker:null,closedCategory:null} as const;
   });
-  if(stored.round.state==='CLOSED'&&(stored.results.length!==members.length||
-    members.some(member=>member.closedCategory!==member.category)))return null;
   const counts={VERIFIED:0,PARKED:0,RECONCILE:0,NOT_STARTED:0};
   for(const member of members)counts[member.category]++;
-  return {state:stored.round.state==='CLOSED'?'CLOSED':'OPEN',roundId,selected:members.length,counts,members} as const;
+  return {evidence:{state:'OPEN',roundId,selected:members.length,counts,members} as const,rows,observed};
+}
+
+type OpenRound = NonNullable<Awaited<ReturnType<typeof inspectOpenRound>>>;
+type OpenEvidence = OpenRound['evidence'];
+type ClosedEvidence = Omit<OpenEvidence,'state'|'members'> & {
+  state:'CLOSED';
+  members:Array<Omit<OpenEvidence['members'][number],'closedCategory'> & {
+    closedCategory:OpenEvidence['members'][number]['category'];
+  }>;
+};
+
+async function readClosedRound({db,roundId,workbook,binding,fingerprint,month,memberExpenses}:Scope){
+  const receipt=await db.prepare(`SELECT evidence FROM issue348_uat_round_closes
+    WHERE round_id=? AND spreadsheet_id=? AND binding_sha256=? AND fingerprint=? AND fixture_month=?
+      AND member_expenses=json(?)`).bind(roundId,workbook,binding,fingerprint,month,JSON.stringify(memberExpenses))
+    .first<{evidence:string}>();
+  return receipt ? JSON.parse(receipt.evidence) as ClosedEvidence : null;
+}
+
+export async function readUatRoundEvidence(scope:Scope){
+  // Read again after the observation so a concurrent commit wins over an OPEN snapshot.
+  const closed=await readClosedRound(scope);
+  if(closed)return closed;
+  const open=await inspectOpenRound(scope);
+  return await readClosedRound(scope) ?? open?.evidence ?? null;
+}
+
+function assertSameRows<T>(
+  db:D1Database, sql:string, args:readonly string[], keys:readonly (keyof T & string)[], expected:readonly T[],
+){
+  const fields=keys.map(key=>`'${key}',current_rows.${key}`).join(',');
+  const expectedJson=JSON.stringify(expected.map(row=>Object.fromEntries(keys.map(key=>[key,row[key]]))));
+  return db.prepare(`WITH current_rows AS MATERIALIZED (${sql})
+    SELECT CASE WHEN json_group_array(json_object(${fields}))=json(?)
+      THEN 1 ELSE json_extract('invalid','$') END AS unchanged FROM current_rows`)
+    .bind(...args,expectedJson);
+}
+
+/** Persist an observation of the whole round. Existing claims and provider journals
+ * stay open for exact recovery even when the round's result is sealed. */
+export async function closeUatRound(scope:Scope){
+  const existing=await readClosedRound(scope);
+  if(existing)return existing;
+  const open=await inspectOpenRound(scope);
+  if(!open)return null;
+  const {evidence,observed,rows}=open;
+  const exactClaim=observed.find(job=>job.claim_relationship==='EXACT_EPOCH_OPERATION');
+  if(rows.some(row=>row.lease_present!==0)||
+    (rows.some(row=>row.claim_count!==0)&&exactClaim?.workbook_claim!=='REVIEW')||
+    evidence.members.some(member=>member.category==='RECONCILE'&&
+      (member.jobState!=='REVIEW'||member.reservation==='RECORDED'&&member.claim!=='EXACT_EPOCH_OPERATION')))return null;
+
+  const {db,roundId,workbook,binding,fingerprint,month,memberExpenses}=scope;
+  const result:ClosedEvidence={...evidence,state:'CLOSED',members:evidence.members.map(member=>
+    ({...member,closedCategory:member.category}))};
+  try{
+    await db.batch([
+      assertSameRows(db, receiptSql, receiptArgs(scope), receiptKeys, rows),
+      assertSameRows(db, serialRoundObservationSql, [roundId], observationKeys, observed),
+      db.prepare(`INSERT INTO issue348_uat_round_closes
+        (round_id,spreadsheet_id,binding_sha256,fingerprint,fixture_month,member_expenses,evidence,closed_at)
+        VALUES(?,?,?,?,?,json(?),json(?),strftime('%Y-%m-%dT%H:%M:%fZ','now'))`).bind(
+        roundId,workbook,binding,fingerprint,month,JSON.stringify(memberExpenses),JSON.stringify(result)),
+    ]);
+  }catch(error){
+    // Failure can mean either rollback or a committed close whose ACK was lost.
+    // Leave the outcome unknown unless a retained receipt proves it.
+    const recovered=await readClosedRound(scope);
+    if(recovered)return recovered;
+    throw error;
+  }
+  const closed=await readClosedRound(scope);
+  if(!closed)throw Error('ROUND_CLOSE_UNVERIFIED');
+  return closed;
 }

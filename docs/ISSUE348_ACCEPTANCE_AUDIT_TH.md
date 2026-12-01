@@ -511,6 +511,22 @@ Worker UAT ใช้โปรไฟล์แยกที่ปิด public rout
 
 ผู้ตรวจใช้ `READ_ROUND_EVIDENCE` กับ round identity เดิมและ fingerprint ของ A คำสั่งอ่านข้อมูลจาก D1 แล้วแสดงสมาชิกตามลำดับ ข้อมูลการจอง สถานะ job และ epoch ขั้นและเวลาที่ตรวจผ่านล่าสุด จำนวนขั้นที่ผ่านและที่ค้าง หลักฐานที่ขาด และคำสั่งอ่านถัดไป ยอดต่อหมวดนับจากรหัสสมาชิกที่ผูกไว้ครั้งเดียว การอ่านขณะรอบยังเปิดแสดงสถานะ `OPEN` และยังต้องเทียบรายงานในชีต UAT กับหลักฐานที่ได้จากการเขียนจริงก่อนรับงาน
 
+### ปิดผลทั้งรอบใน D1 UAT
+
+ติดตั้ง schema UAT ถึง `0055_issue348_uat_round_close.sql` เฉพาะฐานข้อมูลทดสอบจากโปรไฟล์แยก เปิด `ISSUE348_UAT_ROUND_CLOSE_ENABLED` บน Worker ทดสอบที่ผ่านการตรวจ binding แล้ว ตัวรันใช้ round identity เดิม, fingerprint ของ A, เดือนของ fixture และ Worker รุ่นที่กำลังให้บริการ
+
+```bash
+node scripts/issue348-serial-uat-runner.mjs READ_ROUND_EVIDENCE
+node scripts/issue348-serial-uat-runner.mjs CLOSE_ROUND
+node scripts/issue348-serial-uat-runner.mjs READ_ROUND_EVIDENCE
+```
+
+`CLOSE_ROUND` ตรวจหลักฐานรายงานและการจองที่เก็บใน D1 ซ้ำในธุรกรรมปิดรอบ จากนั้นบันทึกผลถาวรหนึ่งค่าต่องาน หากหลักฐานเปลี่ยนหรือยังมี lease หรือ claim ที่ยืนยันเจ้าของไม่ได้ ให้เก็บรอบเป็น `OPEN` และอ่านใหม่ก่อนตัดสินใจ `RECONCILE` ของงานที่จองแล้วต้องมี claim ใน `REVIEW` ตรง epoch และคง journal ของงานเดิม เมื่อปิดผลได้ D1 จะกั้น audit จองใหม่ของรอบนั้น คำตอบขาดให้ตัวรันอ่านผลเดิมครั้งเดียว หากยังเห็น `OPEN` ให้ตรวจ claim และหลักฐานเดิมก่อนส่งคำสั่งครั้งใหม่
+
+`READ_ROUND_EVIDENCE` คืนผล `CLOSED` ที่บันทึกไว้แม้รีสตาร์ตหรือเปลี่ยนรุ่น Worker ผลปิดเป็น snapshot ณ เวลาบันทึก ผู้ตรวจเทียบรายงานในชีต UAT และขั้นกู้ที่แนะนำกับหลักฐานปัจจุบันก่อนรับงาน `RECOVER_OPEN` แสดงสถานะปิดตามใบรับ UAT เช่นกัน `CLOSE_C_FINAL` ยังเป็นขั้นปิด job และ epoch ของ C ส่วน `CLOSE_ROUND` เก็บผลทั้งรอบใน ledger เฉพาะ UAT และคงตัวกั้น canonical สำหรับ Production ใช้ฐานและสมุดทดสอบที่เจาะจงต่อหนึ่งกรณีตามกติกาเปิดรอบเดิม
+
+ทดสอบใน UAT ด้วยกรณี B/C ผ่าน FINAL, B พักก่อนเขียนแล้วส่งสิทธิ์ C, C ยังไม่เริ่มเมื่อข้ามเดือน และกรณีคำตอบหายที่ยังคง claim ตรวจผลผ่าน view `issue348_uat_round_results` และ audit เดิม ตรวจด้วยว่าคำขอจองหลังปิดถูกกั้น หากต้องหยุดใช้เส้นทางใหม่ ให้ปิด flag และเก็บ schema, ใบรับ และ claim เดิมสำหรับการตรวจย้อนหลัง
+
 ### เริ่ม cutover และเก็บ claim ใน D1 UAT
 
 สร้าง UUID สำหรับ cutover ครั้งเดียวและใช้ค่าเดิมใน `START_CUTOVER`, `RECOVER_CUTOVER_START` และขั้น `VIEWS` ผู้ตรวจอนุมัติ UUID รุ่น Worker คู่ D1/ชีต บัญชีบริการ และรหัสแท็บป้ายพักก่อนเริ่ม Worker จอง claim กับใบรับเริ่มงานในธุรกรรม D1 เดียว จากนั้นตรวจสิทธิ์อีกครั้งก่อนส่งคำขอตั้งป้ายไปยัง B1:C1 ของแท็บที่ระบุด้วยรหัสโดยตรง อ่านกลับ แล้วรอ 15 วินาทีเพื่อตรวจป้ายและตำแหน่งซ้ำ การเข้า `HELD` บันทึก stamp และ identity คู่เดิมในธุรกรรมเดียวกับการเปลี่ยนสถานะ
@@ -643,7 +659,7 @@ sequenceDiagram
 | ข้ามเดือน เปลี่ยนรุ่น และหลาย DETAIL | `cross-month`, `worker-replaced`, `worker-replaced-unreadable`, `many-detail` | เปิดรอบและจอง B ในเดือนของค่าใช้จ่ายทั้งชุด แล้วอ่าน B หลังเข้า `readbackMonth` ตามเดือนที่ผูกไว้ C ยังไม่เริ่มเมื่อพ้นเกณฑ์เดือนปัจจุบัน ตรวจรุ่นที่สร้างหลักฐานและผลทีละ DETAIL แยกกรณี |
 | ทวนยอดและคำสั่งถัดไปโดยผู้ตรวจอิสระ | `four-statuses` | อ่านตัวเลือกและผลปิดรอบจาก D1 เทียบกับแถวจริงของงานที่ยืนยัน ตรวจสถานะ claim การจอง C และขั้นถัดไปตามคู่มือ |
 
-ผู้ตรวจใช้ `roundId` จากใบรับ identity ที่ยืนยันไว้แล้วเป็นตัวอ้างอิง ดึง `round` จาก `serial_pilot_rounds`, `items` จาก `serial_pilot_round_items` และ `results` จาก `serial_pilot_round_results` โดยตรึงรอบเดียวกัน ดึง `audit` จาก `admin_audit` เฉพาะ `ISSUE296_SERIAL_EXPENSE_HANDOVER` ของรอบเดียวกัน ใช้ `after_json.roundId`, `before_json.predecessorJobId` และ `entity_key` เป็น `round_id`, `predecessor_job_id` และ `successor_job_id` ตามลำดับ ใส่ `predecessorJobId`, `expectedSuccessorJobId` และ `expectedByJob` จากการจับคู่รหัสงานกับ fixture เรียก `node scripts/issue348-serial-uat-results.mjs <round-uuid> <expected-successor-count> <snapshot.json>` โดยใช้ `expectedSuccessorReservations` จาก fixture ตัวตรวจนี้ทวนยอดและ audit ที่บันทึกแล้ว การตัดสินผลคำขอที่ยังอาจค้างต้องอ่านหลักฐาน Sheets และ journal เพิ่ม
+ผู้ตรวจใช้ `roundId` จากใบรับ identity ที่ยืนยันไว้แล้วเป็นตัวอ้างอิง ดึง `round_id` และ `evidence.state` จาก `issue348_uat_round_closes` โดยใช้ `evidence.selected` เป็น `selected_count` ใช้ `serial_pilot_round_items` สำหรับ `items` และ `issue348_uat_round_results` สำหรับ `results` โดยตรึงรอบเดียวกัน ดึง `audit` จาก `admin_audit` เฉพาะ `ISSUE296_SERIAL_EXPENSE_HANDOVER` ของรอบเดียวกัน ใช้ `after_json.roundId`, `before_json.predecessorJobId` และ `entity_key` เป็น `round_id`, `predecessor_job_id` และ `successor_job_id` ตามลำดับ ใส่ `predecessorJobId`, `expectedSuccessorJobId` และ `expectedByJob` จากการจับคู่รหัสงานกับ fixture เรียก `node scripts/issue348-serial-uat-results.mjs <round-uuid> <expected-successor-count> <snapshot.json>` โดยใช้ `expectedSuccessorReservations` จาก fixture ตัวตรวจนี้ทวนยอดและ audit ที่บันทึกแล้ว การตัดสินผลคำขอที่ยังอาจค้างต้องอ่านหลักฐาน Sheets และ journal เพิ่ม
 
 ## ผลตรวจวันที่ 1 ธันวาคม 2569
 
@@ -656,7 +672,7 @@ sequenceDiagram
 | Google รับ DAILY ของ B แต่คำตอบหาย | ตัวจำลองส่งคำตอบที่ตรวจโครงสร้างผ่าน แล้ว Worker หยุดก่อนบันทึกการรับใน D1 พบคำขอเขียนครั้งเดียว เมื่ออ่านแถวเดิมตรงจึงยืนยัน B ส่วนชุดที่แถวไม่มี marker หลังอ่านสองครั้งคง claim ใน REVIEW และจอง C เป็นศูนย์ |
 | ตัวรันและ Worker เริ่มใหม่ | CLI โปรเซสใหม่อ่านใบจอง B และ C เดิม การแข่งจอง C พร้อมกันสี่คำขอได้หนึ่ง audit และหนึ่ง epoch |
 | ข้ามเดือน พ.ย. เป็น ธ.ค. ตามเวลาไทย | B ปิดในเดือน พ.ย. Worker รุ่นใหม่อ่านใบรับเดิมในเดือน ธ.ค. คำขอจอง C ถูกปฏิเสธ และไม่มีคำขอไปยัง Google ระหว่างตรวจ |
-| ทวนยอดสี่สถานะ | โปรเซสใหม่อ่านรอบเดิมที่ยัง OPEN ได้ VERIFIED, PARKED, RECONCILE และ NOT_STARTED อย่างละหนึ่งรายการ เทสต์ปิดรอบสี่หมวดของคิวเดิมมีหลักฐานแยก การปิดผลรอบผ่านตัวรัน UAT ยังอยู่ระหว่างเชื่อมหลักฐาน |
+| ทวนยอดสี่สถานะ | โปรเซสใหม่อ่านรอบเดิมที่ยัง OPEN ได้ VERIFIED, PARKED, RECONCILE และ NOT_STARTED อย่างละหนึ่งรายการ เทสต์ปิดรอบสี่หมวดของคิวเดิมมีหลักฐานแยก ผลนี้เป็นการอ่านก่อนเพิ่มคำสั่งปิดรอบ UAT |
 
 ชุดฐาน B และการจอง C ผ่าน 3,010 กรณี ข้าม 6 ชุดรวมหลังเพิ่มวงจร C ผ่าน 3,009 ข้าม 6 และมีหนึ่งเทสต์เดิมไม่ผ่าน เมื่อรันไฟล์ที่มีเทสต์นั้นแยก ผ่าน 2 จาก 2 ชุดเฉพาะล่าสุดผ่าน 20 กรณี Typecheck และ Wrangler dry-run ผ่าน
 

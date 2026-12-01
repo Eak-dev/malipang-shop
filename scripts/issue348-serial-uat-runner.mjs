@@ -620,7 +620,7 @@ export async function runSerialUatIdentity(action, env, fetchImpl = fetch) {
       actions:{CLOSE_C_FINAL:'close-c-final',RECOVER_C_FINAL_CLOSE:'recover-c-final-close',READ_C_FINAL_CLOSE:'read-c-final-close'}},
   ];
   const bStep=bSteps.find(step=>Object.hasOwn(step.actions,action));
-  const fixtureActions=['SEED_FIXTURE','OPEN_ROUND','RECOVER_OPEN','RESERVE_B','RECOVER_B_RESERVATION','READ_ROUND_EVIDENCE',
+  const fixtureActions=['SEED_FIXTURE','OPEN_ROUND','RECOVER_OPEN','RESERVE_B','RECOVER_B_RESERVATION','READ_ROUND_EVIDENCE','CLOSE_ROUND',
     ...bSteps.flatMap(step=>Object.keys(step.actions)),...originActions];
   if (!['CLAIM_IDENTITY', 'RECOVER_IDENTITY', ...fixtureActions].includes(action)) throw new IdentityError('INPUT_INVALID');
   const { origin, headers } = runnerIdentity(env);
@@ -772,33 +772,49 @@ export async function runSerialUatIdentity(action, env, fetchImpl = fetch) {
       catch(error){if(error instanceof IdentityError&&error.code!==`${code}_UNVERIFIED`)throw error;throw new IdentityError(`${code}_UNKNOWN`);}
     }
 
-    if(action==='READ_ROUND_EVIDENCE'){
+    if(action==='READ_ROUND_EVIDENCE'||action==='CLOSE_ROUND'){
+      const closing=action==='CLOSE_ROUND';
       const fingerprint=env.ISSUE348_UAT_ORIGIN_FINGERPRINT;
       if(!digest.test(fingerprint??''))throw new IdentityError('INPUT_INVALID');
-      const response=await fixtureRequest('/round-control/read-evidence',{'x-uat-origin-fingerprint':fingerprint})
-        .catch(()=>null);
-      if(response?.status===401||response?.status===403)throw new IdentityError('AUTH_DENIED');
-      const body=await response?.json().catch(()=>null);
-      if(!response?.ok||body?.roundId!==roundId||body?.workerVersion!==version||!['OPEN','CLOSED'].includes(body.state)||
-        body.selected!==fixture.plan.selectedRoles.length||!Array.isArray(body.members)||body.members.length!==body.selected)
-        throw new IdentityError('ROUND_EVIDENCE_UNVERIFIED');
-      const counts={VERIFIED:0,PARKED:0,RECONCILE:0,NOT_STARTED:0};
-      const jobs=body.members.map(row=>row?.jobId);
-      if(new Set(jobs).size!==jobs.length)throw new IdentityError('ROUND_EVIDENCE_UNVERIFIED');
-      for(const [index,row] of body.members.entries()){
-        if(!uuid.test(row?.jobId??'')||row.ordinal!==index||!Object.hasOwn(counts,row.category)||
-          !['RECORDED','NO_RECORDED_RESERVATION'].includes(row.reservation)||
-          [row.verifiedStages,row.unresolvedStages,row.admittedOperations].some(count=>!Number.isSafeInteger(count)||count<0)||
-          (row.successorJobId!==null&&(row.successorJobId!==jobs[index+1]||body.members[index+1]?.reservation!=='RECORDED'))||
-          (['VERIFIED','PARKED'].includes(row.category)&&!digest.test(row.proofSha256??''))||
-          (row.category==='VERIFIED'&&!uuid.test(row.proofWorkerVersion??''))||
-          (body.state==='CLOSED'&&row.closedCategory!==row.category))
+      const readEvidence=async path=>{
+        const response=await fixtureRequest(path,{'x-uat-origin-fingerprint':fingerprint})
+          .catch(()=>null);
+        if(response?.status===401||response?.status===403)throw new IdentityError('AUTH_DENIED');
+        const body=await response?.json().catch(()=>null);
+        if(path==='/round-control/close'&&response?.status===409&&
+          ['ROUND_CLOSE_NOT_READY','ROUND_CLOSE_HELD','SCOPE_CONFLICT','WORKER_VERSION_MISMATCH'].includes(body?.error))
+          throw new IdentityError(body.error);
+        if(!response?.ok||body?.roundId!==roundId||body?.workerVersion!==version||!['OPEN','CLOSED'].includes(body.state)||closing&&body.state!=='CLOSED'||
+          body.selected!==fixture.plan.selectedRoles.length||!Array.isArray(body.members)||body.members.length!==body.selected)
           throw new IdentityError('ROUND_EVIDENCE_UNVERIFIED');
-        counts[row.category]++;
+        const counts={VERIFIED:0,PARKED:0,RECONCILE:0,NOT_STARTED:0};
+        const jobs=body.members.map(row=>row?.jobId);
+        if(new Set(jobs).size!==jobs.length)throw new IdentityError('ROUND_EVIDENCE_UNVERIFIED');
+        for(const [index,row] of body.members.entries()){
+          if(!uuid.test(row?.jobId??'')||row.ordinal!==index||!Object.hasOwn(counts,row.category)||
+            !['RECORDED','NO_RECORDED_RESERVATION'].includes(row.reservation)||
+            [row.verifiedStages,row.unresolvedStages,row.admittedOperations].some(count=>!Number.isSafeInteger(count)||count<0)||
+            (row.successorJobId!==null&&(row.successorJobId!==jobs[index+1]||body.members[index+1]?.reservation!=='RECORDED'))||
+            (['VERIFIED','PARKED'].includes(row.category)&&!digest.test(row.proofSha256??''))||
+            (row.category==='VERIFIED'&&!uuid.test(row.proofWorkerVersion??''))||
+            (body.state==='CLOSED'&&row.closedCategory!==row.category))
+            throw new IdentityError('ROUND_EVIDENCE_UNVERIFIED');
+          counts[row.category]++;
+        }
+        if(Object.keys(counts).some(key=>body.counts?.[key]!==counts[key]))throw new IdentityError('ROUND_EVIDENCE_UNVERIFIED');
+        const {workerVersion,...evidence}=body;
+        return evidence;
+      };
+      if(!closing)return readEvidence('/round-control/read-evidence');
+      try{return await readEvidence('/round-control/close');}
+      catch(error){
+        if(!(error instanceof IdentityError)||error.code!=='ROUND_EVIDENCE_UNVERIFIED')throw error;
       }
-      if(Object.keys(counts).some(key=>body.counts?.[key]!==counts[key]))throw new IdentityError('ROUND_EVIDENCE_UNVERIFIED');
-      const {workerVersion,...evidence}=body;
-      return evidence;
+      try{return await readEvidence('/round-control/read-evidence');}
+      catch(error){
+        if(!(error instanceof IdentityError)||error.code!=='ROUND_EVIDENCE_UNVERIFIED')throw error;
+        throw new IdentityError('ROUND_CLOSE_UNKNOWN');
+      }
     }
 
     if (action !== 'SEED_FIXTURE') {

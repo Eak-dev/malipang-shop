@@ -121,6 +121,8 @@ export interface Env {
   ATTENDANCE_MAX_PHOTO_AGE_MIN: string;
   ATTENDANCE_OVERLAY_MIN_CONFIDENCE: string;
   ATTENDANCE_CLOCK_MIN_CONFIDENCE: string;
+  /** Optional Bangkok work date that starts the weekday cutoff and flat late deduction. */
+  PAYROLL_FIXED_LATE_EFFECTIVE_FROM?: string;
   EXTERNAL_API_TIMEOUT_MS: string;
   VISION_TIMEOUT_MS: string;
   SHEET_STAFF_CONFIG: string;

@@ -1,5 +1,36 @@
 import { isoDateInBangkok,payrollPeriodFor } from "../shared/time";
 import type { Employee,Env,WageSnapshot } from "../types";
+import { usesFixedLatePolicy, type PayrollDayContext } from "../domain/payroll";
+
+export function employeeWithDailyTerms(
+  employee: Employee, row: Record<string, unknown> | null, day: PayrollDayContext,
+): Employee {
+  if (!row || !usesFixedLatePolicy(day)) return employee;
+  return {
+    ...employee,
+    scheduledIn: String(row.scheduled_in ?? employee.scheduledIn),
+    scheduledOut: String(row.scheduled_out ?? employee.scheduledOut),
+    graceMin: Number(row.grace_min ?? employee.graceMin),
+    lateDeductionSatang: Number(row.late_deduction_satang ?? employee.lateDeductionSatang),
+    earlyDeductionSatang: Number(row.early_deduction_satang ?? employee.earlyDeductionSatang),
+  };
+}
+
+export function payrollDayContext(
+  env: Env, workDate: string, row?: Record<string, unknown> | null, currentLateDeductionSatang?: number,
+): PayrollDayContext {
+  return {
+    workDate,
+    fixedLateEffectiveFrom: env.PAYROLL_FIXED_LATE_EFFECTIVE_FROM,
+    storedPolicyCode: typeof row?.payroll_policy_code === "string" ? row.payroll_policy_code : undefined,
+    currentLateDeductionSatang,
+  };
+}
+
+export function assertPayrollDayWrite(env: Env): D1PreparedStatement {
+  // Abort the batch if a concurrent writer already advanced the day version.
+  return env.DB.prepare("SELECT CASE WHEN changes()=1 THEN 1 ELSE json_extract('invalid payroll day write','$') END AS ok");
+}
 
 export function employeeFromRow(row:Record<string,unknown>):Employee{return{
   employeeId:String(row.employee_id),staffName:String(row.staff_name),lineUserId:String(row.line_user_id),

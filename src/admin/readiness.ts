@@ -1,6 +1,6 @@
 import { getLineBotInfo,getLineMessageQuota } from "../line/api";
 import { withTimeout } from "../shared/async";
-import { isTrue, numberEnv } from "../shared/env";
+import { invalidPayrollEffectiveDate, isTrue, numberEnv } from "../shared/env";
 import { getSpreadsheetMetadata } from "../sheets/client";
 import { checkDailyExpenseSheet } from "../sheets/daily-expense";
 import type { Env } from "../types";
@@ -43,5 +43,7 @@ export async function checkReadiness(env:Env):Promise<ReadinessResult>{
   const {lineReplyCapability,linePushCapacity}=lineCapabilityChecks(line,lineQuotaProbe);
   const lat=Number(env.ATTENDANCE_STORE_LAT),lng=Number(env.ATTENDANCE_STORE_LNG),enabled=isTrue(env.ATTENDANCE_ENABLED),configured=Number.isFinite(lat)&&lat>=-90&&lat<=90&&Number.isFinite(lng)&&lng>=-180&&lng<=180,attendanceConfig:ProbeResult={ok:!enabled||configured,detail:{enabled,storeLocationConfigured:configured,allowedRadiusM:numberEnv(env.ATTENDANCE_ALLOWED_RADIUS_M,120),maxPhotoAgeMin:numberEnv(env.ATTENDANCE_MAX_PHOTO_AGE_MIN,3)}};
   if(!attendanceConfig.ok)attendanceConfig.error="ATTENDANCE_STORE_LAT/LNG missing or invalid";
-  const checks={d1,line:sanitizedLineProbe(line),lineReplyCapability,linePushCapacity,sheets,r2,attendanceConfig};return{ok:Object.values(checks).every(check=>check.ok),checkedAt:new Date().toISOString(),checks};
+  const checks:Record<string,ProbeResult>={d1,line:sanitizedLineProbe(line),lineReplyCapability,linePushCapacity,sheets,r2,attendanceConfig};
+  if (invalidPayrollEffectiveDate(env)) checks.payrollConfig={ok:false,error:"PAYROLL_FIXED_LATE_EFFECTIVE_FROM must be an ISO date"};
+  return{ok:Object.values(checks).every(check=>check.ok),checkedAt:new Date().toISOString(),checks};
 }

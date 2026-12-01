@@ -44,6 +44,10 @@ Content-Type: application/json
 - OT ตรงรายการที่ Owner อนุมัติ
 - `pendingReviewCount` ต้องเคลียร์ก่อนจ่าย หรือมีเหตุผลและ Owner ยืนยัน
 
+Preview แสดง `totalConfirmedPayBaht` สำหรับยอดยืนยันและ `totalPendingPayBaht` สำหรับยอดรอตรวจ
+`totalNetPayBaht` ยังแสดงผลประเมินสุทธิรวม ยอดที่บันทึกใน `payroll_runs.total_net_pay_satang`
+สำหรับการ Apply ใหม่ใช้ยอดยืนยัน ประวัติของ run เดิมคงผลที่บันทึกไว้
+
 ## Apply หลังตรวจ Preview
 
 ```http

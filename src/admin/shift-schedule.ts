@@ -1,5 +1,6 @@
 import { enqueueSheetSyncBatch } from "../db/repositories";
-import { employeeFromRow } from "../payroll/repository";
+import { payrollTermsForDay } from "../domain/payroll";
+import { employeeFromRow,payrollDayContext } from "../payroll/repository";
 import { addDays,isIsoDate,minutesOf } from "../shared/time";
 import type { Employee,Env,SheetsSyncJob,WageSnapshot } from "../types";
 
@@ -133,7 +134,13 @@ export async function generateDefaultSchedule(env:Env,input:GenerateDefaultSched
   const fromDate=validateDate(input.fromDate,"fromDate"),toDate=validateDate(input.toDate,"toDate"),scheduledIn=validateTime(input.scheduledIn,"scheduledIn"),scheduledOut=validateTime(input.scheduledOut,"scheduledOut"),changedBy=requiredText(input.changedBy,"changedBy",100),reason=requiredText(input.reason,"reason",500),dates=dateRange(fromDate,toDate);
   const employees=await loadActiveEmployees(env,employeeIds);
   for(const employeeId of employeeIds){const employee=employees.get(employeeId)!;if(employee.scheduledIn!==scheduledIn||employee.scheduledOut!==scheduledOut)throw new Error(`Default shift does not match Staff Config for ${employeeId}`);}
-  const rows=employeeIds.flatMap(employeeId=>dates.map(workDate=>({employeeId,workDate,scheduledIn,scheduledOut,status:"EXPECTED" as const,reason}))),result=await insertMissingScheduleRows(env,rows,{changedBy,action:"DEFAULT_GENERATION",reason});
+  const defaultEmployee = employees.get(employeeIds[0]!)!;
+  const days = dates.map(workDate => ({
+    workDate, scheduledOut, status: "EXPECTED" as const, reason,
+    scheduledIn: payrollTermsForDay(defaultEmployee, payrollDayContext(env, workDate)).scheduledIn,
+  }));
+  const rows = employeeIds.flatMap(employeeId => days.map(day => ({ ...day, employeeId })));
+  const result = await insertMissingScheduleRows(env, rows, { changedBy, action: "DEFAULT_GENERATION", reason });
   return{...result,requested:rows.length};
 }
 export async function overrideShiftSchedule(env:Env,input:OverrideShiftInput):Promise<{employeeId:string;workDate:string;previousStatus:ShiftStatus;newStatus:ShiftStatus;version:number}>{

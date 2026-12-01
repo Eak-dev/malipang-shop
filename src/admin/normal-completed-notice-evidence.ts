@@ -3,7 +3,7 @@ import {sha256Hex} from '../shared/ids';
 import {continuousDailyCutoverIntegrity,continuousReportCutoverIntegrity} from '../sheets/continuous-daily-cutover';
 import type {EvidenceRangeReadPolicy} from '../sheets/exact-range-read';
 import {verifyStableExpenseProjections} from '../sheets/stable-expense-final-check';
-import type {StableExpenseSource} from '../sheets/stable-expense-source';
+import {readHistoricalExpenseItemIds,type StableExpenseSource} from '../sheets/stable-expense-source';
 import {stableSourceIntegrity} from '../sheets/stable-source-cutover';
 import type {NormalDailyEvidence} from './normal-raw-timeout-evidence';
 
@@ -80,7 +80,7 @@ export function normalCompletedNoticeFingerprint(e:NormalCompletedNoticeEvidence
 
 export async function proveNormalCompletedNotice(env:Env,e:NormalCompletedNoticeEvidence,job:SheetsSyncJob,
  source:StableExpenseSource,policy:EvidenceRangeReadPolicy):Promise<boolean>{
- if(source.revision!==e.revision)return false;
+ if(source.revision!==e.revision||(await readHistoricalExpenseItemIds(env,source)).length!==0)return false;
  const common={entity_id:e.entity_id,source_version:e.version,source_digest:e.source_digest,state:'VERIFIED'};
  await verifyStableExpenseProjections(env,job,source,[
   {...common,projection:'DAILY',sheet_id:e.sheet_id,sheet_name:e.sheet_name,operation_token:e.operation_token},

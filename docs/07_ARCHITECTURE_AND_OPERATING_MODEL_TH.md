@@ -253,6 +253,7 @@ Reply API เป็นช่องทางหลักของ event พนั
 หาก D1 ถูกต้องแต่แถว Google Sheets หาย:
 
 - ห้ามสร้างธุรกรรมใหม่
+- ตรวจคีย์ ตำแหน่งแถว และสูตรก่อนซิงก์. กรณีประวัติ Payroll คลาด ใช้ [ขั้นตอนกระทบยอด Payroll](04_OPERATIONS_TH.md#payroll-sheet-history).
 - ใช้ reconcile/backfill สร้าง Sheets sync job จาก D1
 - ตรวจ row mapping และสูตรหลัง sync
 

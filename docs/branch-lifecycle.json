@@ -114,14 +114,16 @@
       "scope": "remote",
       "source": "canonical-github",
       "branch": "codex/fix-payroll-timing-406",
-      "source_sha": "fbf040f6821179ad25cafeb98643805373a83eb6",
+      "source_sha": "34c8b7fd753f5ad5735ed48de0910a2d5ed520c8",
       "issues": [
         406
       ],
-      "pull_requests": [],
+      "pull_requests": [
+        410
+      ],
       "status": "ACTIVE",
-      "observed_at": "2026-12-01T12:58:14Z",
-      "reason": "Code tip verified on origin before the registry commit and draft PR. Production activation is separate."
+      "observed_at": "2026-12-01T13:13:52Z",
+      "reason": "Observed on origin after the probe compatibility follow-up for draft PR #410. This is the code tip before this registry update."
     },
     {
       "scope": "remote",

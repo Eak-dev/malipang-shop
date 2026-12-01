@@ -13,11 +13,18 @@ function safeLineFailure(error:unknown):{status:string;code:string}{
   return{status:"ERROR",code:"LINE_REPLY_FAILED"};
 }
 
+interface LineEventResponseOptions {
+  traceId: string;
+  purpose: LineNotificationPurpose;
+  identitySuffix?: string;
+  fallbackText?: string;
+}
+
 export async function respondToLineEvent(
   env:Env,
   event:LineEvent,
   messages:unknown[],
-  input:{traceId:string;purpose:LineNotificationPurpose;identitySuffix?:string}
+  input:LineEventResponseOptions
 ):Promise<LineEventResponseChannel>{
   if(!lineOutputEnabled(env))return"SUPPRESSED";
   const to=event.source.type==="user"?event.source.userId||"":"",replyToken=event.replyToken?.trim()||"";
@@ -39,7 +46,7 @@ export async function respondToLineEvent(
   try{
     await enqueueLineNotification(env,{
       to,
-      messages,
+      messages: input.fallbackText === undefined ? messages : [{ type: "text", text: input.fallbackText }],
       identity:responseIdentity(event,input.traceId,input.identitySuffix||"response"),
       purpose:input.purpose,
       traceId:input.traceId
@@ -57,7 +64,7 @@ export function respondTextToLineEvent(
   env:Env,
   event:LineEvent,
   text:string,
-  input:{traceId:string;purpose:LineNotificationPurpose;identitySuffix?:string}
+  input:LineEventResponseOptions
 ):Promise<LineEventResponseChannel>{
   return respondToLineEvent(env,event,[{type:"text",text}],input);
 }
@@ -66,7 +73,7 @@ export function respondFlexToLineEvent(
   env:Env,
   event:LineEvent,
   message:unknown,
-  input:{traceId:string;purpose:LineNotificationPurpose;identitySuffix?:string}
+  input:LineEventResponseOptions
 ):Promise<LineEventResponseChannel>{
   return respondToLineEvent(env,event,[message],input);
 }

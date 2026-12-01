@@ -6,8 +6,9 @@ import { isoDateInBangkok } from "../shared/time";
 import type { Env,LineEvent } from "../types";
 import { buildExpenseSavedFlex,buildExpenseSummaryFlex,type ExpenseFlexRecord } from "./flex";
 import { parseOwnerAmount,parseOwnerDate,parseOwnerFacts,reviewReasonLabels,type OrderReviewView } from "./online-order-review";
-import { buildOnlineOrderEditFlex,buildOnlineOrderQueueFlex,buildOnlineOrderReviewFlex } from "./online-order-review-flex";
-import { activeOwnerSql,clearOwnerReviewInput,findOwnerReviewInput,listOwnerReviews,loadOwnerReview,onlineOrderReviewSummary,promoteOwnerReviewedOrder,saveOwnerOrderFacts,seedOwnerReview,startOwnerReviewInput,viewFromReviewRow,type OwnerReviewIdentity,type ReviewRow } from "./online-order-review-repository";
+import { buildOnlineOrderEditFlex,buildPendingExpenseQueueFlex,buildOnlineOrderReviewFlex } from "./online-order-review-flex";
+import { activeOwnerSql,clearOwnerReviewInput,findOwnerReviewInput,listPendingExpenseReviews,countOtherPendingExpenseReviews,loadOwnerReview,onlineOrderReviewSummary,promoteOwnerReviewedOrder,saveOwnerOrderFacts,seedOwnerReview,startOwnerReviewInput,viewFromReviewRow,type OwnerReviewIdentity,type ReviewRow } from "./online-order-review-repository";
+import type { PendingReviewCursor } from "./pending-expense-review";
 import { stateFromStoredDocument,unresolvedReviewFields } from "./review-state";
 
 const listCommands=new Set(["รายการค้าง","ตรวจรายการค้าง","ค่าใช้จ่ายค้าง","/expense-review"]);
@@ -43,9 +44,18 @@ async function renderCase(env:Env,event:LineEvent,id:string,owner:OwnerReviewIde
   if(view.phase==="DRAFTED"){await showDraft(env,event,view,owner,traceId);return;}
   await flex(env,event,withNotice(buildOnlineOrderReviewFlex(view),notice),traceId);
 }
-async function renderList(env:Env,event:LineEvent,owner:OwnerReviewIdentity,traceId:string,after=""):Promise<void>{
-  const [page,summary]=await Promise.all([listOwnerReviews(env,owner,after),onlineOrderReviewSummary(env,owner)]);
-  await flex(env,event,buildOnlineOrderQueueFlex(page.views,summary,page.nextCursor),traceId);
+async function renderList(env:Env,event:LineEvent,owner:OwnerReviewIdentity,traceId:string,after?:PendingReviewCursor):Promise<void>{
+  const [page,summary,otherCount]=await Promise.all([
+    listPendingExpenseReviews(env,owner,after),
+    onlineOrderReviewSummary(env,owner),
+    countOtherPendingExpenseReviews(env,owner),
+  ]);
+  const message=buildPendingExpenseQueueFlex(page.entries,summary,otherCount,page.nextCursor,Boolean(after));
+  await respondFlexToLineEvent(env,event,message,{
+    traceId,
+    purpose:"EXPENSE_RESPONSE",
+    fallbackText:"เปิดรายการค้างไม่สำเร็จ กรุณาพิมพ์ รายการค้าง เพื่อดูข้อมูลล่าสุด",
+  });
 }
 
 /** Called only for retained REVIEW_ONLY evidence; no automated promotion. */
@@ -62,7 +72,13 @@ export async function handleOnlineOrderReviewPostback(env:Env,event:LineEvent,tr
   if(!action.startsWith("order_review_"))return false;
   const owner=await verifiedOwner(env,event);if(!owner){await deny(env,event,traceId);return true;}
   if(!allowedActions.has(action)){await reply(env,event,"เมนูนี้ใช้ไม่ได้ กรุณาพิมพ์ รายการค้าง เพื่อเปิดใหม่",traceId);return true;}
-  if(action==="order_review_list"){await clearOwnerReviewInput(env,owner);await renderList(env,event,owner,traceId,q.get("after")||"");return true;}
+  if(action==="order_review_list"){
+    const documentId=q.get("after")||"",createdAt=q.get("afterAt");
+    await clearOwnerReviewInput(env,owner);
+    const after=documentId?{documentId,createdAt}:undefined;
+    await renderList(env,event,owner,traceId,after);
+    return true;
+  }
   const id=q.get("id")||"";
   if(!/^[A-Za-z0-9_-]{8,128}$/.test(id)){await reply(env,event,"ไม่พบรายการ กรุณาเปิดรายการค้างใหม่",traceId);return true;}
   await seedOwnerReview(env,id,owner);

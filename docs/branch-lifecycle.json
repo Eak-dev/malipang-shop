@@ -99,6 +99,14 @@
       "target_branch": "main",
       "coordination_chat": "MaliPang system flow audit",
       "reason": "Reconcile published flow pages with the implementation on canonical main."
+    },
+    {
+      "issue": 408,
+      "mode": "MANAGED",
+      "primary_branch": "codex/fix-payroll-sheet-row-408",
+      "target_branch": "main",
+      "coordination_chat": "MaliPang Payroll audit fixes (Codex)",
+      "reason": "DEV_OWNED L0–L1. Payroll Sheets destination-key guard and read-only repair preparation. Coordinate the published system flow with #406 before integration."
     }
   ],
   "branches": [
@@ -8561,6 +8569,19 @@
       "status": "INTEGRATED",
       "observed_at": "2026-11-28T13:04:14Z",
       "reason": "PR #356 merged to ccd9c738bea85aadff5a0975da803632c9ba7d8b. Its final head matches the live branch ref. Keep the ref for stacked dependencies and separate lifecycle review."
+    },
+    {
+      "scope": "remote",
+      "source": "canonical-github",
+      "branch": "codex/fix-payroll-sheet-row-408",
+      "source_sha": "38021700a9810c5b5da2081fef8f1c79b8873cf1",
+      "issues": [
+        408
+      ],
+      "pull_requests": [],
+      "status": "ACTIVE",
+      "observed_at": "2026-12-01T12:58:14Z",
+      "reason": "Code tip verified on origin before the registry commit and draft PR. Production activation is separate."
     }
   ],
   "canonical_main_observed_at": "2026-12-01T09:31:30Z",

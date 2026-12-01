@@ -1,5 +1,5 @@
 import { isIsoDate, minutesOf } from "../shared/time";
-import type { Employee,MissingPunchType } from "../types";
+import type { Employee,Env,MissingPunchType } from "../types";
 
 export const PAYROLL_POLICY_CODE="LATE_V1_CONFIG_OPT_OUT_FIXED_OT_V1";
 export const LATE_GRACE_MIN=5;
@@ -18,6 +18,11 @@ interface PayrollDayTerms {
   graceMin: number;
   lateDeductionSettingSatang: number;
   policyCode: string;
+}
+
+export function invalidPayrollEffectiveDate(env:Env):boolean{
+  const date = env.PAYROLL_FIXED_LATE_EFFECTIVE_FROM;
+  return Boolean(date && !isIsoDate(date));
 }
 
 export function usesFixedLatePolicy(day?: PayrollDayContext): boolean {

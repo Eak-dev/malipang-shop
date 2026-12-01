@@ -1,6 +1,7 @@
 import { getLineBotInfo,getLineMessageQuota } from "../line/api";
 import { withTimeout } from "../shared/async";
-import { invalidPayrollEffectiveDate, isTrue, numberEnv } from "../shared/env";
+import { isTrue, numberEnv } from "../shared/env";
+import { invalidPayrollEffectiveDate } from "../domain/payroll";
 import { getSpreadsheetMetadata } from "../sheets/client";
 import { checkDailyExpenseSheet } from "../sheets/daily-expense";
 import type { Env } from "../types";

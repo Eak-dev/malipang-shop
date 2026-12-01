@@ -1,4 +1,4 @@
-import {continuousSheetsReadPolicy,type ContinuousSheetsReadPolicy} from './client';
+import {continuousSheetsReadPolicy} from './client';
 import type {Env,SheetsSyncJob} from '../types';
 import {batchGetSheetEffectiveSerialValues,batchGetSheetFormulaValues,getSheetGridInfo} from './client';
 import {columnName,findMonthBlocks,legacySourceWallet,resolvePayment} from './daily-expense';
@@ -9,12 +9,13 @@ import {planStableLedgerRow} from './stable-ledger-row-plan';
 import {planStableExpenseProjections} from './stable-expense-projection-plan';
 import type {StableExpenseSource} from './stable-expense-source';
 import {assertContinuousDailyActivated} from './continuous-daily-route';
-import {verifyInsertedDailyFinalSnapshot} from './insert-daily-writer';
+import {readVerifiedLegacyDailyIds,verifyInsertedDailyFinalSnapshot} from './insert-daily-writer';
 import {resolveCarrierLedgerTarget,indexCarrierLedgerSnapshot,type CarrierLedgerSnapshotIndex} from './atomic-expense-ledger-writer';
 import type {CarrierLedgerRow} from './atomic-expense-ledger-template';
 import {continuousDailyCutoverIntegrity} from './continuous-daily-cutover';
 import {stableSourceIntegrity} from './stable-source-cutover';
 import {readContinuousReportHealth} from './continuous-report-health';
+import {batchGetExactSheetValues,type EvidenceRangeReadPolicy} from './exact-range-read';
 import {readLegacyDailyCoverage,type LegacyDailySnapshot} from './legacy-daily-coverage';
 import {publicationSnapshotRange,type PublicationBatchSnapshot} from './publication-batch-snapshot';
 import type {DailyPublicationAccountingEvidence} from './mixed-daily-accounting';
@@ -50,7 +51,7 @@ export function consumeCapturedProjectionProof(proof:CapturedProjectionProof,env
 /** Verify the complete current workbook immediately before closing a staged
  * expense. Journal evidence alone cannot prove that a person did not edit an
  * earlier projection between stages. */
-export async function verifyStableExpenseProjections(env:Env,job:SheetsSyncJob,source:StableExpenseSource,journals:Journal[],publication?:PublicationFinalEvidence,policy:ContinuousSheetsReadPolicy=continuousSheetsReadPolicy,snapshot?:PublicationBatchSnapshot,captureProof=false,proofGuard?:()=>Promise<boolean>,captureBinding?:{claim:string;lease:string}):Promise<void|CapturedProjectionProof>{
+export async function verifyStableExpenseProjections(env:Env,job:SheetsSyncJob,source:StableExpenseSource,journals:Journal[],publication?:PublicationFinalEvidence,policy:EvidenceRangeReadPolicy=continuousSheetsReadPolicy,snapshot?:PublicationBatchSnapshot,captureProof=false,proofGuard?:()=>Promise<boolean>,captureBinding?:{claim:string;lease:string}):Promise<void|CapturedProjectionProof>{
  if(captureProof&&snapshot)throw Error('STABLE_FINAL_PROOF_SNAPSHOT_UNVERIFIED');
  const scope=()=>JSON.stringify([env.GOOGLE_SPREADSHEET_ID,env.SHEET_EXPENSE_DAILY,env.SHEET_EXPENSE_RAW,env.SHEET_PURCHASE_DETAILS,env.GOOGLE_SERVICE_ACCOUNT_EMAIL,env.GOOGLE_PRIVATE_KEY_BASE64,env.EXTERNAL_API_TIMEOUT_MS,env.STABLE_PHASE1_ENABLED,env.CONTINUOUS_DAILY_ENABLED,env.CONTINUOUS_DAILY_SHEET,env.CONTINUOUS_DAILY_SHEET_ID,env.CONTINUOUS_RAW_SHEET,env.CONTINUOUS_RAW_SHEET_ID,env.CONTINUOUS_DETAIL_SHEET,env.CONTINUOUS_DETAIL_SHEET_ID,env.APP_ENV,env.RUNTIME_MODE]),initialScope=scope(),db=env.DB;
  const target=await assertContinuousDailyActivated(env),dailyJournal=journals.find(j=>j.entity_id===job.entityKey&&j.projection==='DAILY'),daily=dailyJournal?.sheet_name||env.SHEET_EXPENSE_DAILY;
@@ -69,7 +70,11 @@ export async function verifyStableExpenseProjections(env:Env,job:SheetsSyncJob,s
  if(grids.some(g=>g.rowCount>5000||g.columnCount>100)||grids[0]!.columnCount<25||grids[1]!.columnCount<rawHeaders.length||plan.details.length&&grids[2]!.columnCount<detailHeaders.length)throw Error('STABLE_FINAL_GRID');
  for(const e of expected){const grid=grids[names.indexOf(e.sheet)]!,j=journalByKey.get(journalKey(e.id,e.projection))!;if(j.sheet_id!==grid.sheetId)throw Error('STABLE_FINAL_GRID');}
  const ranges=names.map((name,i)=>`'${name.replace(/'/g,"''")}'!A1:${columnName(grids[i]!.columnCount)}${grids[i]!.rowCount}`);
- const formula=snapshot?grids.map(g=>publicationSnapshotRange(snapshot,g.sheetId,1,g.rowCount,1,g.columnCount,'FORMULA')):await batchGetSheetFormulaValues(env,ranges,atomic?policy:undefined),effective=snapshot?grids.slice(0,atomic?grids.length:1).map(g=>publicationSnapshotRange(snapshot,g.sheetId,1,g.rowCount,1,g.columnCount,'EFFECTIVE')):await batchGetSheetEffectiveSerialValues(env,atomic?ranges:[ranges[0]!],atomic?policy:undefined);
+ const exact=atomic&&policy.exactRanges;
+ const formula=snapshot?grids.map(g=>publicationSnapshotRange(snapshot,g.sheetId,1,g.rowCount,1,g.columnCount,'FORMULA')):
+  exact?await batchGetExactSheetValues(env,ranges,'FORMULA',policy):await batchGetSheetFormulaValues(env,ranges,atomic?policy:undefined);
+ const effective=snapshot?grids.slice(0,atomic?grids.length:1).map(g=>publicationSnapshotRange(snapshot,g.sheetId,1,g.rowCount,1,g.columnCount,'EFFECTIVE')):
+  exact?await batchGetExactSheetValues(env,ranges,'EFFECTIVE',policy):await batchGetSheetEffectiveSerialValues(env,atomic?ranges:[ranges[0]!],atomic?policy:undefined);
  const after=snapshot?grids:await Promise.all(names.map(name=>getSheetGridInfo(env,name,atomic?policy:undefined)));
  if(formula.length!==names.length||effective.length!==(atomic?names.length:1)||JSON.stringify(grids)!==JSON.stringify(after)||formula.some((rows,i)=>rows.length>grids[i]!.rowCount||rows.some(row=>!Array.isArray(row)||row.length>grids[i]!.columnCount))||effective.some((rows,i)=>rows.length>grids[i]!.rowCount||rows.some(row=>!Array.isArray(row)||row.length>grids[i]!.columnCount)))throw Error('STABLE_FINAL_READ');
  const d=formula[0]!,v=effective[0]!,e=source.expense,date=/^(\d{4})-(\d{2})-(\d{2})$/.exec(String(e.transaction_date||''));if(!date)throw Error('STABLE_FINAL_DATE');let legacy:LegacyDailySnapshot|undefined;
@@ -77,6 +82,8 @@ export async function verifyStableExpenseProjections(env:Env,job:SheetsSyncJob,s
   if(!dailyJournal)throw Error('STABLE_FINAL_DAILY_TARGET');
   const payment=resolvePayment(d.slice(0,3),plan.record.paymentKey,Number(date[1]),Number(date[2]),Number(date[3]));
   legacy=await readLegacyDailyCoverage(env,payment.postingYear,payment.postingMonth,daily,atomic?policy:undefined,snapshot);
+  if(exact&&!snapshot&&!await readVerifiedLegacyDailyIds(env,`'${env.SHEET_EXPENSE_DAILY.replaceAll("'","''")}'!X1:X${legacy.grid.rowCount}`,
+   legacy.grid.rowCount,job.entityKey,policy))throw Error('STABLE_FINAL_LEGACY_ID');
   await verifyInsertedDailyFinalSnapshot(env,job,source,daily,grids[0]!.sheetId,grids[0]!,{formula:d,effective:v},dailyJournal,legacy.coverage,publicationCopy,policy);
  }else{
  const payment=resolvePayment(d.slice(0,3),plan.record.paymentKey,Number(date[1]),Number(date[2]),Number(date[3])),blocks=findMonthBlocks(d).filter(b=>b.month===payment.postingMonth),key=stableDailyExpenseKey(job.entityKey),found=d.flatMap((row,i)=>row[23]===key?[i+1]:[]);

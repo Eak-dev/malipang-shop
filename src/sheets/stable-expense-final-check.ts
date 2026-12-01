@@ -1,3 +1,4 @@
+import {withProviderReadAuthority} from './approved-sheet-read';
 import {continuousSheetsReadPolicy,type ContinuousSheetsReadPolicy} from './client';
 import type {Env,SheetsSyncJob} from '../types';
 import {batchGetSheetEffectiveSerialValues,batchGetSheetFormulaValues,getSheetGridInfo} from './client';
@@ -65,12 +66,13 @@ export async function verifyStableExpenseProjections(env:Env,job:SheetsSyncJob,s
  const expected=[{id:job.entityKey,projection:'DAILY',sheet:daily},{id:job.entityKey,projection:'EXPENSE_RAW',sheet:raw},...plan.details.map(x=>({id:`${job.entityKey}|${x.itemId}`,projection:'DETAIL',sheet:detail}))];
  const journalKey=(id:string,projection:string)=>JSON.stringify([id,projection]),journalByKey=new Map<string,Journal>();for(const j of journals){const k=journalKey(j.entity_id,j.projection);if(journalByKey.has(k))throw Error('STABLE_FINAL_JOURNAL');journalByKey.set(k,j);}
  if(journals.length!==expected.length||expected.some(e=>{const j=journalByKey.get(journalKey(e.id,e.projection));return !j||j.sheet_name!==e.sheet||j.source_version!==job.entityVersion||j.source_digest!==source.digest||j.state!=='VERIFIED';}))throw Error('STABLE_FINAL_JOURNAL');
- const grids=snapshot?names.map(name=>{const s=snapshot.metadata.find(x=>x.title===name);if(!s)throw Error('STABLE_FINAL_GRID');return{sheetId:s.sheetId,rowCount:s.rowCount,columnCount:s.columnCount};}):await Promise.all(names.map(name=>getSheetGridInfo(env,name,atomic?policy:undefined)));
+ const read=<T>(operation:(approved?:ContinuousSheetsReadPolicy)=>Promise<T>)=>withProviderReadAuthority(env,atomic?policy:undefined,operation);
+ const grids=snapshot?names.map(name=>{const s=snapshot.metadata.find(x=>x.title===name);if(!s)throw Error('STABLE_FINAL_GRID');return{sheetId:s.sheetId,rowCount:s.rowCount,columnCount:s.columnCount};}):await Promise.all(names.map(name=>read(approved=>getSheetGridInfo(env,name,approved))));
  if(grids.some(g=>g.rowCount>5000||g.columnCount>100)||grids[0]!.columnCount<25||grids[1]!.columnCount<rawHeaders.length||plan.details.length&&grids[2]!.columnCount<detailHeaders.length)throw Error('STABLE_FINAL_GRID');
  for(const e of expected){const grid=grids[names.indexOf(e.sheet)]!,j=journalByKey.get(journalKey(e.id,e.projection))!;if(j.sheet_id!==grid.sheetId)throw Error('STABLE_FINAL_GRID');}
  const ranges=names.map((name,i)=>`'${name.replace(/'/g,"''")}'!A1:${columnName(grids[i]!.columnCount)}${grids[i]!.rowCount}`);
- const formula=snapshot?grids.map(g=>publicationSnapshotRange(snapshot,g.sheetId,1,g.rowCount,1,g.columnCount,'FORMULA')):await batchGetSheetFormulaValues(env,ranges,atomic?policy:undefined),effective=snapshot?grids.slice(0,atomic?grids.length:1).map(g=>publicationSnapshotRange(snapshot,g.sheetId,1,g.rowCount,1,g.columnCount,'EFFECTIVE')):await batchGetSheetEffectiveSerialValues(env,atomic?ranges:[ranges[0]!],atomic?policy:undefined);
- const after=snapshot?grids:await Promise.all(names.map(name=>getSheetGridInfo(env,name,atomic?policy:undefined)));
+ const formula=snapshot?grids.map(g=>publicationSnapshotRange(snapshot,g.sheetId,1,g.rowCount,1,g.columnCount,'FORMULA')):await read(approved=>batchGetSheetFormulaValues(env,ranges,approved)),effective=snapshot?grids.slice(0,atomic?grids.length:1).map(g=>publicationSnapshotRange(snapshot,g.sheetId,1,g.rowCount,1,g.columnCount,'EFFECTIVE')):await read(approved=>batchGetSheetEffectiveSerialValues(env,atomic?ranges:[ranges[0]!],approved));
+ const after=snapshot?grids:await Promise.all(names.map(name=>read(approved=>getSheetGridInfo(env,name,approved))));
  if(formula.length!==names.length||effective.length!==(atomic?names.length:1)||JSON.stringify(grids)!==JSON.stringify(after)||formula.some((rows,i)=>rows.length>grids[i]!.rowCount||rows.some(row=>!Array.isArray(row)||row.length>grids[i]!.columnCount))||effective.some((rows,i)=>rows.length>grids[i]!.rowCount||rows.some(row=>!Array.isArray(row)||row.length>grids[i]!.columnCount)))throw Error('STABLE_FINAL_READ');
  const d=formula[0]!,v=effective[0]!,e=source.expense,date=/^(\d{4})-(\d{2})-(\d{2})$/.exec(String(e.transaction_date||''));if(!date)throw Error('STABLE_FINAL_DATE');let legacy:LegacyDailySnapshot|undefined;
  if(atomic){

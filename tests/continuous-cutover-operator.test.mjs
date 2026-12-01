@@ -37,6 +37,42 @@ test('existing REVIEW cannot be adopted, released or changed by START',async()=>
  assert.deepEqual({...h.sql.prepare('SELECT operation_token,state FROM stable_workbook_claims').get()},{operation_token:'original',state:'REVIEW'});
  assert.equal(h.sql.prepare('SELECT count(*) AS n FROM continuous_cutover_operator').get().n,0);
 }finally{h.close()}});
+test('scoped START pins the same claim and enforces D1 admission and held-transition guards',async()=>{
+ const token='73855b68-4bfa-412a-8904-11e4f96320cb';
+ for(const variant of ['ok','admission-denied','hold-denied']){
+  const h=fixture();
+  try{
+   Object.assign(h.env,{APP_ENV:'uat',RUNTIME_MODE:'shadow'});
+   h.sql.exec('CREATE TABLE grant_state(stage TEXT PRIMARY KEY,allowed INTEGER); INSERT INTO grant_state VALUES (\'start\',1),(\'hold\',1)');
+   h.sql.exec('CREATE TABLE start_receipt(operation_token TEXT PRIMARY KEY)');
+   if(variant==='admission-denied')h.sql.exec("UPDATE grant_state SET allowed=0 WHERE stage='start'");
+   const guard=(stage)=>h.env.DB.prepare("SELECT CASE WHEN EXISTS(SELECT 1 FROM grant_state WHERE stage=? AND allowed=1) THEN 1 ELSE json_extract('invalid','$') END AS ok").bind(stage);
+   const oldBegin=notice.beginStableNotice;
+   let pauseCalls=0;
+   const noticeAuthority={sheetId:9,authorize:async()=>true};
+   notice.beginStableNotice=async(env,actual,_wait,_ready,bounded,budget,scoped)=>{
+    assert.equal(actual,token);assert.equal(scoped,noticeAuthority);assert.ok(bounded);assert.ok(budget);
+    pauseCalls++;
+    await oldBegin(env,actual);
+    if(variant==='hold-denied')h.sql.exec("UPDATE grant_state SET allowed=0 WHERE stage='hold'");
+    return {stamp:'stamp',identity:'identity'};
+   };
+   const start=()=>operateContinuousCutover(h.env,'START',undefined,{operationToken:token,notice:noticeAuthority,
+    admit:guard('start'),hold:()=>[guard('hold')],record:h.env.DB.prepare('INSERT INTO start_receipt VALUES(?)').bind(token)});
+   if(variant==='ok'){
+    assert.deepEqual(await start(),{action:'START',ok:true});
+    assert.equal(h.sql.prepare('SELECT state FROM continuous_cutover_operator WHERE operation_token=?').get(token).state,'HELD');
+    await assert.rejects(start);
+   }else{
+    await assert.rejects(start);
+    const row=h.sql.prepare('SELECT state FROM continuous_cutover_operator WHERE operation_token=?').get(token);
+    assert.equal(row?.state,variant==='hold-denied'?'REVIEW':undefined);
+   }
+   assert.equal(pauseCalls,variant==='admission-denied'?0:1);
+   assert.equal(h.sql.prepare('SELECT count(*) AS n FROM start_receipt').get().n,variant==='admission-denied'?0:1);
+  }finally{h.close();}
+ }
+});
 test('unknown provider write retains REVIEW and cannot be automatically retried',async()=>{const h=fixture();try{
  assert.deepEqual(await operateContinuousCutover(h.env,'START'),{action:'START',ok:true});
  await assert.rejects(()=>operateContinuousCutover(h.env,'VIEWS'),/GOOGLE_OUTCOME_UNKNOWN/);

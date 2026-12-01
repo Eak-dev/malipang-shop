@@ -59,7 +59,7 @@ export async function verifyInstalledReportFormulas(env:Env,allSheets:SheetPrope
  if(env.DB!==db||env.GOOGLE_SPREADSHEET_ID!==book)throw Error('REPORT_HEALTH_READ');return grouped.map(g=>g.sheet);
 }
 export type ReportRows={clean:unknown[][];rawIds:unknown[][];detailIds:unknown[][]};
-export type ReportExpectation={expenseId:string;transactionDate:string;amountSatang:number;wallet:string;category:string;itemIds:string[];canonicalRawDescription?:string;requireUniqueItemIdsAcrossView?:true}|{expenseId:string;absent:true;absentFromViews?:boolean;itemIds?:string[]};
+export type ReportExpectation={expenseId:string;transactionDate:string;amountSatang:number;wallet:string;category:string;itemIds:string[];canonicalRawDescription?:string;requireUniqueItemIdsAcrossView?:true;absentItemIds?:string[]}|{expenseId:string;absent:true;absentFromViews?:boolean;itemIds?:string[]};
 
 /** Verify normalized report contents without guessing identity from amount. */
 export function verifyContinuousReportRows(rows:ReportRows,expected?:ReportExpectation):'OK'|'CAPACITY'|'INVALID'{
@@ -88,6 +88,10 @@ export function verifyContinuousReportRows(rows:ReportRows,expected?:ReportExpec
  if(rows.rawIds.filter((row,i)=>i>0&&row[0]===expected.expenseId).length!==1)return 'INVALID';
  const details=rows.detailIds.filter((row,i)=>i>0&&row[1]===expected.expenseId).map(row=>row[0]);
  if(details.length!==expected.itemIds.length||new Set(expected.itemIds).size!==expected.itemIds.length||expected.itemIds.some(item=>details.filter(x=>x===item).length!==1))return 'INVALID';
+ if(expected.absentItemIds){
+  const absent=new Set(expected.absentItemIds);
+  if(rows.detailIds.some((row,i)=>i>0&&(row.length>2||row.some(error)||typeof row[0]==='string'&&absent.has(row[0].trim()))))return 'INVALID';
+ }
  if(expected.requireUniqueItemIdsAcrossView){
   const items=new Set(expected.itemIds);
   if(rows.detailIds.some((row,i)=>i>0&&(row.length>2||row.some(error)||typeof row[0]==='string'&&

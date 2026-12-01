@@ -4,6 +4,7 @@ import { expenseCategories } from "./document";
 import { documentWithReviewState } from "./review-state";
 import { parseAttempts,parseOwnerFacts,resolveOrderFacts,retainedOrder,type OwnerOrderFacts,type OrderReviewView,type ReviewReason } from "./online-order-review";
 import type { ReviewQueueSummary } from "./online-order-review-flex";
+import type { HeldExpenseDocument, PendingExpenseReview, PendingReviewCursor } from "./pending-expense-review";
 
 export type ReviewRow=Record<string,unknown>;
 export interface OwnerReviewIdentity{employeeId:string;lineUserId:string;}
@@ -66,13 +67,62 @@ export function viewFromReviewRow(row:ReviewRow,lineUserId=""):OrderReviewView{
     blocked:[...new Set(blocked)],phase,expenseId:row.expense_id||row.review_expense_id?String(row.expense_id||row.review_expense_id):null,
     reviewerOwnsDraft:Boolean(lineUserId&&row.draft_line_user_id===lineUserId)};
 }
-export async function listOwnerReviews(env:Env,owner:OwnerReviewIdentity,after=""):Promise<{views:OrderReviewView[];nextCursor:string|null}>{
-  const result=await env.DB.prepare(`SELECT ${columns(owner)} ${from} WHERE d.document_type='ONLINE_ORDER' AND d.status='WAITING_REVIEW' AND ${activeOwnerSql}
-    AND (?='' OR (d.created_at,d.document_id)>(SELECT created_at,document_id FROM expense_documents WHERE document_id=?))
-    ORDER BY d.created_at,d.document_id LIMIT 9`).bind(...duplicateOwnerParams(owner),...ownerParams(owner),after,after).all<ReviewRow>();
-  const rows=result.results||[],selected=rows.slice(0,8);
-  return{views:selected.map(r=>viewFromReviewRow(r,owner.lineUserId)),nextCursor:rows.length>8?String(selected.at(-1)!.document_id):null};
+const pendingReviewPageSize = 8;
+
+export async function listPendingExpenseReviews(env: Env, owner: OwnerReviewIdentity, after?: PendingReviewCursor) {
+  const result = await env.DB.prepare(`SELECT d.document_id, d.document_type, d.created_at, d.review_note,
+    SUBSTR(COALESCE(NULLIF(TRIM(d.vendor_name),''), NULLIF(TRIM(d.merchant),''), ''),1,100) AS vendor,
+    (d.expense_id IS NOT NULL OR EXISTS (
+      SELECT 1 FROM expense_document_links WHERE document_id=d.document_id
+    )) AS linked
+    FROM expense_documents d
+    WHERE d.status='WAITING_REVIEW' AND ${activeOwnerSql}
+      AND (?='' OR (d.created_at,d.document_id)>(
+        COALESCE(?, (SELECT created_at FROM expense_documents WHERE document_id=?)), ?
+      ))
+    ORDER BY d.created_at,d.document_id LIMIT ?`).bind(
+      ...ownerParams(owner), after?.documentId ?? "", after?.createdAt ?? null,
+      after?.documentId ?? "", after?.documentId ?? "", pendingReviewPageSize + 1,
+    ).all<HeldExpenseDocument>();
+
+  const pending = result.results ?? [];
+  const documents = pending.slice(0, pendingReviewPageSize);
+  const orderIds = documents.filter(document => document.document_type === "ONLINE_ORDER").map(document => document.document_id);
+  const orders = new Map<string, OrderReviewView>();
+  if (orderIds.length) {
+    const rows = await env.DB.prepare(`SELECT ${columns(owner)} ${from}
+      WHERE d.document_type='ONLINE_ORDER' AND d.status='WAITING_REVIEW' AND ${activeOwnerSql}
+        AND d.document_id IN (${orderIds.map(() => "?").join(",")})`).bind(
+          ...duplicateOwnerParams(owner), ...ownerParams(owner), ...orderIds,
+        ).all<ReviewRow>();
+    for (const row of rows.results ?? []) {
+      const view = viewFromReviewRow(row, owner.lineUserId);
+      orders.set(view.documentId, view);
+    }
+  }
+
+  const entries: PendingExpenseReview[] = [];
+  for (const document of documents) {
+    if (document.document_type !== "ONLINE_ORDER") {
+      entries.push({ kind: "document", document });
+    } else {
+      const view = orders.get(document.document_id);
+      if (view) entries.push({ kind: "order", view });
+    }
+  }
+  const last = documents.at(-1);
+  const nextCursor = last && pending.length > pendingReviewPageSize
+    ? { documentId: last.document_id, createdAt: last.created_at } : null;
+  return { entries, nextCursor };
 }
+
+export async function countOtherPendingExpenseReviews(env: Env, owner: OwnerReviewIdentity): Promise<number> {
+  const row = await env.DB.prepare(`SELECT COUNT(*) AS total FROM expense_documents d
+    WHERE d.status='WAITING_REVIEW' AND d.document_type<>'ONLINE_ORDER' AND ${activeOwnerSql}`)
+    .bind(...ownerParams(owner)).first<{ total: number }>();
+  return row?.total ?? 0;
+}
+
 export async function onlineOrderReviewSummary(env:Env,owner?:OwnerReviewIdentity,now=Date.now()):Promise<ReviewQueueSummary&{extraction:{attempts:number;casesWithRetry:number;casesWithStatusDisagreement:number}}>{
   const summary:ReviewQueueSummary={total:0,actionable:0,blocked:0,oldestAgeHours:0,reasons:{}};
   const extraction={attempts:0,casesWithRetry:0,casesWithStatusDisagreement:0};let after="";

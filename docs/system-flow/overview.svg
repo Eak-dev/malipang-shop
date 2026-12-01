@@ -48,8 +48,8 @@
 <text x="414" y="481" fill="#1d374c" font-size="19" font-weight="400" text-anchor="start">ลงเวลา → ค่าแรงและ OT</text>
 <rect x="748" y="390" width="288" height="106" rx="12" fill="#f0f5f9" stroke="#416a85" stroke-width="1.8"/>
 <text x="764" y="425" fill="#1d374c" font-size="24" font-weight="700" text-anchor="start">ค่าใช้จ่ายและเอกสาร</text>
-<text x="764" y="455" fill="#1d374c" font-size="19" font-weight="400" text-anchor="start">ตรวจใบเสร็จหรือสลิป</text>
-<text x="764" y="481" fill="#1d374c" font-size="19" font-weight="400" text-anchor="start">รอการยืนยันค่าใช้จ่าย</text>
+<text x="764" y="455" fill="#1d374c" font-size="19" font-weight="400" text-anchor="start">ตรวจใบเสร็จ สลิป และเอกสารซื้อ</text>
+<text x="764" y="481" fill="#1d374c" font-size="19" font-weight="400" text-anchor="start">เจ้าของดูเอกสารรอตรวจ</text>
 <rect x="1098" y="390" width="288" height="106" rx="12" fill="#f0f5f9" stroke="#416a85" stroke-width="1.8"/>
 <text x="1114" y="425" fill="#1d374c" font-size="24" font-weight="700" text-anchor="start">ของใช้ส่วนตัว</text>
 <text x="1114" y="455" fill="#1d374c" font-size="19" font-weight="400" text-anchor="start">รายงาน PERSONAL_RAW</text>

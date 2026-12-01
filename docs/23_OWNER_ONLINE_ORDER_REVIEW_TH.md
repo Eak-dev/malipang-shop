@@ -37,7 +37,7 @@
 
 ## การติดตาม
 
-`GET /admin/expenses/review-summary` อยู่หลัง admin authorization เดิม แสดงจำนวน `total`, `actionable`, `blocked`, `oldestAgeHours`, `reasons` และ `extraction` (attempts/retry/status disagreement) เฉพาะ Online Orders ที่ยัง `WAITING_REVIEW` คำสั่ง `รายการค้าง` แสดงสรุปเดียวกันสำหรับเจ้าของและแบ่งหน้าละ 8 กรณี
+`GET /admin/expenses/review-summary` อยู่หลัง admin authorization เดิม แสดงจำนวน `total`, `actionable`, `blocked`, `oldestAgeHours`, `reasons` และ `extraction` (attempts/retry/status disagreement) เฉพาะ Online Orders ที่ยัง `WAITING_REVIEW` คำสั่ง `รายการค้าง` แสดงสรุป Online Order สำหรับเจ้าของใน [หน้ารวมเอกสารค่าใช้จ่ายรอตรวจ](05_LINE_FLEX_FLOW_TH.md#pending-expense-documents) หน้ารวมแบ่งหน้าละ 8 เอกสาร
 
 Reason codes แยก `AMOUNT_MISSING`, `AMOUNT_CONFLICT`, `PAYMENT_UNVERIFIED`, `PAYMENT_PENDING`, `PAYMENT_UNPAID`, `PAYMENT_DATE_MISSING`, `ORDER_ID_MISSING`, `ORDER_ALREADY_OWNED`, `ORDER_IDENTITY_CONFLICT`, `MULTIPLE_SELLERS`, `EVIDENCE_INCOMPLETE`, `POSSIBLE_DUPLICATE` จำนวนต่อเหตุผลซ้อนกันได้ รายการที่อาจซ้ำคำนวณจากสถานะปัจจุบัน ไม่ทิ้ง flag ถาวรเมื่อ Expense ที่ขัดกันถูกยกเลิก
 

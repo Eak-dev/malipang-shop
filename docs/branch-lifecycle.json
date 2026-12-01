@@ -7,6 +7,14 @@
   "coverage": "Scoped remote observations, older registry records, and issue248 heads in one separately observed handoff clone. Other clones and live writer state are not fully inventoried. Selected #248 staging primary and preserved/excluded source disposition recorded incrementally; observations do not certify writer quiescence. Registry refresh time is top-level observed_at; per-record timestamps preserve older observations for sources not re-audited in this task.",
   "work_items": [
     {
+      "issue": 401,
+      "mode": "MANAGED",
+      "primary_branch": "codex/fix-line-pending-expense-401",
+      "target_branch": "main",
+      "coordination_chat": "MaliPang LINE pending expense documents (Codex)",
+      "reason": "DEV_OWNED change to list held expense documents in the owner LINE menu. One branch and PR, with Production release separate."
+    },
+    {
       "issue": 389,
       "mode": "MANAGED",
       "primary_branch": "codex/refactor-unused-time-helpers",
@@ -103,6 +111,19 @@
     }
   ],
   "branches": [
+    {
+      "scope": "remote",
+      "source": "canonical-github",
+      "branch": "codex/fix-line-pending-expense-401",
+      "source_sha": "4443b9aebac61987fb0717ef012526f5f43ba5c4",
+      "issues": [
+        401
+      ],
+      "pull_requests": [],
+      "status": "ACTIVE",
+      "observed_at": "2026-12-01T06:28:06Z",
+      "reason": "Observed after pushing the implementation for issue #401 and before the registry commit and PR."
+    },
     {
       "scope": "remote",
       "source": "canonical-github",

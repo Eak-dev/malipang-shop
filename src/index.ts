@@ -6,6 +6,7 @@ import { createFailedJob,InboundBusyError,resolveFailedJobs } from "./db/reposit
 import { runScheduledMaintenance } from "./operations/maintenance";
 import { processInbound } from "./router/process-event";
 import { missingRuntimeConfig } from "./shared/env";
+import { invalidPayrollEffectiveDate } from "./domain/payroll";
 import { deletedExpenseOutboxAbsent,ensureSheetSyncOutbox,sheetSyncOutboxStatement,SHEET_SYNC_BUSY_RETRY_SECONDS,syncJob } from "./sheets/sync";
 import {dispatchStablePhase1,isStableWorkbookBusy,isStableWorkbookReview} from './sheets/stable-phase1-dispatch';
 import {CONTINUOUS_CANCEL_PRE_CUTOVER_HOLD_UNCERTAIN} from './sheets/continuous-pre-cutover-undo-review';
@@ -35,7 +36,10 @@ async function operationalBusyDelay(env:Env,job:WorkbookQueueJob):Promise<number
 export default{
   async fetch(request:Request,env:Env,ctx:ExecutionContext):Promise<Response>{
     const url=new URL(request.url),missing=missingRuntimeConfig(env);
-    if(request.method==="GET"&&url.pathname==="/health")return Response.json({ok:missing.length===0,service:"malipang-backend-v5.2-solo",version:"5.2.0-rc.2",mode:env.RUNTIME_MODE,configured:missing.length===0,check:"configuration_only",readiness:"/admin/readiness",missing,now:new Date().toISOString()},{status:missing.length?503:200});
+    if(request.method==="GET"&&url.pathname==="/health"){
+      if (invalidPayrollEffectiveDate(env)) missing.push("PAYROLL_FIXED_LATE_EFFECTIVE_FROM");
+      return Response.json({ok:missing.length===0,service:"malipang-backend-v5.2-solo",version:"5.2.0-rc.2",mode:env.RUNTIME_MODE,configured:missing.length===0,check:"configuration_only",readiness:"/admin/readiness",missing,now:new Date().toISOString()},{status:missing.length?503:200});
+    }
     if(missing.length)return Response.json({ok:false,error:"SERVICE_NOT_CONFIGURED",missing},{status:503});
     if(request.method==="POST"&&url.pathname==="/webhook/line")return handleLineWebhook(request,env,ctx);
     if(url.pathname.startsWith("/admin/"))return handleAdmin(request,env,ctx);

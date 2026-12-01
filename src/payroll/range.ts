@@ -1,7 +1,7 @@
-import { calculatePayroll } from "../domain/payroll";
+import { calculatePayroll, invalidPayrollEffectiveDate, usesFixedLatePolicy } from "../domain/payroll";
 import { isIsoDate,payrollPeriodFor } from "../shared/time";
 import type { Employee,Env } from "../types";
-import { approvedOtSatangForDay,employeeFromRow } from "./repository";
+import { approvedOtSatangForDay,employeeFromRow,payrollDayContext } from "./repository";
 import { recalculateDailyPayroll } from "./recalculate";
 
 export interface PayrollRangeInput{
@@ -25,6 +25,8 @@ interface PreviewRow{
   missingPunchDeductionBaht:number;
   otApprovedBaht:number;
   netPayBaht:number;
+  confirmedPayBaht:number;
+  pendingPayBaht:number;
   payStatus:string;
 }
 
@@ -37,7 +39,22 @@ interface EmployeeSummary{
   missingPunchDeductionBaht:number;
   otApprovedBaht:number;
   netPayBaht:number;
+  confirmedPayBaht:number;
+  pendingPayBaht:number;
   pendingReviewCount:number;
+}
+
+interface PayrollPreview {
+  periodStart: string;
+  periodEnd: string;
+  payDate: string;
+  rowCount: number;
+  totalNetPayBaht: number;
+  totalConfirmedPayBaht: number;
+  totalPendingPayBaht: number;
+  pendingReviewCount: number;
+  employees: EmployeeSummary[];
+  rows: PreviewRow[];
 }
 
 function satangToBaht(value:number):number{return Math.round(value)/100;}
@@ -55,18 +72,76 @@ function validatePeriod(input:PayrollRangeInput):{fromDate:string;toDate:string;
   return{fromDate,toDate,payDate:period.payDate};
 }
 
-export async function previewPayrollRange(env:Env,input:PayrollRangeInput):Promise<{periodStart:string;periodEnd:string;payDate:string;rowCount:number;totalNetPayBaht:number;pendingReviewCount:number;employees:EmployeeSummary[];rows:PreviewRow[]}>
-{
-  const{fromDate,toDate,payDate}=validatePeriod(input),result=await env.DB.prepare(`SELECT d.*,e.staff_name,e.line_user_id,e.can_submit_expense,e.status FROM attendance_daily d JOIN employees e ON e.employee_id=d.employee_id WHERE d.work_date BETWEEN ? AND ? ORDER BY d.employee_id,d.work_date`).bind(fromDate,toDate).all<Record<string,unknown>>(),rows:PreviewRow[]=[],summaries=new Map<string,EmployeeSummary>();
+export function previewPayrollRange(env:Env,input:PayrollRangeInput):Promise<PayrollPreview>{
+  return summarizePayrollRange(env, input, false);
+}
+
+async function summarizePayrollRange(env:Env,input:PayrollRangeInput, committed:boolean):Promise<PayrollPreview>{
+  const { fromDate, toDate, payDate } = validatePeriod(input);
+  if (!committed && invalidPayrollEffectiveDate(env)) throw new Error("PAYROLL_FIXED_LATE_EFFECTIVE_FROM must be an ISO date");
+  const result = await env.DB.prepare(`SELECT d.*,e.staff_name,e.line_user_id,e.can_submit_expense,e.status,
+    e.scheduled_in AS current_scheduled_in,e.scheduled_out AS current_scheduled_out,
+    e.grace_min AS current_grace_min,e.late_deduction_satang AS current_late_deduction_satang,
+    e.early_deduction_satang AS current_early_deduction_satang
+    FROM attendance_daily d JOIN employees e ON e.employee_id=d.employee_id
+    WHERE d.work_date BETWEEN ? AND ? ORDER BY d.employee_id,d.work_date`).bind(fromDate,toDate).all<Record<string,unknown>>();
+  const rows: PreviewRow[] = [];
+  const summaries = new Map<string, EmployeeSummary>();
   for(const row of result.results||[]){
-    const employee:Employee=employeeFromRow(row),workDate=String(row.work_date),wageSatang=payrollSnapshotSatang(row,employee),otApprovedSatang=await approvedOtSatangForDay(env,employee.employeeId,workDate),payroll=calculatePayroll({employee:{...employee,dailyWageSatang:wageSatang},timeIn:row.time_in?String(row.time_in):null,timeOut:row.time_out?String(row.time_out):null,review:Number(row.review_flag||0)===1,finalizeMissingPunch:true,otApprovedSatang,otherAdjustmentSatang:Number(row.other_adjustment_satang||0)}),staffName=String(row.staff_name),previewRow:PreviewRow={workDate,employeeId:employee.employeeId,staffName,wageSourceId:String(row.wage_source_id||"LEGACY_SNAPSHOT"),dailyWageBaht:satangToBaht(wageSatang),timeIn:row.time_in?String(row.time_in):null,timeOut:row.time_out?String(row.time_out):null,lateMinutes:payroll.lateMinutes,lateDeductionBaht:satangToBaht(payroll.appliedLateDeductionSatang),missingPunchType:payroll.missingPunchType,missingPunchDeductionBaht:satangToBaht(payroll.appliedMissingPunchDeductionSatang),otApprovedBaht:satangToBaht(payroll.otApprovedSatang),netPayBaht:satangToBaht(payroll.netPaySatang),payStatus:payroll.payStatus};
+    const storedEmployee = employeeFromRow(row);
+    const workDate = String(row.work_date);
+    const currentLateDeductionSatang = Number(row.current_late_deduction_satang ?? storedEmployee.lateDeductionSatang);
+    const day = payrollDayContext(env, workDate, row, currentLateDeductionSatang);
+    // Older days still apply the same legacy live terms as recalculation.
+    const employee = !usesFixedLatePolicy(day) ? {
+      ...storedEmployee,
+      scheduledIn: String(row.current_scheduled_in ?? storedEmployee.scheduledIn),
+      scheduledOut: String(row.current_scheduled_out ?? storedEmployee.scheduledOut),
+      graceMin: Number(row.current_grace_min ?? storedEmployee.graceMin),
+      lateDeductionSatang: currentLateDeductionSatang,
+      earlyDeductionSatang: Number(row.current_early_deduction_satang ?? storedEmployee.earlyDeductionSatang),
+    } : storedEmployee;
+    const wageSatang = payrollSnapshotSatang(row, employee);
+    const timeIn = row.time_in ? String(row.time_in) : null;
+    const timeOut = row.time_out ? String(row.time_out) : null;
+    const payroll = committed ? {
+      lateMinutes: Number(row.late_minutes), appliedLateDeductionSatang: Number(row.late_deduction_applied_satang),
+      missingPunchType: String(row.missing_punch_type), appliedMissingPunchDeductionSatang: Number(row.missing_punch_deduction_satang),
+      otApprovedSatang: Number(row.ot_approved_satang), netPaySatang: Number(row.net_pay_satang),
+      confirmedWageSatang: Number(row.confirmed_wage_satang), pendingWageSatang: Number(row.pending_wage_satang),
+      payStatus: String(row.pay_status),
+    } : calculatePayroll({
+      employee: { ...employee, dailyWageSatang: wageSatang }, day, timeIn, timeOut,
+      review: Number(row.review_flag || 0) === 1, finalizeMissingPunch: true,
+      otApprovedSatang: await approvedOtSatangForDay(env, employee.employeeId, workDate),
+      otherAdjustmentSatang: Number(row.other_adjustment_satang || 0),
+    });
+    const staffName = employee.staffName;
+    const previewRow: PreviewRow = {
+      workDate, employeeId: employee.employeeId, staffName, timeIn, timeOut,
+      wageSourceId: String(row.wage_source_id || "LEGACY_SNAPSHOT"), dailyWageBaht: satangToBaht(wageSatang),
+      lateMinutes: payroll.lateMinutes, lateDeductionBaht: satangToBaht(payroll.appliedLateDeductionSatang),
+      missingPunchType: payroll.missingPunchType, missingPunchDeductionBaht: satangToBaht(payroll.appliedMissingPunchDeductionSatang),
+      otApprovedBaht: satangToBaht(payroll.otApprovedSatang), netPayBaht: satangToBaht(payroll.netPaySatang),
+      confirmedPayBaht: satangToBaht(payroll.confirmedWageSatang), pendingPayBaht: satangToBaht(payroll.pendingWageSatang),
+      payStatus: payroll.payStatus,
+    };
     rows.push(previewRow);
-    const summary=summaries.get(employee.employeeId)||{employeeId:employee.employeeId,staffName,workDays:0,baseWageBaht:0,lateDeductionBaht:0,missingPunchDeductionBaht:0,otApprovedBaht:0,netPayBaht:0,pendingReviewCount:0};
+    const summary=summaries.get(employee.employeeId)||{employeeId:employee.employeeId,staffName,workDays:0,baseWageBaht:0,lateDeductionBaht:0,missingPunchDeductionBaht:0,otApprovedBaht:0,netPayBaht:0,confirmedPayBaht:0,pendingPayBaht:0,pendingReviewCount:0};
     if(countsAsPayrollWorkDay(previewRow.timeIn,previewRow.timeOut))summary.workDays+=1;
+    summary.confirmedPayBaht += previewRow.confirmedPayBaht;
+    summary.pendingPayBaht += previewRow.pendingPayBaht;
     summary.baseWageBaht+=previewRow.dailyWageBaht;summary.lateDeductionBaht+=previewRow.lateDeductionBaht;summary.missingPunchDeductionBaht+=previewRow.missingPunchDeductionBaht;summary.otApprovedBaht+=previewRow.otApprovedBaht;summary.netPayBaht+=previewRow.netPayBaht;if(previewRow.payStatus==="REVIEW")summary.pendingReviewCount+=1;summaries.set(employee.employeeId,summary);
   }
-  const employees=Array.from(summaries.values()).map(item=>({...item,baseWageBaht:Number(item.baseWageBaht.toFixed(2)),lateDeductionBaht:Number(item.lateDeductionBaht.toFixed(2)),missingPunchDeductionBaht:Number(item.missingPunchDeductionBaht.toFixed(2)),otApprovedBaht:Number(item.otApprovedBaht.toFixed(2)),netPayBaht:Number(item.netPayBaht.toFixed(2))})),totalNetPayBaht=Number(employees.reduce((sum,item)=>sum+item.netPayBaht,0).toFixed(2)),pendingReviewCount=employees.reduce((sum,item)=>sum+item.pendingReviewCount,0);
-  return{periodStart:fromDate,periodEnd:toDate,payDate,rowCount:rows.length,totalNetPayBaht,pendingReviewCount,employees,rows};
+  const employees=Array.from(summaries.values()).map(item=>({...item,baseWageBaht:Number(item.baseWageBaht.toFixed(2)),lateDeductionBaht:Number(item.lateDeductionBaht.toFixed(2)),missingPunchDeductionBaht:Number(item.missingPunchDeductionBaht.toFixed(2)),otApprovedBaht:Number(item.otApprovedBaht.toFixed(2)),netPayBaht:Number(item.netPayBaht.toFixed(2)),confirmedPayBaht:Number(item.confirmedPayBaht.toFixed(2)),pendingPayBaht:Number(item.pendingPayBaht.toFixed(2))}));
+  const total = (field: "netPayBaht" | "confirmedPayBaht" | "pendingPayBaht") =>
+    Number(employees.reduce((sum, item) => sum + item[field], 0).toFixed(2));
+  return {
+    periodStart: fromDate, periodEnd: toDate, payDate, rowCount: rows.length,
+    totalNetPayBaht: total("netPayBaht"), totalConfirmedPayBaht: total("confirmedPayBaht"),
+    totalPendingPayBaht: total("pendingPayBaht"),
+    pendingReviewCount: employees.reduce((sum, item) => sum + item.pendingReviewCount, 0), employees, rows,
+  };
 }
 
 export async function applyPayrollRange(env:Env,input:PayrollRangeInput):Promise<{runId:string;alreadyApplied:boolean;preview:Awaited<ReturnType<typeof previewPayrollRange>>}>{
@@ -82,8 +157,8 @@ export async function applyPayrollRange(env:Env,input:PayrollRangeInput):Promise
   try{
     const result=await env.DB.prepare(`SELECT employee_id,work_date FROM attendance_daily WHERE work_date BETWEEN ? AND ? ORDER BY employee_id,work_date`).bind(period.fromDate,period.toDate).all<{employee_id:string;work_date:string}>();
     for(const row of result.results||[])await recalculateDailyPayroll(env,String(row.employee_id),String(row.work_date),{finalizeMissingPunch:true,traceId:`payroll_run_${runId}`});
-    const preview=await previewPayrollRange(env,input),completedAt=new Date().toISOString();
-    await env.DB.prepare(`UPDATE payroll_runs SET status='COMPLETED',row_count=?,total_net_pay_satang=?,summary_json=?,completed_at=?,updated_at=? WHERE run_id=? AND status='PROCESSING'`).bind(preview.rowCount,Math.round(preview.totalNetPayBaht*100),JSON.stringify(preview),completedAt,completedAt,runId).run();
+    const preview=await summarizePayrollRange(env,input,true),completedAt=new Date().toISOString();
+    await env.DB.prepare(`UPDATE payroll_runs SET status='COMPLETED',row_count=?,total_net_pay_satang=?,summary_json=?,completed_at=?,updated_at=? WHERE run_id=? AND status='PROCESSING'`).bind(preview.rowCount,Math.round(preview.totalConfirmedPayBaht*100),JSON.stringify(preview),completedAt,completedAt,runId).run();
     return{runId,alreadyApplied:false,preview};
   }catch(error){const failedAt=new Date().toISOString();await env.DB.prepare(`UPDATE payroll_runs SET status='FAILED',error=?,updated_at=? WHERE run_id=?`).bind(String(error),failedAt,runId).run();throw error;}
 }

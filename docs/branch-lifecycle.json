@@ -2,10 +2,18 @@
   "version": 1,
   "mode": "report-only",
   "repository": "Eak-dev/malipang-shop",
-  "observed_at": "2026-11-28T13:17:36Z",
-  "canonical_main_sha": "daa62b02372dca2f577d2e23375fc48ff55adc1a",
+  "observed_at": "2026-12-01T12:58:14Z",
+  "canonical_main_sha": "f65e31a5e05e04ad986225d8c8ed6f79c80f3a0f",
   "coverage": "Scoped remote observations, older registry records, and issue248 heads in one separately observed handoff clone. Other clones and live writer state are not fully inventoried. Selected #248 staging primary and preserved/excluded source disposition recorded incrementally; observations do not certify writer quiescence. Registry refresh time is top-level observed_at; per-record timestamps preserve older observations for sources not re-audited in this task.",
   "work_items": [
+    {
+      "issue": 406,
+      "mode": "MANAGED",
+      "primary_branch": "codex/fix-payroll-timing-406",
+      "target_branch": "main",
+      "coordination_chat": "MaliPang Payroll audit fixes (Codex)",
+      "reason": "DEV_OWNED L0–L1. Time cutoff by Bangkok work date, flat lateness deduction, transaction version checks, and confirmed versus pending payroll totals."
+    },
     {
       "issue": 401,
       "mode": "MANAGED",
@@ -102,6 +110,21 @@
     }
   ],
   "branches": [
+    {
+      "scope": "remote",
+      "source": "canonical-github",
+      "branch": "codex/fix-payroll-timing-406",
+      "source_sha": "34c8b7fd753f5ad5735ed48de0910a2d5ed520c8",
+      "issues": [
+        406
+      ],
+      "pull_requests": [
+        410
+      ],
+      "status": "ACTIVE",
+      "observed_at": "2026-12-01T13:13:52Z",
+      "reason": "Observed on origin after the probe compatibility follow-up for draft PR #410. This is the code tip before this registry update."
+    },
     {
       "scope": "remote",
       "source": "canonical-github",

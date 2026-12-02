@@ -52,7 +52,7 @@ async function monthlyGridRead<T>(diagnostic:boolean,operation:MonthlyGridReadOp
 async function readContinuousSheetsBody(response:Response,remainingMs:number,label:string):Promise<Uint8Array>{
   try{return await readSheetsBody(response,remainingMs,label);}catch(error){if(error instanceof TypeError)throw new SheetsReadNetworkError();throw error;}
 }
-async function sheetsFetch(env:Env,path:string,init:RequestInit,mutation=false,beforeMutationDispatch?:BeforeSheetsMutationDispatch,readMutationReply=false,readPolicy?:ContinuousSheetsReadPolicy,boundedMutationError=false,mutationBudget?:ReviewRequestBudget,mutationLease?:GoogleOAuthLease):Promise<Response>{
+async function sheetsFetch(env:Env,path:string,init:RequestInit,mutation=false,beforeMutationDispatch?:BeforeSheetsMutationDispatch,readMutationReply=false,readPolicy?:ContinuousSheetsReadPolicy | (Omit<ContinuousSheetsReadPolicy, 'kind'> & {readonly kind:'payroll-preflight'}),boundedMutationError=false,mutationBudget?:ReviewRequestBudget,mutationLease?:GoogleOAuthLease):Promise<Response>{
   const budget=readPolicy?.budget??mutationBudget;
   const token=await getGoogleAccessToken(env,budget,readPolicy?.oauthLease??mutationLease),headers=new Headers(init.headers);headers.set("Authorization",`Bearer ${token}`);if(init.body)headers.set("content-type","application/json");
   const ticket=mutation?budget?.claimMutation():undefined;
@@ -175,3 +175,5 @@ export async function bootstrapSheets(env:Env):Promise<void>{
   }
 }
 function columnName(index:number):string{let n=index,result="";while(n>0){n--;result=String.fromCharCode(65+n%26)+result;n=Math.floor(n/26);}return result;}
+
+export {sheetsFetch};

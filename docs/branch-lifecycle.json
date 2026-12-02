@@ -3,7 +3,7 @@
   "mode": "report-only",
   "repository": "Eak-dev/malipang-shop",
   "observed_at": "2026-11-28T13:17:36Z",
-  "canonical_main_sha": "f97f90b3fe6ccebeb0a2377aa77d94208a3dbd89",
+  "canonical_main_sha": "65f7a9bf7636a4a232aa9af3ea94edbf3c61110b",
   "coverage": "Scoped remote observations, older registry records, and issue248 heads in one separately observed handoff clone. Other clones and live writer state are not fully inventoried. Selected #248 staging primary and preserved/excluded source disposition recorded incrementally; observations do not certify writer quiescence. Registry refresh time is top-level observed_at; per-record timestamps preserve older observations for sources not re-audited in this task.",
   "work_items": [
     {
@@ -98,7 +98,15 @@
       "primary_branch": "codex/docs-audit-system-flow",
       "target_branch": "main",
       "coordination_chat": "MaliPang system flow audit",
-      "reason": "Observed before synchronizing Draft PR #400 with canonical main. The snapshot precedes the synchronization commit."
+      "reason": "Reconcile published flow pages with the implementation on canonical main."
+    },
+    {
+      "issue": 408,
+      "mode": "MANAGED",
+      "primary_branch": "codex/fix-payroll-sheet-row-408",
+      "target_branch": "main",
+      "coordination_chat": "MaliPang Payroll audit fixes (Codex)",
+      "reason": "DEV_OWNED L0–L1. Payroll Sheets destination-key guard and read-only repair preparation. Coordinate the published system flow with #406 before integration."
     }
   ],
   "branches": [
@@ -106,23 +114,23 @@
       "scope": "local",
       "source": "issue348-round-close-2fe2cfb",
       "branch": "codex/issue348-round-close-2fe2cfb",
-      "source_sha": "47b8316d9c8b2d3a8633af92ac29a1d24f61e85d",
+      "source_sha": "d7c42fb25538cefd56f544be0ce9789478a3f6e2",
       "issues": [348],
       "pull_requests": [400],
       "status": "ACTIVE",
-      "observed_at": "2026-12-01T12:19:19Z",
-      "reason": "Observed before synchronizing Draft PR #400 with canonical main. The snapshot precedes the synchronization commit."
+      "observed_at": "2026-12-02T13:07:02Z",
+      "reason": "Observed before synchronizing draft PR #400 with canonical main. The snapshot precedes the synchronization commit."
     },
     {
       "scope": "remote",
       "source": "canonical-github",
       "branch": "codex/issue348-round-close-2fe2cfb",
-      "source_sha": "47b8316d9c8b2d3a8633af92ac29a1d24f61e85d",
+      "source_sha": "d7c42fb25538cefd56f544be0ce9789478a3f6e2",
       "issues": [348],
       "pull_requests": [400],
       "status": "ACTIVE",
-      "observed_at": "2026-12-01T12:19:19Z",
-      "reason": "Observed before synchronizing Draft PR #400 with canonical main. The snapshot precedes the synchronization commit."
+      "observed_at": "2026-12-02T13:07:02Z",
+      "reason": "Observed before synchronizing draft PR #400 with canonical main. The snapshot precedes the synchronization commit."
     },
     {
       "scope": "local",
@@ -170,9 +178,9 @@
       "pull_requests": [
         403
       ],
-      "status": "DELETE_READY",
-      "observed_at": "2026-12-01T12:06:26.772Z",
-      "reason": "Owner approved deletion of this GitHub ref after integration and verified backup. The local branch and its worktree are retained.",
+      "status": "DELETED",
+      "observed_at": "2026-12-01T12:23:45Z",
+      "reason": "Owner-approved removal of only the GitHub ref using an exact SHA lease. The remote ref is absent and the local branch and worktree remain available.",
       "active_writer": false,
       "uncommitted_work": false,
       "readiness": {
@@ -197,6 +205,11 @@
           "verified": true,
           "reference": "private:issue296-pr403-74c184d.gCSu4N; git bundle SHA-256 1e7009f65dab731c787471b967ee62c1732af48df4f9de82917459b74f66ac03; exact ref independently restored and checked with git fsck."
         }
+      },
+      "deletion": {
+        "verified_at": "2026-12-01T12:23:45Z",
+        "absence_verified": true,
+        "evidence": "PR #405 recorded the readiness. Exact-SHA GitHub deletion succeeded; independent git ls-remote returned no matching ref, main was unchanged, and local show-ref returned 74c184d. Private: issue296-pr403-74c184d.gCSu4N/deletion-receipt.json."
       }
     },
     {
@@ -8600,9 +8613,24 @@
       "status": "INTEGRATED",
       "observed_at": "2026-11-28T13:04:14Z",
       "reason": "PR #356 merged to ccd9c738bea85aadff5a0975da803632c9ba7d8b. Its final head matches the live branch ref. Keep the ref for stacked dependencies and separate lifecycle review."
+    },
+    {
+      "scope": "remote",
+      "source": "canonical-github",
+      "branch": "codex/fix-payroll-sheet-row-408",
+      "source_sha": "3340260ee2e0adb995a2acaf5d8753728d0dc089",
+      "issues": [
+        408
+      ],
+      "pull_requests": [
+        411
+      ],
+      "status": "ACTIVE",
+      "observed_at": "2026-12-01T13:13:53Z",
+      "reason": "Observed on origin after the probe compatibility follow-up for draft PR #411. This is the code tip before this registry update."
     }
   ],
-  "canonical_main_observed_at": "2026-12-01T12:19:19Z",
+  "canonical_main_observed_at": "2026-12-02T13:07:02Z",
   "completed_work_items": [
     {
       "issue": 272,

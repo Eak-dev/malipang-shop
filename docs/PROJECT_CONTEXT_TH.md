@@ -67,6 +67,7 @@ Worker ที่รองรับ `CHECK_HISTORICAL_SETTLEMENT` ใช้ได
 - ความเชื่อถือได้ของการซิงก์รายจ่ายและข้อจำกัดการกู้เหตุ 15 พ.ย. 2569: [ผลตรวจและขอบเขต](SYNC_RELIABILITY_INCIDENT_20261115_TH.md)
 - ต้นแบบ local เท่านั้นสำหรับ [นับ D1 และ queue ต่อ invocation](INVOCATION_BINDING_BUDGET_WIP.md); ยังไม่ได้เชื่อม Worker หรือเปิดใช้งาน
 - พนักงานและ Payroll: [นโยบายค่าแรง](14_PAYROLL_POLICY_WAGE_HISTORY_AND_FIXED_OT_TH.md), [release Payroll](16_WEDNESDAY_PAYROLL_RELEASE_TH.md); สิทธิ์: [identity/access](19_V11_IDENTITY_ACCESS_TH.md)
+- [#408](https://github.com/Eak-dev/malipang-shop/issues/408) เพิ่มการตรวจคีย์และสูตรที่แถว Payroll ก่อนส่งไปยัง Sheets. งานที่ยืนยันแถวไม่ได้พักเฉพาะรายการ การอ่านสะดุดชั่วคราวรอลองใหม่ตามเวลา. [ขั้นตอนกระทบยอดย้อนหลัง](04_OPERATIONS_TH.md#payroll-sheet-history)
 - ปฏิบัติการและ release: [operations](04_OPERATIONS_TH.md), [release/cutover](08_RELEASE_AND_CUTOVER_PLAN_TH.md), [การทดสอบ](03_TEST_AND_CUTOVER_TH.md)
 - การตรวจตัวประเมินข้อความค่าใช้จ่ายบน Production ใช้ [workflow สำหรับข้อมูลจำลอง](03_TEST_AND_CUTOVER_TH.md#ทดสอบตัวประเมินข้อความค่าใช้จ่ายบน-production) โดยผ่านผู้อนุมัติของ GitHub Environment
 - ระบบ Legacy: [สถานะ Apps Script](06_LEGACY_APPS_SCRIPT_STATUS_TH.md), [แผนปิดตามขั้นตอน](17_LEGACY_APPS_SCRIPT_STAGED_SHUTDOWN_TH.md)

@@ -9,6 +9,7 @@ import { numberEnv } from "../shared/env";
 import {buildExpenseRawSheetValues,buildPersonalUseRawSheetValues} from './raw-projection';
 import {assertLegacyExpensePathAllowed} from './continuous-daily-route';
 import {assertContinuousNoticeActivation} from './continuous-notice-activation';
+import {authorizePayrollSheetWrite,PayrollSheetWriteBlocked} from './payroll-row-preflight';
 export {buildExpenseRawSheetValues,buildPersonalUseRawSheetValues} from './raw-projection';
 const baht=(value:unknown)=>Number(value||0)/100;
 export const GOOGLE_SHEETS_MAX_SERVER_PROCESSING_MS=180*1000;
@@ -27,7 +28,7 @@ export async function deletedExpenseOutboxAbsent(env:Env,job:SheetsSyncJob):Prom
 // The provider mutation has already crossed the boundary. Losing this job
 // lease must not release the workbook or resolve failure evidence.
 export const STABLE_NONFINANCIAL_COMPLETION_UNCERTAIN='STABLE_NONFINANCIAL_COMPLETION_UNCERTAIN';
-export type SheetSyncOutcome="PROCESSED"|"IGNORED"|"BUSY";
+export type SheetSyncOutcome="PROCESSED"|"IGNORED"|"BUSY"|"REVIEW"|"DEFERRED";
 interface PersonalUseProjectionRow extends Record<string,unknown>{version:unknown;sync_lease_owned?:unknown}
 class PersonalUseWriteFenceUnavailableError extends Error{
   constructor(){super("PERSONAL_USE_SHEETS_WRITE_FENCE_UNAVAILABLE");this.name="PersonalUseWriteFenceUnavailableError";}
@@ -93,6 +94,30 @@ async function completeOwnedSheetSyncJob(env:Env,job:SheetsSyncJob,leaseToken:st
   const result=await env.DB.prepare(`UPDATE sync_jobs SET status='COMPLETED',updated_at=?,next_attempt_at=NULL,lease_until=NULL,lease_token=NULL,last_error=NULL WHERE entity_type=? AND entity_key=? AND entity_version=? AND status='PROCESSING' AND lease_token=?`).bind(new Date().toISOString(),job.entityType,job.entityKey,job.entityVersion,leaseToken).run();
   if(requireVerified && (result.success!==true || !Number.isSafeInteger(result.meta?.changes)))throw Error(STABLE_NONFINANCIAL_COMPLETION_UNCERTAIN);
   return Number(result.meta.changes||0)===1;
+}
+async function settleBlockedPayrollWrite(env:Env,job:SheetsSyncJob,leaseToken:string,error:PayrollSheetWriteBlocked,retryAttempt:number):Promise<SheetSyncOutcome>{
+  if(error.reason==="PAYROLL_SHEET_LEASE_LOST")return "BUSY";
+  let delay:number|null=null;
+  if(error.reason==="PAYROLL_SHEET_READ_DEFERRED"){
+    let attempt=retryAttempt;
+    try{
+      const owned=await env.DB.prepare("SELECT attempt_count FROM sync_jobs WHERE entity_type=? AND entity_key=? AND entity_version=? AND status='PROCESSING' AND lease_token=?")
+        .bind(job.entityType,job.entityKey,job.entityVersion,leaseToken).first<{attempt_count:number}>();
+      const persisted=owned?.attempt_count??0;
+      if(Number.isSafeInteger(persisted))attempt=Math.max(attempt,persisted);
+    }catch{/* The exact leased UPDATE still decides whether the job can defer safely. */}
+    delay=queueRetryDelaySeconds(error.cause,attempt,()=>0)??Math.min(1800,SHEET_SYNC_BUSY_RETRY_SECONDS*2**Math.min(6,Math.max(0,attempt-1)));
+  }
+  const nowMs=Date.now(),now=new Date(nowMs).toISOString();
+  const nextAttempt=delay===null?null:new Date(nowMs+delay*1000).toISOString();
+  const result=await env.DB.prepare(`UPDATE sync_jobs SET status=?,updated_at=?,next_attempt_at=?,lease_until=NULL,lease_token=NULL,last_error=?
+    WHERE entity_type=? AND entity_key=? AND entity_version=? AND status='PROCESSING' AND lease_token=? AND lease_until>? RETURNING job_id`)
+    .bind(nextAttempt?"PENDING":"REVIEW",now,nextAttempt,error.reason,job.entityType,job.entityKey,job.entityVersion,leaseToken,now).all<{job_id:string}>();
+  if(result.success!==true||!Array.isArray(result.results)||result.results.length>1||result.results.some(row=>!row?.job_id)){
+    throw Error("PAYROLL_SHEET_JOB_TRANSITION_UNCERTAIN");
+  }
+  if(!result.results.length)return "BUSY";
+  return nextAttempt?"DEFERRED":"REVIEW";
 }
 async function completeOwnedUndispatchedSupersededPersonalUseJob(env:Env,job:SheetsSyncJob,leaseToken:string):Promise<boolean>{
   const result=await env.DB.prepare(`UPDATE sync_jobs SET status='COMPLETED',updated_at=?,next_attempt_at=NULL,lease_until=NULL,lease_token=NULL,last_error=NULL
@@ -182,7 +207,21 @@ export async function syncJob(env:Env,job:SheetsSyncJob,retryAttempt=1):Promise<
   if(job.entityType==='EXPENSE'&&env.CONTINUOUS_PUBLICATION_ENABLED==='true')throw Error('PUBLICATION_LEGACY_DISABLED');
   const legacyCutoverSchema=job.entityType==='EXPENSE'?await assertLegacyExpensePathAllowed(env):undefined;
   if(env.SHEETS_SYNC_ENABLED!=="true")return"IGNORED";
-  const claimNow=new Date().toISOString(),leaseToken=await claimSheetSyncJob(env,job,Date.parse(claimNow),legacyCutoverSchema);if(!leaseToken){if(job.entityType==='EXPENSE')await assertLegacyExpensePathAllowed(env);if(await hasTerminalSheetHold(env,job))return "IGNORED";return job.entityType==="PERSONAL_USE"?personalUseClaimOutcome(env,job,claimNow):"IGNORED";}
+  const payroll=job.entityType==="DAILY_PAYROLL"||job.entityType==="WEEKLY_PAYROLL";
+  const claimNow=new Date().toISOString(),leaseToken=await claimSheetSyncJob(env,job,Date.parse(claimNow),legacyCutoverSchema);
+  if(!leaseToken){
+    if(job.entityType==='EXPENSE')await assertLegacyExpensePathAllowed(env);
+    if(await hasTerminalSheetHold(env,job))return payroll?"DEFERRED":"IGNORED";
+    if(payroll){
+      const existing=await env.DB.prepare("SELECT status FROM sync_jobs WHERE entity_type=? AND entity_key=? AND entity_version=?")
+        .bind(job.entityType,job.entityKey,job.entityVersion).first<{status:string}>();
+      if(existing?.status==="COMPLETED")return "IGNORED";
+      if(existing?.status==="REVIEW")return "REVIEW";
+      if(existing?.status==="PROCESSING")return "BUSY";
+      return "DEFERRED";
+    }
+    return job.entityType==="PERSONAL_USE"?personalUseClaimOutcome(env,job,claimNow):"IGNORED";
+  }
   let personalUse:PersonalUseProjectionRow|null=null,personalUseWriteOutcomeUncertain=false,personalUseAmbiguityLeaseUntil:string|null=null;
   try{
     let sheet="",values:unknown[]=[],expense:Record<string,unknown>|null=null,expenseDocument:PurchaseDetailDocument|null=null,expenseItems:DailyExpenseDocumentItem[]=[],expenseRecord:PurchaseDetailRecord|null=null;
@@ -218,15 +257,15 @@ export async function syncJob(env:Env,job:SheetsSyncJob,retryAttempt=1):Promise<
       if(currentVersion<job.entityVersion)throw new Error(`Personal-use sync version ${job.entityVersion} is ahead of D1 version ${currentVersion}`);
       values=buildPersonalUseRawSheetValues(fenced);
     }
-    const end=columnName(values.length),started=Date.now();try{
-      await batchWriteValues(env,[{range:`'${sheet}'!A${row}:${end}${row}`,values:[values]}],personalUse?async()=>{
+    const rowRange=`A${row}:${columnName(values.length)}${row}`,range=`'${sheet.replace(/'/g,"''")}'!${rowRange}`,started=Date.now();try{
+      await batchWriteValues(env,[{range,values:[values]}],personalUse?async()=>{
         // batchWriteValues invokes this only after OAuth succeeds and immediately
         // before dispatch. If auth outlives the original lease, this CAS fails
         // closed and the stale request is never sent.
         personalUseAmbiguityLeaseUntil=await renewPersonalUseWriteFence(env,job,leaseToken);
         if(!personalUseAmbiguityLeaseUntil)throw new PersonalUseWriteFenceUnavailableError();
         personalUseWriteOutcomeUncertain=true;
-      }:undefined);
+      }:payroll?()=>authorizePayrollSheetWrite(env,job,leaseToken,sheet,row,rowRange,values):undefined);
       personalUseWriteOutcomeUncertain=false;
       if(expense){
         if(String(expense.status)==="CONFIRMED"&&expenseRecord){
@@ -238,6 +277,7 @@ export async function syncJob(env:Env,job:SheetsSyncJob,retryAttempt=1):Promise<
         }
       }
     }catch(error){
+      if(error instanceof PayrollSheetWriteBlocked)return await settleBlockedPayrollWrite(env,job,leaseToken,error,retryAttempt);
       if(error instanceof PersonalUseWriteFenceUnavailableError){
         // No Sheets request was dispatched. Release only this exact token when
         // D1 atomically proves the job is superseded; never touch a reclaimed

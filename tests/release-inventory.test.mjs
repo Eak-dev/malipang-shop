@@ -48,10 +48,11 @@ const successorRawProof='0106_issue348_release_c_raw_proof.sql';
 const successorRawReady='0107_issue348_release_c_raw_ready.sql';
 const successorDetailAdmission='0108_issue348_release_c_detail_admission.sql';
 const successorDetailPause='0109_issue348_release_c_detail_pause.sql';
+const successorDetailLedger='0110_issue348_release_c_detail_ledger.sql';
 const expectedTail=[historicalAudit,scopedRounds,roundOpen,legacyFence,retirement,reservation,writerGrants,failureFence,
-  adoption,dailyIntent,parkedSuccessor,dailyProof,successorAdoption,dailyReady,rawAdmission,rawPause,rawLedger,rawProof,rawReady,detailAdmission,detailPause,detailLedger,detailProof,detailReady,detailContinuation,finalAdmission,finalPause,finalProof,finalClose,successorAfterCompletion,successorPause,successorAdoptionAfterB,successorDailyIntent,successorDailyProof,successorDailyReady,successorRawAdmission,successorRawPause,successorRawLedger,successorRawProof,successorRawReady,successorDetailAdmission,successorDetailPause];
+  adoption,dailyIntent,parkedSuccessor,dailyProof,successorAdoption,dailyReady,rawAdmission,rawPause,rawLedger,rawProof,rawReady,detailAdmission,detailPause,detailLedger,detailProof,detailReady,detailContinuation,finalAdmission,finalPause,finalProof,finalClose,successorAfterCompletion,successorPause,successorAdoptionAfterB,successorDailyIntent,successorDailyProof,successorDailyReady,successorRawAdmission,successorRawPause,successorRawLedger,successorRawProof,successorRawReady,successorDetailAdmission,successorDetailPause,successorDetailLedger];
 
-test('release inventory includes scoped C DETAIL PAUSE and excludes all serial drafts',()=>{
+test('release inventory includes scoped C DETAIL request and excludes all serial drafts',()=>{
   const local=localMigrations();
   const drafts=migrationFiles({draft:true}).filter(file=>file.url.pathname.includes('/migrations-draft/'));
   assert.deepEqual(local.slice(-expectedTail.length),expectedTail);

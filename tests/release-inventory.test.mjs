@@ -40,10 +40,11 @@ const successorPause='0098_issue348_release_c_pause.sql';
 const successorAdoptionAfterB='0099_issue348_release_c_after_b_adoption.sql';
 const successorDailyIntent='0100_issue348_release_c_daily_intent.sql';
 const successorDailyProof='0101_issue348_release_c_daily_proof.sql';
+const successorDailyReady='0102_issue348_release_c_daily_ready.sql';
 const expectedTail=[historicalAudit,scopedRounds,roundOpen,legacyFence,retirement,reservation,writerGrants,failureFence,
-  adoption,dailyIntent,parkedSuccessor,dailyProof,successorAdoption,dailyReady,rawAdmission,rawPause,rawLedger,rawProof,rawReady,detailAdmission,detailPause,detailLedger,detailProof,detailReady,detailContinuation,finalAdmission,finalPause,finalProof,finalClose,successorAfterCompletion,successorPause,successorAdoptionAfterB,successorDailyIntent,successorDailyProof];
+  adoption,dailyIntent,parkedSuccessor,dailyProof,successorAdoption,dailyReady,rawAdmission,rawPause,rawLedger,rawProof,rawReady,detailAdmission,detailPause,detailLedger,detailProof,detailReady,detailContinuation,finalAdmission,finalPause,finalProof,finalClose,successorAfterCompletion,successorPause,successorAdoptionAfterB,successorDailyIntent,successorDailyProof,successorDailyReady];
 
-test('release inventory includes the scoped C DAILY proof and excludes all serial drafts',()=>{
+test('release inventory includes scoped C DAILY READY and excludes all serial drafts',()=>{
   const local=localMigrations();
   const drafts=migrationFiles({draft:true}).filter(file=>file.url.pathname.includes('/migrations-draft/'));
   assert.deepEqual(local.slice(-expectedTail.length),expectedTail);

@@ -230,7 +230,7 @@ function verifyActivationLedger(applied,local,activation){
     '0092_issue348_release_b_detail_continuation.sql','0093_issue348_release_b_final_admission.sql',
     '0094_issue348_release_b_final_pause.sql','0095_issue348_release_b_final_proof.sql','0096_issue348_release_b_final_close.sql',
      '0097_issue348_release_c_after_b.sql','0098_issue348_release_c_pause.sql',
-     '0099_issue348_release_c_after_b_adoption.sql'];
+     '0099_issue348_release_c_after_b_adoption.sql','0100_issue348_release_c_daily_intent.sql'];
   const start=local.indexOf(approvedTail[0]);
   const approvedHead=start>=0&&local.slice(start).every((name,i)=>name===approvedTail[i]);
   if(!approvedHead||applied.length!==local.length||

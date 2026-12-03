@@ -25,10 +25,11 @@ const rawPause='0083_issue348_release_b_raw_pause.sql';
 const rawLedger='0084_issue348_release_b_raw_ledger.sql';
 const rawProof='0085_issue348_release_b_raw_proof.sql';
 const rawReady='0086_issue348_release_b_raw_ready.sql';
+const detailAdmission='0087_issue348_release_b_detail_admission.sql';
 const expectedTail=[historicalAudit,scopedRounds,roundOpen,legacyFence,retirement,reservation,writerGrants,failureFence,
-  adoption,dailyIntent,parkedSuccessor,dailyProof,successorAdoption,dailyReady,rawAdmission,rawPause,rawLedger,rawProof,rawReady];
+  adoption,dailyIntent,parkedSuccessor,dailyProof,successorAdoption,dailyReady,rawAdmission,rawPause,rawLedger,rawProof,rawReady,detailAdmission];
 
-test('release inventory ends at the scoped B RAW Ready and excludes all serial drafts',()=>{
+test('release inventory ends at the first scoped B DETAIL admission and excludes all serial drafts',()=>{
   const local=localMigrations();
   const drafts=migrationFiles({draft:true}).filter(file=>file.url.pathname.includes('/migrations-draft/'));
   assert.deepEqual(local.slice(-expectedTail.length),expectedTail);

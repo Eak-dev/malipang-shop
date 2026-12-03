@@ -1864,3 +1864,22 @@ test('release B DETAIL admission keeps history without returning a lease after p
   assert.equal((await h.history()).outcome,'ADMISSION_RECORDED');
   assert.equal((await h.admit()).outcome,'UNVERIFIED');
 });
+
+test('release B DETAIL history checks the stored plan against its digest',async t=>{
+  const h=await setupDetailAdmission(t);
+  assert.equal((await h.admit()).outcome,'FINAL_RECORDED');
+  const expected=await h.history();
+  assert.equal(expected.outcome,'ADMISSION_RECORDED');
+  const reads=h.reads();
+  const prepare=h.db.prepare;
+  h.db.prepare=function(sql){
+    const statement=prepare.call(this,sql);
+    if(sql.includes('p.plan_digest AS planDigest')){
+      const first=statement.first.bind(statement);
+      statement.first=async()=>({...await first(),planDigest:'0'.repeat(64)});
+    }
+    return statement;
+  };
+  assert.deepEqual(await h.history(),{outcome:'UNVERIFIED'});
+  assert.equal(h.reads(),reads);
+});

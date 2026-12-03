@@ -23,6 +23,7 @@ type Scope = {
   ledger_before_rows:number; ledger_write_mode:'APPEND'|'REPLACE';
 };
 type History = {nextStage:'DETAIL'|'FINAL'; itemCount:number; itemId:string|null; planDigest:string};
+type HistoryRow = History & {planJson:string; sourceRevision:number; sourceDigest:string};
 type Current = {next_stage:'DETAIL'|'FINAL'; first_item_id:string|null; detail_operation_token:string|null; detail_lease_token:string|null};
 
 const unverified={outcome:'UNVERIFIED'} as const;
@@ -52,14 +53,29 @@ export function releaseBDetailAdmissionReaderDigest(email:string) {
   return hash(['MP348_RELEASE_B_DETAIL_ADMISSION_READER_V1',email]);
 }
 
+export function releaseBDetailPlanDigest(book:string,roundId:string,readyDigest:string,sourceRevision:number,
+  sourceDigest:string,ordered:readonly string[]) {
+  return hash(['MP348_RELEASE_B_DETAIL_PLAN_V1',book,roundId,readyDigest,sourceRevision,sourceDigest,ordered]);
+}
+
 /** Historical plan metadata carries no permission to take over the lease. */
 export async function readReleaseBDetailAdmission(env:Env,selection:Selection) {
   const key=selectionKey(selection),{DB:db,GOOGLE_SPREADSHEET_ID:book}=env;
   if (!key||!book) return unverified;
   try {
-    const row=await db.prepare(`SELECT p.next_stage AS nextStage,p.item_count AS itemCount,p.first_item_id AS itemId,p.plan_digest AS planDigest
-      FROM serial_pilot_release_b_detail_admission_intents p WHERE ${historicalKey}`).bind(book,...key).first<History>();
-    return row&&env.DB===db&&env.GOOGLE_SPREADSHEET_ID===book?{outcome:'ADMISSION_RECORDED',...row} as const:unverified;
+    const row=await db.prepare(`SELECT p.next_stage AS nextStage,p.item_count AS itemCount,p.first_item_id AS itemId,
+      p.plan_digest AS planDigest,p.plan_json AS planJson,p.source_revision AS sourceRevision,p.source_digest AS sourceDigest
+      FROM serial_pilot_release_b_detail_admission_intents p WHERE ${historicalKey}`).bind(book,...key).first<HistoryRow>();
+    if (!row||!Number.isSafeInteger(row.sourceRevision)||row.sourceRevision<0||!digest.test(row.sourceDigest)) return unverified;
+    const {nextStage,itemCount,itemId,planDigest,planJson,sourceRevision,sourceDigest}=row;
+    const ordered:unknown=JSON.parse(planJson);
+    if (!Array.isArray(ordered)||ordered.length!==itemCount||ordered.length>500||
+        !ordered.every(value=>typeof value==='string'&&/^item_[A-Za-z0-9_-]{1,128}$/.test(value))||
+        new Set(ordered).size!==itemCount||JSON.stringify(ordered)!==planJson||
+        (ordered[0]??null)!==itemId||nextStage!==(itemCount===0?'FINAL':'DETAIL')||
+        await releaseBDetailPlanDigest(book,key[0],key[3],sourceRevision,sourceDigest,ordered)!==planDigest||
+        env.DB!==db||env.GOOGLE_SPREADSHEET_ID!==book) return unverified;
+    return {outcome:'ADMISSION_RECORDED',nextStage,itemCount,itemId,planDigest} as const;
   } catch {
     return unverified;
   }
@@ -91,8 +107,7 @@ export async function admitReleaseBDetail(env:DetailEnv,job:SheetsSyncJob,select
     const source=await readSource();
     if (!source||source.revision!==scope.source_revision||source.digest!==scope.source_digest||!stable()) return unverified;
     const ordered=planStableExpenseProjections(source).details.map(item=>item.itemId);
-    const plan=JSON.stringify(ordered),planDigest=await hash(['MP348_RELEASE_B_DETAIL_PLAN_V1',book,roundId,
-      readyDigest,source.revision,source.digest,ordered]);
+    const plan=JSON.stringify(ordered),planDigest=await releaseBDetailPlanDigest(book,roundId,readyDigest,source.revision,source.digest,ordered);
     const allow=async()=>stable()&&(await db.prepare(`SELECT 1 AS ok ${authority} ${observed}`)
       .bind(...witnessed).first<{ok:number}>())?.ok===1&&stable();
     if (!await allow()) return unverified;
@@ -132,6 +147,7 @@ export async function admitReleaseBDetail(env:DetailEnv,job:SheetsSyncJob,select
       FROM serial_pilot_release_b_detail_admission_intents p JOIN serial_pilot_release_b_detail_admission_grants g
         ON g.grant_digest=p.detail_admission_grant_digest AND g.round_id=p.round_id
       WHERE ${historicalKey} AND p.detail_admission_token=? AND p.plan_digest=? AND p.plan_json=?
+        AND p.source_revision=? AND p.source_digest=?
         AND g.worker_version=? AND g.reader_digest=? AND g.revoked_at IS NULL AND g.expires_at>${now}
         AND p.posting_month=strftime('%Y-%m','now','+7 hours')
         AND EXISTS(SELECT 1 FROM stable_source_revision rev WHERE rev.singleton=1 AND rev.revision=p.source_revision)
@@ -160,7 +176,7 @@ export async function admitReleaseBDetail(env:DetailEnv,job:SheetsSyncJob,select
             AND o.state='VERIFIED' AND o.admitted_at=p.raw_admitted_at AND o.verified_at=p.detail_admitted_at)
           AND EXISTS(SELECT 1 FROM stable_recovery_operations o WHERE o.epoch_id=p.epoch_id AND o.operation_token=p.detail_operation_token
             AND o.state='ADMITTED' AND o.admitted_at=p.detail_admitted_at AND o.verified_at IS NULL)))`)
-      .bind(book,...key,token,planDigest,plan,version,reader,operation,lease).first<Current>();
+      .bind(book,...key,token,planDigest,plan,source.revision,source.digest,version,reader,operation,lease).first<Current>();
     if (!saved||!stable()) return unverified;
     if (saved.next_stage==='FINAL'&&!hasItems) return {outcome:'FINAL_RECORDED',nextStage:'FINAL'} as const;
     return saved.next_stage==='DETAIL'&&saved.first_item_id===ordered[0]&&operation&&lease

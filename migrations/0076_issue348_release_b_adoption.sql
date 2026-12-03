@@ -71,7 +71,10 @@ BEGIN SELECT RAISE(ABORT,'release B adoption retained'); END;
 DROP TRIGGER IF EXISTS serial_pilot_release_b_provider_fence;
 CREATE TRIGGER serial_pilot_release_b_provider_fence
 BEFORE INSERT ON stable_recovery_operations
-WHEN EXISTS(SELECT 1 FROM serial_pilot_release_b_reservations WHERE epoch_id=NEW.epoch_id OR claim_token=NEW.operation_token)
+WHEN EXISTS(SELECT 1 FROM serial_pilot_release_b_reservations b
+  WHERE b.epoch_id=NEW.epoch_id OR b.claim_token=NEW.operation_token
+    OR EXISTS(SELECT 1 FROM stable_recovery_operations o WHERE o.rowid=NEW.rowid
+      AND (o.epoch_id=b.epoch_id OR o.operation_token=b.claim_token)))
  AND NOT (NEW.state='ADMITTED' AND NEW.verified_at IS NULL
   AND NOT EXISTS(SELECT 1 FROM stable_recovery_operations o WHERE o.rowid=NEW.rowid OR o.operation_token=NEW.operation_token)
   AND EXISTS(SELECT 1 FROM serial_pilot_release_b_reservations b
@@ -112,7 +115,9 @@ BEGIN SELECT RAISE(ABORT,'release B provider journal fenced'); END;
 CREATE TRIGGER IF NOT EXISTS serial_pilot_release_b_adoption_no_operation_update
 BEFORE UPDATE ON stable_recovery_operations
 WHEN EXISTS(SELECT 1 FROM serial_pilot_release_b_reservations b
-  WHERE b.claim_token IN (OLD.operation_token,NEW.operation_token) OR b.epoch_id IN (OLD.epoch_id,NEW.epoch_id))
+  WHERE b.claim_token IN (OLD.operation_token,NEW.operation_token) OR b.epoch_id IN (OLD.epoch_id,NEW.epoch_id)
+    OR EXISTS(SELECT 1 FROM stable_recovery_operations o WHERE o.rowid=NEW.rowid
+      AND (o.epoch_id=b.epoch_id OR o.operation_token=b.claim_token)))
 BEGIN SELECT RAISE(ABORT,'release B provider operation fenced'); END;
 
 CREATE VIEW IF NOT EXISTS serial_pilot_release_b_adoption_integrity AS

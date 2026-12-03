@@ -110,10 +110,11 @@ function fixture(t) {
   return h;
 }
 
-function mockPause(t, { move = false, driftStamp = false, wrongRaw = false } = {}) {
+function mockPause(t, { move = false, driftStamp = false, wrongRaw = false, afterFirstRead } = {}) {
   const oauth = require('../dist/sheets/google-auth.js');
   const auth = t.mock.method(oauth, 'createGoogleOAuthLease', async env =>
     new oauth.GoogleOAuthLease('synthetic-oauth-token',email,'synthetic-key','book',Date.now()+300000,Date.now()+60000));
+  let reads = 0;
   const fetch = t.mock.method(globalThis, 'fetch', async (input, init) => {
     assert.equal(init.method ?? 'GET','GET');
     const url = new URL(input);
@@ -131,6 +132,7 @@ function mockPause(t, { move = false, driftStamp = false, wrongRaw = false } = {
     const others = metadata ? ['draft','raw_new','detail_new'].map((title,index) => ({
       properties:{sheetId:wrongRaw&&title==='raw_new' ? 99 : index+2,title,gridProperties:{rowCount:20,columnCount:29}},
     })) : [];
+    if (++reads===1) afterFirstRead?.();
     return Response.json({spreadsheetId:'book',sheets:[sheet,...others],namedRanges});
   });
   return { auth, fetch };
@@ -143,6 +145,7 @@ test('release B adoption inherits the pause and admits only one exact first leas
   const outcomes = await Promise.all([adoptReleaseB(h.env,job),adoptReleaseB(h.env,job)]);
   const adopted = outcomes.filter(result => result.outcome === 'ADOPTED');
   assert.equal(adopted.length,1,JSON.stringify(outcomes));
+  assert.deepEqual(outcomes.find(result => result.outcome!=='ADOPTED'),{outcome:'UNVERIFIED'});
   const saved = h.sqlite.prepare('SELECT * FROM serial_pilot_release_b_adoptions').get();
   assert.equal(saved.lease_token,adopted[0].leaseToken);
   const paused = h.sqlite.prepare("SELECT notice_stamp,notice_identity,phase FROM stable_workbook_claims WHERE operation_token=?").get(claim);
@@ -170,11 +173,31 @@ test('release B leaves original holds after pause, tab, writer or source drift',
       if (mode==='writer') h.env.GOOGLE_SERVICE_ACCOUNT_EMAIL='other@synthetic-book.iam.gserviceaccount.com';
       if (mode==='revision') h.sqlite.exec('UPDATE stable_source_revision SET revision=revision+1');
       const { adoptReleaseB } = require('../dist/sheets/release-b-adoption.js');
-      assert.deepEqual(await adoptReleaseB(h.env,job),{outcome:'HELD'});
+      assert.deepEqual(await adoptReleaseB(h.env,job),{outcome:'UNVERIFIED'});
       assertUnadopted(h.sqlite);
       assert.equal(h.sqlite.prepare('SELECT count(*) AS n FROM stable_sheet_pacing').get().n,0);
       assert.equal(provider.auth.mock.callCount(),Number(!['writer','revision'].includes(mode)));
       assert.equal(h.queue.length,0);
+    });
+  }
+});
+
+test('release B fails closed before any adoption attempt on activation or competing-mode drift', async t => {
+  for (const [flag,value] of [
+    ['STABLE_CANCELLATION_PREIMAGE_ENABLED','false'],
+    ['CONTINUOUS_NORMAL_QUEUE_PILOT_ENABLED','true'],
+  ]) {
+    await t.test(flag,async t => {
+      const h = fixture(t);
+      const provider = mockPause(t,{afterFirstRead: () => { h.env[flag]=value; }});
+      let submissions = 0;
+      h.DB.batch = async () => { submissions++; throw Error('submission after profile drift'); };
+      const { adoptReleaseB } = require('../dist/sheets/release-b-adoption.js');
+      assert.deepEqual(await adoptReleaseB(h.env,job),{outcome:'UNVERIFIED'});
+      assert.equal(provider.fetch.mock.callCount(),1);
+      assert.equal(submissions,0);
+      assertUnadopted(h.sqlite);
+      assert.equal(h.sqlite.prepare('SELECT count(*) AS n FROM stable_sheet_pacing').get().n,0);
     });
   }
 });
@@ -216,9 +239,40 @@ test('release B leaves a committed receipt for reconciliation if the grant is re
   assert.deepEqual(await adoptReleaseB(h.env,job),{outcome:'UNVERIFIED'});
   const retained = h.sqlite.prepare('SELECT lease_token FROM serial_pilot_release_b_adoptions').get();
   assert.ok(retained.lease_token);
-  assert.deepEqual(await adoptReleaseB(h.env,job),{outcome:'HELD'});
+  assert.deepEqual(await adoptReleaseB(h.env,job),{outcome:'UNVERIFIED'});
   assert.equal(h.sqlite.prepare('SELECT lease_token FROM sync_jobs WHERE job_id=?').get(jobId).lease_token,retained.lease_token);
   assert.equal(h.sqlite.prepare('SELECT count(*) AS n FROM stable_projection_writes WHERE entity_id=?').get(job.entityKey).n,0);
+});
+
+test('release B retains the same committed receipt when profile drifts before ACK recovery', async t => {
+  const h = fixture(t);
+  const provider = mockPause(t);
+  const { adoptReleaseB } = require('../dist/sheets/release-b-adoption.js');
+  const batch = h.DB.batch;
+  let submissions = 0;
+  h.DB.batch = async function(statements) {
+    submissions++;
+    await batch.call(this,statements);
+    h.env.CONTINUOUS_NORMAL_QUEUE_PILOT_ENABLED='true';
+    throw Error('synthetic committed D1 response lost');
+  };
+  assert.deepEqual(await adoptReleaseB(h.env,job),{outcome:'UNVERIFIED'});
+  const retained = h.sqlite.prepare('SELECT lease_token FROM serial_pilot_release_b_adoptions').get();
+  assert.ok(retained.lease_token);
+  assert.deepEqual(await adoptReleaseB(h.env,job),{outcome:'UNVERIFIED'});
+  assert.equal(submissions,1);
+  assert.equal(provider.fetch.mock.callCount(),3);
+  assert.equal(h.sqlite.prepare('SELECT lease_token FROM sync_jobs WHERE job_id=?').get(jobId).lease_token,retained.lease_token);
+});
+
+test('release B treats an unreadable activation row as unverified without an adoption attempt', async t => {
+  const h = fixture(t);
+  const provider = mockPause(t);
+  h.DB.prepare = () => { throw Error('synthetic D1 read unavailable'); };
+  const { adoptReleaseB } = require('../dist/sheets/release-b-adoption.js');
+  assert.deepEqual(await adoptReleaseB(h.env,job),{outcome:'UNVERIFIED'});
+  assert.equal(provider.fetch.mock.callCount(),0);
+  assertUnadopted(h.sqlite);
 });
 
 test('release B adoption cannot take ownership of an earlier bare first lease', async t => {
@@ -228,11 +282,35 @@ test('release B adoption cannot take ownership of an earlier bare first lease', 
   const { adoptReleaseB } = require('../dist/sheets/release-b-adoption.js');
   const first = await acquireReleaseBFirstLease(h.env,job);
   assert.ok(first);
-  assert.deepEqual(await adoptReleaseB(h.env,job),{outcome:'HELD'});
+  assert.deepEqual(await adoptReleaseB(h.env,job),{outcome:'UNVERIFIED'});
   assert.equal(provider.fetch.mock.callCount(),0);
   assert.equal(h.sqlite.prepare("SELECT lease_token FROM sync_jobs WHERE job_id=?").get(jobId).lease_token,first);
   assert.equal(h.sqlite.prepare('SELECT count(*) AS n FROM serial_pilot_release_b_adoptions').get().n,0);
   assert.equal(h.sqlite.prepare('SELECT count(*) AS n FROM stable_recovery_operations').get().n,0);
+});
+
+const legacyEpoch = "INSERT INTO stable_recovery_epochs VALUES('normal_pilot296_old','legacy-book','ARMED','EXPENSE','unscoped',1,'now','now')";
+const legacyAdmission = "INSERT INTO stable_recovery_operations VALUES('legacy-op','normal_pilot296_old','ADMITTED','now',NULL)";
+const replaceAdmission = `INSERT OR REPLACE INTO stable_recovery_operations(rowid,operation_token,epoch_id,state,admitted_at)
+  VALUES((SELECT rowid FROM stable_recovery_operations WHERE operation_token=?),'other-op','normal_pilot296_old','ADMITTED','now')`;
+const replaceAdmissionByUpdate = `UPDATE OR REPLACE stable_recovery_operations SET
+  rowid=(SELECT rowid FROM stable_recovery_operations WHERE operation_token=?),state='VERIFIED',verified_at='now'
+  WHERE operation_token='legacy-op'`;
+
+test('release B scoped admission prevents SQLite rowid replacement through an unrelated epoch', async t => {
+  const h = fixture(t);
+  mockPause(t);
+  const { adoptReleaseB } = require('../dist/sheets/release-b-adoption.js');
+  assert.equal((await adoptReleaseB(h.env,job)).outcome,'ADOPTED');
+  h.sqlite.exec('PRAGMA recursive_triggers=OFF');
+  assert.equal(h.sqlite.prepare('PRAGMA recursive_triggers').get().recursive_triggers,0);
+  h.sqlite.exec(legacyEpoch);
+  assert.throws(() => h.sqlite.prepare(replaceAdmission).run(claim),/release B provider operation fenced/);
+  h.sqlite.exec(legacyAdmission);
+  assert.throws(() => h.sqlite.prepare(replaceAdmissionByUpdate).run(claim),/release B provider operation fenced/);
+  assert.equal(h.sqlite.prepare("SELECT state FROM stable_recovery_operations WHERE operation_token=?").get(claim).state,'ADMITTED');
+  h.sqlite.exec("UPDATE stable_recovery_operations SET state='VERIFIED',verified_at='now' WHERE operation_token='legacy-op'");
+  assert.equal(h.sqlite.prepare("SELECT state FROM stable_recovery_operations WHERE operation_token='legacy-op'").get().state,'VERIFIED');
 });
 
 async function workerdFixture(t,sql) {
@@ -280,7 +358,6 @@ test('Workerd commits adoption once after lost ACK and rejects old worker lease 
   assert.ifError(unexpectedBatchError);
   assert.equal(adopted.outcome,'ADOPTED');
   assert.equal(lost,1);
-  assert.deepEqual(await adoptReleaseB(h.env,job),{outcome:'HELD'});
   assert.equal((await db.prepare('SELECT lease_token FROM serial_pilot_release_b_adoptions').first()).lease_token,adopted.leaseToken);
   assert.equal(await claimSheetSyncJob(legacy,job,Date.now()+16*60000),null);
   await assert.rejects(db.prepare("UPDATE stable_workbook_claims SET phase='PILOT_ADOPTED' WHERE operation_token=?").bind(claim).run(),
@@ -295,10 +372,15 @@ test('Workerd commits adoption once after lost ACK and rejects old worker lease 
 
   // An unrelated ordinary lease and the legacy #296 operation state remain usable.
   assert.ok(await claimSheetSyncJob(legacy,{...job,entityKey:'unscoped',traceId:'old-trace'}));
-  await db.prepare("INSERT INTO stable_recovery_epochs VALUES('normal_pilot296_old','legacy-book','ARMED','EXPENSE','unscoped',1,'now','now')").run();
-  await db.prepare("INSERT INTO stable_recovery_operations VALUES('legacy-op','normal_pilot296_old','ADMITTED','now',NULL)").run();
+  await db.prepare(legacyEpoch).run();
+  await assert.rejects(db.prepare(replaceAdmission).bind(claim).run(),/release B provider operation fenced/);
+  await db.prepare(legacyAdmission).run();
+  await assert.rejects(db.prepare(replaceAdmissionByUpdate).bind(claim).run(),/release B provider operation fenced/);
+  assert.equal((await db.prepare("SELECT state FROM stable_recovery_operations WHERE operation_token=?").bind(claim).first()).state,'ADMITTED');
   await db.prepare("UPDATE stable_recovery_operations SET state='VERIFIED',verified_at='now' WHERE operation_token='legacy-op'").run();
   assert.equal((await db.prepare("SELECT state FROM stable_recovery_operations WHERE operation_token='legacy-op'").first()).state,'VERIFIED');
   assert.equal(h.queue.length,0);
   assert.equal(provider.fetch.mock.callCount(),3);
+  assert.deepEqual(await adoptReleaseB(h.env,job),{outcome:'UNVERIFIED'});
+  assert.equal(lost,1);
 });

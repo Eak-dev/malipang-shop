@@ -3316,7 +3316,7 @@ async function setupFinalProof(t,{workerd=false,detail,pausedFinal}={}) {
   const tabs=properties.map(([title,sheetId,rowCount,columnCount])=>({properties:{title,sheetId,
     gridProperties:{rowCount,columnCount,frozenRowCount:2}}}));
   const column=letters=>[...letters].reduce((n,ch)=>n*26+ch.charCodeAt(0)-64,0);
-  let reads=0,posts=0,captures=0,drift,driftAt,closeTransport,cDailyFormat,groupedPauseDrift=0,noticeCarrierDrift=0;
+  let reads=0,posts=0,captures=0,drift,driftAt,closeTransport,cDailyFormat,groupedPauseDrift=0,noticeCarrierDrift=0,onFinalNotice;
   h.mockReportHealth.mock.restore();
   globalThis.fetch.mock.mockImplementation(async(input,init)=>{
     const url=new URL(input),ranges=url.searchParams.getAll('ranges'),render=url.searchParams.get('valueRenderOption');
@@ -3359,7 +3359,8 @@ async function setupFinalProof(t,{workerd=false,detail,pausedFinal}={}) {
         cDailyFormat={row:d.target_row,values:update.rows[0].values.slice(4,21).map(cell=>({userEnteredFormat:cell.userEnteredFormat}))};
         throw new TypeError('synthetic committed C DAILY reply lost');
       }
-      const tables=closeTransport.stage==='C_READY'?'serial_pilot_release_c_daily_ready':
+      const tables=closeTransport.stage==='C_RAW_PAUSE'?'serial_pilot_release_c_raw_pause':
+        closeTransport.stage==='C_READY'?'serial_pilot_release_c_daily_ready':
         closeTransport.stage==='C'?'serial_pilot_release_c_pause':'serial_pilot_release_b_final_close';
       const a=await h.read(`SELECT request_body FROM ${tables}_attempts`);
       assert.equal(init.body,a.request_body);
@@ -3393,9 +3394,7 @@ async function setupFinalProof(t,{workerd=false,detail,pausedFinal}={}) {
       return Response.json({spreadsheetId:'book',valueRanges});
     }
     assert.equal(url.pathname,'/v4/spreadsheets/book');
-    if(noticeCarrierDrift>0&&ranges.includes('MLP_DAILY_STATUS')&&--noticeCarrierDrift===0){
-      h.daily.formula[cDailyFormat.row-1][24]=null;
-    }
+    if(noticeCarrierDrift>0&&ranges.includes('MLP_DAILY_STATUS')&&--noticeCarrierDrift===0)onFinalNotice();
     if(cDailyFormat&&ranges[0]===`'${p.daily_sheet_name}'!E${cDailyFormat.row}:U${cDailyFormat.row}`){
       return Response.json({sheets:[{...tabs[1],data:[{startRow:cDailyFormat.row-1,startColumn:4,rowData:[{values:cDailyFormat.values}]}]}]});
     }
@@ -3408,7 +3407,27 @@ async function setupFinalProof(t,{workerd=false,detail,pausedFinal}={}) {
   return {...h,manifest:manifest.projection_manifest,reads:()=>reads,posts:()=>posts,captures:()=>captures,
     driftLate:kind=>{drift=kind;driftAt=captures+2;},
     configureClose:options=>{closeTransport=options;},
-    driftCarrierOnFinalCNotice:()=>{noticeCarrierDrift=2;},
+    driftCarrierOnFinalCNotice:()=>{noticeCarrierDrift=2;onFinalNotice=()=>{h.daily.formula[cDailyFormat.row-1][24]=null;};},
+    atFinalCNotice:action=>{noticeCarrierDrift=2;onFinalNotice=action;},
+    addReportedCRaw:()=>{
+      const rawIds=matrix['V52_EXPENSE_RAW_ALL'].effective;
+      rawIds.push(['exp_c']);
+      return ()=>rawIds.pop();
+    },
+    addUnexpectedCRaw:()=>{
+      const {decodeLedgerCarrier,encodeLedgerCarrier,ledgerCarrierDisplay}=require('../dist/sheets/atomic-expense-ledger-template.js');
+      const slot=raw.formula.findIndex(row=>decodeLedgerCarrier(row[25])?.expenseId==='exp_b');
+      assert.ok(slot>0);
+      const original=[raw.formula[slot],raw.effective[slot]];
+      const row=decodeLedgerCarrier(original[0][25]),values=[...row.values];
+      values[0]='exp_c';
+      const successor={...row,expenseId:'exp_c',values},encoded=encodeLedgerCarrier(successor);
+      raw.formula[slot]=[...original[0]];
+      raw.effective[slot]=[...original[1]];
+      for(const [index,value] of ledgerCarrierDisplay(successor).entries())raw.effective[slot][index]=value;
+      raw.formula[slot][25]=raw.effective[slot][25]=encoded;
+      return ()=>{[raw.formula[slot],raw.effective[slot]]=original;};
+    },
     driftGroupedCPause:()=>{groupedPauseDrift=2;},
     groupedCPauseDrifted:()=>matrix[p.notice_sheet_name].formula[0][2]!==statusPair[1],
     changeNoticeStamp:stamp=>{
@@ -4641,4 +4660,172 @@ test('release C RAW admission keeps the old sentinel on wrong READY, invalid pac
   assert.deepEqual(await h.pacing(),h.pacingWitness);
   assert.equal(await h.read('SELECT receipt_digest FROM serial_pilot_release_c_raw_admissions'),null);
   assert.equal(h.posts(),posts);
+});
+
+test('release C RAW PAUSE installs an independently checked release schema',t=>{
+  const h=releaseBFixture(t);
+  assert.equal(h.sqlite.prepare('SELECT verified FROM serial_pilot_release_c_raw_pause_integrity').get()?.verified,1);
+  assert.equal(h.sqlite.prepare('SELECT count(*) AS count FROM serial_pilot_release_c_raw_pause_results').get().count,0);
+});
+
+async function setupCRawPause(t,{detail,workerd=false,partial=false}={}){
+  const h=await setupCRawAdmission(t,{detail,workerd});
+  await assertCRawAdmitted(h,await h.run());
+  await h.revoke();
+  const p=await h.read('SELECT * FROM serial_pilot_release_c_raw_initial');
+  const {transitionReleaseCRawPause,readReleaseCRawPause,releaseCRawPauseReaderDigest}=require('../dist/sheets/release-c-raw-pause.js');
+  const {InvocationBindingBudget}=require('../dist/sheets/invocation-binding-budget.js');
+  const writer='78884422-2222-4222-8222-222222222222',observer='79994422-2222-4222-8222-222222222222';
+  const writerGrant='a1'.repeat(32),readerGrant='a2'.repeat(32),fence='cd'.repeat(32);
+  const sqlNow="strftime('%Y-%m-%dT%H:%M:%fZ','now')";
+  if(!workerd){
+    const stamp=await h.read("SELECT strftime('%Y-%m-%d %H:%M:%S','now','+7 hours') AS stamp");
+    h.setFinalNoticeClock(stamp.stamp);
+  }
+  h.env.CF_VERSION_METADATA={id:writer};
+  h.env.ISSUE348_ROUND_C_RAW_PAUSE_ENABLED='true';
+  const issue=async(mode,grant,version,attempt=null)=>h.db.prepare(`INSERT INTO serial_pilot_release_c_raw_pause_grants
+    (grant_digest,round_id,raw_receipt_digest,raw_operation_token,raw_lease_token,worker_version,reader_digest,external_fence_digest,
+     mode,observer_attempt_token,approved_at,expires_at)
+    VALUES(?,?,?,?,?,?,?,?,?,?,${sqlNow},strftime('%Y-%m-%dT%H:%M:%fZ','now','+3 minutes'))`)
+    .bind(grant,round,p.raw_receipt_digest,p.raw_operation_token,p.raw_lease_token,version,await releaseCRawPauseReaderDigest(email,mode),
+      fence,mode,attempt).run();
+  const revoke=(grant=writerGrant)=>h.db.prepare(`UPDATE serial_pilot_release_c_raw_pause_grants SET revoked_at=${sqlNow} WHERE grant_digest=?`).bind(grant).run();
+  await issue('DISPATCH',writerGrant,writer);
+  h.configureClose({stage:'C_RAW_PAUSE',partial});
+  const chooseObserver=async()=>{
+    const original=await h.read('SELECT attempt_token FROM serial_pilot_release_c_raw_pause_spent');
+    await revoke();
+    h.env.CF_VERSION_METADATA={id:observer};
+    await issue('OBSERVE',readerGrant,observer,original.attempt_token);
+  };
+  const cJob={kind:'SHEETS_SYNC',entityType:'EXPENSE',entityKey:'exp_c',entityVersion:1,traceId:'trace-c'};
+  const selection={roundId:round,cJobId:successorJobId,rawReceiptDigest:p.raw_receipt_digest,
+    operationToken:p.raw_operation_token,leaseToken:p.raw_lease_token,externalFenceDigest:fence};
+  const run=(mode,overrides={},env=h.env)=>transitionReleaseCRawPause(env,cJob,
+    {...selection,grantDigest:mode==='DISPATCH'?writerGrant:readerGrant,...overrides},mode);
+  const metered=async mode=>{
+    const budget=new InvocationBindingBudget({d1:50,queue:1});
+    const result=await run(mode,{}, {...h.env,DB:budget.wrapD1(h.env.DB)});
+    return {result,budget:budget.snapshot()};
+  };
+  return {...h,p,issue,revoke,chooseObserver,run,metered,writer,observer,writerGrant,readerGrant,readRawAdmission:h.history,
+    beforePause:await h.state(),paceBeforePause:await h.pacing(),
+    history:(grantDigest=writerGrant)=>readReleaseCRawPause(h.env,{...selection,grantDigest},h.env.CF_VERSION_METADATA.id)};
+}
+
+function interceptCRawPause(db,suffix,hook){
+  return {
+    prepare(sql){
+      const statement=db.prepare(sql);
+      if(!sql.startsWith(`INSERT INTO serial_pilot_release_c_raw_pause_${suffix}`))return statement;
+      return {bind(...args){
+        const target=statement.bind(...args);
+        return {first:(...fields)=>hook(()=>target.first(...fields))};
+      }};
+    },
+    batch:statements=>db.batch(statements),
+  };
+}
+
+async function assertCRawPauseAttached(h,result){
+  assert.equal(result.outcome,'C_RAW_PAUSE_RECORDED');
+  assert.equal(result.stage,'EXPENSE_RAW');
+  const row=await h.read('SELECT * FROM serial_pilot_release_c_raw_pause_attached');
+  assert.equal(row.raw_pause_digest,result.pauseDigest);
+  assert.equal(row.raw_receipt_digest,h.p.raw_receipt_digest);
+  assert.equal(row.raw_operation_token,h.p.raw_operation_token);
+  assert.equal(row.raw_lease_token,h.p.raw_lease_token);
+  const [jobState,claimState,...others]=await h.state();
+  assert.deepEqual(jobState,h.beforePause[0]);
+  assert.deepEqual({...claimState},{...h.beforePause[1],notice_stamp:row.raw_pause_stamp,
+    notice_identity:row.origin_notice_identity,updated_at:row.raw_pause_verified_at});
+  assert.deepEqual(others,h.beforePause.slice(2));
+  const op=await h.read('SELECT * FROM stable_recovery_operations WHERE operation_token=?',row.raw_operation_token);
+  assert.equal(op.state,'ADMITTED');
+  assert.equal(op.verified_at,null);
+  assert.deepEqual(await h.pacing(),h.paceBeforePause);
+  assert.equal(await h.read("SELECT entity_id FROM stable_projection_writes WHERE entity_id='exp_c' AND projection<>'DAILY'"),null);
+  assert.equal(h.queue.length,0);
+}
+
+test('release C RAW PAUSE attaches once after exact late proof and a replacement observer',async t=>{
+  const h=await setupCRawPause(t),posts=h.posts();
+  await assert.rejects(h.issue('DISPATCH','44'.repeat(32),h.observer),/RAW PAUSE grant unverified/);
+  h.changeNoticeStamp(h.p.c_pause_stamp);
+  assert.deepEqual(await h.run('DISPATCH'),{outcome:'RECONCILE'});
+  assert.equal(await h.read('SELECT attempt_token FROM serial_pilot_release_c_raw_pause_attempts'),null);
+  h.changeNoticeStamp(h.p.c_ready_stamp);
+  const sends=await Promise.all([h.metered('DISPATCH'),h.metered('DISPATCH')]);
+  assert.ok(sends.every(({result})=>result.outcome==='RECONCILE'));
+  assert.equal(h.posts(),posts+1);
+  assert.deepEqual(await h.state(),h.beforePause);
+  await h.chooseObserver();
+  const undo=h.addUnexpectedCRaw();
+  assert.deepEqual(await h.run('OBSERVE'),{outcome:'RECONCILE'});
+  undo();
+  const undoReport=h.addReportedCRaw();
+  assert.deepEqual(await h.run('OBSERVE'),{outcome:'RECONCILE'});
+  undoReport();
+  let undoLateRaw;
+  h.atFinalCNotice(()=>{undoLateRaw=h.addUnexpectedCRaw();});
+  assert.deepEqual(await h.run('OBSERVE'),{outcome:'RECONCILE'});
+  assert.equal(typeof undoLateRaw,'function');
+  undoLateRaw();
+  const cells=h.daily.formula[h.p.target_row-1],original=cells[24];
+  h.driftCarrierOnFinalCNotice();
+  assert.deepEqual(await h.run('OBSERVE'),{outcome:'RECONCILE'});
+  assert.equal(cells[24],null);
+  cells[24]=original;
+  assert.equal(await h.read('SELECT pause_digest FROM serial_pilot_release_c_raw_pause_results'),null);
+  assert.deepEqual(await h.state(),h.beforePause);
+  let lost=false;
+  h.env.DB=interceptCRawPause(h.db,'results',async apply=>{
+    assert.ok(await apply());
+    lost=true;
+    throw Error('synthetic RAW PAUSE attach committed but reply lost');
+  });
+  const {result,budget}=await h.metered('OBSERVE');
+  await assertCRawPauseAttached(h,result);
+  assert.equal(lost,true);
+  t.diagnostic('release C RAW PAUSE D1 '+sends.map(entry=>entry.budget.used.d1).join('/')+'/'+budget.used.d1);
+  await h.revoke(h.readerGrant);
+  h.env.CF_VERSION_METADATA={id:h.replacement};
+  h.env.ISSUE348_ROUND_READ_ENABLED='true';
+  const reads=h.reads();
+  assert.equal((await h.history()).pauseDigest,result.pauseDigest);
+  assert.equal((await h.history(h.readerGrant)).pauseDigest,result.pauseDigest);
+  assert.equal((await h.readRawAdmission()).outcome,'C_RAW_ADMISSION_RECORDED');
+  assert.equal(h.reads(),reads);
+  assert.equal(h.posts(),posts+1);
+  await assert.rejects(h.db.prepare("UPDATE stable_workbook_claims SET notice_stamp='stale' WHERE spreadsheet_id='book'").run(),/RAW claim fenced/);
+});
+
+test('release C RAW PAUSE cannot attach a partial pair',async t=>{
+  const h=await setupCRawPause(t,{partial:true}),posts=h.posts();
+  assert.deepEqual(await h.run('DISPATCH'),{outcome:'RECONCILE'});
+  assert.equal(h.posts(),posts+1);
+  await h.chooseObserver();
+  assert.deepEqual(await h.run('OBSERVE'),{outcome:'RECONCILE'});
+  assert.equal(await h.read('SELECT pause_digest FROM serial_pilot_release_c_raw_pause_results'),null);
+  assert.deepEqual(await h.state(),h.beforePause);
+  assert.deepEqual(await h.pacing(),h.paceBeforePause);
+});
+
+test('release C RAW PAUSE retains the original spend on late withdrawal without sending',async t=>{
+  const h=await setupCRawPause(t),posts=h.posts();
+  let reached=false;
+  h.env.DB=interceptCRawPause(h.db,'spends',async apply=>{
+    const spent=await apply();
+    assert.ok(spent);
+    reached=true;
+    await h.revoke();
+    return spent;
+  });
+  assert.deepEqual(await h.run('DISPATCH'),{outcome:'RECONCILE'});
+  assert.equal(reached,true);
+  assert.ok(await h.read('SELECT dispatch_token FROM serial_pilot_release_c_raw_pause_spent'));
+  assert.deepEqual(await h.run('DISPATCH'),{outcome:'RECONCILE'});
+  assert.equal(h.posts(),posts);
+  assert.deepEqual(await h.state(),h.beforePause);
 });

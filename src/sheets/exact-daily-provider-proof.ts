@@ -12,9 +12,9 @@ import {readVerifiedLegacyDailyIds,verifiedInsertDailyPayment} from './insert-da
 import {readLegacyDailyCoverage} from './legacy-daily-coverage';
 import {verifyMixedDailyAccounting} from './mixed-daily-accounting';
 import {verifyDailyCarrierEvidence} from './daily-carrier-auth';
-import {readContinuousReportHealth} from './continuous-report-health';
+import {readContinuousReportHealth,type ReportExpectation} from './continuous-report-health';
 import {paymentOptionForPair} from '../expense/document';
-import {capturePublicationBatchSnapshot,type PublicationBatchSnapshot} from './publication-batch-snapshot';
+import {capturePublicationBatchSnapshot,type PublicationBatchSnapshot,type PublicationSnapshotSpec} from './publication-batch-snapshot';
 
 type Evidence={sheet_id:number;sheet_name:string;source_version:number;source_digest:string;operation_token:string;marker:string;target_row:number;before_rows:number;before_columns:number;before_digest:string;payload_digest:string;notice_stamp:string;notice_identity:string;projection_state:string};
 type HistoricalDailyReadback=Readonly<{fingerprint:string;receipt:HistoricalDailyReceipt}>;
@@ -25,6 +25,8 @@ type ScopedDailyReadback={
  verifyNoticeBeforeFinalPostimage?:true;
  verifyMetadata?:(metadata:PublicationBatchSnapshot['metadata'])=>boolean;
  verifySnapshot?:(snapshot:PublicationBatchSnapshot)=>boolean;
+ extraSnapshotSpecs?:(metadata:PublicationBatchSnapshot['metadata'])=>readonly PublicationSnapshotSpec[];
+ reportExpectation?:ReportExpectation;
 };
 /** Read-only formula/effective and scoped target-format proof, not full CellData.
  * Notes, validation, protection and comment anchors are outside this proof.
@@ -52,10 +54,11 @@ export async function proveDailyProviderPostimage(env:Env,job:SheetsSyncJob,oper
  const validGrowth=allowExtraBlankTail==='either'?(growth===1||growth===2):growth===(allowExtraBlankTail?2:1);
  if(grid.sheetId!==row.sheet_id||grid.columnCount!==row.before_columns||!validGrowth||!sameScope())return null;
  const range=`'${target.sheet.replace(/'/g,"''")}'!A1:${columnName(grid.columnCount)}${grid.rowCount}`;
- const batch=scoped&&current&&legacyGrid?async()=>capturePublicationBatchSnapshot(env,[
+ const batch=scoped&&metadata&&current&&legacyGrid?async()=>capturePublicationBatchSnapshot(env,[
   {sheetId:current.sheetId,sheetName:current.title,rows:current.rowCount,columns:current.columnCount},
   {sheetId:legacyGrid.sheetId,sheetName:legacyGrid.title,rows:legacyGrid.rowCount,columns:legacyGrid.columnCount,endColumn:21},
   {sheetId:legacyGrid.sheetId,sheetName:legacyGrid.title,rows:legacyGrid.rowCount,columns:legacyGrid.columnCount,startColumn:24,endColumn:24},
+  ...(scoped.extraSnapshotSpecs?.(metadata)??[]),
  ],policy.budget!,policy.oauthLease,policy.authorizeRead):undefined;
  const take=async(captured?:PublicationBatchSnapshot)=>{
   if(captured){
@@ -98,14 +101,15 @@ export async function proveDailyProviderPostimage(env:Env,job:SheetsSyncJob,oper
  mark('ACCOUNTING');if(!verifyMixedDailyAccounting(snapshot,grid.rowCount,grid.columnCount,payment.postingYear,payment.postingMonth,legacy.coverage))return null;
  mark('CARRIER');if(!await verifyDailyCarrierEvidence(env,target.sheet,row.sheet_id,grid.columnCount,snapshot.formula,{entityId:job.entityKey,operationToken,payload}))return null;
  mark('FORMAT');if(formats.length!==17||!formats.slice(0,15).every(f=>f?.type==='NUMBER'&&f.pattern==='#,##0.00')||formats[16]?.type!=='DATE'||formats[16]?.pattern!=='dd/MM/yyyy')return null;
- mark('REPORT');if(await readContinuousReportHealth(env,undefined,undefined,policy)!=='OK')return null;
+ const report=()=>readContinuousReportHealth(env,scoped?.reportExpectation,undefined,policy);
+ mark('REPORT');if(await report()!=='OK')return null;
  mark(historical?'FINAL_SOURCE':'FINAL_READS');const latest=await readSource();
  if(!latest||latest.revision!==source.revision||latest.digest!==source.digest||latest.fingerprint!==source.fingerprint||historical&&!sameScope())return null;
  const recheckFormatAndReports=async()=>{
   if(historical)mark('FINAL_FORMAT');
   if(JSON.stringify(await readFormat())!==JSON.stringify(formats))return false;
   if(historical)mark('FINAL_REPORT');
-  return await readContinuousReportHealth(env,undefined,undefined,policy)==='OK';
+  return await report()==='OK';
  };
  // Verify the committed carrier after the report sweep can no longer obscure later edits.
  const postimageLast=scoped?.recheckPostimageAfterReports===true;

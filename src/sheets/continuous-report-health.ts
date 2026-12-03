@@ -62,7 +62,7 @@ export async function verifyInstalledReportFormulas(env:Env,allSheets:SheetPrope
  if(env.DB!==db||env.GOOGLE_SPREADSHEET_ID!==book)throw Error('REPORT_HEALTH_READ');return grouped.map(g=>g.sheet);
 }
 export type ReportRows={clean:unknown[][];rawIds:unknown[][];detailIds:unknown[][]};
-export type ReportExpectation={expenseId:string;transactionDate:string;amountSatang:number;wallet:string;category:string;itemIds:string[];canonicalRawDescription?:string;requireUniqueItemIdsAcrossView?:true;absentItemIds?:string[]}|{expenseId:string;absent:true;absentFromViews?:boolean;itemIds?:string[]};
+export type ReportExpectation={expenseId:string;transactionDate:string;amountSatang:number;wallet:string;category:string;itemIds:string[];canonicalRawDescription?:string;requireUniqueItemIdsAcrossView?:true;absentItemIds?:string[]}|{expenseId:string;absent:true;absentFromViews?:boolean;itemIds?:string[]}|{expenseId:string;absentFromRaw:true};
 
 /** Verify normalized report contents without guessing identity from amount. */
 export function verifyContinuousReportRows(rows:ReportRows,expected?:ReportExpectation):'OK'|'CAPACITY'|'INVALID'{
@@ -75,6 +75,8 @@ export function verifyContinuousReportRows(rows:ReportRows,expected?:ReportExpec
  }
  if(last>=4500)return 'CAPACITY';
  if(!expected)return 'OK';
+ if('absentFromRaw' in expected)return rows.rawIds.some((row,i)=>!Array.isArray(row)||row.length>1||i>0&&
+  (row.some(error)||typeof row[0]==='string'&&row[0].trim()===expected.expenseId))?'INVALID':'OK';
  const target=rows.clean.filter((row,i)=>i>0&&row[1]===expected.expenseId);
  if('absent' in expected){
   const items=new Set(expected.itemIds);

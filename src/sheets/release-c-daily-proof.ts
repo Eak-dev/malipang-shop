@@ -2,6 +2,7 @@ import { isPilotJobId, pilotUuid } from '../admin/serial-pilot-identity';
 import { sha256Hex } from '../shared/ids';
 import type { Env, SheetsSyncJob } from '../types';
 import { insertContinuousDailyRowRequests } from './append-daily-template';
+import { verifyCarrierLedgerSnapshot } from './atomic-expense-ledger-writer';
 import { assertContinuousDailyActivated } from './continuous-daily-route';
 import { proveDailyProviderPostimage } from './exact-daily-provider-proof';
 import { createGoogleOAuthLease, type GoogleOAuthLease } from './google-auth';
@@ -14,6 +15,7 @@ import { releaseCDailyRequestDigest } from './release-c-daily-provider';
 import type { ReleaseCPauseEvidence } from './release-c-pause';
 import { ReviewRequestBudget } from './review-request-budget';
 import { stableNoticeStyleFingerprint } from './stable-edit-notice';
+import { planStableExpenseProjections } from './stable-expense-projection-plan';
 import { stableExpensePreimageDigest } from './stable-expense-preimage';
 import { readReleaseCDailyProofSource, type StableExpenseSource } from './stable-expense-source';
 
@@ -171,7 +173,7 @@ type PhysicalAuthority={
 /** Re-prove the original DAILY business mutation under the caller's current notice authority. */
 export async function proveReleaseCDailyPhysical(sheets:Env,job:SheetsSyncJob,p:ProofScope,source:StableExpenseSource,
   target:{sheet:string;sheetId:number},authority:PhysicalAuthority,
-  notice:{status:string;stamp:string;verifyNoticeBeforeFinalPostimage?:true}) {
+  notice:{status:string;stamp:string;verifyNoticeBeforeFinalPostimage?:true;verifyRawAbsence?:true}) {
   const {budget,oauth,authorize,stable,readSource}=authority,book=sheets.GOOGLE_SPREADSHEET_ID;
   const policy={kind:'continuous-expense',budget,oauthLease:oauth,authorizeRead:authorize,authorizeOnceWithOAuthLease:true,exactRanges:true} as const;
   const tabPins=[[p.notice_sheet_id,p.notice_sheet_name],[p.daily_sheet_id,p.daily_sheet_name],
@@ -196,7 +198,15 @@ export async function proveReleaseCDailyPhysical(sheets:Env,job:SheetsSyncJob,p:
     (['FORMULA','EFFECTIVE'] as const).every(render=>{
       const [pair]=publicationSnapshotRange(snapshot,p.notice_sheet_id,1,1,2,3,render);
       return pair?.[0]===notice.status&&pair[1]===notice.stamp;
-    });
+    })&&(!rawAbsence||rawAbsence(snapshot));
+  const rawAbsence=notice.verifyRawAbsence?(snapshot:PublicationBatchSnapshot)=>{
+    const index=snapshot.specs.findIndex(spec=>spec.sheetId===p.raw_sheet_id);
+    const spec=snapshot.specs[index];
+    if(!spec)return false;
+    return verifyCarrierLedgerSnapshot({formula:snapshot.formula[index]!,effective:snapshot.effective[index]!},spec.rows,spec.columns,
+      'EXPENSE_RAW',{projection:'EXPENSE_RAW',expenseId:job.entityKey,itemId:'',confirmedVersion:job.entityVersion,status:'CONFIRMED',
+        cancelVersion:null,cancelledAt:'',values:planStableExpenseProjections(source).raw})===0;
+  }:undefined;
   const verifyRequest=async(payload:string,growth:number)=>{
     if(growth!==1&&!(growth===2&&p.blank_tail===1))return false;
     const body=JSON.stringify({requests:insertContinuousDailyRowRequests(p.daily_sheet_id,p.target_row,p.before_rows,payload,undefined,p.blank_tail===1)});
@@ -206,7 +216,12 @@ export async function proveReleaseCDailyPhysical(sheets:Env,job:SheetsSyncJob,p:
     operation_token:p.c_claim_token,notice_stamp:p.c_pause_stamp,notice_identity:p.origin_notice_identity,projection_state:p.journal_state};
   const proof=await proveDailyProviderPostimage(sheets,job,p.c_claim_token,evidence,source,target,policy,stable,readSource,
     verifyNotice,'either',()=>{},false,undefined,{legacySheetId:p.notice_sheet_id,verifyRequest,verifyMetadata,verifySnapshot,
-      recheckPostimageAfterReports:true,...(notice.verifyNoticeBeforeFinalPostimage?{verifyNoticeBeforeFinalPostimage:true}:{})});
+      recheckPostimageAfterReports:true,...(notice.verifyNoticeBeforeFinalPostimage?{verifyNoticeBeforeFinalPostimage:true}:{}),
+      ...(rawAbsence?{
+        extraSnapshotSpecs:tabs=>tabs.filter(tab=>tab.sheetId===p.raw_sheet_id)
+          .map(tab=>({sheetId:tab.sheetId,sheetName:tab.title,rows:tab.rowCount,columns:tab.columnCount})),
+        reportExpectation:{expenseId:job.entityKey,absentFromRaw:true},
+      }:{})});
   const row=proof?.snapshot.formula[p.target_row-1];
   return row&&stable()?stableExpensePreimageDigest(row,p.before_columns):null;
 }

@@ -12,7 +12,7 @@
 
 เมนู LINE `รายการค้าง` สำหรับเจ้าของที่มีสิทธิ์แสดงเอกสารค่าใช้จ่ายทุกประเภทที่อยู่ใน `WAITING_REVIEW` พร้อมเหตุที่ค้างและสิ่งที่ต้องตรวจ แบ่งหน้าละ 8 เอกสาร Online Order เปิดหน้าตรวจเดิมได้จากรายการ ส่วนเอกสารประเภทอื่นเป็นข้อมูลอ่านอย่างเดียว ดู [คู่มือ LINE](05_LINE_FLEX_FLOW_TH.md#pending-expense-documents), [แผนผังหน้า 2](system-flow/system-map.html#p2) และ [Issue #401](https://github.com/Eak-dev/malipang-shop/issues/401)
 
-ชุด migration ที่ปล่อยจริงคือ `migrations/` (จบที่ `0068_issue296_historical_daily_audit.sql`) ส่วน schema serial ทดลอง 0068–0079 อยู่ที่ `migrations-draft/` สำหรับ local และเทสต์เท่านั้น ดู [README ข้อ 15](../README.md#draft-schema-local-only) และ [#356](https://github.com/Eak-dev/malipang-shop/pull/356)
+ชุด migration ที่ workflow release ใช้อยู่ใน `migrations/` โค้ดชุดนี้เพิ่ม `0069_issue348_scoped_round_results.sql` ต่อจาก `0068_issue296_historical_daily_audit.sql` ให้ยืนยันว่า Production ติดตั้งถึงไฟล์ใดจาก D1 ledger ในรันของ Environment `production` ส่วน schema serial ทดลอง 0068–0079 อยู่ที่ `migrations-draft/` สำหรับ local และเทสต์ ดู [README ข้อ 15](../README.md#draft-schema-local-only) และ [#356](https://github.com/Eak-dev/malipang-shop/pull/356)
 
 UAT #348 เพิ่ม [การปิดผลทั้งรอบใน D1](ISSUE348_ACCEPTANCE_AUDIT_TH.md#ปิดผลทั้งรอบใน-d1-uat) ด้วย `CLOSE_ROUND` ที่ตรวจหลักฐานซ้ำแล้วผนึกผลหนึ่งค่าต่อสมาชิก ปิดการจองใหม่ในรอบและเก็บ claim ของงานที่ยังต้องกระทบยอด ใช้ `READ_ROUND_EVIDENCE` อ่านผลเดิมหลังคำตอบขาดหรือ Worker เปลี่ยนรุ่น schema `0055` อยู่ในชุด UAT แยก สถานะบริการจริงอ้างผลรันและการเทียบชีตเฉพาะรอบ
 

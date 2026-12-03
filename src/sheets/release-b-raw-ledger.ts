@@ -165,10 +165,12 @@ export async function dispatchReleaseBRawLedger(env:RawEnv,job:SheetsSyncJob,sel
       const grid=raw[0];
       if (raw.length!==1||!grid||grid.sheetId!==target.sheetId||grid.title!==target.sheet||grid.columnCount!==26||
         !Number.isInteger(grid.rowCount)||grid.rowCount<2||grid.rowCount>5000) throw Error('RELEASE_B_RAW_GRID');
+      // Read the RAW values after the report sweep. A non-marker edit can
+      // invalidate the planned row without changing the conditional Z marker.
+      await verifyInstalledReportFormulas(sheets,properties,policy);
       const range=`'${target.sheet.replaceAll("'","''")}'!A1:Z${grid.rowCount}`;
       const [formula]=await read(approved=>batchGetExactSheetValues(sheets,[range],'FORMULA',approved));
       const [effective]=await read(approved=>batchGetExactSheetValues(sheets,[range],'EFFECTIVE',approved));
-      await verifyInstalledReportFormulas(sheets,properties,policy);
       const freshSource=await readSource();
       if (freshSource?.digest!==source.digest||freshSource.revision!==source.revision||freshSource.fingerprint!==source.fingerprint||
         !formula||!effective||!stable()) throw Error('RELEASE_B_RAW_SOURCE_DRIFT');

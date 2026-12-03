@@ -3,11 +3,11 @@ import { isPilotJobId, pilotUuid } from '../admin/serial-pilot-identity';
 import { sha256Hex } from '../shared/ids';
 import { withProviderReadAuthority } from './approved-sheet-read';
 import { authenticateCarrierLedgerSnapshot } from './atomic-expense-ledger-auth';
-import { encodeLedgerCarrier, ledgerCarrierAppendRequest, ledgerCarrierFormulas, type CarrierLedgerRow } from './atomic-expense-ledger-template';
-import { nextCarrierLedgerRow, resolveCarrierLedgerTarget, verifyCarrierLedgerSnapshot } from './atomic-expense-ledger-writer';
+import type { CarrierLedgerRow } from './atomic-expense-ledger-template';
+import { nextCarrierLedgerRow, resolveCarrierLedgerTarget } from './atomic-expense-ledger-writer';
 import { batchUpdateSpreadsheetWithReply, getSpreadsheetSheetProperties } from './client';
 import { assertContinuousDailyActivated } from './continuous-daily-route';
-import { ledgerBeforeDigest, ledgerPayloadDigest, type LedgerEvidenceCoordinates } from './continuous-ledger-write-evidence';
+import { planScopedLedgerConfirmation, type ScopedLedgerGrid } from './scoped-ledger-preparation';
 import { verifyInstalledReportFormulas } from './continuous-report-health';
 import { batchGetExactSheetValues } from './exact-range-read';
 import { createGoogleOAuthLease } from './google-auth';
@@ -29,7 +29,6 @@ type Authority = {
   notice_sheet_id:number; notice_sheet_name:string; daily_sheet_id:number; daily_sheet_name:string;
   raw_sheet_id:number; raw_sheet_name:string; detail_sheet_id:number; detail_sheet_name:string;
 };
-type Grid = {formula:unknown[][];effective:unknown[][];rows:number;canAppend:boolean};
 
 const unverified={outcome:'UNVERIFIED'} as const;
 const reconcile={outcome:'RECONCILE'} as const;
@@ -47,7 +46,6 @@ const prepared=`AND EXISTS(SELECT 1 FROM serial_pilot_release_b_raw_ledger_retai
   AND d.grant_digest=p.grant_digest AND d.ledger_prepare_token=? AND d.ledger_request_digest=? AND d.ledger_state='IN_FLIGHT')
   AND NOT EXISTS(SELECT 1 FROM serial_pilot_release_b_raw_ledger_spends s WHERE s.round_id=p.round_id)`;
 const hash=(values:readonly unknown[])=>sha256Hex(new TextEncoder().encode(JSON.stringify(values)).buffer);
-const blank=(value:unknown)=>value===undefined||value===null||value==='';
 
 function selectionKey(selection:Selection) {
   const {roundId,fingerprint,jobId,operationToken,leaseToken,pauseDigest,grantDigest,externalFenceDigest}=selection;
@@ -58,36 +56,6 @@ function selectionKey(selection:Selection) {
 
 export function releaseBRawLedgerWriterDigest(email:string) {
   return hash(['MP348_RELEASE_B_RAW_LEDGER_WRITER_V1',email]);
-}
-
-async function planRaw(grid:Grid, sheetId:number, base:CarrierLedgerRow, nonce:string) {
-  if (verifyCarrierLedgerSnapshot(grid,grid.rows,26,projection,base)) throw Error('RELEASE_B_RAW_CARRIER_ALREADY_PRESENT');
-  const row=nextCarrierLedgerRow(grid,grid.rows,projection);
-  const appending=row>grid.rows;
-  if (row>5000||appending&&!grid.canAppend) throw Error('RELEASE_B_RAW_CARRIER_CAPACITY');
-  const prior=grid.formula[row-1]??[], priorEffective=grid.effective[row-1]??[];
-  const reservationMarker=appending?`MPL1_APPEND_${nonce}`:prior[25];
-  if (typeof reservationMarker!=='string') throw Error('RELEASE_B_RAW_CARRIER_MARKER');
-  if (!appending) {
-    const templates=ledgerCarrierFormulas(projection,row);
-    if (!new RegExp(`^MPL1_EMPTY_${row}_[a-f0-9]{32}$`).test(reservationMarker) || priorEffective[25]!==reservationMarker ||
-      Object.entries(templates).some(([column,value])=>prior[Number(column)]!==value || !blank(priorEffective[Number(column)])) ||
-      Array.from({length:25},(_,column)=>column).some(column=>!Object.hasOwn(templates,column) &&
-        (!blank(prior[column])||!blank(priorEffective[column])))) throw Error('RELEASE_B_RAW_CARRIER_MARKER');
-  }
-  const marker=`LWC_${nonce}`,payload=encodeLedgerCarrier({...base,writeMarker:marker});
-  const coordinates:LedgerEvidenceCoordinates={sheetId,row,beforeRows:grid.rows,projection,kind:'CONFIRM',mode:appending?'APPEND':'REPLACE'};
-  const request=appending?ledgerCarrierAppendRequest(projection,sheetId,payload):{
-    findReplace:{range:{sheetId,startRowIndex:row-1,endRowIndex:row,startColumnIndex:25,endColumnIndex:26},
-      find:reservationMarker,replacement:payload,matchCase:true,matchEntireCell:true,searchByRegex:false,includeFormulas:false},
-  };
-  const requestBody=JSON.stringify({requests:[request]});
-  const [beforeDigest,gridDigest,payloadDigest]=await Promise.all([
-    ledgerBeforeDigest(grid,coordinates),
-    hash(['MP348_B_RAW_GRID_V1',sheetId,grid.rows,grid.formula,grid.effective]),
-    ledgerPayloadDigest(payload,'CONFIRM'),
-  ]);
-  return {request,requestBody,coordinates,reservationMarker,marker,beforeDigest,gridDigest,payloadDigest};
 }
 
 /** Retained intent is evidence for independent observation only. */
@@ -159,7 +127,7 @@ export async function dispatchReleaseBRawLedger(env:RawEnv,job:SheetsSyncJob,sel
       {sheetId:scoped.raw_sheet_id,title:scoped.raw_sheet_name,ledger:true},
       {sheetId:scoped.detail_sheet_id,title:scoped.detail_sheet_name,ledger:true},
     ];
-    const capture=async():Promise<Grid>=>{
+    const capture=async():Promise<ScopedLedgerGrid>=>{
       const properties=await read(approved=>getSpreadsheetSheetProperties(sheets,approved));
       const raw=properties.filter(s=>s.sheetId===target.sheetId||s.title===target.sheet);
       const grid=raw[0];
@@ -190,7 +158,7 @@ export async function dispatchReleaseBRawLedger(env:RawEnv,job:SheetsSyncJob,sel
     };
 
     const before=await capture(),nonce=crypto.randomUUID().replaceAll('-','');
-    const plan=await planRaw(before,target.sheetId,base,nonce);
+    const plan=await planScopedLedgerConfirmation(before,target.sheetId,base,nonce);
     await authenticateCarrierLedgerSnapshot(sheets,before,before.rows,projection,target.sheet,target.sheetId);
     if (!stable()||!budget.reserveMutation()) return unverified;
     try {
@@ -224,7 +192,7 @@ export async function dispatchReleaseBRawLedger(env:RawEnv,job:SheetsSyncJob,sel
       if (saved?.request_body!==plan.requestBody||saved.grid_digest!==plan.gridDigest||saved.target_row!==plan.coordinates.row||!stable()) return reconcile;
       await batchUpdateSpreadsheetWithReply(sheets,[plan.request],async()=>{
         const after=await capture();
-        const checked=await planRaw(after,target.sheetId,base,nonce);
+        const checked=await planScopedLedgerConfirmation(after,target.sheetId,base,nonce);
         if (checked.gridDigest!==saved.grid_digest||checked.beforeDigest!==plan.beforeDigest||
           checked.requestBody!==saved.request_body||await requestHash(checked.requestBody)!==requestDigest||!stable())
           throw Error('RELEASE_B_RAW_PRE_DISPATCH_CHANGED');

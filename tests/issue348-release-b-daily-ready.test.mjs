@@ -2092,3 +2092,192 @@ test('release B DETAIL PAUSE rejects an inert result guard and preserves the ori
   assert.ok(await h.read('SELECT dispatch_token FROM serial_pilot_release_b_detail_pause_spends'));
   assert.deepEqual(await h.state(),h.before);
 });
+
+async function setupDetailLedger(t,{workerd=false,mode='ACK',append=false}={}) {
+  const h=await setupDetailPause(t,{workerd});
+  assert.deepEqual(await h.run('DISPATCH'),{outcome:'RECONCILE'});
+  await h.authorizeObserve();
+  assert.deepEqual(await h.run('OBSERVE'),{outcome:'PAUSE_RECORDED',stage:'DETAIL',stageIndex:1,itemId:'item_z'});
+  const pause=await h.read(`SELECT r.observation_digest,a.pause_stamp FROM serial_pilot_release_b_detail_pause_results r
+    JOIN serial_pilot_release_b_detail_pause_attempts a USING(operation_token)`);
+  h.sql.exec(readFileSync(new URL('../migrations/0089_issue348_release_b_detail_ledger.sql',import.meta.url),'utf8'));
+  const {dispatchReleaseBDetailLedger,readReleaseBDetailLedger,releaseBDetailLedgerWriterDigest}=
+    require('../dist/sheets/release-b-detail-ledger.js');
+  const db=h.db,read=(sql,...args)=>db.prepare(sql).bind(...args).first(),grantDigest='d'.repeat(64),externalFenceDigest='e'.repeat(64);
+  const worker='74444444-4444-4444-8444-444444444444';
+  h.env.CF_VERSION_METADATA={id:worker};
+  h.env.ISSUE348_ROUND_B_DETAIL_LEDGER_ENABLED='true';
+  if(append) h.env.SHEET_PURCHASE_DETAILS='legacy_detail';
+  await db.prepare(`INSERT INTO serial_pilot_release_b_detail_ledger_grants
+    (grant_digest,round_id,owner_grant_digest,stage_index,operation_token,lease_token,plan_digest,pause_digest,
+     worker_version,writer_digest,external_fence_digest,approved_at,expires_at)
+    SELECT ?,a.round_id,b.owner_grant_digest,a.stage_index,a.operation_token,a.lease_token,a.plan_digest,p.observation_digest,?,?,?,
+      strftime('%Y-%m-%dT%H:%M:%fZ','now'),strftime('%Y-%m-%dT%H:%M:%fZ','now','+2 minutes')
+    FROM serial_pilot_release_b_detail_admissions a JOIN serial_pilot_release_b_reservations b USING(round_id)
+      JOIN serial_pilot_release_b_detail_pause_results p ON p.operation_token=a.operation_token`)
+    .bind(grantDigest,worker,await releaseBDetailLedgerWriterDigest(email),externalFenceDigest).run();
+  const selection={roundId:round,jobId,fingerprint:'a'.repeat(64),planDigest:h.row.plan_digest,operationToken:h.row.operation_token,
+    leaseToken:h.row.lease_token,pauseDigest:pause.observation_digest,grantDigest,externalFenceDigest};
+  const {detailCarrierHeaders,decodeLedgerCarrier,ledgerCarrierDisplay,ledgerCarrierFormulas}=
+    require('../dist/sheets/atomic-expense-ledger-template.js');
+  const rowCount=8,formula=[[...detailCarrierHeaders]],effective=[[...detailCarrierHeaders]];
+  for(let i=2;i<=rowCount;i++){
+    const marker=`MPL1_EMPTY_${i}_${String(i).padStart(32,'0')}`;
+    formula.push(Object.assign(Array(26).fill(''),ledgerCarrierFormulas('DETAIL',i),{25:marker}));
+    effective.push(Object.assign(Array(26).fill(''),{25:marker}));
+  }
+  if(append) formula[rowCount-1][20]=effective[rowCount-1][20]='keep this existing note';
+  const before=await h.state();
+  let posts=0,reads=0,preimageReads=0,reportSweeps=0;
+  globalThis.fetch.mock.mockImplementation(async(input,init)=>{
+    const url=new URL(input);
+    assert.equal(url.origin,'https://sheets.googleapis.com');
+    assert.equal(new Headers(init.headers).get('authorization'),'Bearer synthetic-token');
+    if(init.method==='POST'){
+      assert.equal(url.pathname,'/v4/spreadsheets/book:batchUpdate');
+      posts++;
+      const intent=await read('SELECT * FROM serial_pilot_release_b_detail_ledger_preparations');
+      const spend=await read('SELECT * FROM serial_pilot_release_b_detail_ledger_spends');
+      assert.equal(init.body,intent.request_body);
+      assert.equal(spend.request_digest,intent.request_digest);
+      const [{findReplace,appendCells}]=JSON.parse(init.body).requests;
+      const payload=findReplace?.replacement??appendCells.rows[0].values[25].userEnteredValue.stringValue;
+      const carrier=decodeLedgerCarrier(payload);
+      assert.equal(carrier.projection,'DETAIL');
+      assert.equal(carrier.expenseId,'exp_b');
+      assert.equal(carrier.itemId,'item_z');
+      assert.equal(carrier.writeMarker,intent.marker);
+      const index=intent.target_row-1;
+      if(appendCells) {
+        assert.equal(appendCells.sheetId,4);
+        assert.equal(index,formula.length);
+        formula.push(appendCells.rows[0].values.map(({userEnteredValue:v})=>v?.formulaValue??v?.stringValue??''));
+        effective.push(Array(26).fill(''));
+      } else {
+        assert.equal(findReplace.range.sheetId,4);
+        assert.equal(findReplace.range.startColumnIndex,25);
+        assert.equal(findReplace.range.startRowIndex,index);
+        assert.equal(formula[index][25],findReplace.find);
+        formula[index][25]=payload;
+      }
+      ledgerCarrierDisplay(carrier).forEach((value,i)=>{effective[index][i]=value});
+      effective[index][25]=payload;
+      if(mode==='LOST') throw new TypeError('synthetic accepted DETAIL and lost ACK');
+      return Response.json({replies:[{findReplace:{valuesChanged:1,occurrencesChanged:1}}]});
+    }
+    reads++;
+    const ranges=url.searchParams.getAll('ranges');
+    if(url.pathname==='/v4/spreadsheets/book/values:batchGet'){
+      const report=ranges[0]==="'report'!A1:A1";
+      const formulaRead=url.searchParams.get('valueRenderOption')==='FORMULA';
+      if(report) reportSweeps++;
+      else if(formulaRead) {
+        assert.equal(ranges[0],`'${h.env.CONTINUOUS_DETAIL_SHEET}'!A1:Z${formula.length}`);
+        preimageReads++;
+        if(mode==='DRIFT'&&reportSweeps===2&&preimageReads===2) effective[rowCount-1][20]='late synthetic edit';
+      }
+      const values=report?[['=SUM(1,2)']]:formulaRead?formula:effective;
+      return Response.json({spreadsheetId:'book',valueRanges:ranges.map(range=>({range,majorDimension:'ROWS',values}))});
+    }
+    const tabs=[h.env.SHEET_EXPENSE_DAILY,h.env.CONTINUOUS_DAILY_SHEET,h.env.CONTINUOUS_RAW_SHEET,
+      h.env.CONTINUOUS_DETAIL_SHEET,'report'].map((title,index)=>({properties:{title,sheetId:index+1,
+      gridProperties:{rowCount:index===2?h.formula.length:index===3?formula.length:20,columnCount:index>=2?26:29,frozenRowCount:2}}}));
+    if(append) tabs.push(...['legacy_detail','V52_PURCHASE_DETAIL_ALL'].map((title,index)=>({properties:{title,sheetId:index+6,
+      gridProperties:{rowCount:20+10*index,columnCount:26,frozenRowCount:1}}})));
+    const sheet={...tabs[0],data:[paused,pause.pause_stamp].map((value,index)=>({startColumn:index+1,
+      rowData:[{values:[{userEnteredValue:{stringValue:value}}]}]}))};
+    return Response.json({spreadsheetId:'book',sheets:ranges.length?[sheet]:tabs,namedRanges:['MLP_DAILY_STATUS','MLP_DAILY_STATUS_TIME']
+      .map((name,index)=>({name,namedRangeId:['pause-status','pause-time'][index],
+        range:{sheetId:1,startRowIndex:0,endRowIndex:1,startColumnIndex:index+1,endColumnIndex:index+2}}))});
+  });
+  return {...h,db,read,before,formula,effective,selection,posts:()=>posts,reads:()=>reads,
+    dispatch:()=>dispatchReleaseBDetailLedger(h.env,job,selection),history:()=>readReleaseBDetailLedger(h.env,selection)};
+}
+
+test('release B DETAIL ledger sends only the first canonical item once and retains its unverified evidence',async t=>{
+  const h=await setupDetailLedger(t,{mode:'LOST'});
+  const {InvocationBindingBudget}=require('../dist/sheets/invocation-binding-budget.js');
+  const budget=new InvocationBindingBudget({d1:50,queue:1});
+  h.env.DB=budget.wrapD1(h.db);
+  assert.equal((await h.dispatch()).outcome,'RECONCILE');
+  const intent=await h.read('SELECT * FROM serial_pilot_release_b_detail_ledger_preparations');
+  const evidence=await h.read("SELECT * FROM continuous_ledger_write_evidence WHERE projection='DETAIL'");
+  const journal=await h.read("SELECT * FROM stable_projection_writes WHERE projection='DETAIL'");
+  assert.equal(h.posts(),1);
+  assert.equal(intent.write_mode,'REPLACE');
+  assert.equal(evidence.entity_id,'exp_b|item_z');
+  assert.equal(evidence.before_digest,intent.before_digest);
+  assert.equal(evidence.marker,intent.marker);
+  assert.equal(journal.state,'IN_FLIGHT');
+  assert.equal(journal.operation_token,h.selection.operationToken);
+  assert.equal((await h.read("SELECT state FROM stable_projection_writes WHERE projection='EXPENSE_RAW'")).state,'VERIFIED');
+  assert.equal(await h.read("SELECT preimage_digest FROM stable_expense_projection_preimages WHERE projection='DETAIL'"),null);
+  const reads=h.reads();
+  assert.equal((await h.dispatch()).outcome,'RECONCILE');
+  assert.equal(h.posts(),1);
+  assert.equal(h.reads(),reads);
+  assert.equal((await h.history()).evidence,'DISPATCH_RECORDED');
+  assert.deepEqual(await h.state(),h.before);
+  assert.equal(h.queue.length,0);
+  t.diagnostic('DETAIL ledger binding count: '+budget.snapshot().used.d1+' D1 (dispatch, repeat and history)');
+});
+
+test('release B DETAIL ledger uses the canonical append row and keeps the existing grid intact',async t=>{
+  const h=await setupDetailLedger(t,{append:true});
+  assert.equal((await h.dispatch()).outcome,'RECONCILE');
+  const intent=await h.read('SELECT * FROM serial_pilot_release_b_detail_ledger_preparations');
+  assert.equal(intent.write_mode,'APPEND');
+  assert.equal(intent.target_row,9);
+  assert.equal(h.formula.length,9);
+  assert.equal(h.formula[7][20],'keep this existing note');
+  assert.equal(h.posts(),1);
+  assert.deepEqual(await h.state(),h.before);
+});
+
+test('release B DETAIL ledger preserves its prepared carrier when the final grid changes',async t=>{
+  const h=await setupDetailLedger(t,{mode:'DRIFT'});
+  assert.equal((await h.dispatch()).outcome,'RECONCILE');
+  assert.equal((await h.history()).evidence,'PREPARED');
+  assert.equal(h.posts(),0);
+  assert.equal(await h.read('SELECT dispatch_token FROM serial_pilot_release_b_detail_ledger_spends'),null);
+  assert.equal((await h.read("SELECT state FROM stable_projection_writes WHERE projection='DETAIL'")).state,'IN_FLIGHT');
+  const reads=h.reads();
+  assert.equal((await h.dispatch()).outcome,'RECONCILE');
+  assert.equal(h.reads(),reads);
+  assert.deepEqual(await h.state(),h.before);
+});
+
+test('release B DETAIL ledger never spends a committed preparation after D1 loses its reply',async t=>{
+  const h=await setupDetailLedger(t);
+  const execute=h.db.batch.bind(h.db);
+  h.db.batch=async statements=>{
+    const rows=await execute(statements);
+    if (rows.length===2) throw Error('synthetic committed DETAIL preparation reply lost');
+    return rows;
+  };
+  assert.equal((await h.dispatch()).outcome,'RECONCILE');
+  assert.equal((await h.history()).evidence,'PREPARED');
+  assert.equal(await h.read('SELECT dispatch_token FROM serial_pilot_release_b_detail_ledger_spends'),null);
+  assert.equal(h.posts(),0);
+  assert.deepEqual(await h.state(),h.before);
+});
+
+test('release B DETAIL ledger leaves the spent attempt inert after revoked authority or lost D1 reply',async t=>{
+  for(const kind of ['REVOKED','LOST']) await t.test(kind,async t=>{
+    const h=await setupDetailLedger(t);
+    intercept({DB:h.db},'serial_pilot_release_b_detail_ledger_spends',async run=>{
+      const spent=await run();
+      if(kind==='LOST') throw Error('synthetic committed DETAIL spend reply lost');
+      await h.db.prepare(`UPDATE serial_pilot_release_b_detail_ledger_grants
+        SET revoked_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE grant_digest=?`).bind(h.selection.grantDigest).run();
+      return spent;
+    });
+    assert.equal((await h.dispatch()).outcome,'RECONCILE');
+    assert.equal((await h.history()).evidence,'DISPATCH_RECORDED');
+    const reads=h.reads();
+    assert.equal((await h.dispatch()).outcome,'RECONCILE');
+    assert.equal(h.posts(),0);
+    assert.equal(h.reads(),reads);
+    assert.deepEqual(await h.state(),h.before);
+  });
+});

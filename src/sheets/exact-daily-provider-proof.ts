@@ -23,6 +23,8 @@ type ScopedDailyReadback={
  verifyRequest?:(payload:string,growth:number)=>Promise<boolean>;
  recheckPostimageAfterReports?:true;
  verifyNoticeBeforeFinalPostimage?:true;
+ verifyMetadata?:(metadata:PublicationBatchSnapshot['metadata'])=>boolean;
+ verifySnapshot?:(snapshot:PublicationBatchSnapshot)=>boolean;
 };
 /** Read-only formula/effective and scoped target-format proof, not full CellData.
  * Notes, validation, protection and comment anchors are outside this proof.
@@ -40,6 +42,7 @@ export async function proveDailyProviderPostimage(env:Env,job:SheetsSyncJob,oper
  const readFormat=()=>read(p=>getSheetCellNumberFormats(env,target.sheet,row.sheet_id,row.target_row,p));
  mark('GRID');
  const metadata=scoped?await read(p=>getSpreadsheetSheetProperties(env,p)):undefined;
+ if(metadata&&scoped?.verifyMetadata&&!scoped.verifyMetadata(metadata))return null;
  const current=metadata?.find(sheet=>sheet.title===target.sheet);
  const legacyGrid=metadata?.find(sheet=>sheet.title===env.SHEET_EXPENSE_DAILY&&sheet.sheetId===scoped?.legacySheetId);
  if(scoped&&(!current||!legacyGrid||legacyGrid.columnCount<24||legacyGrid.rowCount>5000))return null;
@@ -64,7 +67,9 @@ export async function proveDailyProviderPostimage(env:Env,job:SheetsSyncJob,oper
   if(!sameScope()||JSON.stringify(a)!==JSON.stringify(grid)||JSON.stringify(b)!==JSON.stringify(grid)||f.length!==1||e.length!==1||f[0]!.length>grid.rowCount||e[0]!.length>grid.rowCount)throw Error('DAILY_POSITIVE_READ_UNVERIFIED');
   return {formula:f[0]!,effective:e[0]!};
  };
- mark('SNAPSHOT');const captured=await batch?.(),snapshot=await take(captured),payment=verifiedInsertDailyPayment(snapshot.formula,record.paymentKey,Number(date[1]),Number(date[2]),Number(date[3]));
+ mark('SNAPSHOT');const captured=await batch?.();
+ if(captured&&scoped?.verifySnapshot&&!scoped.verifySnapshot(captured))return null;
+ const snapshot=await take(captured),payment=verifiedInsertDailyPayment(snapshot.formula,record.paymentKey,Number(date[1]),Number(date[2]),Number(date[3]));
  // This opt-in is reserved for a separately pinned incident where the old
  // append+insert batch left one extra blank row. Verify every cell before
  // omitting that row from the original preimage proof.
@@ -110,6 +115,7 @@ export async function proveDailyProviderPostimage(env:Env,job:SheetsSyncJob,oper
  if(noticeBeforeFinalPostimage&&!await verifyNotice())return null;
  if(historical)mark('FINAL_DAILY_GRID');
  const finalCapture=await batch?.();
+ if(finalCapture&&scoped?.verifySnapshot&&!scoped.verifySnapshot(finalCapture))return null;
  if(JSON.stringify(await take(finalCapture))!==JSON.stringify(snapshot))return null;
  if(historical)mark('FINAL_LEGACY_COVERAGE');
  if(JSON.stringify(await readLegacyDailyCoverage(env,payment.postingYear,payment.postingMonth,target.sheet,policy,finalCapture))!==JSON.stringify(legacy))return null;

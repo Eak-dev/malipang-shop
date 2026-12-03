@@ -24,8 +24,14 @@ const reportViews=[
   {sheetId:8,title:'V52_PURCHASE_DETAIL_ALL',kind:'VIEW'},
 ];
 
+const fullDailyCarrierFixtures=new WeakSet();
+
 async function setup(t,mode='ack',workerd=false,reports,detailItems) {
-  const h=releaseBFixture(t,{canonicalLegacy:true,reports,views:reportViews,detailItems,successor:true});
+  const before=[[],[],Array(7).fill(null).concat('เงินโอน')];
+  const h=releaseBFixture(t,{canonicalLegacy:true,reports,views:reportViews,detailItems,successor:true,
+    originDailyBefore:fullDailyCarrierFixtures.has(t)?before:undefined});
+  const beforeFormula=h.originDaily?[...before,[],h.originDaily.formula]:before;
+  const beforeEffective=h.originDaily?[...before,[],h.originDaily.effective]:before;
   const sql=h.sqlite;
   const oauth=require('../dist/sheets/google-auth.js');
   const {adoptReleaseB}=require('../dist/sheets/release-b-adoption.js');
@@ -42,13 +48,12 @@ async function setup(t,mode='ack',workerd=false,reports,detailItems) {
   metadata.mock.restore();
   inherited.mock.restore();
   assert.equal(adopted.outcome,'ADOPTED');
-  const before=[[],[],Array(7).fill(null).concat('เงินโอน')];
-  const grid={sheetId:2,sheetName:'draft',rowCount:9,columnCount:29,before:{formula:before,effective:before}};
+  const grid={sheetId:2,sheetName:'draft',rowCount:9,columnCount:29,before:{formula:beforeFormula,effective:beforeEffective}};
   const prepared=await prepareReleaseBDailyIntent(h.env,job,adopted,grid);
   assert.equal(prepared.outcome,'PREPARED');
   assert.equal(await prepared.authorizeDispatch(prepared.requestBody,grid),true);
   const sent=sql.prepare(`SELECT s.dispatch_token,s.request_digest,d.source_revision,d.source_digest,d.marker,
-    d.before_digest,d.payload_digest FROM serial_pilot_release_b_daily_dispatches s
+    d.before_digest,d.payload_digest,d.target_row FROM serial_pilot_release_b_daily_dispatches s
     JOIN serial_pilot_release_b_daily_preparations d USING(round_id)`).get();
   const {transaction_date:date}=sql.prepare("SELECT transaction_date FROM expense_events WHERE expense_id='exp_b'").get();
   const [year,month,day]=date.split('-').map(Number);
@@ -58,28 +63,29 @@ async function setup(t,mode='ack',workerd=false,reports,detailItems) {
   const {legacySourceWallet}=require('../dist/sheets/daily-expense.js');
   const {stableDailyExpenseKey}=require('../dist/sheets/daily-stable-row-plan.js');
   const {stableExpensePreimageDigest}=require('../dist/sheets/stable-expense-preimage.js');
-  const payment=verifiedInsertDailyPayment(before,'transfer',year,month,day);
+  const payment=verifiedInsertDailyPayment(beforeFormula,'transfer',year,month,day);
   const wallet=legacySourceWallet('transfer','SHOP_BANK');
   const payload=encodeAtomicDailyPayload({expenseId:job.entityKey,postingYear:payment.postingYear,postingMonth:payment.postingMonth,
     postingDay:payment.postingDay,description:'B',amountColumn:payment.amountColumn,amountSatang:100,
     category:'ingredients',wallet,operationMarker:sent.marker});
   const row=Object.assign(Array(25).fill(null),appendDailyRowFormulas(),{24:payload});
   const evaluated=Object.assign(Array(25).fill(null),{
-    0:payment.postingYear,1:payment.postingMonth,2:payment.postingDay,3:'B',8:1,9:99,18:99,
+    0:payment.postingYear,1:payment.postingMonth,2:payment.postingDay,3:'B',8:1,9:h.originDaily?98:99,18:h.originDaily?98:99,
     20:Math.floor((Date.UTC(payment.postingYear,payment.postingMonth-1,payment.postingDay)-Date.UTC(1899,11,30))/86400000),
     21:'ingredients',22:wallet,23:stableDailyExpenseKey(job.entityKey),24:payload,
     [payment.amountColumn.charCodeAt(0)-65]:1,
   });
-  const daily={formula:[...before,[],row],effective:[...before,[],evaluated]};
+  const pad=Array.from({length:sent.target_row-1-beforeFormula.length},()=>[]);
+  const daily={formula:[...beforeFormula,...pad,row],effective:[...beforeEffective,...pad,evaluated]};
   const legacy=formula=>[[],[],[],[],[year,month,null,'รายรับทั้งหมดในบัญชี',100],[],
     ['รวม',month,null,null,null,null,null,null,formula ? '=SUM(I6:I6)' : 0]];
   const formats=Array.from({length:17},(_value,i)=>i<15?{type:'NUMBER',pattern:'#,##0.00'}:i===16?{type:'DATE',pattern:'dd/MM/yyyy'}:null);
-  t.mock.method(client,'getSheetCellNumberFormats',async (_env,sheet,id,position,policy)=>{
-    assert.deepEqual([sheet,id,position],['draft',2,5]);
+  const mockFormats=t.mock.method(client,'getSheetCellNumberFormats',async (_env,sheet,id,position,policy)=>{
+    assert.deepEqual([sheet,id,position],['draft',2,sent.target_row]);
     policy.budget.consumeRead();
     return formats;
   });
-  t.mock.method(require('../dist/sheets/daily-carrier-auth.js'),'verifyDailyCarrierEvidence',async env=>{
+  const mockCarrier=t.mock.method(require('../dist/sheets/daily-carrier-auth.js'),'verifyDailyCarrierEvidence',async env=>{
     await env.DB.prepare('SELECT 1 AS ok').first();
     return true;
   });
@@ -161,7 +167,7 @@ async function setup(t,mode='ack',workerd=false,reports,detailItems) {
         range:{sheetId:1,startRowIndex:0,endRowIndex:1,startColumnIndex:index+1,endColumnIndex:index+2}}))});
   });
   return {...h,sql,sentinel,selection,read,settleReleaseBDailyReady,releaseBDailyReadyReaderDigest,deleteDaily,changeDaily,duplicateDaily,transport,
-    daily,legacy,mockReportHealth,posts:()=>posts,reads:()=>reads,
+    daily,legacy,mockReportHealth,mockFormats,mockCarrier,posts:()=>posts,reads:()=>reads,
     run:kind=>settleReleaseBDailyReady(h.env,selection,readyWorker,kind)};
 }
 
@@ -3310,7 +3316,7 @@ async function setupFinalProof(t,{workerd=false,detail,pausedFinal}={}) {
   const tabs=properties.map(([title,sheetId,rowCount,columnCount])=>({properties:{title,sheetId,
     gridProperties:{rowCount,columnCount,frozenRowCount:2}}}));
   const column=letters=>[...letters].reduce((n,ch)=>n*26+ch.charCodeAt(0)-64,0);
-  let reads=0,posts=0,captures=0,drift,driftAt,closeTransport;
+  let reads=0,posts=0,captures=0,drift,driftAt,closeTransport,cDailyFormat,groupedPauseDrift=0;
   h.mockReportHealth.mock.restore();
   globalThis.fetch.mock.mockImplementation(async(input,init)=>{
     const url=new URL(input),ranges=url.searchParams.getAll('ranges'),render=url.searchParams.get('valueRenderOption');
@@ -3336,7 +3342,21 @@ async function setupFinalProof(t,{workerd=false,detail,pausedFinal}={}) {
         assert.deepEqual(requests.map(request=>Object.keys(request)[0]),[
           ...d.blank_tail?['appendDimension']:[], 'insertRange','updateCells',
         ]);
-        for(const mode of ['formula','effective']) matrix[p.daily_sheet_name][mode].splice(d.target_row-1,0,[...cells]);
+        const existing=matrix[p.daily_sheet_name];
+        const paid=written.amountSatang/100,inCash=['F','G','H'].includes(written.amountColumn);
+        const lastBalance=existing.effective.slice(0,d.target_row-1).findLast(row=>typeof row[9]==='number')?.[9]??100;
+        const balance=lastBalance-(inCash?paid:0),amountIndex=written.amountColumn.charCodeAt(0)-65;
+        const {stableDailyExpenseKey}=require('../dist/sheets/daily-stable-row-plan.js');
+        const effective=Object.assign(Array(25).fill(null),{
+          0:written.postingYear,1:written.postingMonth,2:written.postingDay,3:written.description,[amountIndex]:paid,
+          8:inCash?paid:null,9:balance,17:inCash?null:paid,18:balance-(inCash?0:paid),
+          20:Math.floor((Date.UTC(written.postingYear,written.postingMonth-1,written.postingDay)-Date.UTC(1899,11,30))/86400000),
+          21:written.category,22:written.wallet,23:stableDailyExpenseKey(written.expenseId),24:cells[24],
+        });
+        existing.formula.splice(d.target_row-1,0,cells);
+        existing.effective.splice(d.target_row-1,0,effective);
+        tabs[1].properties.gridProperties.rowCount++;
+        cDailyFormat={row:d.target_row,values:update.rows[0].values.slice(4,21).map(cell=>({userEnteredFormat:cell.userEnteredFormat}))};
         throw new TypeError('synthetic committed C DAILY reply lost');
       }
       const tables=closeTransport.stage==='C'?'serial_pilot_release_c_pause':'serial_pilot_release_b_final_close';
@@ -3359,6 +3379,8 @@ async function setupFinalProof(t,{workerd=false,detail,pausedFinal}={}) {
       if(render==='FORMULA'&&captures===driftAt&&drift==='source'){
         await h.db.prepare('UPDATE stable_source_revision SET revision=revision+1 WHERE singleton=1').run();
       }
+      if(render==='FORMULA'&&groupedPauseDrift>0&&ranges.length===3&&ranges[2].startsWith(`'${p.notice_sheet_name}'!X1:X`)&&
+          --groupedPauseDrift===0) matrix[p.notice_sheet_name].formula[0][2]='synthetic late PAUSE grid drift';
       const valueRanges=ranges.map(range=>{
         const match=/^'([^']+)'!([A-Z]+)([0-9]+)(?::([A-Z]+)([0-9]+))?$/.exec(range);
         assert.ok(match,range);
@@ -3370,6 +3392,9 @@ async function setupFinalProof(t,{workerd=false,detail,pausedFinal}={}) {
       return Response.json({spreadsheetId:'book',valueRanges});
     }
     assert.equal(url.pathname,'/v4/spreadsheets/book');
+    if(cDailyFormat&&ranges[0]===`'${p.daily_sheet_name}'!E${cDailyFormat.row}:U${cDailyFormat.row}`){
+      return Response.json({sheets:[{...tabs[1],data:[{startRow:cDailyFormat.row-1,startColumn:4,rowData:[{values:cDailyFormat.values}]}]}]});
+    }
     const notice={...tabs[0],data:statusPair.map((value,index)=>({startColumn:index+1,
       rowData:[{values:[{userEnteredValue:{stringValue:value}}]}]}))};
     return Response.json({spreadsheetId:'book',sheets:ranges.length?[notice]:tabs,namedRanges:['MLP_DAILY_STATUS','MLP_DAILY_STATUS_TIME']
@@ -3379,6 +3404,8 @@ async function setupFinalProof(t,{workerd=false,detail,pausedFinal}={}) {
   return {...h,manifest:manifest.projection_manifest,reads:()=>reads,posts:()=>posts,captures:()=>captures,
     driftLate:kind=>{drift=kind;driftAt=captures+2;},
     configureClose:options=>{closeTransport=options;},
+    driftGroupedCPause:()=>{groupedPauseDrift=2;},
+    groupedCPauseDrifted:()=>matrix[p.notice_sheet_name].formula[0][2]!==statusPair[1],
     changeNoticeStamp:stamp=>{
       statusPair[1]=stamp;
       for(const render of ['formula','effective']) matrix[p.notice_sheet_name][render][0]=[null,...statusPair];
@@ -4171,6 +4198,123 @@ test('release C DAILY rechecks the current grant after a spend and retains the o
   });
   assert.deepEqual(await h.run(),{outcome:'RECONCILE'});
   assert.equal(won,true);
+  await assertCDailyRetained(h,true);
+  assert.equal(h.posts(),posts);
+});
+
+async function setupCDailyProof(t,{detail,workerd=false,age=false}={}){
+  fullDailyCarrierFixtures.add(t);
+  const h=await setupCDaily(t,{detail,workerd});
+  assert.deepEqual(await h.run(),{outcome:'RECONCILE'});
+  await assertCDailyRetained(h,true);
+  const spent=await h.read('SELECT * FROM serial_pilot_release_c_daily_spent');
+  assert.equal((await h.read('SELECT verified FROM serial_pilot_release_c_daily_proof_integrity'))?.verified,1);
+  await h.revoke();
+  h.mockCarrier.mock.restore();
+  h.mockFormats.mock.restore();
+  const {observeReleaseCDailyProof,readReleaseCDailyProof,releaseCDailyProofReaderDigest}=require('../dist/sheets/release-c-daily-proof.js');
+  const {InvocationBindingBudget}=require('../dist/sheets/invocation-binding-budget.js');
+  const worker='78881111-1111-4111-8111-111111111111',replacement='79991111-1111-4111-8111-111111111111';
+  const grant='de'.repeat(32),fence='df'.repeat(32),now="strftime('%Y-%m-%dT%H:%M:%fZ','now')";
+  if(age){
+    const clock=new DatabaseSync(':memory:');
+    t.after(()=>clock.close());
+    const expired=new Date(Date.parse(spent.lease_until)+1000).toISOString();
+    assert.equal((await h.read("SELECT strftime('%Y-%m','now','+7 hours') AS month")).month,spent.posting_month);
+    h.sql.function('strftime',{varargs:true},(...args)=>clock.prepare(
+      `SELECT strftime(${args.map(()=>'?').join(',')}) AS value`).get(...args.map(value=>value==='now'?expired:value)).value);
+  }
+  h.env.CF_VERSION_METADATA={id:worker};
+  h.env.ISSUE348_ROUND_C_DAILY_PROOF_ENABLED='true';
+  const reader=await releaseCDailyProofReaderDigest(email);
+  const issue=async(grantDigest=grant,version=worker,requestDigest=spent.request_digest)=>h.db.prepare(`INSERT INTO serial_pilot_release_c_daily_proof_grants
+    (grant_digest,round_id,adoption_digest,lease_token,c_claim_token,c_source_revision,c_source_digest,dispatch_token,
+     request_digest,worker_version,reader_digest,external_fence_digest,approved_at,expires_at)
+    SELECT ?,p.round_id,p.adoption_digest,p.lease_token,p.c_claim_token,p.c_source_revision,p.c_source_digest,p.dispatch_token,
+      ?,?,?,?,${now},strftime('%Y-%m-%dT%H:%M:%fZ','now','+3 minutes')
+    FROM serial_pilot_release_c_daily_spent p WHERE p.round_id=?`)
+    .bind(grantDigest,requestDigest,version,reader,fence,round).run();
+  const revokeProof=()=>h.db.prepare(`UPDATE serial_pilot_release_c_daily_proof_grants SET revoked_at=${now} WHERE grant_digest=?`).bind(grant).run();
+  await issue();
+  const selection={roundId:round,cJobId:successorJobId,adoptionDigest:spent.adoption_digest,leaseToken:spent.lease_token,
+    dispatchToken:spent.dispatch_token,requestDigest:spent.request_digest,grantDigest:grant,externalFenceDigest:fence};
+  const cJob={kind:'SHEETS_SYNC',entityType:'EXPENSE',entityKey:'exp_c',entityVersion:1,traceId:'trace-c'};
+  const run=(overrides={},env=h.env)=>observeReleaseCDailyProof(env,cJob,{...selection,...overrides});
+  const metered=async()=>{
+    const budget=new InvocationBindingBudget({d1:50,queue:1});
+    const result=await run({}, {...h.env,DB:budget.wrapD1(h.env.DB)});
+    return {result,budget:budget.snapshot()};
+  };
+  return {...h,issue,revokeProof,worker,replacement,spent,run,metered,
+    history:()=>readReleaseCDailyProof(h.env,selection,h.env.CF_VERSION_METADATA.id)};
+}
+
+async function assertCDailyVerified(h,result){
+  assert.equal(result.outcome,'C_DAILY_VERIFIED');
+  const row=await h.read('SELECT * FROM serial_pilot_release_c_daily_proof_positive');
+  const {stableExpensePreimageDigest}=require('../dist/sheets/stable-expense-preimage.js');
+  assert.equal(result.proofDigest,row.proof_digest);
+  assert.equal(row.preimage_digest,await stableExpensePreimageDigest(h.daily.formula[h.spent.target_row-1],h.spent.before_columns));
+  assert.equal(row.dispatch_token,h.spent.dispatch_token);
+  assert.equal(row.journal_state,'VERIFIED');
+  assert.deepEqual(await h.state(),h.before);
+  assert.deepEqual(await h.pacing(),h.pacingBefore);
+  assert.equal(await h.read("SELECT entity_id FROM stable_projection_writes WHERE entity_id='exp_c' AND projection<>'DAILY'"),null);
+  assert.equal(h.queue.length,0);
+}
+
+test('release C DAILY proof seals only the original positive posting',async t=>{
+  const h=await setupCDailyProof(t),posts=h.posts(),reads=h.reads();
+  await assert.rejects(h.issue('dd'.repeat(32),h.replacement),/proof grant unverified/);
+  assert.deepEqual(await h.run({requestDigest:'dd'.repeat(32)}),{outcome:'RECONCILE'});
+  assert.deepEqual(await h.run({}, {...h.env,CF_VERSION_METADATA:{id:h.replacement}}),{outcome:'RECONCILE'});
+  assert.equal(h.reads(),reads);
+  let lost=false;
+  h.env.DB=interceptCDailyAcknowledgement(h.db,'proofs',async apply=>{
+    assert.ok(await apply());
+    lost=true;
+    throw Error('synthetic committed C DAILY proof ACK lost');
+  });
+  const {result,budget}=await h.metered();
+  await assertCDailyVerified(h,result);
+  assert.equal(lost,true);
+  t.diagnostic('C DAILY proof D1 calls '+budget.used.d1);
+  await h.revokeProof();
+  h.env.CF_VERSION_METADATA={id:h.replacement};
+  h.env.ISSUE348_ROUND_READ_ENABLED='true';
+  const beforeRead=h.reads();
+  assert.deepEqual(await h.history(),result);
+  assert.equal(h.reads(),beforeRead);
+  assert.equal(h.posts(),posts);
+});
+
+test('release C DAILY proof holds the journal when display or the final paired PAUSE drifts',async t=>{
+  const h=await setupCDailyProof(t),posts=h.posts();
+  const cells=h.daily.effective[h.spent.target_row-1],payload=cells[24];
+  cells[24]=null;
+  assert.deepEqual(await h.run(),{outcome:'RECONCILE'});
+  cells[24]=payload;
+  h.driftGroupedCPause();
+  assert.deepEqual(await h.run(),{outcome:'RECONCILE'});
+  assert.equal(h.groupedCPauseDrifted(),true);
+  assert.equal(await h.read('SELECT proof_digest FROM serial_pilot_release_c_daily_proofs'),null);
+  await assertCDailyRetained(h,true);
+  assert.equal(h.posts(),posts);
+});
+
+test('release C DAILY proof remains read-only with the original expired lease and denies a revoked settlement',async t=>{
+  const h=await setupCDailyProof(t,{age:true}),posts=h.posts();
+  const current=await h.read("SELECT strftime('%Y-%m-%dT%H:%M:%fZ','now') AS clock");
+  assert.ok(current.clock>h.spent.lease_until);
+  let reached=false;
+  h.env.DB=interceptCDailyAcknowledgement(h.db,'proofs',async apply=>{
+    reached=true;
+    await h.revokeProof();
+    return apply();
+  });
+  assert.deepEqual(await h.run(),{outcome:'RECONCILE'});
+  assert.equal(reached,true);
+  assert.equal(await h.read('SELECT proof_digest FROM serial_pilot_release_c_daily_proofs'),null);
   await assertCDailyRetained(h,true);
   assert.equal(h.posts(),posts);
 });

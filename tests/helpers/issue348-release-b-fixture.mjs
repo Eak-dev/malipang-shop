@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { createRequire } from 'node:module';
 
 import { cutoverReadySql } from './cutover-ready.mjs';
 import { expenseSqlite } from './expense-sqlite.mjs';
@@ -16,13 +17,14 @@ const sha = value => createHash('sha256').update(JSON.stringify(value)).digest('
 const style = sha(Array.from({ length: 2 }, () => Array(5).fill(null)));
 const fingerprint = 'a'.repeat(64);
 const grant = 'b'.repeat(64);
-const preimage = 'c'.repeat(64);
+const stubPreimage = 'c'.repeat(64);
+const require=createRequire(import.meta.url);
 const proof = 'd'.repeat(64);
 const fence = 'e'.repeat(64);
 const source = 'f'.repeat(64);
 const job = { kind:'SHEETS_SYNC', entityType:'EXPENSE', entityKey:'exp_b', entityVersion:1, traceId:'trace-b' };
 
-export function releaseBFixture(t,{canonicalLegacy=false,reports,views,detailItems=[],successor=false}={}) {
+export function releaseBFixture(t,{canonicalLegacy=false,reports,views,detailItems=[],successor=false,originDailyBefore}={}) {
   const legacy=canonicalLegacy ? 'รายวัน' : 'old';
   const h = expenseSqlite({ draft:false });
   t.after(() => h.close());
@@ -84,6 +86,32 @@ export function releaseBFixture(t,{canonicalLegacy=false,reports,views,detailIte
   }
   sql.prepare(`INSERT INTO stable_workbook_claims(spreadsheet_id,operation_token,state,phase,review_reason,notice_stamp,notice_identity,created_at,updated_at)
     VALUES('book','origin-a','REVIEW','OPERATION','INSERT_DAILY_SNAPSHOT_UNVERIFIED',?,?,'now','now')`).run(stamp,identity);
+  // A full provider fixture also retains the original A row. Older narrow
+  // fixtures use only the acknowledged D1 edge and do not check all carriers.
+  let originDaily;
+  if(originDailyBefore){
+    const {transaction_date:date}=sql.prepare("SELECT transaction_date FROM expense_events WHERE expense_id='exp_a'").get();
+    const [year,month,day]=date.split('-').map(Number);
+    const {verifiedInsertDailyPayment}=require('../../dist/sheets/insert-daily-writer.js');
+    const {appendDailyRowFormulas}=require('../../dist/sheets/append-daily-template.js');
+    const {encodeAtomicDailyPayload}=require('../../dist/sheets/atomic-daily-template.js');
+    const {legacySourceWallet}=require('../../dist/sheets/daily-expense.js');
+    const {stableDailyExpenseKey}=require('../../dist/sheets/daily-stable-row-plan.js');
+    const payment=verifiedInsertDailyPayment(originDailyBefore,'transfer',year,month,day);
+    const marker='INSERT_'+ 'ac'.repeat(16),wallet=legacySourceWallet('transfer','SHOP_BANK');
+    const payload=encodeAtomicDailyPayload({expenseId:'exp_a',postingYear:payment.postingYear,postingMonth:payment.postingMonth,
+      postingDay:payment.postingDay,description:'A',amountColumn:payment.amountColumn,amountSatang:100,
+      category:'ingredients',wallet,operationMarker:marker});
+    const formula=Object.assign(Array(25).fill(null),appendDailyRowFormulas(),{24:payload});
+    const effective=Object.assign(Array(25).fill(null),{
+      0:payment.postingYear,1:payment.postingMonth,2:payment.postingDay,3:'A',8:1,9:99,18:99,
+      20:Math.floor((Date.UTC(payment.postingYear,payment.postingMonth-1,payment.postingDay)-Date.UTC(1899,11,30))/86400000),
+      21:'ingredients',22:wallet,23:stableDailyExpenseKey('exp_a'),24:payload,[payment.amountColumn.charCodeAt(0)-65]:1,
+    });
+    sql.prepare("INSERT INTO atomic_daily_marker_reservations VALUES('book',2,?,'exp_a',1,'origin-a','now')").run(marker);
+    originDaily={formula,effective};
+  }
+  const preimage=originDaily?sha(Array.from({length:29},(_,i)=>originDaily.formula[i]??null)):stubPreimage;
   sql.prepare(`INSERT INTO stable_projection_writes VALUES('book','EXPENSE','exp_a','DAILY',2,'draft',1,?,'origin-a','VERIFIED','now')`).run(source);
   sql.prepare(`INSERT INTO stable_expense_projection_preimages
     (spreadsheet_id,entity_id,projection,sheet_id,sheet_name,source_version,source_digest,preimage_width,preimage_digest,created_at)
@@ -121,7 +149,7 @@ export function releaseBFixture(t,{canonicalLegacy=false,reports,views,detailIte
      daily_sheet_id,raw_sheet_id,detail_sheet_id,notice_sheet_id,writer_digest,grant_digest,provider_proof_digest,
      notice_style_digest,?,?,?,strftime('%Y-%m-%dT%H:%M:%fZ','now') FROM serial_pilot_release_b_writer_grants`)
     .run(stamp,identity,claim,epoch,'issue348:release-b:'+round);
-  return h;
+  return {...h,originDaily};
 }
 
 export { round, worker, claim, jobId, successorJobId, epoch, email, stamp, identity, source, job };

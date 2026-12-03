@@ -34,11 +34,12 @@ const ROUND_B_RAW_ADMISSION_MIGRATION='0082_issue348_release_b_raw_admission.sql
 const ROUND_B_RAW_PAUSE_MIGRATION='0083_issue348_release_b_raw_pause.sql';
 const ROUND_B_RAW_LEDGER_MIGRATION='0084_issue348_release_b_raw_ledger.sql';
 const ROUND_B_RAW_PROOF_MIGRATION='0085_issue348_release_b_raw_proof.sql';
+const ROUND_B_RAW_READY_MIGRATION='0086_issue348_release_b_raw_ready.sql';
 const RELEASE_ROUND_MIGRATIONS=[SCOPED_ROUND_MIGRATION,ROUND_OPEN_MIGRATION,ROUND_LEGACY_FENCE_MIGRATION,
   ROUND_RETIREMENT_MIGRATION,ROUND_B_RESERVATION_MIGRATION,ROUND_B_GRANTS_MIGRATION,ROUND_B_FAILURE_FENCE_MIGRATION,
   ROUND_B_ADOPTION_MIGRATION,ROUND_B_DAILY_INTENT_MIGRATION,ROUND_C_PARK_MIGRATION,
   ROUND_B_DAILY_PROOF_MIGRATION,ROUND_C_ADOPTION_MIGRATION,ROUND_B_DAILY_READY_MIGRATION,ROUND_B_RAW_ADMISSION_MIGRATION,
-  ROUND_B_RAW_PAUSE_MIGRATION,ROUND_B_RAW_LEDGER_MIGRATION,ROUND_B_RAW_PROOF_MIGRATION];
+  ROUND_B_RAW_PAUSE_MIGRATION,ROUND_B_RAW_LEDGER_MIGRATION,ROUND_B_RAW_PROOF_MIGRATION,ROUND_B_RAW_READY_MIGRATION];
 const baselineNames=names.filter(n=>Number(n.slice(0,4))<=61);
 const read=n=>readFileSync(urls.get(n),'utf8');
 // Pinned from main b9c3e00 (before this change) so CI needs no git history:
@@ -244,6 +245,10 @@ test('the scoped round migrations are additive and retry-safe on existing releas
   const unchangedLedger=ledger.filter(entry=>entry.name!==proofUpdateGuard);
   assert.deepEqual(proof.filter(entry=>unchangedLedger.some(before=>before.name===entry.name)),unchangedLedger);
   assert.equal(db.prepare('SELECT verified FROM serial_pilot_release_b_raw_proof_integrity').get().verified,1);
+  db.exec(read(ROUND_B_RAW_READY_MIGRATION));
+  const rawReady=schema(db);
+  assert.deepEqual(rawReady.filter(entry=>proof.some(before=>before.name===entry.name)),proof);
+  assert.equal(db.prepare('SELECT verified FROM serial_pilot_release_b_raw_ready_integrity').get().verified,1);
 
   db.exec(read(SCOPED_ROUND_MIGRATION));
   db.exec(read(ROUND_OPEN_MIGRATION));
@@ -262,7 +267,8 @@ test('the scoped round migrations are additive and retry-safe on existing releas
   db.exec(read(ROUND_B_RAW_PAUSE_MIGRATION));
   db.exec(read(ROUND_B_RAW_LEDGER_MIGRATION));
   db.exec(read(ROUND_B_RAW_PROOF_MIGRATION));
-  assert.deepEqual(schema(db),proof);
+  db.exec(read(ROUND_B_RAW_READY_MIGRATION));
+  assert.deepEqual(schema(db),rawReady);
   assert.deepEqual(audit.all(),rows);
   assert.equal(db.prepare('PRAGMA integrity_check').get().integrity_check,'ok');
   assert.deepEqual(db.prepare('PRAGMA foreign_key_check').all(),[]);

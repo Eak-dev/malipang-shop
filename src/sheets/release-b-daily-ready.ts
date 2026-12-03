@@ -235,6 +235,9 @@ export async function settleReleaseBDailyReady(env: ReadyEnv, selection: Selecti
         if (!stable() || (await spend.first<{dispatch_token:string}>())?.dispatch_token!==dispatch || !stable()) {
           throw Error('RELEASE_B_READY_DISPATCH_UNVERIFIED');
         }
+        const current=await db.prepare(`SELECT 1 AS ok ${authority} AND b.mode='DISPATCH' AND b.ready_status=?
+          AND ${attemptSql} AND ${spendSql}`).bind(...pins,scope.ready_status,token,token,dispatch).first<{ok:number}>();
+        if (current?.ok!==1||!stable()) throw Error('RELEASE_B_READY_DISPATCH_UNVERIFIED');
       },budget,oauth);
       return reconcile;
     } finally {

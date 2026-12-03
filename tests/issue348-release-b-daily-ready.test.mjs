@@ -1630,3 +1630,47 @@ test('release B RAW READY resolves only the original applied D1 receipt after it
   assert.deepEqual(await h.state(),h.before);
   assert.equal(h.posts(),1);
 });
+
+test('release B RAW READY does not POST after authority changes during the spend reply',async t=>{
+  const changes={
+    revocation:"UPDATE serial_pilot_release_b_raw_ready_grants SET revoked_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE mode='DISPATCH'",
+    source:'UPDATE stable_source_revision SET revision=revision+1 WHERE singleton=1',
+  };
+  for(const [reason,sql] of Object.entries(changes)) await t.test(reason,async sub=>{
+    const h=await setupRawReady(sub);
+    intercept(h,'serial_pilot_release_b_raw_ready_spends',async run=>{
+      const saved=await run();
+      assert.ok(saved.dispatch_token);
+      assert.equal((await h.db.prepare(sql).run()).success,true);
+      return saved;
+    });
+    assert.deepEqual(await h.run('DISPATCH'),{outcome:'RECONCILE'});
+    assert.ok(await h.read('SELECT dispatch_token FROM serial_pilot_release_b_raw_ready_spends'));
+    assert.deepEqual(await h.run('DISPATCH'),{outcome:'RECONCILE'});
+    assert.equal(h.posts(),0);
+    assert.equal(await h.read('SELECT next_stage FROM serial_pilot_release_b_raw_ready_results'),null);
+    assert.deepEqual(await h.state(),h.before);
+  });
+});
+
+test('earlier scoped B sends stay inert when the spend reply carries superseded authority',async t=>{
+  const stages=[
+    ['daily_ready',setup,h=>h.run('DISPATCH')],
+    ['raw_pause',setupRawPause,h=>h.run('DISPATCH')],
+    ['raw_ledger',setupRawLedger,h=>h.dispatch()],
+  ];
+  for(const [stage,make,send] of stages) await t.test(stage,async sub=>{
+    const h=await make(sub);
+    const spends='serial_pilot_release_b_'+stage+'_spends';
+    intercept({...h,DB:h.db??h.DB},spends,async run=>{
+      const spent=await run();
+      assert.ok(spent.dispatch_token);
+      h.sql.exec("UPDATE stable_source_revision SET revision=revision+1 WHERE singleton=1");
+      return spent;
+    });
+    assert.equal((await send(h)).outcome,'RECONCILE');
+    assert.ok(await h.read('SELECT dispatch_token FROM '+spends));
+    assert.equal((await send(h)).outcome,'RECONCILE');
+    assert.equal(h.posts(),0);
+  });
+});

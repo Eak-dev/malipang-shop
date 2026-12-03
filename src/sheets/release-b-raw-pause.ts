@@ -165,6 +165,11 @@ export async function transitionReleaseBRawPause(env: PauseEnv, job: SheetsSyncJ
         if (!stable() || (await spend.first<{dispatch_token:string}>())?.dispatch_token!==dispatch || !stable()) {
           throw Error('RELEASE_B_RAW_PAUSE_DISPATCH_UNVERIFIED');
         }
+        const current=await db.prepare(`SELECT 1 AS ok ${authority} AND ${originalAttempt}
+          AND EXISTS(SELECT 1 FROM serial_pilot_release_b_raw_pause_spends s
+            WHERE s.round_id=p.round_id AND s.attempt_token=? AND s.dispatch_token=? AND s.request_digest=?)`)
+          .bind(...pins,attempt,bodyDigest,attempt,dispatch,bodyDigest).first<{ok:number}>();
+        if (current?.ok!==1||!stable()) throw Error('RELEASE_B_RAW_PAUSE_DISPATCH_UNVERIFIED');
       },budget,oauth);
       return reconcile;
     } finally {

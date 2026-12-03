@@ -235,6 +235,14 @@ export async function dispatchReleaseBRawLedger(env:RawEnv,job:SheetsSyncJob,sel
           SELECT p.round_id,?,?,?,${now} ${authority} ${prepared} RETURNING dispatch_token`)
           .bind(prepareToken,dispatch,requestDigest,...args,...intent!).first<{dispatch_token:string}>();
         if (spent?.dispatch_token!==dispatch||!stable()) throw Error('RELEASE_B_RAW_SEND_NOT_AUTHORIZED');
+        const current=await db.prepare(`SELECT 1 AS ok ${authority}
+          AND EXISTS(SELECT 1 FROM serial_pilot_release_b_raw_ledger_retained d
+            JOIN serial_pilot_release_b_raw_ledger_spends s ON s.round_id=d.round_id
+              AND s.prepare_token=d.ledger_prepare_token AND s.request_digest=d.ledger_request_digest
+            WHERE d.round_id=p.round_id AND d.grant_digest=p.grant_digest AND d.ledger_prepare_token=?
+              AND d.ledger_request_digest=? AND d.ledger_state='IN_FLIGHT' AND s.dispatch_token=?)`)
+          .bind(...args,prepareToken,requestDigest,dispatch).first<{ok:number}>();
+        if (current?.ok!==1||!stable()) throw Error('RELEASE_B_RAW_SEND_NOT_AUTHORIZED');
       },budget,oauth);
     } finally {
       budget.releaseMutation();

@@ -773,3 +773,175 @@ test('release B RAW rejects a corrupted grant overlap introduced during the last
   assert.equal(h.reads(),6);
   assert.deepEqual(rawAdmissionState(h.sql),before);
 });
+
+async function setupRawPause(t,{workerd=false,mode='ACK'}={}) {
+  const h=await setupRawAdmission(t);
+  const admitted=await h.admit();
+  assert.equal(admitted.outcome,'ADMITTED');
+  const {stableNoticeTimestamp}=require('../dist/sheets/stable-edit-notice.js');
+  // The provider needs a distinguishable stamp for both cells to prove the send.
+  if (stableNoticeTimestamp()===h.ready.ready_stamp) {
+    await new Promise(resolve=>setTimeout(resolve,1005-Date.now()%1000));
+  }
+  h.sql.exec(readFileSync(new URL('../migrations/0083_issue348_release_b_raw_pause.sql',import.meta.url),'utf8'));
+  const {transitionReleaseBRawPause,releaseBRawPauseReaderDigest}=require('../dist/sheets/release-b-raw-pause.js');
+  const writer='8'.repeat(64),reader='9'.repeat(64),externalFenceDigest='3'.repeat(64);
+  const readerDigest=await releaseBRawPauseReaderDigest(email);
+  const grant=async (db,digest,grantMode,attempt=null,version=rawWorker)=>db.prepare(`INSERT INTO serial_pilot_release_b_raw_pause_grants
+    (grant_digest,round_id,owner_grant_digest,admission_grant_digest,operation_token,lease_token,worker_version,reader_digest,
+     external_fence_digest,mode,observer_attempt_token,approved_at,expires_at)
+    SELECT ?,r.round_id,r.owner_grant_digest,a.grant_digest,a.operation_token,a.lease_token,?,?,?,?,?,
+      strftime('%Y-%m-%dT%H:%M:%fZ','now'),strftime('%Y-%m-%dT%H:%M:%fZ','now','+2 minutes')
+      FROM serial_pilot_release_b_reservations r JOIN serial_pilot_release_b_raw_admissions a USING(round_id)`)
+    .bind(digest,version,readerDigest,externalFenceDigest,grantMode,attempt).run();
+  const db=workerd?await workerdFixture(t,h.sql):h.DB;
+  h.env.DB=db;
+  h.env.ISSUE348_ROUND_B_RAW_PAUSE_ENABLED='true';
+  await grant(db,writer,'DISPATCH');
+  const select=digest=>({ ...h.selection, grantDigest:digest, admissionGrantDigest:h.selection.grantDigest,
+    operationToken:admitted.operationToken,leaseToken:admitted.leaseToken,externalFenceDigest });
+  const read=(sql,...args)=>db.prepare(sql).bind(...args).first();
+  const state=async()=>Promise.all([
+    read('SELECT * FROM sync_jobs WHERE job_id=?',jobId),
+    read('SELECT * FROM stable_workbook_claims WHERE operation_token=?',admitted.operationToken),
+    read('SELECT * FROM stable_recovery_operations WHERE operation_token=?',admitted.operationToken),
+    read("SELECT * FROM stable_sheet_pacing WHERE spreadsheet_id='book'"),
+  ]);
+  const before=await state();
+  let pair=[h.ready.ready_status,h.ready.ready_stamp],posts=0,tabChanged=false,latePair=null,afterReport;
+  const stampReady=pair[1];
+  const noticeIdentity=['pause-status','pause-time'];
+  t.mock.method(globalThis,'fetch',async (input,init)=>{
+    const url=new URL(input);
+    assert.equal(url.origin,'https://sheets.googleapis.com');
+    assert.equal(new Headers(init.headers).get('authorization'),'Bearer synthetic-token');
+    if (init.method==='POST') {
+      posts++;
+      assert.equal(url.pathname,'/v4/spreadsheets/book:batchUpdate');
+      const sent=await read('SELECT request_body,pause_stamp FROM serial_pilot_release_b_raw_pause_attempts');
+      assert.equal(init.body,sent.request_body);
+      const {requests}=JSON.parse(init.body);
+      assert.deepEqual(requests.map(request=>request.findReplace.find),[h.ready.ready_status,h.ready.ready_stamp]);
+      assert.deepEqual(requests.map(request=>request.findReplace.replacement),[paused,sent.pause_stamp]);
+      pair=mode==='PARTIAL'?[paused,stampReady]:[paused,sent.pause_stamp];
+      if (mode==='LOST') throw new TypeError('synthetic lost provider reply');
+      return Response.json({replies:[{findReplace:{valuesChanged:1,occurrencesChanged:1}},
+        {findReplace:{valuesChanged:mode==='PARTIAL'?0:1,occurrencesChanged:mode==='PARTIAL'?0:1}}]});
+    }
+    if (url.pathname==='/v4/spreadsheets/book/values:batchGet') {
+      if (latePair) pair=latePair;
+      afterReport?.();
+      return Response.json({spreadsheetId:'book',valueRanges:[{range:'report!A1:A1',majorDimension:'ROWS',values:[['=SUM(1,2)']]}]});
+    }
+    assert.equal(url.pathname,'/v4/spreadsheets/book');
+    const tabs=['old','draft',tabChanged?'wrong':'raw_new','detail_new','report'].map((title,index)=>({
+      properties:{title,sheetId:index+1,gridProperties:{rowCount:20,columnCount:index>=2?26:29,frozenRowCount:2}},
+    }));
+    const ranged=url.searchParams.has('ranges');
+    const sheet={...tabs[0],data:pair.map((value,index)=>({startColumn:index+1,
+      rowData:[{values:[{userEnteredValue:{stringValue:value}}]}]}))};
+    return Response.json({spreadsheetId:'book',sheets:ranged?[sheet]:tabs,namedRanges:['MLP_DAILY_STATUS','MLP_DAILY_STATUS_TIME']
+      .map((name,index)=>({name,namedRangeId:noticeIdentity[index],
+        range:{sheetId:1,startRowIndex:0,endRowIndex:1,startColumnIndex:index+1,endColumnIndex:index+2}}))});
+  });
+  const observeGrant=async (version=rawWorker)=>{
+    const attempt=await read('SELECT attempt_token FROM serial_pilot_release_b_raw_pause_attempts');
+    await db.prepare("UPDATE serial_pilot_release_b_raw_pause_grants SET revoked_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE grant_digest=?").bind(writer).run();
+    await grant(db,reader,'OBSERVE',attempt.attempt_token,version);
+    h.env.CF_VERSION_METADATA={id:version};
+  };
+  return {...h,env:h.env,db,admitted,before,read,state,grant,writer,reader,observeGrant,posts:()=>posts,
+    driftNotice:()=>{latePair=[pair[0],stampReady]},afterReport:callback=>{afterReport=callback},
+    driftTarget:()=>{tabChanged=true},
+    run:(mode,digest=mode==='DISPATCH'?writer:reader)=>transitionReleaseBRawPause(h.env,job,select(digest),mode)};
+}
+
+test('release B RAW PAUSE spends one exact request and positively observes the lost reply in Workerd',async t=>{
+  const h=await setupRawPause(t,{workerd:true,mode:'LOST'});
+  const {InvocationBindingBudget}=require('../dist/sheets/invocation-binding-budget.js');
+  const send=new InvocationBindingBudget({d1:50,queue:1});
+  h.env.DB=send.wrapD1(h.db);
+  assert.deepEqual(await h.run('DISPATCH'),{outcome:'RECONCILE'});
+  assert.equal(h.posts(),1);
+  assert.equal(await h.read('SELECT * FROM serial_pilot_release_b_raw_pause_results'),null);
+  await h.observeGrant('79999999-9999-4999-8999-999999999999');
+  const observe=new InvocationBindingBudget({d1:50,queue:1});
+  h.env.DB=observe.wrapD1(h.db);
+  assert.deepEqual(await h.run('OBSERVE'),{outcome:'PAUSE_RECORDED',stage:'EXPENSE_RAW'});
+  assert.equal(h.posts(),1);
+  assert.deepEqual(await h.state(),h.before);
+  assert.equal(await h.read('SELECT operation_token FROM continuous_ledger_write_evidence WHERE operation_token=?',h.admitted.operationToken),null);
+  assert.equal(h.queue.length,0);
+  t.diagnostic('RAW PAUSE D1 calls: dispatch='+send.snapshot().used.d1+' observe='+observe.snapshot().used.d1);
+});
+
+test('release B RAW PAUSE retains the lease and prevents replay when PAUSE is partial or stale',async t=>{
+  for (const mode of ['PARTIAL','LATE']) await t.test(mode,async t=>{
+    const h=await setupRawPause(t,{mode});
+    assert.deepEqual(await h.run('DISPATCH'),{outcome:'RECONCILE'});
+    assert.deepEqual(await h.run('DISPATCH'),{outcome:'RECONCILE'});
+    assert.equal(h.posts(),1);
+    if (mode==='LATE') h.driftNotice();
+    await h.observeGrant();
+    assert.deepEqual(await h.run('OBSERVE'),{outcome:'RECONCILE'});
+    assert.equal(await h.read('SELECT * FROM serial_pilot_release_b_raw_pause_results'),null);
+    assert.deepEqual(await h.state(),h.before);
+  });
+});
+
+test('release B RAW PAUSE refuses overlap, stale target and a misbound guard',async t=>{
+  for (const mode of ['overlap','target','schema','profile','pacing']) await t.test(mode,async t=>{
+    const h=await setupRawPause(t);
+    if (mode==='overlap') await assert.rejects(h.grant(h.db,h.reader,'DISPATCH',null,'79999999-9999-4999-8999-999999999999'),/RAW PAUSE grant/);
+    if (mode==='target') h.afterReport(h.driftTarget);
+    if (mode==='schema') h.sql.exec(`DROP TRIGGER serial_pilot_release_b_raw_pause_spend_guard;
+      CREATE TRIGGER serial_pilot_release_b_raw_pause_spend_guard BEFORE INSERT ON serial_pilot_release_b_raw_pause_spends BEGIN SELECT 1; END;`);
+    if (mode==='profile') h.afterReport(()=>{h.env.STABLE_CANCELLATION_PREIMAGE_ENABLED='false'});
+    if (mode==='pacing') h.afterReport(()=>h.sql.exec("UPDATE stable_sheet_pacing SET last_admission_ms=last_admission_ms+1 WHERE spreadsheet_id='book'"));
+    assert.deepEqual(await h.run('DISPATCH'),{outcome:'RECONCILE'});
+    assert.equal(h.posts(),mode==='overlap'?1:0);
+    assert.equal(!!await h.read('SELECT dispatch_token FROM serial_pilot_release_b_raw_pause_spends'),mode==='overlap');
+    const retained=await h.state();
+    assert.deepEqual(retained.slice(0,3),h.before.slice(0,3));
+    if (mode!=='pacing') assert.deepEqual(retained[3],h.before[3]);
+  });
+});
+
+test('release B RAW PAUSE consumes a lost D1 spend once and recovers its exact result ACK',async t=>{
+  await t.test('lost spend stays inert',async t=>{
+    const h=await setupRawPause(t);
+    intercept(h,'serial_pilot_release_b_raw_pause_spends',async run=>{
+      await run();
+      throw Error('synthetic committed spend reply lost');
+    });
+    assert.deepEqual(await h.run('DISPATCH'),{outcome:'RECONCILE'});
+    assert.ok(await h.read('SELECT dispatch_token FROM serial_pilot_release_b_raw_pause_spends'));
+    assert.deepEqual(await h.run('DISPATCH'),{outcome:'RECONCILE'});
+    await h.observeGrant();
+    assert.deepEqual(await h.run('OBSERVE'),{outcome:'RECONCILE'});
+    assert.equal(h.posts(),0);
+    assert.deepEqual(await h.state(),h.before);
+  });
+  await t.test('only exact applied receipt resolves a lost result',async t=>{
+    const h=await setupRawPause(t);
+    assert.deepEqual(await h.run('DISPATCH'),{outcome:'RECONCILE'});
+    await h.observeGrant();
+    const prepare=h.db.prepare;
+    h.db.prepare=function(query){
+      const statement=prepare.call(this,query);
+      if (query.startsWith('INSERT INTO serial_pilot_release_b_raw_pause_results')) {
+        const run=statement.run.bind(statement);
+        statement.run=async()=>{await run();throw Error('synthetic committed result reply lost')};
+      }
+      return statement;
+    };
+    assert.deepEqual(await h.run('OBSERVE'),{outcome:'PAUSE_RECORDED',stage:'EXPENSE_RAW'});
+    assert.equal(h.posts(),1);
+    assert.deepEqual(await h.state(),h.before);
+    const receipt=await h.read('SELECT * FROM serial_pilot_release_b_raw_pause_results');
+    h.sql.exec(readFileSync(new URL('../migrations/0083_issue348_release_b_raw_pause.sql',import.meta.url),'utf8'));
+    assert.deepEqual(await h.read('SELECT * FROM serial_pilot_release_b_raw_pause_results'),receipt);
+    assert.throws(()=>h.sql.exec('UPDATE serial_pilot_release_b_raw_pause_results SET observation_digest=observation_digest'),/RAW PAUSE evidence retained/);
+    assert.deepEqual(h.sql.prepare('PRAGMA foreign_key_check').all(),[]);
+  });
+});

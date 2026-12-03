@@ -43,7 +43,7 @@ function selectionKey(selection:Selection) {
     prepareToken,dispatchToken,requestDigest] as const;
 }
 
-function proofDigest(book:string,key:Selection,scope:Receipt,preimage:string) {
+export function releaseBDetailProofDigest(book:string,key:Omit<Selection,'fingerprint'|'jobId'>,scope:Receipt,preimage:string) {
   return hash(['MP348_RELEASE_B_DETAIL_PROOF_V1',book,key.roundId,key.operationToken,key.leaseToken,key.planDigest,key.pauseDigest,
     scope.stage_index,scope.item_id,key.grantDigest,key.externalFenceDigest,key.prepareToken,key.dispatchToken,key.requestDigest,
     scope.source_revision,scope.source_digest,scope.grid_digest,scope.ledger_before_digest,scope.ledger_payload_digest,
@@ -77,7 +77,7 @@ async function readReceipt(db:D1Database,book:string,selection:Selection,key:Non
       AND d.lease_token=? AND d.plan_digest=? AND d.pause_digest=? AND r.grant_digest=? AND g.external_fence_digest=?
       AND r.prepare_token=? AND r.dispatch_token=? AND r.request_digest=? AND ${integrity}`)
     .bind(book,...key).first<Receipt&{proof_digest:string;preimage_digest:string;worker_version:string}>();
-  if (!row||!pilotUuid.test(row.worker_version)||await proofDigest(book,selection,row,row.preimage_digest)!==row.proof_digest) return null;
+  if (!row||!pilotUuid.test(row.worker_version)||await releaseBDetailProofDigest(book,selection,row,row.preimage_digest)!==row.proof_digest) return null;
   return row;
 }
 
@@ -131,7 +131,7 @@ export async function observeReleaseBDetailProof(env:DetailProofEnv,job:SheetsSy
     const verified=await proveReleaseBDetailProvider(sheets,scope,{roundId,operationToken,requestDigest,
       notice:{status:'พักแก้ไฟล์',stamp:scope.pause_stamp},budget:new ReviewRequestBudget(24,'invocation'),stable,allow,readSource});
     if (!verified||!stable()) return reconcile;
-    const proof=await proofDigest(book,request,scope,verified.preimage);
+    const proof=await releaseBDetailProofDigest(book,request,scope,verified.preimage);
     const apply=db.prepare(`INSERT INTO serial_pilot_release_b_detail_proofs
       (operation_token,round_id,stage_index,item_id,grant_digest,prepare_token,dispatch_token,request_digest,preimage_digest,proof_digest,verified_at)
       SELECT p.operation_token,p.round_id,p.stage_index,p.item_id,p.proof_grant_digest,p.ledger_prepare_token,p.ledger_dispatch_token,

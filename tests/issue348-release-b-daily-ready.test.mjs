@@ -2764,6 +2764,14 @@ test('release B DETAIL continuation admits only the next immutable item and has 
     assert.equal(final.providerPosts(),0);
     assert.equal(h.queue.length,0);
     sub.diagnostic('FINAL admission D1 calls from last DETAIL: '+budget.snapshot().used.d1);
+    const pause=await setupFinalPause(sub,{detail:h,admittedFinal:{final,admission:finalLease}});
+    const beforePause=await pause.state();
+    assert.deepEqual(await pause.run('DISPATCH'),{outcome:'RECONCILE'});
+    assert.equal(pause.posts(),1);
+    await pause.authorizeObserve();
+    assert.deepEqual(await pause.run('OBSERVE'),{outcome:'PAUSE_RECORDED',stage:'FINAL',stageIndex:4,itemCount:3});
+    assert.deepEqual(await pause.state(),beforePause);
+    assert.equal((await h.db.prepare('SELECT * FROM serial_pilot_release_b_detail_ready_results ORDER BY stage_index').all()).results.length,3);
   });
 });
 
@@ -3023,5 +3031,167 @@ test('release B FINAL admission fails closed if the scoped D1 apply is inert',as
   assert.deepEqual(await final.admit(),{outcome:'RECONCILE'});
   assert.equal(final.providerReads(),0);
   assert.equal(await h.read('SELECT * FROM serial_pilot_release_b_final_admissions'),null);
+  assert.deepEqual(await h.state(),original);
+});
+
+async function setupFinalPause(t,{detail,admittedFinal,partial=false,workerd=false}={}) {
+  const h=detail??await setupDetailAdmission(t,{workerd});
+  if(!detail) assert.equal((await h.admit()).outcome,'FINAL_RECORDED');
+  const final=admittedFinal?.final??await mockFinalAdmission(t,h,detail?'DETAIL':'EXPENSE_RAW',{workerd});
+  const admission=admittedFinal?.admission??await final.admit();
+  assert.equal(admission.outcome,'ADMITTED');
+  assert.ok(await h.read('SELECT 1 FROM serial_pilot_release_b_final_pause_integrity'));
+  const {transitionReleaseBFinalPause,readReleaseBFinalPause,releaseBFinalPauseReaderDigest}=
+    require('../dist/sheets/release-b-final-pause.js');
+  const version='74747474-7474-4474-8474-747474747474',observer='75757575-7575-4575-8575-757575757575';
+  const writerGrant='c9'.repeat(32),observerGrant='d9'.repeat(32),externalFenceDigest='e9'.repeat(32);
+  h.env.ISSUE348_ROUND_B_FINAL_PAUSE_ENABLED='true';
+  h.env.CF_VERSION_METADATA={id:version};
+  const now="strftime('%Y-%m-%dT%H:%M:%fZ','now')";
+  const issue=(mode,grant,worker,reader,attempt=null)=>h.db.prepare(`INSERT INTO serial_pilot_release_b_final_pause_grants
+    (grant_digest,round_id,owner_grant_digest,stage_index,operation_token,lease_token,admission_token,plan_digest,predecessor_ready_digest,
+     worker_version,reader_digest,external_fence_digest,mode,observer_attempt_token,approved_at,expires_at)
+    SELECT ?,p.round_id,p.owner_grant_digest,p.stage_index,p.operation_token,p.lease_token,p.admission_token,p.plan_digest,
+      p.predecessor_ready_digest,?,?,?,?,?,${now},strftime('%Y-%m-%dT%H:%M:%fZ','now','+2 minutes')
+    FROM serial_pilot_release_b_final_pause_lineage p WHERE p.operation_token=?`)
+    .bind(grant,worker,reader,externalFenceDigest,mode,attempt,admission.operationToken).run();
+  const reader=await releaseBFinalPauseReaderDigest(email,'DISPATCH');
+  await issue('DISPATCH',writerGrant,version,reader);
+  const selection={roundId:round,fingerprint:h.selection.fingerprint,jobId,operationToken:admission.operationToken,
+    leaseToken:admission.leaseToken,readyDigest:final.p.ready_digest,planDigest:final.p.plan_digest,externalFenceDigest};
+  const authorizeObserve=async()=>{
+    const a=await h.read('SELECT attempt_token FROM serial_pilot_release_b_final_pause_attempts WHERE operation_token=?',admission.operationToken);
+    await h.db.prepare(`UPDATE serial_pilot_release_b_final_pause_grants SET revoked_at=${now} WHERE grant_digest=?`).bind(writerGrant).run();
+    h.env.CF_VERSION_METADATA={id:observer};
+    await issue('OBSERVE',observerGrant,observer,await releaseBFinalPauseReaderDigest(email,'OBSERVE'),a?.attempt_token);
+  };
+  const state=()=>Promise.all([
+    h.read('SELECT * FROM sync_jobs WHERE job_id=?',jobId),
+    h.read("SELECT * FROM stable_workbook_claims WHERE spreadsheet_id='book'"),
+    h.read('SELECT * FROM stable_recovery_operations WHERE operation_token=?',admission.operationToken),
+    h.read('SELECT * FROM serial_pilot_release_b_final_admissions WHERE operation_token=?',admission.operationToken),
+  ]);
+  let pair=[final.p.recorded_ready_status,final.p.recorded_ready_stamp],posts=0,reads=0,report=false,physicalDrift=false;
+  const stableNotice=require('../dist/sheets/stable-edit-notice.js');
+  if(detail?.advanceClock&&!workerd) await detail.advanceClock(1000);
+  const clock=await h.read("SELECT strftime('%Y-%m-%d %H:%M:%S','now','+7 hours') AS stamp");
+  if(!workerd) t.mock.method(stableNotice,'stableNoticeTimestamp',()=>clock.stamp);
+  globalThis.fetch.mock.mockImplementation(async(input,init)=>{
+    const url=new URL(input),ranges=url.searchParams.getAll('ranges');
+    assert.equal(url.origin,'https://sheets.googleapis.com');
+    assert.equal(new Headers(init.headers).get('authorization'),'Bearer synthetic-token');
+    if(init.method==='POST'){
+      assert.equal(url.pathname,'/v4/spreadsheets/book:batchUpdate');
+      posts++;
+      const attempt=await h.read('SELECT request_body FROM serial_pilot_release_b_final_pause_attempts');
+      assert.equal(init.body,attempt.request_body);
+      assert.ok(await h.read('SELECT dispatch_token FROM serial_pilot_release_b_final_pause_spends'));
+      const {requests}=JSON.parse(init.body);
+      assert.equal(requests.length,2);
+      assert.deepEqual(requests.map(({findReplace})=>findReplace.find),pair);
+      assert.deepEqual(requests.map(({findReplace})=>findReplace.range.sheetId),[1,1]);
+      pair=[requests[0].findReplace.replacement,partial?pair[1]:requests[1].findReplace.replacement];
+      throw new TypeError('synthetic book processed notice and reply was lost');
+    }
+    reads++;
+    if(url.pathname==='/v4/spreadsheets/book/values:batchGet'){
+      report=true;
+      return Response.json({spreadsheetId:'book',valueRanges:ranges.map(range=>({range,majorDimension:'ROWS',values:[['=SUM(1,2)']]}))});
+    }
+    const tabs=[h.env.SHEET_EXPENSE_DAILY,h.env.CONTINUOUS_DAILY_SHEET,h.env.CONTINUOUS_RAW_SHEET,h.env.CONTINUOUS_DETAIL_SHEET,'report']
+      .map((title,i)=>({properties:{title:physicalDrift&&report&&!ranges.length&&i===3?'renamed':title,sheetId:i+1,
+        gridProperties:{rowCount:i===2?final.p.raw_rows:i===3&&detail?h.formula.length:20,columnCount:i>=2?26:29,frozenRowCount:2}}}));
+    const notice={...tabs[0],data:pair.map((value,i)=>({startColumn:i+1,rowData:[{values:[{userEnteredValue:{stringValue:value}}]}]}))};
+    return Response.json({spreadsheetId:'book',sheets:ranges.length?[notice]:tabs,namedRanges:['MLP_DAILY_STATUS','MLP_DAILY_STATUS_TIME']
+      .map((name,i)=>({name,namedRangeId:['pause-status','pause-time'][i],range:{sheetId:1,startRowIndex:0,endRowIndex:1,
+        startColumnIndex:i+1,endColumnIndex:i+2}}))});
+  });
+  return {...h,admission,authorizeObserve,state,issue,version,reader,writerGrant,observerGrant,
+    posts:()=>posts,reads:()=>reads,report:()=>report,drift:()=>{physicalDrift=true;},
+    restoreReadyStamp:()=>{pair[1]=final.p.recorded_ready_stamp;},
+    run:mode=>transitionReleaseBFinalPause(h.env,job,
+      {...selection,grantDigest:mode==='DISPATCH'?writerGrant:observerGrant},mode),
+    history:()=>readReleaseBFinalPause(h.env,{...selection,grantDigest:writerGrant},h.env.CF_VERSION_METADATA.id)};
+}
+
+test('release B FINAL PAUSE observes one exact paired send after a lost reply and preserves the admitted lease',async t=>{
+  const h=await setupFinalPause(t);
+  const original=await h.state();
+  await assert.rejects(h.issue('DISPATCH','f9'.repeat(32),h.version,h.reader),/FINAL PAUSE grant unverified/);
+  const {InvocationBindingBudget}=require('../dist/sheets/invocation-binding-budget.js');
+  const dispatchBudget=new InvocationBindingBudget({d1:50,queue:1}),observeBudget=new InvocationBindingBudget({d1:50,queue:1});
+  h.env.DB=dispatchBudget.wrapD1(h.db);
+  assert.deepEqual(await h.run('DISPATCH'),{outcome:'RECONCILE'});
+  h.env.DB=h.db;
+  assert.equal(h.posts(),1);
+  assert.deepEqual(await h.run('DISPATCH'),{outcome:'RECONCILE'});
+  assert.equal(h.posts(),1);
+  await h.authorizeObserve();
+  const prepare=h.db.prepare;
+  h.db.prepare=function(sql){
+    const statement=prepare.call(this,sql);
+    if(sql.startsWith('INSERT INTO serial_pilot_release_b_final_pause_results')){
+      const run=statement.run.bind(statement);
+      statement.run=async()=>{await run();throw Error('synthetic committed FINAL PAUSE result ACK lost');};
+    }
+    return statement;
+  };
+  h.env.DB=observeBudget.wrapD1(h.db);
+  const accepted=await h.run('OBSERVE');
+  h.env.DB=h.db;
+  assert.deepEqual(accepted,{outcome:'PAUSE_RECORDED',stage:'FINAL',stageIndex:1,itemCount:0});
+  assert.deepEqual(await h.state(),original);
+  assert.equal(h.queue.length,0);
+  h.env.ISSUE348_ROUND_READ_ENABLED='true';
+  const reads=h.reads();
+  const evidence=await h.history();
+  assert.equal(evidence.outcome,'PAUSE_HISTORY');
+  assert.equal(evidence.stage,'FINAL');
+  assert.equal(evidence.stageIndex,1);
+  assert.equal(evidence.itemCount,0);
+  assert.match(evidence.receiptDigest,/^[a-f0-9]{64}$/);
+  assert.equal(h.reads(),reads);
+  assert.equal(h.posts(),1);
+  t.diagnostic('FINAL PAUSE D1 calls dispatch='+dispatchBudget.snapshot().used.d1+', observe='+observeBudget.snapshot().used.d1);
+  h.restoreReadyStamp();
+  assert.deepEqual(await h.run('OBSERVE'),{outcome:'RECONCILE'});
+  assert.deepEqual(await h.history(),evidence);
+});
+
+test('release B FINAL PAUSE retains partial pair or late physical target drift for reconciliation',async t=>{
+  for(const mode of ['partial','physical']) await t.test(mode,async sub=>{
+    const h=await setupFinalPause(sub,{partial:mode==='partial'});
+    const original=await h.state();
+    if(mode==='physical') h.drift();
+    assert.deepEqual(await h.run('DISPATCH'),{outcome:'RECONCILE'});
+    if(mode==='partial'){
+      assert.equal(h.posts(),1);
+      await h.authorizeObserve();
+      assert.deepEqual(await h.run('OBSERVE'),{outcome:'RECONCILE'});
+    } else {
+      assert.equal(h.report(),true);
+      assert.equal(h.posts(),0);
+      assert.equal(await h.read('SELECT dispatch_token FROM serial_pilot_release_b_final_pause_spends'),null);
+    }
+    assert.equal(await h.read('SELECT pause_digest FROM serial_pilot_release_b_final_pause_positive'),null);
+    assert.deepEqual(await h.state(),original);
+    assert.equal(h.queue.length,0);
+  });
+});
+
+test('release B FINAL PAUSE does not send after the spend reply observes revocation',async t=>{
+  const h=await setupFinalPause(t);
+  const original=await h.state();
+  intercept({DB:h.db},'serial_pilot_release_b_final_pause_spends',async run=>{
+    const spent=await run();
+    assert.ok(spent.dispatch_token);
+    await h.db.prepare(`UPDATE serial_pilot_release_b_final_pause_grants
+      SET revoked_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE grant_digest=?`).bind(h.writerGrant).run();
+    return spent;
+  });
+  assert.deepEqual(await h.run('DISPATCH'),{outcome:'RECONCILE'});
+  assert.ok(await h.read('SELECT dispatch_token FROM serial_pilot_release_b_final_pause_spends'));
+  assert.equal(h.posts(),0);
+  assert.equal(await h.read('SELECT pause_digest FROM serial_pilot_release_b_final_pause_positive'),null);
   assert.deepEqual(await h.state(),original);
 });

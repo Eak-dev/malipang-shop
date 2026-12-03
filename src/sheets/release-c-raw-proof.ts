@@ -102,7 +102,8 @@ export async function loadReleaseCRawProofPause(db:D1Database,book:string,p:Scop
 /** Prove the same C DAILY and RAW request against one late grouped read under the caller's physical notice authority. */
 export async function proveReleaseCRawPhysical(sheets:Env,job:SheetsSyncJob,p:Scope,parent:ReleaseCRawPauseEvidence,
   source:Parameters<typeof proveReleaseCDailyPhysical>[3],target:Parameters<typeof proveReleaseCDailyPhysical>[4],
-  provider:Parameters<typeof proveReleaseCDailyPhysical>[5],notice:{status:string;stamp:string},detailItemIds?:readonly string[]) {
+  provider:Parameters<typeof proveReleaseCDailyPhysical>[5],notice:{status:string;stamp:string},detailItemIds?:readonly string[],
+  retainVerifiedSnapshot?:(snapshot:PublicationBatchSnapshot)=>void) {
   const {GOOGLE_SPREADSHEET_ID:book}=sheets,{stable}=provider;
   const scope={...p,expense_id:p.c_expense_id,source_revision:p.c_source_revision,source_digest:p.c_source_digest,pause_stamp:p.raw_pause_stamp};
   const plan=releaseRawLedgerPostimagePlan(scope,source);
@@ -152,7 +153,9 @@ export async function proveReleaseCRawPhysical(sheets:Env,job:SheetsSyncJob,p:Sc
     await authenticateCarrierLedgerSnapshot(sheets,{formula:snapshot.formula[index]!,effective:snapshot.effective[index]!},
       snapshot.specs[index]!.rows,'DETAIL',p.detail_sheet_name,p.detail_sheet_id);
   }
-  return stable()?preimage:null;
+  if(!stable())return null;
+  retainVerifiedSnapshot?.(snapshot);
+  return preimage;
 }
 
 function receipt(p:ReleaseCRawProofEvidence) {

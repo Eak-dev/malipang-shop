@@ -48,8 +48,20 @@ export async function planInstalledReportFormulas(env:Env,allSheets:SheetPropert
 }
 export async function verifyInstalledReportFormulas(env:Env,allSheets:SheetProperty[],policy:ContinuousReportReadPolicy=continuousSheetsReadPolicy,snapshot?:PublicationBatchSnapshot):Promise<SheetProperty[]>{
  const db=env.DB,book=env.GOOGLE_SPREADSHEET_ID,grouped=await planInstalledReportFormulas(env,allSheets);
- const values=snapshot?grouped.map(g=>publicationSnapshotRange(snapshot,g.sheet.sheetId,g.minRow,g.maxRow,g.minColumn,g.maxColumn,'FORMULA')):await readReportValues(env,grouped.map(g=>`${quote(g.sheet.title)}!${columnName(g.minColumn)}${g.minRow}:${columnName(g.maxColumn)}${g.maxRow}`),'FORMULA',policy);
- if(env.DB!==db||env.GOOGLE_SPREADSHEET_ID!==book||values.length!==grouped.length)throw Error('REPORT_HEALTH_READ');
+ if(snapshot)await verifyInstalledReportFormulaSnapshot(grouped,snapshot);
+ else await verifyInstalledReportFormulaValues(grouped,await readReportValues(env,grouped.map(g=>
+  `${quote(g.sheet.title)}!${columnName(g.minColumn)}${g.minRow}:${columnName(g.maxColumn)}${g.maxRow}`),'FORMULA',policy));
+ if(env.DB!==db||env.GOOGLE_SPREADSHEET_ID!==book)throw Error('REPORT_HEALTH_READ');return grouped.map(g=>g.sheet);
+}
+
+/** Recheck the previously authenticated manifest against the final grouped reads. */
+export async function verifyInstalledReportFormulaSnapshot(grouped:readonly FormulaGroup[],snapshot:PublicationBatchSnapshot) {
+ return verifyInstalledReportFormulaValues(grouped,grouped.map(g=>
+  publicationSnapshotRange(snapshot,g.sheet.sheetId,g.minRow,g.maxRow,g.minColumn,g.maxColumn,'FORMULA')));
+}
+
+async function verifyInstalledReportFormulaValues(grouped:readonly FormulaGroup[],values:unknown[][][]) {
+ if(values.length!==grouped.length)throw Error('REPORT_HEALTH_READ');
  for(let i=0;i<grouped.length;i++){
   const g=grouped[i]!,rows=values[i];if(!Array.isArray(rows)||rows.length>g.maxRow-g.minRow+1||rows.some(r=>!Array.isArray(r)||r.length>g.maxColumn-g.minColumn+1))throw Error('REPORT_HEALTH_READ');
   for(const e of g.entries){
@@ -59,7 +71,6 @@ export async function verifyInstalledReportFormulas(env:Env,allSheets:SheetPrope
    if(!matched)throw Error('REPORT_HEALTH_FORMULA');
   }
  }
- if(env.DB!==db||env.GOOGLE_SPREADSHEET_ID!==book)throw Error('REPORT_HEALTH_READ');return grouped.map(g=>g.sheet);
 }
 export type ReportRows={clean:unknown[][];rawIds:unknown[][];detailIds:unknown[][]};
 export type ReportExpectation={expenseId:string;transactionDate:string;amountSatang:number;wallet:string;category:string;itemIds:string[];canonicalRawDescription?:string;requireUniqueItemIdsAcrossView?:true;absentItemIds?:string[]}|{expenseId:string;absent:true;absentFromViews?:boolean;itemIds?:string[]}|{expenseId:string;absentFromRaw:true};

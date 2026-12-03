@@ -22,7 +22,7 @@ type Selection = {
   operationToken:string; leaseToken:string; grantDigest:string; externalFenceDigest:string;
 };
 type Scope = {
-  stage_index:number; item_id:string; plan_json:string; source_revision:number; source_digest:string;
+  stage_index:number; item_id:string; plan_json:string; plan_ready_digest:string; source_revision:number; source_digest:string;
   ready_status:string; ready_stamp:string; origin_notice_identity:string; notice_style_digest:string;
   notice_sheet_id:number; notice_sheet_name:string; daily_sheet_id:number; daily_sheet_name:string;
   raw_sheet_id:number; raw_sheet_name:string; detail_sheet_id:number; detail_sheet_name:string; raw_rows:number;
@@ -127,7 +127,7 @@ export async function transitionReleaseBDetailPause(env:PauseEnv,job:SheetsSyncJ
     if (!source||source.revision!==scope.source_revision||source.digest!==scope.source_digest||!stable()) return reconcile;
     const ordered=planStableExpenseProjections(source).details.map(item=>item.itemId);
     if (JSON.stringify(ordered)!==scope.plan_json||ordered[scope.stage_index-1]!==scope.item_id||
-        await releaseBDetailPlanDigest(book,roundId,readyDigest,source.revision,source.digest,ordered)!==planDigest||!stable()) return reconcile;
+        await releaseBDetailPlanDigest(book,roundId,scope.plan_ready_digest,source.revision,source.digest,ordered)!==planDigest||!stable()) return reconcile;
     const existing=await db.prepare(`SELECT a.attempt_token,a.pause_stamp,a.request_body,a.request_digest,s.dispatch_token
       FROM serial_pilot_release_b_detail_pause_attempts a LEFT JOIN serial_pilot_release_b_detail_pause_spends s
       ON s.operation_token=a.operation_token AND s.attempt_token=a.attempt_token AND s.request_digest=a.request_digest

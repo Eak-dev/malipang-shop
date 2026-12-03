@@ -26,7 +26,7 @@ type Selection = {
   planDigest:string; pauseDigest:string; grantDigest:string; externalFenceDigest:string;
 };
 type Authority = {
-  stage_index:number; item_id:string; plan_json:string; predecessor_ready_digest:string; raw_rows:number;
+  stage_index:number; item_id:string; plan_json:string; plan_ready_digest:string; raw_rows:number;
   source_revision:number; source_digest:string; pause_stamp:string; origin_notice_identity:string; notice_style_digest:string;
   notice_sheet_id:number; notice_sheet_name:string; daily_sheet_id:number; daily_sheet_name:string;
   raw_sheet_id:number; raw_sheet_name:string; detail_sheet_id:number; detail_sheet_name:string;
@@ -105,7 +105,7 @@ export async function dispatchReleaseBDetailLedger(env:DetailEnv,job:SheetsSyncJ
     const writer=await releaseBDetailLedgerWriterDigest(email);
     const [workbook,worker,,entity,trace,...sheetScope]=bound.args;
     const pins=[workbook,worker,writer,entity,trace,...sheetScope,...key];
-    const scoped=await db.prepare(`SELECT stage_index,item_id,plan_json,predecessor_ready_digest,raw_rows,
+    const scoped=await db.prepare(`SELECT stage_index,item_id,plan_json,plan_ready_digest,raw_rows,
       source_revision,source_digest,pause_stamp,origin_notice_identity,notice_style_digest,
       notice_sheet_id,notice_sheet_name,daily_sheet_id,daily_sheet_name,raw_sheet_id,raw_sheet_name,detail_sheet_id,detail_sheet_name
       ${authority} ${fresh}`).bind(...pins).first<Authority>();
@@ -130,7 +130,7 @@ export async function dispatchReleaseBDetailLedger(env:DetailEnv,job:SheetsSyncJ
     const ordered=details.map(item=>item.itemId);
     const item=details[scoped.stage_index-1];
     if (item?.itemId!==scoped.item_id||JSON.stringify(ordered)!==scoped.plan_json||
-      await releaseBDetailPlanDigest(book,roundId,scoped.predecessor_ready_digest,source.revision,source.digest,ordered)!==planDigest||
+      await releaseBDetailPlanDigest(book,roundId,scoped.plan_ready_digest,source.revision,source.digest,ordered)!==planDigest||
       !stable()) return unverified;
     const base:CarrierLedgerRow={projection,expenseId:job.entityKey,itemId:item.itemId,confirmedVersion:1,status:'CONFIRMED',
       cancelVersion:null,cancelledAt:'',values:item.values};

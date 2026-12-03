@@ -18,7 +18,7 @@ import type { StableExpenseSource } from './stable-expense-source';
 
 export type ReleaseBDetailProviderScope = {
   expense_id:string; source_revision:number; source_digest:string; plan_json:string; plan_digest:string; item_id:string;
-  stage_index:number; predecessor_ready_digest:string; lease_token:string; pause_digest:string; pause_stamp:string;
+  stage_index:number; plan_ready_digest:string; lease_token:string; pause_digest:string; pause_stamp:string;
   origin_notice_identity:string; notice_style_digest:string;
   notice_sheet_id:number; notice_sheet_name:string; daily_sheet_id:number; daily_sheet_name:string;
   raw_sheet_id:number; raw_sheet_name:string; detail_sheet_id:number; detail_sheet_name:string; raw_rows:number;
@@ -61,7 +61,7 @@ export async function proveReleaseBDetailProvider(sheets:Env,scope:ReleaseBDetai
   const details=planStableExpenseProjections(source).details;
   const item=details[scope.stage_index-1],ordered=details.map(row=>row.itemId);
   if (item?.itemId!==scope.item_id||JSON.stringify(ordered)!==scope.plan_json||
-      await releaseBDetailPlanDigest(book,roundId,scope.predecessor_ready_digest,source.revision,source.digest,ordered)!==scope.plan_digest||
+      await releaseBDetailPlanDigest(book,roundId,scope.plan_ready_digest,source.revision,source.digest,ordered)!==scope.plan_digest||
       !stable()) return null;
   const carrier:CarrierLedgerRow={projection,expenseId:scope.expense_id,itemId:item.itemId,confirmedVersion:1,status:'CONFIRMED',
     cancelVersion:null,cancelledAt:'',values:item.values,writeMarker:scope.ledger_marker};

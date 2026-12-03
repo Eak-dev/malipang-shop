@@ -74,7 +74,8 @@ function next(scope:Next) {
     nextStageIndex:scope.next_stage_index,nextItemId:scope.next_item_id};
 }
 
-function cursorDigest(book:string,request:Selection,source:CursorSource,receipt:Pick<Cursor,'attempt_token'|'dispatch_token'|
+export function releaseBDetailReadyCursorDigest(book:string,request:Pick<Selection,'roundId'|'operationToken'|'leaseToken'|
+  'planDigest'|'pauseDigest'|'proofDigest'>,source:CursorSource,receipt:Pick<Cursor,'attempt_token'|'dispatch_token'|
   'ready_request_digest'|'recorded_ready_status'|'recorded_ready_stamp'|'observation_grant_digest'|'observer_fence'>) {
   const {roundId,operationToken,leaseToken,planDigest,pauseDigest,proofDigest}=request;
   return hash(['MP348_RELEASE_B_DETAIL_READY_OBSERVATION_V1',book,roundId,operationToken,leaseToken,planDigest,pauseDigest,proofDigest,
@@ -93,7 +94,7 @@ async function readCursor(db:D1Database,book:string,request:Selection,key:NonNul
       AND EXISTS(SELECT 1 FROM serial_pilot_release_b_detail_ready_grants g WHERE g.grant_digest=?
         AND g.external_fence_digest=? AND g.grant_digest IN (p.origin_grant_digest,p.observation_grant_digest))
       AND ${integrity}`).bind(book,...key).first<Cursor>();
-  return row&&await cursorDigest(book,request,row,row)===row.observation_digest?row:null;
+  return row&&await releaseBDetailReadyCursorDigest(book,request,row,row)===row.observation_digest?row:null;
 }
 
 /** Observation history remains readable under a replacement Worker and grants no live continuation authority. */
@@ -162,7 +163,7 @@ export async function transitionReleaseBDetailReady(env:ReadyEnv,job:SheetsSyncJ
           JSON.stringify({requests:requests(attempt.ready_status,attempt.ready_stamp)})!==attempt.request_body||
           await hashRequest(attempt.request_body)!==attempt.request_digest||!stable()) return reconcile;
       const spent=[attempt.attempt_token,attempt.dispatch_token,attempt.request_digest];
-      const proof=await cursorDigest(book,request,scope,{attempt_token:attempt.attempt_token,dispatch_token:attempt.dispatch_token,
+      const proof=await releaseBDetailReadyCursorDigest(book,request,scope,{attempt_token:attempt.attempt_token,dispatch_token:attempt.dispatch_token,
         ready_request_digest:attempt.request_digest,recorded_ready_status:attempt.ready_status,recorded_ready_stamp:attempt.ready_stamp,
         observation_grant_digest:grantDigest,observer_fence:externalFenceDigest});
       const readApplied=async()=>{

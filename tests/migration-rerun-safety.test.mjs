@@ -56,11 +56,12 @@ const ROUND_C_RAW_PAUSE_MIGRATION='0104_issue348_release_c_raw_pause.sql';
 const ROUND_C_RAW_LEDGER_MIGRATION='0105_issue348_release_c_raw_ledger.sql';
 const ROUND_C_RAW_PROOF_MIGRATION='0106_issue348_release_c_raw_proof.sql';
 const ROUND_C_RAW_READY_MIGRATION='0107_issue348_release_c_raw_ready.sql';
+const ROUND_C_DETAIL_ADMISSION_MIGRATION='0108_issue348_release_c_detail_admission.sql';
 const RELEASE_ROUND_MIGRATIONS=[SCOPED_ROUND_MIGRATION,ROUND_OPEN_MIGRATION,ROUND_LEGACY_FENCE_MIGRATION,
   ROUND_RETIREMENT_MIGRATION,ROUND_B_RESERVATION_MIGRATION,ROUND_B_GRANTS_MIGRATION,ROUND_B_FAILURE_FENCE_MIGRATION,
   ROUND_B_ADOPTION_MIGRATION,ROUND_B_DAILY_INTENT_MIGRATION,ROUND_C_PARK_MIGRATION,
   ROUND_B_DAILY_PROOF_MIGRATION,ROUND_C_ADOPTION_MIGRATION,ROUND_B_DAILY_READY_MIGRATION,ROUND_B_RAW_ADMISSION_MIGRATION,
-  ROUND_B_RAW_PAUSE_MIGRATION,ROUND_B_RAW_LEDGER_MIGRATION,ROUND_B_RAW_PROOF_MIGRATION,ROUND_B_RAW_READY_MIGRATION,ROUND_B_DETAIL_ADMISSION_MIGRATION,ROUND_B_DETAIL_PAUSE_MIGRATION,ROUND_B_DETAIL_LEDGER_MIGRATION,ROUND_B_DETAIL_PROOF_MIGRATION,ROUND_B_DETAIL_READY_MIGRATION,ROUND_B_DETAIL_CONTINUATION_MIGRATION,ROUND_B_FINAL_ADMISSION_MIGRATION,ROUND_B_FINAL_PAUSE_MIGRATION,ROUND_B_FINAL_PROOF_MIGRATION,ROUND_B_FINAL_CLOSE_MIGRATION,ROUND_C_AFTER_B_MIGRATION,ROUND_C_PAUSE_MIGRATION,ROUND_C_AFTER_B_ADOPTION_MIGRATION,ROUND_C_DAILY_INTENT_MIGRATION,ROUND_C_DAILY_PROOF_MIGRATION,ROUND_C_DAILY_READY_MIGRATION,ROUND_C_RAW_ADMISSION_MIGRATION,ROUND_C_RAW_PAUSE_MIGRATION,ROUND_C_RAW_LEDGER_MIGRATION,ROUND_C_RAW_PROOF_MIGRATION,ROUND_C_RAW_READY_MIGRATION];
+  ROUND_B_RAW_PAUSE_MIGRATION,ROUND_B_RAW_LEDGER_MIGRATION,ROUND_B_RAW_PROOF_MIGRATION,ROUND_B_RAW_READY_MIGRATION,ROUND_B_DETAIL_ADMISSION_MIGRATION,ROUND_B_DETAIL_PAUSE_MIGRATION,ROUND_B_DETAIL_LEDGER_MIGRATION,ROUND_B_DETAIL_PROOF_MIGRATION,ROUND_B_DETAIL_READY_MIGRATION,ROUND_B_DETAIL_CONTINUATION_MIGRATION,ROUND_B_FINAL_ADMISSION_MIGRATION,ROUND_B_FINAL_PAUSE_MIGRATION,ROUND_B_FINAL_PROOF_MIGRATION,ROUND_B_FINAL_CLOSE_MIGRATION,ROUND_C_AFTER_B_MIGRATION,ROUND_C_PAUSE_MIGRATION,ROUND_C_AFTER_B_ADOPTION_MIGRATION,ROUND_C_DAILY_INTENT_MIGRATION,ROUND_C_DAILY_PROOF_MIGRATION,ROUND_C_DAILY_READY_MIGRATION,ROUND_C_RAW_ADMISSION_MIGRATION,ROUND_C_RAW_PAUSE_MIGRATION,ROUND_C_RAW_LEDGER_MIGRATION,ROUND_C_RAW_PROOF_MIGRATION,ROUND_C_RAW_READY_MIGRATION,ROUND_C_DETAIL_ADMISSION_MIGRATION];
 const baselineNames=names.filter(n=>Number(n.slice(0,4))<=61);
 const read=n=>readFileSync(urls.get(n),'utf8');
 // Pinned from main b9c3e00 (before this change) so CI needs no git history:
@@ -406,7 +407,18 @@ test('the scoped round migrations are additive and retry-safe on existing releas
   db.exec(read(ROUND_C_RAW_READY_MIGRATION));
   const successorRawReady=schema(db);
   assert.deepEqual(successorRawReady.filter(entry=>successorRawProof.some(before=>before.name===entry.name)),successorRawProof);
-  for(const integrity of ['c_park','c_adoption','b_final_close','c_after_b','c_pause','c_after_b_adoption','c_daily','c_daily_proof','c_daily_ready','c_raw','c_raw_pause','c_raw_ledger','c_raw_proof','c_raw_ready']){
+  db.exec(read(ROUND_C_DETAIL_ADMISSION_MIGRATION));
+  const successorDetailAdmission=schema(db);
+  const detailAdmissionExtensions=new Set([
+    'serial_pilot_release_c_after_b_job_update','serial_pilot_release_c_raw_claim_update',
+    'serial_pilot_release_c_after_b_adoption_no_operation_update','serial_pilot_release_c_after_b_no_operation',
+    'serial_pilot_release_c_after_b_catalogue','serial_pilot_release_c_after_b_adoption_catalogue',
+    'serial_pilot_release_c_daily_ready_catalogue','serial_pilot_release_c_raw_catalogue',
+    'serial_pilot_release_c_raw_pause_catalogue',
+  ]);
+  const unchangedSuccessorRawReady=successorRawReady.filter(entry=>!detailAdmissionExtensions.has(entry.name));
+  assert.deepEqual(successorDetailAdmission.filter(entry=>unchangedSuccessorRawReady.some(before=>before.name===entry.name)),unchangedSuccessorRawReady);
+  for(const integrity of ['c_park','c_adoption','b_final_close','c_after_b','c_pause','c_after_b_adoption','c_daily','c_daily_proof','c_daily_ready','c_raw','c_raw_pause','c_raw_ledger','c_raw_proof','c_raw_ready','c_detail_admission']){
     assert.equal(db.prepare(`SELECT verified FROM serial_pilot_release_${integrity}_integrity`).get().verified,1);
   }
 
@@ -449,7 +461,8 @@ test('the scoped round migrations are additive and retry-safe on existing releas
   db.exec(read(ROUND_C_RAW_LEDGER_MIGRATION));
   db.exec(read(ROUND_C_RAW_PROOF_MIGRATION));
   db.exec(read(ROUND_C_RAW_READY_MIGRATION));
-  assert.deepEqual(schema(db),successorRawReady);
+  db.exec(read(ROUND_C_DETAIL_ADMISSION_MIGRATION));
+  assert.deepEqual(schema(db),successorDetailAdmission);
   assert.deepEqual(audit.all(),rows);
   assert.equal(db.prepare('PRAGMA integrity_check').get().integrity_check,'ok');
   assert.deepEqual(db.prepare('PRAGMA foreign_key_check').all(),[]);

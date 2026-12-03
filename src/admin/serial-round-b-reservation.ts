@@ -4,6 +4,7 @@ import { getSpreadsheetSheetProperties } from '../sheets/client';
 import { assertContinuousDailyActivated } from '../sheets/continuous-daily-route';
 import { proveDailyProviderPostimage } from '../sheets/exact-daily-provider-proof';
 import { createGoogleOAuthLease } from '../sheets/google-auth';
+import { releaseBWriterDigest } from '../sheets/release-b-queue';
 import type { ParkedPilotEnv } from '../sheets/parked-notice-adoption';
 import { ReviewRequestBudget } from '../sheets/review-request-budget';
 import { stableNoticeStyleFingerprint } from '../sheets/stable-edit-notice';
@@ -30,9 +31,7 @@ type LiveGrant = {
 const hash = /^[a-f0-9]{64}$/;
 const receiptKey = 'round_id=? AND spreadsheet_id=? AND incident_fingerprint=? AND job_id=? AND owner_grant_digest=? AND provider_proof_digest=?';
 
-export function releaseBWriterDigest(email: string): Promise<string> {
-  return dailyFailedPayloadDigest(JSON.stringify(['MP348_RELEASE_B_WRITER_V1', email]));
-}
+export { releaseBWriterDigest };
 
 export function releaseBProviderProofDigest(binding: ProofBinding): Promise<string> {
   const { roundId, book, fingerprint, originClaim, preimage, revision, jobId, expenseId, sourceVersion, traceId,
@@ -175,7 +174,7 @@ export async function reserveReleaseRoundB(env: ParkedPilotEnv, input: Selection
          preimage_digest,source_revision,0,job_id,expense_id,source_version,trace_id,posting_month,worker_version,
          daily_sheet_id,raw_sheet_id,detail_sheet_id,notice_sheet_id,writer_digest,grant_digest,provider_proof_digest,
          notice_style_digest,?,'normal_scoped348_'||round_id,'issue348:release-b:'||round_id,strftime('%Y-%m-%dT%H:%M:%fZ','now')
-        ${query} AND ${guard.sql}`).bind(origin.notice_stamp, origin.notice_identity, crypto.randomUUID(), ...params, ...guard.args),
+        ${query} AND ${guard.sql} AND EXISTS(SELECT 1 FROM serial_pilot_release_b_queue_integrity)`).bind(origin.notice_stamp, origin.notice_identity, crypto.randomUUID(), ...params, ...guard.args),
       db.prepare("SELECT CASE WHEN changes()=1 THEN 1 ELSE json_extract('invalid','$') END"),
     ]).catch(() => undefined);
     return await observe() ?? unverified;

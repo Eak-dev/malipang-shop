@@ -4666,16 +4666,13 @@ test('release B stops subsequent provider reads when A evidence or B eligibility
  }
 });
 
-test('release B reserves on Workerd D1 using the exact current provider postimage proof with mocked Sheets',async t=>{
- const p=await releaseBAuthorityFixture(t);
- p.insert();
- p.prove.mock.mockImplementation(p.realProof);
+async function seededReleaseBWorkerd(t, sql) {
  const {Miniflare}=await import('miniflare');
  const {mkdtempSync,readdirSync,copyFileSync,rmSync}=await import('node:fs');
  const {tmpdir}=await import('node:os');
  const {join}=await import('node:path');
  const dir=mkdtempSync(join(tmpdir(),'release-b-d1-')),source=join(dir,'fixture.sqlite');
- p.sql.exec(`VACUUM INTO '${source.replaceAll("'","''")}'`);
+ sql.exec(`VACUUM INTO '${source.replaceAll("'","''")}'`);
  const options={modules:true,compatibilityDate:'2026-07-20',d1Databases:{DB:'release-b'},d1Persist:dir,
   script:'export default {async fetch(_r,e){await e.DB.prepare("SELECT 1").first();return new Response("ok")}}'};
  let mf=new Miniflare(options);
@@ -4686,7 +4683,14 @@ test('release B reserves on Workerd D1 using the exact current provider postimag
  for(const ext of ['-wal','-shm'])rmSync(join(folder,file+ext),{force:true});
  copyFileSync(source,join(folder,file));
  mf=new Miniflare(options);
- p.h.env.DB=await mf.getD1Database('DB');
+ return mf.getD1Database('DB');
+}
+
+test('release B reserves on Workerd D1 using the exact current provider postimage proof with mocked Sheets',async t=>{
+ const p=await releaseBAuthorityFixture(t);
+ p.insert();
+ p.prove.mock.mockImplementation(p.realProof);
+ p.h.env.DB=await seededReleaseBWorkerd(t, p.sql);
  const result=await p.reserve();
  assert.equal(result.outcome,'RESERVED');
  assert.equal((await p.h.env.DB.prepare('SELECT count(*) n FROM serial_pilot_release_b_reservations').first()).n,1);
@@ -4751,4 +4755,208 @@ test('release B commit rechecks revocation inside D1 and exact readback recovers
  h.env.GOOGLE_SPREADSHEET_ID='different-book';
  assert.equal((await p.call('READ_B_RESERVATION',body,undefined,replaced)).status,409);
  assert.deepEqual(sql.prepare('PRAGMA foreign_key_check').all(),[]);
+});
+
+for (const mode of ['live', 'revoked', 'expired', 'wrong-worker', 'wrong-writer', 'stale-trace', 'drifted-revision', 'broken-schema', 'missing-receipt']) {
+ test(`release B queue contains overlapping ordinary and DLQ deliveries (${mode})`, async t => {
+  const p = await releaseBAuthorityFixture(t);
+  p.insert();
+  assert.equal((await p.reserve()).outcome, 'RESERVED');
+  const {h, sql} = p;
+  const job = {kind:'SHEETS_SYNC', entityType:'EXPENSE', entityKey:'exp_pilot', entityVersion:1, traceId:'trace-b'};
+  if (mode === 'revoked') sql.exec("UPDATE serial_pilot_release_b_writer_grants SET revoked_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')");
+  if (mode === 'expired') sql.exec("DROP TRIGGER serial_pilot_release_b_grant_immutable; UPDATE serial_pilot_release_b_writer_grants SET expires_at=strftime('%Y-%m-%dT%H:%M:%fZ','now','-1 second')");
+  if (mode === 'wrong-worker') h.env.CF_VERSION_METADATA = {id:'55555555-5555-4555-8555-555555555555'};
+  if (mode === 'wrong-writer') h.env.GOOGLE_SERVICE_ACCOUNT_EMAIL = 'replacement@synthetic-book.iam.gserviceaccount.com';
+  if (mode === 'drifted-revision') sql.exec('UPDATE stable_source_revision SET revision=revision+1 WHERE singleton=1');
+  if (mode === 'stale-trace') job.traceId = 'stale-delivery';
+  if (mode === 'broken-schema') sql.exec('DROP TRIGGER serial_pilot_release_b_job_update');
+  if (mode === 'missing-receipt') sql.exec('DROP TABLE serial_pilot_release_b_reservations');
+  const writer = require('../dist/index.js').default;
+  const dispatch = require('../dist/sheets/stable-phase1-dispatch.js');
+  const {acquireReleaseBFirstLease} = require('../dist/sheets/release-b-queue.js');
+  const states = () => sql.prepare("SELECT * FROM sync_jobs WHERE entity_key='exp_pilot'").get();
+  const claim = () => sql.prepare("SELECT * FROM stable_workbook_claims WHERE spreadsheet_id='book'").get();
+  const initial = states(), initialClaim = claim(), calls = p.oauth.mock.callCount();
+  let acks = 0, retries = 0;
+  const message = (body = job) => ({body, attempts:6, ack(){acks++}, retry(){retries++}});
+  await Promise.all([
+   writer.queue({queue:'malipang-jobs', messages:[message(), message()]}, h.env, {}),
+   writer.queue({queue:'malipang-jobs-dlq', messages:[message()]}, h.env, {}),
+  ]);
+  assert.equal(acks, 0);
+  assert.equal(retries, 3);
+  assert.equal(await dispatch.dispatchStablePhase1(h.env, job), 'SCOPED_B_RETRY');
+  if (mode !== 'live') assert.equal(await acquireReleaseBFirstLease(h.env, job), null);
+  if (mode === 'live') {
+   const {recoverArmedSheetJob, recoverPendingSheetJobs} = require('../dist/db/repositories.js');
+   assert.equal(await recoverArmedSheetJob(h.env, 0), 0);
+   const unarmed = {...h.env, STABLE_RECOVERY_GATE_ENABLED:'false'};
+   assert.equal(await recoverPendingSheetJobs(unarmed, 0), 0);
+   const unrelated = message({...job, entityKey:'exp_test', traceId:'fixture'});
+   await writer.queue({queue:'malipang-jobs', messages:[message(), unrelated]}, h.env, {});
+   assert.equal(acks, 1);
+   assert.equal(retries, 4);
+  }
+  assert.deepEqual(states(), initial);
+  assert.deepEqual(claim(), initialClaim);
+  assert.equal(sql.prepare("SELECT count(*) AS n FROM failed_jobs WHERE job_key='EXPENSE:exp_pilot:1'").get().n, 0);
+  assert.equal(sql.prepare('SELECT count(*) AS n FROM serial_pilot_release_b_first_leases').get().n, 0);
+  assert.equal(p.oauth.mock.callCount(), calls);
+  assert.equal(h.writes(), 1);
+  assert.equal(h.queue.length, 0);
+ });
+}
+
+test('release B first lease recovers only its original acknowledgement across overlapping invocations', async t => {
+ const p = await releaseBAuthorityFixture(t);
+ p.insert();
+ assert.equal((await p.reserve()).outcome, 'RESERVED');
+ const {h, sql} = p;
+ const {acquireReleaseBFirstLease} = require('../dist/sheets/release-b-queue.js');
+ const job = {kind:'SHEETS_SYNC', entityType:'EXPENSE', entityKey:'exp_pilot', entityVersion:1, traceId:'trace-b'};
+ assert.equal(await acquireReleaseBFirstLease(h.env, {...job, traceId:'stale'}), null);
+ const oldPrepare = h.DB.prepare;
+ let committed = 0;
+ h.DB.prepare = function(query) {
+  const statement = oldPrepare.call(this, query);
+  if (/INSERT\s+INTO\s+serial_pilot_release_b_first_leases/i.test(query)) {
+   const run = statement.run;
+   statement.run = async function() {
+    const result = await run.call(this);
+    if (result.meta.changes > 0) {
+     committed++;
+     throw Error('synthetic first lease acknowledgement lost');
+    }
+    return result;
+   };
+  }
+  return statement;
+ };
+ const tokens = await Promise.all([acquireReleaseBFirstLease(h.env, job), acquireReleaseBFirstLease(h.env, job)]);
+ const durable = sql.prepare("SELECT status,attempt_count,lease_token FROM sync_jobs WHERE entity_key='exp_pilot'").get();
+ assert.equal(committed, 1);
+ assert.deepEqual(tokens.filter(Boolean), [durable.lease_token]);
+ assert.deepEqual({...durable}, {status:'PROCESSING', attempt_count:1, lease_token:tokens.find(Boolean)});
+ assert.equal(await acquireReleaseBFirstLease(h.env, job), null);
+ assert.equal(h.writes(), 1);
+});
+
+test('release B lookup preserves older schemas and the unscoped #296 epoch', async () => {
+ const {DatabaseSync} = require('node:sqlite');
+ const sql = new DatabaseSync(':memory:');
+ const makeStatement = (statement, args = []) => ({
+  bind(...bound) { return makeStatement(statement, bound); },
+  async first() { return sql.prepare(statement).get(...args) ?? null; },
+  async all() { return {success:true, results:sql.prepare(statement).all(...args)}; },
+ });
+ const {readReleaseBTargets} = require('../dist/sheets/release-b-queue.js');
+ const db = {prepare:makeStatement};
+ try {
+  assert.deepEqual(await readReleaseBTargets(db, ['legacy-expense']), new Set());
+  sql.exec(`CREATE TABLE stable_recovery_epochs (epoch_id TEXT, target_type TEXT, target_key TEXT, target_version INTEGER);
+    INSERT INTO stable_recovery_epochs VALUES ('normal_pilot296_legacy','EXPENSE','legacy-expense',1);`);
+  assert.deepEqual(await readReleaseBTargets(db, ['legacy-expense']), new Set());
+ } finally {
+  sql.close();
+ }
+});
+
+test('release B Workerd fence wins a reservation race after a negative DLQ classification', async t => {
+ const p = await releaseBAuthorityFixture(t);
+ p.insert();
+ const db = await seededReleaseBWorkerd(t, p.sql);
+ const wrapInsert = (stmt, onRun) => ({
+  bind(...args) { return wrapInsert(stmt.bind(...args), onRun); },
+  async run() { await onRun(); return stmt.run(); },
+ });
+ let intercepted = false;
+ p.h.env.DB = new Proxy(db, {get(target, name) {
+  if (name === 'prepare') return query => {
+   const prepared = target.prepare(query);
+   if (!/INSERT INTO failed_jobs\(/i.test(query)) return prepared;
+   return wrapInsert(prepared, async () => {
+    if (intercepted) return;
+    intercepted = true;
+    assert.equal((await p.reserve()).outcome, 'RESERVED');
+   });
+  };
+  const member = target[name];
+  return typeof member === 'function' ? member.bind(target) : member;
+ }});
+ const worker = require('../dist/index.js').default;
+ const job = {kind:'SHEETS_SYNC', entityType:'EXPENSE', entityKey:'exp_pilot', entityVersion:1, traceId:'stale-race'};
+ let retries = 0, acks = 0;
+ await worker.queue({queue:'malipang-jobs-dlq', messages:[{body:job, attempts:6, ack(){acks++}, retry(){retries++}}]}, p.h.env, {});
+ assert.equal(intercepted, true);
+ assert.equal(retries, 1);
+ assert.equal(acks, 0);
+ assert.equal((await db.prepare("SELECT count(*) n FROM failed_jobs WHERE job_key='EXPENSE:exp_pilot:1'").first()).n, 0);
+ assert.equal((await db.prepare("SELECT status FROM sync_jobs WHERE entity_key='exp_pilot'").first()).status, 'PENDING');
+ assert.equal((await db.prepare("SELECT phase FROM stable_workbook_claims WHERE spreadsheet_id='book'").first()).phase, 'SERIAL_PILOT_ADOPTED');
+});
+
+for (const disposition of ['parked', 'stable BLOCKED', 'legacy IGNORED']) {
+ test(`release B rechecks before acknowledging ${disposition} after concurrent reservation`, async t => {
+  const p = await releaseBAuthorityFixture(t);
+  p.insert();
+  const worker = require('../dist/index.js').default;
+  const job = {kind:'SHEETS_SYNC', entityType:'EXPENSE', entityKey:'exp_pilot', entityVersion:1, traceId:'trace-b'};
+  const env = {...p.h.env};
+  let armed = false, acks = 0, retries = 0;
+  const arm = async () => {
+   if (armed) return;
+   armed = true;
+   assert.equal((await p.reserve()).outcome, 'RESERVED');
+  };
+  if (disposition === 'parked') {
+   const batch = p.h.DB.batch;
+   t.mock.method(p.h.DB,'batch',async statements => {
+    if (statements.some(stmt => /INSERT INTO sync_jobs/i.test(stmt.sql))) await arm();
+    return batch.call(p.h.DB, statements);
+   });
+  } else {
+   Object.assign(env,{STABLE_RECOVERY_GATE_ENABLED:'false', STABLE_SHEETS_PACING_ENABLED:'false'});
+   if (disposition === 'stable BLOCKED') {
+    t.mock.method(require('../dist/sheets/stable-workbook-claim.js'), 'stableWorkbookInReview', async () => {
+     await arm();
+     return true;
+    });
+   } else {
+    env.STABLE_PHASE1_ENABLED = 'false';
+    t.mock.method(require('../dist/sheets/sync.js'), 'syncJob', async () => {
+     await arm();
+     return 'IGNORED';
+    });
+   }
+  }
+  await worker.queue({queue:'malipang-jobs', messages:[{body:job, attempts:1, ack(){acks++}, retry(){retries++}}]}, env, {});
+  assert.equal(armed, true);
+  assert.deepEqual([acks,retries], [0,1]);
+  assert.equal(p.sql.prepare("SELECT status FROM sync_jobs WHERE entity_key='exp_pilot'").get().status, 'PENDING');
+ });
+}
+
+test('release B failure fence protects rows from legacy resolve, update and replacement', async t => {
+ const p = await releaseBAuthorityFixture(t);
+ p.insert();
+ assert.equal((await p.reserve()).outcome, 'RESERVED');
+ const {h, sql} = p;
+ const failures = require('../dist/db/repositories.js');
+ const job = {kind:'SHEETS_SYNC', entityType:'EXPENSE', entityKey:'exp_pilot', entityVersion:1, traceId:'trace-b'};
+ const trigger = sql.prepare("SELECT sql FROM sqlite_schema WHERE name='serial_pilot_release_b_failure_insert'").get().sql;
+ sql.exec('DROP TRIGGER serial_pilot_release_b_failure_insert'); // Simulate a late legacy failure retained from 0074.
+ await failures.createFailedJob(h.env, 'malipang-jobs', job.traceId, job, 'legacy error');
+ sql.exec(trigger);
+ const row = sql.prepare("SELECT * FROM failed_jobs WHERE job_key='EXPENSE:exp_pilot:1'").get();
+ await assert.rejects(failures.createFailedJob(h.env, 'malipang-jobs', job.traceId, job, 'new legacy error'), /RELEASE_B_FAILURE_FENCED/);
+ await assert.rejects(failures.resolveFailedJobs(h.env, 'malipang-jobs', job.traceId, job), /RELEASE_B_FAILURE_FENCED/);
+ assert.throws(() => sql.prepare("UPDATE failed_jobs SET job_key='EXPENSE:unscoped:1' WHERE id=?").run(row.id), /RELEASE_B_FAILURE_FENCED/);
+ assert.throws(() => sql.prepare("INSERT OR REPLACE INTO failed_jobs(id,queue_name,trace_id,job_key,payload_json,error,status,created_at,updated_at) VALUES(?,'malipang-jobs','other','EXPENSE:unscoped:1','{}','other','OPEN','now','now')").run(row.id), /RELEASE_B_FAILURE_FENCED/);
+ assert.throws(() => sql.prepare("DELETE FROM failed_jobs WHERE id=?").run(row.id), /RELEASE_B_FAILURE_FENCED/);
+ assert.deepEqual(sql.prepare('SELECT * FROM failed_jobs WHERE id=?').get(row.id), row);
+ const unrelated = {...job, entityKey:'unrelated', traceId:'unrelated'};
+ assert.equal(await failures.createFailedJob(h.env, 'malipang-jobs', unrelated.traceId, unrelated, 'ordinary error'), 'RECORDED');
+ await failures.resolveFailedJobs(h.env, 'malipang-jobs', unrelated.traceId, unrelated);
+ assert.equal(sql.prepare("SELECT status FROM failed_jobs WHERE job_key='EXPENSE:unrelated:1'").get().status, 'RESOLVED');
 });

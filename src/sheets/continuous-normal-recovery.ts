@@ -112,8 +112,9 @@ export async function holdContinuousExpiredLease(env:NormalEnv):Promise<number>{
  const db=env.DB,book=env.GOOGLE_SPREADSHEET_ID,initial=scope(env),stable=()=>env.DB===db&&scope(env)===initial;
  if(!await assertContinuousDailyActivated(env))return 0;if(!stable())throw Error('CONTINUOUS_NORMAL_SCOPE_CHANGED');
  const stamp=new Date().toISOString(),reason='CONTINUOUS_SYNC_LEASE_EXPIRED_UNCERTAIN';
- // In pilot mode the ordinary cron can only park its one previously admitted epoch.
- const pilotEpoch=pilot?" AND r.epoch_id GLOB 'normal_pilot296_*'":'';
+ // Release B retains the original lease and claim for typed reconciliation.
+ const ordinaryEpoch=(column:string)=>pilot?` AND ${column} GLOB 'normal_pilot296_*'`:` AND ${column} NOT GLOB 'normal_scoped348_*'`;
+ const pilotEpoch=ordinaryEpoch('r.epoch_id');
  const results=await db.batch<{held?:number}>([
   db.prepare(`UPDATE sync_jobs SET status='REVIEW',last_error=?,updated_at=?,next_attempt_at=NULL
    WHERE job_id IN (SELECT j.job_id FROM sync_jobs j JOIN stable_recovery_epochs r ON r.target_type=j.entity_type AND r.target_key=j.entity_key AND r.target_version=j.entity_version AND r.spreadsheet_id=? AND r.state='ARMED'${pilotEpoch} JOIN continuous_normal_recovery_admissions a ON a.epoch_id=r.epoch_id AND a.spreadsheet_id=r.spreadsheet_id AND a.expense_id=r.target_key AND a.source_version=r.target_version JOIN continuous_daily_cutovers c ON c.spreadsheet_id=r.spreadsheet_id AND c.state='ACTIVE'
@@ -125,7 +126,7 @@ export async function holdContinuousExpiredLease(env:NormalEnv):Promise<number>{
   db.prepare('SELECT changes() AS held'),
   db.prepare(`UPDATE stable_workbook_claims SET state='REVIEW',phase=NULL,review_reason=?,updated_at=? WHERE spreadsheet_id=? AND state='HELD'
    AND EXISTS(SELECT 1 FROM stable_recovery_epochs r JOIN continuous_normal_recovery_admissions a ON a.epoch_id=r.epoch_id JOIN stable_recovery_operations op ON op.epoch_id=r.epoch_id AND op.operation_token=stable_workbook_claims.operation_token AND op.state='ADMITTED' JOIN sync_jobs j ON j.entity_type=r.target_type AND j.entity_key=r.target_key AND j.entity_version=r.target_version WHERE r.spreadsheet_id=stable_workbook_claims.spreadsheet_id AND r.state='ARMED'${pilotEpoch} AND j.status='REVIEW' AND j.last_error=? AND j.updated_at=?)`).bind(reason,stamp,book,reason,stamp),
-  db.prepare(`UPDATE stable_recovery_epochs SET state='REVIEW',updated_at=? WHERE spreadsheet_id=? AND state='ARMED'${pilot?" AND epoch_id GLOB 'normal_pilot296_*'":''}
+  db.prepare(`UPDATE stable_recovery_epochs SET state='REVIEW',updated_at=? WHERE spreadsheet_id=? AND state='ARMED'${ordinaryEpoch('epoch_id')}
    AND EXISTS(SELECT 1 FROM continuous_normal_recovery_admissions a JOIN sync_jobs j ON j.entity_type='EXPENSE' AND j.entity_key=a.expense_id AND j.entity_version=a.source_version WHERE a.epoch_id=stable_recovery_epochs.epoch_id AND a.spreadsheet_id=stable_recovery_epochs.spreadsheet_id AND j.status='REVIEW' AND j.last_error=? AND j.updated_at=?)`).bind(stamp,book,reason,stamp),
   db.prepare(`SELECT CASE WHEN changes()=1 OR NOT EXISTS(SELECT 1 FROM stable_recovery_epochs r JOIN continuous_normal_recovery_admissions a ON a.epoch_id=r.epoch_id JOIN sync_jobs j ON j.entity_type='EXPENSE' AND j.entity_key=a.expense_id AND j.entity_version=a.source_version WHERE r.spreadsheet_id=? AND r.state='ARMED'${pilotEpoch} AND j.status='REVIEW' AND j.last_error=? AND j.updated_at=?) THEN 1 ELSE json_extract('invalid-json','$') END AS ok,changes() AS held`).bind(book,reason,stamp)
  ]);

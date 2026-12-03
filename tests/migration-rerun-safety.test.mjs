@@ -23,7 +23,8 @@ const ROUND_LEGACY_FENCE_MIGRATION='0071_issue348_scoped_round_legacy_fence.sql'
 const ROUND_RETIREMENT_MIGRATION='0072_issue348_scoped_round_retirement.sql';
 const ROUND_B_RESERVATION_MIGRATION='0073_issue348_release_b_reservation.sql';
 const ROUND_B_GRANTS_MIGRATION='0074_issue348_release_b_writer_grants.sql';
-const RELEASE_ROUND_MIGRATIONS=[SCOPED_ROUND_MIGRATION,ROUND_OPEN_MIGRATION,ROUND_LEGACY_FENCE_MIGRATION,ROUND_RETIREMENT_MIGRATION,ROUND_B_RESERVATION_MIGRATION,ROUND_B_GRANTS_MIGRATION];
+const ROUND_B_FAILURE_FENCE_MIGRATION='0075_issue348_release_b_failure_fence.sql';
+const RELEASE_ROUND_MIGRATIONS=[SCOPED_ROUND_MIGRATION,ROUND_OPEN_MIGRATION,ROUND_LEGACY_FENCE_MIGRATION,ROUND_RETIREMENT_MIGRATION,ROUND_B_RESERVATION_MIGRATION,ROUND_B_GRANTS_MIGRATION,ROUND_B_FAILURE_FENCE_MIGRATION];
 const baselineNames=names.filter(n=>Number(n.slice(0,4))<=61);
 const read=n=>readFileSync(urls.get(n),'utf8');
 // Pinned from main b9c3e00 (before this change) so CI needs no git history:
@@ -160,8 +161,12 @@ test('the scoped round migrations are additive and retry-safe on existing releas
   assert.deepEqual(reservation.filter(entry=>retirement.some(before=>before.name===entry.name)),retirement);
   assert.equal(db.prepare('SELECT verified FROM serial_pilot_release_b_integrity').get().verified,1);
   db.exec(read(ROUND_B_GRANTS_MIGRATION));
+  const grants=schema(db);
+  assert.deepEqual(grants.filter(entry=>reservation.some(before=>before.name===entry.name)),reservation);
+  db.exec(read(ROUND_B_FAILURE_FENCE_MIGRATION));
   const final=schema(db);
-  assert.deepEqual(final.filter(entry=>reservation.some(before=>before.name===entry.name)),reservation);
+  assert.deepEqual(final.filter(entry=>grants.some(before=>before.name===entry.name)),grants);
+  assert.equal(db.prepare('SELECT verified FROM serial_pilot_release_b_queue_integrity').get().verified,1);
   assert.equal(db.prepare('SELECT verified FROM serial_pilot_release_b_grant_integrity').get().verified,1);
   db.exec(read(SCOPED_ROUND_MIGRATION));
   db.exec(read(ROUND_OPEN_MIGRATION));
@@ -169,6 +174,7 @@ test('the scoped round migrations are additive and retry-safe on existing releas
   db.exec(read(ROUND_RETIREMENT_MIGRATION));
   db.exec(read(ROUND_B_RESERVATION_MIGRATION));
   db.exec(read(ROUND_B_GRANTS_MIGRATION));
+  db.exec(read(ROUND_B_FAILURE_FENCE_MIGRATION));
   assert.deepEqual(schema(db),final);
   assert.deepEqual(audit.all(),rows);
   assert.equal(db.prepare('PRAGMA integrity_check').get().integrity_check,'ok');

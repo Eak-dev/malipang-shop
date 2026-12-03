@@ -15,9 +15,10 @@ header{font:600 15px/1.4 -apple-system,'Thonburi',sans-serif;letter-spacing:.045
 #p3 .notes{margin-top:14px}
 #p3 .micro{margin-top:4px}
 #p8 .node{padding-block:7px 8px}
-#p8 .alert{padding-block:7px;margin-top:9px}
-#p8 .release-round-note{font-size:14px;line-height:1.35}
-#p8 .notes{margin-top:12px;padding-top:8px}
+#p8 .alert{padding-block:6px;margin-top:8px}
+#p8 p.lead{margin-bottom:14px}
+#p8 .release-round-note{font-size:13px;line-height:1.3}
+#p8 .notes{margin-top:10px;padding-top:7px}
 </style><nav aria-label="เลือกแผนผัง"><a href="#p1">ภาพรวม</a><a href="#p2">สายงาน</a><a href="#p3">เส้นทางค่าใช้จ่าย</a><a href="#p4">จุดติดขัด</a><a href="#p5">จบงานเดิม</a><a href="#p6">จบงานทดลอง</a><a href="#p7">แผนที่โค้ด</a><a href="#p8">รอบ #348</a></nav><main>
 <section id="p1" class="page">
 <header><span>MaliPang Backend V5.2</span><span>22 พ.ย. 2569 &nbsp; / &nbsp; 01</span></header>
@@ -306,7 +307,7 @@ header{font:600 15px/1.4 -apple-system,'Thonburi',sans-serif;letter-spacing:.045
 <aside class="alert"><b>ถ้าพบหลักฐานใหม่ของ B ใน batch:</b> ย้อนทั้ง batch เก็บ claim เดิม คืน UNCERTAIN ให้หยุดจอง ตรวจหลักฐานเดิม และห้ามส่งซ้ำ</aside>
 <div class="notes"><div><h4>เมื่อคำตอบหายหรือตัวรันหยุด</h4><p>restart หรือ RECOVER พบ OPEN ให้ RECONCILE แม้ receipt ตรง; CLOSED อ่านผลเดิม ไม่ส่งซ้ำ claim ที่แสดงเป็นของทั้งไฟล์</p></div><div><h4>เดือนหรือ Worker เปลี่ยน</h4><p>READ_HISTORICAL และ READ_ROUND อ่านย้อนหลังเท่านั้น หาก snapshot ขาดหรือขัดกันให้ RECONCILE; ยังไม่ให้สิทธิ์ข้ามรุ่น</p></div></div>
 <aside class="alert"><b>UAT แยก</b> หลังตรวจ A และจอง B ให้ตรวจ FINAL หรือหลักฐานพักก่อนเขียนจึงจอง C ครั้งเดียว เมื่อพร้อมใช้ <code>CLOSE_ROUND</code> ทวนหลักฐาน D1 ในธุรกรรมและผนึกหนึ่งผลต่องานพร้อมกั้นการจองใหม่ หากหลักฐานเปลี่ยนคง OPEN และเก็บ claim เดิม หากคำตอบหายใช้ <code>READ_ROUND_EVIDENCE</code> อ่านผลของรอบเดิม</aside>
-<aside class="alert release-round-note"><b>Release schema</b> <code>OPEN_SCOPED_ROUND</code> คง claim ของ A และกั้นการส่งต่อเดิม ก่อนจองใช้ <code>RETIRE_SCOPED_ROUND</code> ผนึก <code>RECONCILE</code> โดยคง claim ของ A หาก A ยังยืนยันได้ใช้ <code>REOPEN_SCOPED_ROUND</code> เปิดรอบถัดไปหนึ่งรอบ <code>CLOSE_ROUND</code> ตรวจ claim ของสมุดและหลักฐานสมาชิก <code>READ_ROUND_RESULT</code> อ่านผลเดิม<br><b>ทดสอบจอง B</b> อ่านหลักฐาน A แล้วทวนสิทธิ์ที่หมดอายุหรือเพิกถอนได้ก่อนสลับ claim ใช้ <code>READ_B_RESERVATION</code> อ่านใบรับเดิม คำสั่งจองยังปิดรอคิวและทางคืน claim</aside>
+<aside class="alert release-round-note"><b>Release schema</b> <code>OPEN_SCOPED_ROUND</code> คง claim ของ A และกั้นการส่งต่อเดิม ก่อนจองใช้ <code>RETIRE_SCOPED_ROUND</code> ผนึก <code>RECONCILE</code> โดยคง claim ของ A หาก A ยังยืนยันได้ใช้ <code>REOPEN_SCOPED_ROUND</code> เปิดรอบถัดไปหนึ่งรอบ <code>CLOSE_ROUND</code> ตรวจ claim ของสมุดและหลักฐานสมาชิก <code>READ_ROUND_RESULT</code> อ่านผลเดิม<br><b>ทดสอบจอง B</b> อ่านหลักฐาน A แล้วทวนสิทธิ์ที่หมดอายุหรือเพิกถอนได้ก่อนสลับ claim ใช้ <code>READ_B_RESERVATION</code> อ่านใบรับเดิม คิวและ DLQ ตรวจใบจองหรือ epoch ของ B แล้ว retry โดยคง claim D1 กั้น failure ของ B หากหลักฐานไม่ชัดให้กระทบยอดจากใบรับเดิม การจองและ lease ยังปิดรอทางคืน claim และสิทธิ์รายขั้น</aside>
 <footer><span>อ่านเงื่อนไขการทดสอบและหลักฐานใน <a href="https://github.com/Eak-dev/malipang-shop/blob/c1f31915188fba491ebccdca0a73b0112ab9511f/docs/ISSUE348_ACCEPTANCE_AUDIT_TH.md#ตรวจและบันทึกหลักฐานของ-a-สำหรับ-uat">acceptance audit</a></span><span>8 / 8</span></footer>
 </section>
 </main></html>

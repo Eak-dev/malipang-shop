@@ -2,6 +2,7 @@ import { getStaffActorByLineId } from "../access/repository";
 import type { Employee, Env, LineEvent, SheetsSyncJob } from "../types";
 import { stableWorkbookInReview } from "../sheets/stable-workbook-claim";
 import {recoveryGateConfigured,activeStableRecoveryTarget} from '../sheets/stable-recovery-admission';
+import {isReleaseBEpoch,readReleaseBTargets} from '../sheets/release-b-queue';
 import {stablePacingConfigured,stablePacingValid} from '../sheets/stable-sheet-pacing';
 
 export type InboundClaim="CLAIMED"|"BUSY"|"TERMINAL";
@@ -176,7 +177,7 @@ export async function enqueueSheetSyncBatch(env:Env,jobs:SheetsSyncJob[],force=f
  * This is an enqueue, not a provider write or an authorization to replay. */
 export async function recoverArmedSheetJob(env:Env,staleAfterSeconds=300,nowMs=Date.now()):Promise<number>{
   const target=await activeStableRecoveryTarget(env);
-  if(!target||target.entityType==='STAFF_CONFIG_SYNC')return 0;
+  if(!target||target.entityType==='STAFF_CONFIG_SYNC'||isReleaseBEpoch(target.epochId))return 0;
   const seconds=Math.min(3600,Math.max(0,Math.floor(staleAfterSeconds)));
   const now=new Date(nowMs).toISOString(),stale=new Date(nowMs-seconds*1000).toISOString();
   // R4: with STABLE_REDRIVE_HOLD_ENABLED off the armed target is re-sent from
@@ -220,7 +221,10 @@ export async function recoverPendingSheetJobs(env:Env,staleAfterSeconds=300,incl
   const stable=env.STABLE_PHASE1_ENABLED==='true'&&env.STABLE_REDRIVE_HOLD_ENABLED==='true';
   const seconds=Math.min(3600,Math.max(0,Math.floor(staleAfterSeconds))),nowMs=Date.now(),now=new Date(nowMs).toISOString(),stale=new Date(nowMs-seconds*1000).toISOString(),terminalDlqAllowed=includeTerminalDlq&&!stable?1:0;
   const rows=await env.DB.prepare(`SELECT s.entity_type,s.entity_key,s.entity_version,s.trace_id,s.status,s.updated_at,s.next_attempt_at,s.lease_until,EXISTS(SELECT 1 FROM failed_jobs f WHERE f.queue_name='malipang-jobs' AND f.job_key=s.entity_type || ':' || s.entity_key || ':' || s.entity_version AND f.status='OPEN' AND f.error='DEAD_LETTER_MAX_RETRIES') AS terminal_dlq_open FROM sync_jobs s WHERE s.status IN ('PENDING','FAILED','PROCESSING') AND (?=1 OR NOT EXISTS(SELECT 1 FROM failed_jobs f WHERE f.queue_name='malipang-jobs' AND f.job_key=s.entity_type || ':' || s.entity_key || ':' || s.entity_version AND f.status='OPEN' AND f.error='DEAD_LETTER_MAX_RETRIES')) ORDER BY s.updated_at LIMIT 200`).bind(terminalDlqAllowed).all<RecoverableSheetJobRow>();
-  const recoverable=(rows.results||[]).filter(row=>(terminalDlqAllowed===1||Number(row.terminal_dlq_open||0)!==1)&&isRecoverableSheetJob(row,now,stale));
+  const candidates=(rows.results||[]).filter(row=>(terminalDlqAllowed===1||Number(row.terminal_dlq_open||0)!==1)&&isRecoverableSheetJob(row,now,stale));
+  const scopedKeys=candidates.filter(row=>row.entity_type==='EXPENSE'&&Number(row.entity_version)===1).map(row=>String(row.entity_key));
+  const scoped=await readReleaseBTargets(env.DB,scopedKeys).catch(()=>new Set(scopedKeys));
+  const recoverable=candidates.filter(row=>row.entity_type!=='EXPENSE'||Number(row.entity_version)!==1||!scoped.has(String(row.entity_key)));
   if(stable){
     for(const row of recoverable.filter(r=>r.status==='FAILED'||r.status==='PROCESSING')){
       // No projection writer for these historical states records enough

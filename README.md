@@ -898,7 +898,7 @@ Shift schedule audit และ append-only protection
 
 ### Draft schema (local only)
 
-`migrations/` คือชุดที่ `wrangler d1 migrations apply`, `npm run db:migrate:local|remote` และ workflow release ใช้ ในโค้ดชุดนี้ `0069_issue348_scoped_round_results.sql`, `0070_issue348_scoped_round_open.sql`, `0071_issue348_scoped_round_legacy_fence.sql`, `0072_issue348_scoped_round_retirement.sql`, `0073_issue348_release_b_reservation.sql` และ `0074_issue348_release_b_writer_grants.sql` ต่อจาก `0068_issue296_historical_daily_audit.sql` ให้ตรวจ migration ที่ติดตั้งจริงกับ ledger ของ environment เป้าหมาย ส่วนไฟล์ serial ทดลอง `0068–0079` ของ #350 อยู่ที่ `migrations-draft/` สำหรับ D1 local และเทสต์ ([#356](https://github.com/Eak-dev/malipang-shop/pull/356)) หากต้องการ schema เต็มบน D1 local ให้ลง release ก่อน แล้ว execute ไฟล์ draft ตามลำดับ
+`migrations/` คือชุดที่ `wrangler d1 migrations apply`, `npm run db:migrate:local|remote` และ workflow release ใช้ ในโค้ดชุดนี้ `0069_issue348_scoped_round_results.sql`, `0070_issue348_scoped_round_open.sql`, `0071_issue348_scoped_round_legacy_fence.sql`, `0072_issue348_scoped_round_retirement.sql`, `0073_issue348_release_b_reservation.sql`, `0074_issue348_release_b_writer_grants.sql` และ `0075_issue348_release_b_failure_fence.sql` ต่อจาก `0068_issue296_historical_daily_audit.sql` ให้ตรวจ migration ที่ติดตั้งจริงกับ ledger ของ environment เป้าหมาย ส่วนไฟล์ serial ทดลอง `0068–0079` ของ #350 อยู่ที่ `migrations-draft/` สำหรับ D1 local และเทสต์ ([#356](https://github.com/Eak-dev/malipang-shop/pull/356)) หากต้องการ schema เต็มบน D1 local ให้ลง release ก่อน แล้ว execute ไฟล์ draft ตามลำดับ
 
 ```bash
 npx wrangler d1 migrations apply malipang-v5-2 --local

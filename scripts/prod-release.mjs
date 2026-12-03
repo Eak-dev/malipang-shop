@@ -219,7 +219,7 @@ function verifyActivationLedger(applied,local,activation){
   const approvedTail=['0068_issue296_historical_daily_audit.sql','0069_issue348_scoped_round_results.sql',
     '0070_issue348_scoped_round_open.sql','0071_issue348_scoped_round_legacy_fence.sql',
     '0072_issue348_scoped_round_retirement.sql','0073_issue348_release_b_reservation.sql',
-    '0074_issue348_release_b_writer_grants.sql'];
+    '0074_issue348_release_b_writer_grants.sql','0075_issue348_release_b_failure_fence.sql'];
   const start=local.indexOf(approvedTail[0]);
   const approvedHead=start>=0&&local.slice(start).every((name,i)=>name===approvedTail[i]);
   if(!approvedHead||applied.length!==local.length||

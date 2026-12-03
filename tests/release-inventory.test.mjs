@@ -16,9 +16,10 @@ const writerGrants='0074_issue348_release_b_writer_grants.sql';
 const failureFence='0075_issue348_release_b_failure_fence.sql';
 const adoption='0076_issue348_release_b_adoption.sql';
 const dailyIntent='0077_issue348_release_b_daily_intent.sql';
-const expectedTail=[historicalAudit,scopedRounds,roundOpen,legacyFence,retirement,reservation,writerGrants,failureFence,adoption,dailyIntent];
+const parkedSuccessor='0078_issue348_release_c_park.sql';
+const expectedTail=[historicalAudit,scopedRounds,roundOpen,legacyFence,retirement,reservation,writerGrants,failureFence,adoption,dailyIntent,parkedSuccessor];
 
-test('release inventory ends at the scoped B DAILY intent and excludes all serial drafts',()=>{
+test('release inventory ends at the scoped B park and C reservation and excludes all serial drafts',()=>{
   const local=localMigrations();
   const drafts=migrationFiles({draft:true}).filter(file=>file.url.pathname.includes('/migrations-draft/'));
   assert.deepEqual(local.slice(-expectedTail.length),expectedTail);

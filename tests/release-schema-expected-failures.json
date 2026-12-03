@@ -77,7 +77,6 @@
   "Miniflare exact DAILY settlement preserves both holds when the commit ACK is received with round evidence bpred-t2-attempt-count close": "Serial round-evidence variant; needs the migrations-draft schema (0068+).",
   "Miniflare exact DAILY settlement preserves both holds when the commit ACK is lost with round evidence": "Serial round-evidence variant; needs the migrations-draft schema (0068+).",
   "round opening pins settled A and rejects candidate drift before the atomic snapshot": "Test fixture enables or builds the serial draft schema (drops a not_ready trigger, inserts serial rows or sets a SERIAL_* flag).",
-  "round membership seals before processing; each result and the close are immutable": "Serial draft feature test; needs the migrations-draft schema (0068-0079).",
   "mock mixed close refuses a separately committed VERIFIED label": "Serial draft feature test; needs the migrations-draft schema (0068-0079).",
   "local D1 fences both reservation/close orderings and rolls back failed batches": "Serial draft feature test; needs the migrations-draft schema (0068-0079).",
   "authenticated recovery records only unresolved results and is retry-safe": "Serial draft feature test; needs the migrations-draft schema (0068-0079).",

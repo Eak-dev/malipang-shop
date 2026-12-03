@@ -21,7 +21,7 @@ const fence = 'e'.repeat(64);
 const source = 'f'.repeat(64);
 const job = { kind:'SHEETS_SYNC', entityType:'EXPENSE', entityKey:'exp_b', entityVersion:1, traceId:'trace-b' };
 
-export function releaseBFixture(t,{canonicalLegacy=false}={}) {
+export function releaseBFixture(t,{canonicalLegacy=false,reports}={}) {
   const legacy=canonicalLegacy ? 'รายวัน' : 'old';
   const h = expenseSqlite({ draft:false });
   t.after(() => h.close());
@@ -51,7 +51,7 @@ export function releaseBFixture(t,{canonicalLegacy=false}={}) {
       raw_sheet_id,raw_sheet_name,detail_sheet_id,detail_sheet_name,claim_token,source_revision,state,prepared_at)
       SELECT 'book',1,'${legacy}',2,'draft',3,'raw_new',4,'detail_new','cutover',revision,'PREPARED','now' FROM stable_source_revision;
     INSERT INTO continuous_daily_pre_cutover_expenses VALUES('book','exp_a');
-    ${cutoverReadySql('cutover')}
+    ${cutoverReadySql('cutover',{reports})}
     UPDATE continuous_daily_cutovers SET state='ACTIVE',activated_at='now';
     DELETE FROM stable_workbook_claims WHERE spreadsheet_id='book';
     INSERT INTO continuous_canary_operator(spreadsheet_id,expense_id,document_id,item_id,line_user_id,transaction_date,trace_id,state,created_at,updated_at)

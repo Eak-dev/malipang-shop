@@ -2935,12 +2935,15 @@ test('Miniflare exact DAILY settlement preserves both holds when the commit ACK 
   local=await miniflareDailyFixture(h.sqlite);
   const {db}=local,version='aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee';
   let fault='',batches=0;
+  let handoverObservationFault,handoverBatches=0;
   const updates=new WeakSet(),receipts=new WeakSet(),closes=new WeakSet(),holds=new WeakSet(),handoffs=new WeakSet(),releases=new WeakSet(),permits=new WeakSet(),authorizations=new WeakSet(),ledgerReceipts=new WeakSet(),finalReceipts=new WeakSet();let lostReceipt=false,lostClose=false,lostHold=false;
   h.env.DB={prepare(sql){
+   if(handoverObservationFault&&/\bFROM\s+observed\s*;?\s*$/i.test(sql))return {bind:()=>({all:handoverObservationFault})};
    const statement=db.prepare(sql);
    if(!sql.startsWith('UPDATE stable_projection_writes')&&!sql.includes('INSERT INTO serial_pilot_verified_evidence')&&!sql.includes('INSERT INTO serial_pilot_hold_evidence')&&!sql.includes('INSERT INTO serial_pilot_attested_handoffs')&&!sql.includes('serial_pilot_notice_release_not_ready')&&!sql.includes('INSERT INTO serial_pilot_continuation_permits')&&!sql.includes('INSERT INTO serial_pilot_continuation_authorizations')&&!sql.includes('INSERT INTO serial_pilot_ledger_stage_receipts')&&!sql.includes('INSERT INTO serial_pilot_final_receipts')&&!sql.startsWith('SELECT CASE WHEN (SELECT count(*) FROM admin_audit'))return statement;
    return {bind(...args){const bound=statement.bind(...args);if(sql.startsWith('UPDATE stable_projection_writes'))updates.add(bound);else if(sql.includes('INSERT INTO serial_pilot_verified_evidence'))receipts.add(bound);else if(sql.includes('INSERT INTO serial_pilot_hold_evidence'))holds.add(bound);else if(sql.includes('INSERT INTO serial_pilot_attested_handoffs'))handoffs.add(bound);else if(sql.startsWith('UPDATE stable_recovery_operations')&&sql.includes('serial_pilot_notice_release_not_ready'))releases.add(bound);else if(sql.includes('INSERT INTO serial_pilot_continuation_permits'))permits.add(bound);else if(sql.includes('INSERT INTO serial_pilot_continuation_authorizations'))authorizations.add(bound);else if(sql.includes('INSERT INTO serial_pilot_ledger_stage_receipts'))ledgerReceipts.add(bound);else if(sql.includes('INSERT INTO serial_pilot_final_receipts'))finalReceipts.add(bound);else closes.add(bound);return bound;}};
   },async batch(statements){
+   if(handoverObservationFault)handoverBatches++;
    if(finalReceipts.has(statements[0])){const result=await db.batch(statements);if(fault==='final-lost')throw Error('synthetic final receipt ACK lost');return result;}
    if(ledgerReceipts.has(statements[0])){const result=await db.batch(statements);if(fault==='ledger-lost')throw Error('synthetic ledger receipt ACK lost');return result;}
    if(permits.has(statements[0])||authorizations.has(statements[0])){const result=await db.batch(statements);if(fault==='permit-lost')throw Error('synthetic permit ACK lost');return result;}
@@ -3044,6 +3047,30 @@ test('Miniflare exact DAILY settlement preserves both holds when the commit ACK 
   const operate=value=>operateParkedPilot(h.env,value,version);
   if(!whole){
   assert.deepEqual(await operate(finish),{ok:true,outcome:'NOT_STARTED'});
+  if(!roundMode&&releaseSchemaOnly){
+   const snapshot=()=>Promise.all([
+    'SELECT * FROM stable_workbook_claims ORDER BY spreadsheet_id',
+    'SELECT * FROM stable_recovery_epochs ORDER BY epoch_id',
+    'SELECT * FROM sync_jobs ORDER BY job_id',
+    'SELECT * FROM admin_audit ORDER BY id',
+   ].map(async sql=>(await db.prepare(sql).all()).results));
+   const stateBefore=await snapshot();
+   const readFaults=[
+    ['query throws',async()=>{throw Error('synthetic observation read failure');}],
+    ['empty result',async()=>({success:true,results:[]})],
+   ];
+   try{
+    for(const [mode,read] of readFaults){
+     handoverObservationFault=read;
+     assert.deepEqual(await operate(finish),{ok:false,outcome:'UNVERIFIED'},mode);
+     for(let attempt=0;attempt<2;attempt++){
+      assert.deepEqual(await operate(action),{ok:false,outcome:'HELD'},mode);
+      assert.equal(handoverBatches,0,mode);
+      assert.deepEqual(await snapshot(),stateBefore,mode);
+     }
+    }
+   }finally{handoverObservationFault=undefined;}
+  }
   assert.deepEqual(await operate(check),{ok:true,outcome:'ABSENT'});
   assert.equal((await operateParkedPilot(h.env,action,'wrong-version')).outcome,'HELD');
   assert.equal((await operate({...action,preimageDigest:'c'.repeat(64)})).outcome,'HELD');

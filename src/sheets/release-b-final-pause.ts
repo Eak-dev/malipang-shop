@@ -30,7 +30,7 @@ type Scope = {
 };
 type Authority = Scope & {observer_attempt_token:string|null};
 type Attempt = {attempt_token:string; pause_stamp:string; request_body:string; request_digest:string; dispatch_token:string|null};
-type History = Scope & {
+export type ReleaseBFinalPauseEvidence = Scope & {
   attempt_token:string; dispatch_token:string; request_body:string; request_digest:string; pause_stamp:string;
   observation_grant_digest:string; observer_fence:string; pause_digest:string;
 };
@@ -84,6 +84,14 @@ function pauseObservationDigest(book:string,selection:Selection,scope:Scope,atte
     attempt.attempt_token,attempt.dispatch_token,attempt.request_digest,scope.origin_notice_identity,scope.notice_style_digest,paused,attempt.pause_stamp]);
 }
 
+/** Verify the retained original request and the independent observer receipt. */
+export async function matchesReleaseBFinalPauseEvidence(book:string,selection:Selection,row:ReleaseBFinalPauseEvidence) {
+  const observer={...selection,grantDigest:row.observation_grant_digest,externalFenceDigest:row.observer_fence};
+  return JSON.stringify({requests:pauseRequest(row,row.pause_stamp)})===row.request_body&&
+    await pauseRequestDigest(book,selection,row,row.request_body)===row.request_digest&&
+    await pauseObservationDigest(book,observer,row,row)===row.pause_digest;
+}
+
 /** Read the original paired PAUSE receipt after an authorized Worker restarts. */
 export async function readReleaseBFinalPause(env:Env,selection:Selection,servedVersion:string) {
   const request={...selection},key=selectionKey(request),{DB:db,GOOGLE_SPREADSHEET_ID:book}=env;
@@ -96,15 +104,12 @@ export async function readReleaseBFinalPause(env:Env,selection:Selection,servedV
       WHERE p.spreadsheet_id=? AND p.round_id=? AND p.incident_fingerprint=? AND p.job_id=? AND p.predecessor_ready_digest=?
         AND p.plan_digest=? AND p.operation_token=? AND p.lease_token=?
         AND (p.dispatch_grant_digest=? AND p.dispatch_fence=? OR p.observation_grant_digest=? AND p.observer_fence=?)
-        AND ${integrity}`).bind(book,...key,request.grantDigest,request.externalFenceDigest).first<History>();
+        AND ${integrity}`).bind(book,...key,request.grantDigest,request.externalFenceDigest).first<ReleaseBFinalPauseEvidence>();
     if (!row) return reconcile;
     const ordered:unknown=JSON.parse(row.plan_json);
-    const observer={...request,grantDigest:row.observation_grant_digest,externalFenceDigest:row.observer_fence};
     if (!Array.isArray(ordered)||ordered.length!==row.item_count||ordered.length>500||
         await releaseBDetailPlanDigest(book,request.roundId,row.plan_ready_digest,row.source_revision,row.source_digest,ordered)!==request.planDigest||
-        JSON.stringify({requests:pauseRequest(row,row.pause_stamp)})!==row.request_body||
-        await pauseRequestDigest(book,request,row,row.request_body)!==row.request_digest||
-        await pauseObservationDigest(book,observer,row,row)!==row.pause_digest||!stable()) return reconcile;
+        !await matchesReleaseBFinalPauseEvidence(book,request,row)||!stable()) return reconcile;
     return {outcome:'PAUSE_HISTORY',stage:'FINAL',stageIndex:row.stage_index,itemCount:row.item_count,receiptDigest:row.pause_digest} as const;
   } catch {
     return reconcile;

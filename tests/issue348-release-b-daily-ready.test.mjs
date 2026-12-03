@@ -17,9 +17,15 @@ const owner='b'.repeat(64);
 const readyWorker='76666666-6666-4666-8666-666666666666';
 const paused='พักแก้ไฟล์';
 const heldReady='พร้อมแก้ไข • มีรายการรอตรวจ';
+const reportViews=[
+  {sheetId:3,title:'raw_new',kind:'LEDGER'},
+  {sheetId:4,title:'detail_new',kind:'LEDGER'},
+  {sheetId:7,title:'V52_EXPENSE_RAW_ALL',kind:'VIEW'},
+  {sheetId:8,title:'V52_PURCHASE_DETAIL_ALL',kind:'VIEW'},
+];
 
 async function setup(t,mode='ack',workerd=false,reports,detailItems) {
-  const h=releaseBFixture(t,{canonicalLegacy:true,reports,detailItems});
+  const h=releaseBFixture(t,{canonicalLegacy:true,reports,views:reportViews,detailItems});
   const sql=h.sqlite;
   const oauth=require('../dist/sheets/google-auth.js');
   const {adoptReleaseB}=require('../dist/sheets/release-b-adoption.js');
@@ -78,7 +84,7 @@ async function setup(t,mode='ack',workerd=false,reports,detailItems) {
     return true;
   });
   let reportSweeps=0;
-  t.mock.method(require('../dist/sheets/continuous-report-health.js'),'readContinuousReportHealth',async (env,_expect,_pub,policy)=>{
+  const mockReportHealth=t.mock.method(require('../dist/sheets/continuous-report-health.js'),'readContinuousReportHealth',async (env,_expect,_pub,policy)=>{
     for (let read=0;read<5;read++) {
       assert.ok(await policy.authorizeRead());
       policy.budget.consumeRead();
@@ -154,7 +160,8 @@ async function setup(t,mode='ack',workerd=false,reports,detailItems) {
       .map((name,index)=>({name,namedRangeId:['pause-status','pause-time'][index],
         range:{sheetId:1,startRowIndex:0,endRowIndex:1,startColumnIndex:index+1,endColumnIndex:index+2}}))});
   });
-  return {...h,sql,sentinel,selection,read,settleReleaseBDailyReady,releaseBDailyReadyReaderDigest,deleteDaily,changeDaily,duplicateDaily,transport,posts:()=>posts,reads:()=>reads,
+  return {...h,sql,sentinel,selection,read,settleReleaseBDailyReady,releaseBDailyReadyReaderDigest,deleteDaily,changeDaily,duplicateDaily,transport,
+    daily,legacy,mockReportHealth,posts:()=>posts,reads:()=>reads,
     run:kind=>settleReleaseBDailyReady(h.env,selection,readyWorker,kind)};
 }
 
@@ -1085,7 +1092,7 @@ async function setupRawLedger(t,{workerd=false,mode='ACK',append=false,detailIte
       .map((name,index)=>({name,namedRangeId:['pause-status','pause-time'][index],
         range:{sheetId:1,startRowIndex:0,endRowIndex:1,startColumnIndex:index+1,endColumnIndex:index+2}}))});
   });
-  return {...h,db,read,selection,formula,effective,reportFormulas,readReleaseBRawLedger,posts:()=>posts,reads:()=>reads,
+  return {...h,db,read,selection,formula,effective,rawGrid:{formula,effective},reportFormulas,readReleaseBRawLedger,posts:()=>posts,reads:()=>reads,
     dispatch:(env=h.env,key=selection)=>dispatchReleaseBRawLedger(env,job,key)};
 }
 
@@ -2772,6 +2779,20 @@ test('release B DETAIL continuation admits only the next immutable item and has 
     assert.deepEqual(await pause.run('OBSERVE'),{outcome:'PAUSE_RECORDED',stage:'FINAL',stageIndex:4,itemCount:3});
     assert.deepEqual(await pause.state(),beforePause);
     assert.equal((await h.db.prepare('SELECT * FROM serial_pilot_release_b_detail_ready_results ORDER BY stage_index').all()).results.length,3);
+    const verify=await setupFinalProof(sub,{pausedFinal:pause});
+    const restore=verify.dropFirstDetail();
+    assert.deepEqual(await verify.run(),{outcome:'RECONCILE'});
+    assert.equal(await h.read('SELECT proof_digest FROM serial_pilot_release_b_final_proofs'),null);
+    restore();
+    const finalBudget=new InvocationBindingBudget({d1:50,queue:1});
+    h.env.DB=finalBudget.wrapD1(h.db);
+    const receipt=await verify.run();
+    h.env.DB=h.db;
+    assert.equal(receipt.outcome,'FINAL_PROOF_RECORDED');
+    assert.equal(receipt.itemCount,3);
+    assert.equal(verify.posts(),0);
+    assert.deepEqual(await verify.state(),beforePause);
+    sub.diagnostic('FINAL proof D1 calls for 3 DETAIL items: '+finalBudget.snapshot().used.d1);
   });
 });
 
@@ -3194,4 +3215,164 @@ test('release B FINAL PAUSE does not send after the spend reply observes revocat
   assert.equal(h.posts(),0);
   assert.equal(await h.read('SELECT pause_digest FROM serial_pilot_release_b_final_pause_positive'),null);
   assert.deepEqual(await h.state(),original);
+});
+
+async function setupFinalProof(t,{workerd=false,detail,pausedFinal}={}) {
+  const h=pausedFinal??await setupFinalPause(t,{detail,workerd});
+  if(!pausedFinal){
+    assert.deepEqual(await h.run('DISPATCH'),{outcome:'RECONCILE'});
+    assert.equal(h.posts(),1);
+    await h.authorizeObserve();
+    assert.equal((await h.run('OBSERVE')).outcome,'PAUSE_RECORDED');
+  }
+  assert.ok(await h.read('SELECT verified FROM serial_pilot_release_b_final_proof_integrity'));
+  const {observeReleaseBFinalProof,readReleaseBFinalProof,releaseBFinalProofReaderDigest}=
+    require('../dist/sheets/release-b-final-proof.js');
+  const p=await h.read('SELECT * FROM serial_pilot_release_b_final_pause_positive');
+  const manifest=await h.read('SELECT projection_manifest FROM serial_pilot_release_b_final_proof_manifests WHERE operation_token=?',p.operation_token);
+  assert.ok(manifest);
+  assert.deepEqual(JSON.parse(manifest.projection_manifest).map(m=>m[2]),['DAILY','EXPENSE_RAW',...Array(p.item_count).fill('DETAIL')]);
+  const grantDigest='9d'.repeat(32),externalFenceDigest='9e'.repeat(32),version='79999999-9999-4999-8999-999999999999';
+  h.env.ISSUE348_ROUND_B_FINAL_PROOF_ENABLED='true';
+  h.env.CF_VERSION_METADATA={id:version};
+  h.env.SHEET_EXPENSE_RAW='V52_EXPENSE_RAW';
+  h.env.SHEET_PURCHASE_DETAILS='รายละเอียดการซื้อ';
+  await h.db.prepare(`INSERT INTO serial_pilot_release_b_final_proof_grants
+    (grant_digest,round_id,operation_token,owner_grant_digest,admission_token,lease_token,plan_digest,pause_digest,
+     worker_version,reader_digest,external_fence_digest,approved_at,expires_at)
+    SELECT ?,p.round_id,p.operation_token,p.owner_grant_digest,p.admission_token,p.lease_token,p.plan_digest,p.pause_digest,?,?,?,
+      strftime('%Y-%m-%dT%H:%M:%fZ','now'),strftime('%Y-%m-%dT%H:%M:%fZ','now','+2 minutes')
+    FROM serial_pilot_release_b_final_pause_positive p WHERE p.operation_token=?`)
+    .bind(grantDigest,version,await releaseBFinalProofReaderDigest(email),externalFenceDigest,p.operation_token).run();
+  const selection={roundId:round,fingerprint:p.incident_fingerprint,jobId,operationToken:p.operation_token,leaseToken:p.lease_token,
+    admissionToken:p.admission_token,planDigest:p.plan_digest,pauseDigest:p.pause_digest,grantDigest,externalFenceDigest};
+  const {combinedLedgerSpillFormulas}=await import('../scripts/combined-ledger-report-formulas.mjs');
+  const {detailCarrierHeaders,ledgerCarrierFormulas}=require('../dist/sheets/atomic-expense-ledger-template.js');
+  const blankDetail={formula:[[...detailCarrierHeaders]],effective:[[...detailCarrierHeaders]]};
+  for(let row=2;row<=8;row++){
+    const marker='MPL1_EMPTY_'+row+'_'+String(row).padStart(32,'0');
+    blankDetail.formula.push(Object.assign(Array(26).fill(''),ledgerCarrierFormulas('DETAIL',row),{25:marker}));
+    blankDetail.effective.push(Object.assign(Array(26).fill(''),{25:marker}));
+  }
+  const raw=h.rawGrid;
+  const detailGrid=p.item_count?{formula:h.formula,effective:h.effective}:blankDetail;
+  assert.ok(raw);
+  const views=combinedLedgerSpillFormulas({rawNew:p.raw_sheet_name,detailNew:p.detail_sheet_name,rawCombined:'V52_EXPENSE_RAW_ALL',
+    detailCombined:'V52_PURCHASE_DETAIL_ALL',rawOldRows:30,rawNewRows:raw.formula.length,detailOldRows:30,detailNewRows:detailGrid.formula.length});
+  const statusPair=[paused,p.pause_stamp];
+  const legacy=mode=>{
+    const sample=h.legacy(mode);
+    sample[0]=[null,...statusPair];
+    return sample;
+  };
+  const ordered=JSON.parse(p.plan_json);
+  const date=(await h.read("SELECT transaction_date FROM expense_events WHERE expense_id='exp_b'")).transaction_date;
+  const serial=Math.floor((Date.parse(date+'T00:00:00Z')-Date.UTC(1899,11,30))/86400000);
+  const clean=[['Date','Expense_ID / Legacy row','Description','Amount','Wallet','Category','Source','Sales_Addback_Basis'],
+    [serial,'exp_b','B',1,'SHOP_BANK','ingredients','V52_CONFIRMED']];
+  const matrix={
+    [p.notice_sheet_name]:{formula:legacy(true),effective:legacy(false)},
+    [p.daily_sheet_name]:h.daily,
+    [p.raw_sheet_name]:raw,
+    [p.detail_sheet_name]:detailGrid,
+    report:{formula:[['=SUM(1,2)']],effective:[[3]]},
+    'V52_EXPENSE_RAW_ALL':{formula:[[views.raw]],effective:[['Expense_ID'],['exp_b']]},
+    'V52_PURCHASE_DETAIL_ALL':{formula:[[views.detail]],effective:[['Purchase_Item_ID','Expense_ID'],...ordered.map(id=>[id,'exp_b'])]},
+    '97_EXPENSE_CLEAN':{formula:clean,effective:clean},
+  };
+  const properties=[
+    [p.notice_sheet_name,1,20,29],[p.daily_sheet_name,2,10,29],[p.raw_sheet_name,3,raw.formula.length,26],
+    [p.detail_sheet_name,4,detailGrid.formula.length,26],['report',5,20,26],['V52_EXPENSE_RAW',6,30,26],
+    ['V52_EXPENSE_RAW_ALL',7,60,26],['V52_PURCHASE_DETAIL_ALL',8,60,26],['รายละเอียดการซื้อ',9,30,26],
+    ['97_EXPENSE_CLEAN',10,4500,8],
+  ];
+  const tabs=properties.map(([title,sheetId,rowCount,columnCount])=>({properties:{title,sheetId,
+    gridProperties:{rowCount,columnCount,frozenRowCount:2}}}));
+  const column=letters=>[...letters].reduce((n,ch)=>n*26+ch.charCodeAt(0)-64,0);
+  let reads=0,posts=0,captures=0,drift;
+  h.mockReportHealth.mock.restore();
+  globalThis.fetch.mock.mockImplementation(async(input,init)=>{
+    const url=new URL(input),ranges=url.searchParams.getAll('ranges'),render=url.searchParams.get('valueRenderOption');
+    assert.equal(url.origin,'https://sheets.googleapis.com');
+    assert.equal(new Headers(init.headers).get('authorization'),'Bearer synthetic-token');
+    if(init.method==='POST'){posts++;throw Error('FINAL proof is read-only');}
+    reads++;
+    if(url.pathname==='/v4/spreadsheets/book/values:batchGet'){
+      if(render==='FORMULA'&&++captures===2&&drift==='daily') h.daily.formula[4][24]+='-expired';
+      if(render==='FORMULA'&&captures===2&&drift==='source'){
+        await h.db.prepare('UPDATE stable_source_revision SET revision=revision+1 WHERE singleton=1').run();
+      }
+      const valueRanges=ranges.map(range=>{
+        const match=/^'([^']+)'!([A-Z]+)([0-9]+):([A-Z]+)([0-9]+)$/.exec(range);
+        assert.ok(match,range);
+        const [,name,from,first,to,last]=match;
+        const values=matrix[name][render==='FORMULA'?'formula':'effective'].slice(Number(first)-1,Number(last))
+          .map(row=>row.slice(column(from)-1,column(to)));
+        return {range,majorDimension:'ROWS',values};
+      });
+      return Response.json({spreadsheetId:'book',valueRanges});
+    }
+    assert.equal(url.pathname,'/v4/spreadsheets/book');
+    const notice={...tabs[0],data:statusPair.map((value,index)=>({startColumn:index+1,
+      rowData:[{values:[{userEnteredValue:{stringValue:value}}]}]}))};
+    return Response.json({spreadsheetId:'book',sheets:ranges.length?[notice]:tabs,namedRanges:['MLP_DAILY_STATUS','MLP_DAILY_STATUS_TIME']
+      .map((name,index)=>({name,namedRangeId:['pause-status','pause-time'][index],range:{sheetId:1,startRowIndex:0,endRowIndex:1,
+        startColumnIndex:index+1,endColumnIndex:index+2}}))});
+  });
+  return {...h,manifest:manifest.projection_manifest,reads:()=>reads,posts:()=>posts,captures:()=>captures,
+    driftLate:kind=>{drift=kind;},
+    dropFirstDetail:()=>{
+      const victim=JSON.parse(manifest.projection_manifest)[2][9]-1;
+      const original=[detailGrid.formula[victim],detailGrid.effective[victim]];
+      detailGrid.formula[victim]=[];
+      detailGrid.effective[victim]=[];
+      return ()=>{[detailGrid.formula[victim],detailGrid.effective[victim]]=original;};
+    },
+    run:()=>observeReleaseBFinalProof(h.env,job,selection),history:()=>readReleaseBFinalProof(h.env,selection,h.env.CF_VERSION_METADATA.id)};
+}
+
+test('release B FINAL proof records exact DAILY and RAW after a paired PAUSE with zero DETAIL',async t=>{
+  const h=await setupFinalProof(t);
+  const before=await h.state(),prepare=h.db.prepare;
+  h.db.prepare=function(sql){
+    const statement=prepare.call(this,sql);
+    if(sql.startsWith('INSERT INTO serial_pilot_release_b_final_proofs')){
+      const run=statement.run.bind(statement);
+      statement.run=async()=>{await run();throw Error('synthetic committed FINAL proof ACK lost');};
+    }
+    return statement;
+  };
+  const {InvocationBindingBudget}=require('../dist/sheets/invocation-binding-budget.js');
+  const budget=new InvocationBindingBudget({d1:50,queue:1});
+  h.env.DB=budget.wrapD1(h.db);
+  const proof=await h.run();
+  h.env.DB=h.db;
+  assert.equal(proof.outcome,'FINAL_PROOF_RECORDED');
+  assert.equal(proof.itemCount,0);
+  assert.equal(h.captures(),2);
+  assert.equal(h.posts(),0);
+  assert.deepEqual(await h.state(),before);
+  const sealed=await h.read('SELECT * FROM serial_pilot_release_b_final_proofs');
+  assert.equal(sealed.projection_manifest,h.manifest);
+  assert.equal(sealed.proof_digest,proof.proofDigest);
+  assert.equal(h.queue.length,0);
+  h.env.ISSUE348_ROUND_READ_ENABLED='true';
+  h.env.CF_VERSION_METADATA={id:'78999999-9999-4999-8999-999999999999'};
+  const reads=h.reads();
+  assert.deepEqual(await h.history(),{...proof,outcome:'FINAL_PROOF_HISTORY'});
+  assert.equal(h.reads(),reads);
+  t.diagnostic('FINAL proof D1 calls: '+budget.snapshot().used.d1);
+});
+
+test('release B FINAL proof keeps the original hold when DAILY or source changes during the final read',async t=>{
+  for(const cause of ['daily','source']) await t.test(cause,async sub=>{
+    const h=await setupFinalProof(sub);
+    const before=await h.state();
+    h.driftLate(cause);
+    assert.deepEqual(await h.run(),{outcome:'RECONCILE'});
+    assert.equal(h.captures(),2);
+    assert.equal(h.posts(),0);
+    assert.equal(await h.read('SELECT proof_digest FROM serial_pilot_release_b_final_proofs'),null);
+    assert.deepEqual(await h.state(),before);
+  });
 });

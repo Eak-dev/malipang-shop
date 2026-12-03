@@ -62,7 +62,7 @@ async function beforeIntentRead<T>(read:()=>Promise<T>):Promise<T>{
   throw error;
  }
 }
-async function verifyInsertedNumberFormats(env:Env,sheet:string,sheetId:number,row:number,policy:ContinuousSheetsReadPolicy=continuousSheetsReadPolicy):Promise<boolean>{
+export async function verifyInsertedNumberFormats(env:Env,sheet:string,sheetId:number,row:number,policy:ContinuousSheetsReadPolicy=continuousSheetsReadPolicy):Promise<boolean>{
  const formats=await withProviderReadAuthority(env,policy,approved=>getSheetCellNumberFormats(env,sheet,sheetId,row,approved));
  return formats.length===17&&formats.slice(0,15).every(f=>f?.type==='NUMBER'&&f.pattern==='#,##0.00')&&formats[16]?.type==='DATE'&&formats[16]?.pattern==='dd/MM/yyyy';
 }

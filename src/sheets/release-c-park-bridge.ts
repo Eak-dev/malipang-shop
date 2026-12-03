@@ -141,3 +141,28 @@ export async function bridgeReleaseCParkedAdoption(env:BridgeEnv,job:SheetsSyncJ
     return await record()??reconcile;
   }catch{return reconcile;}
 }
+
+type ParkExecutionEvidence={
+  round_id:string;c_job_id:string;c_claim_token:string;c_epoch_id:string;lease_token:string;receipt_digest:string;
+  adoption_digest:string;pause_digest:string;grant_digest:string;external_fence_digest:string;
+  c_source_revision:number;c_source_digest:string;c_pause_stamp:string;origin_notice_identity:string;notice_style_digest:string;
+  pacing_admitted_ms:number;pacing_total_admissions:number;adopted_at:string;lease_until:string;b_job_id:string;incident_fingerprint:string;
+};
+
+export async function verifyReleaseCParkedExecution(
+  db:D1Database,book:string,scope:ParkExecutionEvidence,
+):Promise<boolean>{
+  const key=selectionKey({roundId:scope.round_id,cJobId:scope.c_job_id,claimToken:scope.c_claim_token,leaseToken:scope.lease_token,
+    grantDigest:scope.grant_digest,externalFenceDigest:scope.external_fence_digest});
+  if(!key||!sha.test(scope.adoption_digest))return false;
+  const record=await loadReceipt(db,book,key);
+  if(!record||record.receipt_digest!==scope.receipt_digest||
+    record.receipt_digest!==scope.adoption_digest||record.receipt_digest!==scope.pause_digest||record.c_epoch_id!==scope.c_epoch_id||
+    record.c_source_revision!==scope.c_source_revision||record.c_source_digest!==scope.c_source_digest||
+    record.adopted_at!==scope.adopted_at||record.lease_until!==scope.lease_until||record.pacing_total_admissions!==scope.pacing_total_admissions)return false;
+  return (await db.prepare(`SELECT 1 AS ok FROM serial_pilot_release_c_park_bridge_receipts p
+    WHERE ${keySql} AND p.receipt_digest=? AND p.pacing_admitted_ms=? AND p.origin_notice_identity=? AND p.origin_notice_stamp=?
+      AND p.pause_style_digest=? AND p.incident_fingerprint=? AND p.b_job_id=?`)
+    .bind(book,...key,record.receipt_digest,scope.pacing_admitted_ms,scope.origin_notice_identity,scope.c_pause_stamp,
+      scope.notice_style_digest,scope.incident_fingerprint,scope.b_job_id).first<{ok:number}>())?.ok===1;
+}

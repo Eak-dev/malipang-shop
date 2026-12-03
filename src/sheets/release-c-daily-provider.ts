@@ -8,8 +8,7 @@ import { createGoogleOAuthLease } from './google-auth';
 import { InvocationBindingBudget } from './invocation-binding-budget';
 import { captureReleaseBAdoptionProfile } from './release-b-adoption';
 import { bindReleaseBLeaseScope } from './release-b-queue';
-import { verifyReleaseCAfterBAdoptionEvidence, type ReleaseCAfterBAdoptionEvidence } from './release-c-after-b-adoption';
-import type { ReleaseCPauseEvidence } from './release-c-pause';
+import { verifyReleaseCExecutionEvidence, type ReleaseCExecutionEvidence } from './release-c-execution-evidence';
 import { ReviewRequestBudget } from './review-request-budget';
 import { planScopedDailyInsert, scopedDailyPreimageReader, type ScopedDailyPreimageScope } from './scoped-daily-provider';
 import { readHistoricalExpenseItemIds, readReleaseCDailySource } from './stable-expense-source';
@@ -19,7 +18,7 @@ export type ReleaseCDailySelection={
   roundId:string;cJobId:string;adoptionDigest:string;leaseToken:string;grantDigest:string;externalFenceDigest:string;
 };
 type Selection=ReleaseCDailySelection;
-type Scope=ReleaseCAfterBAdoptionEvidence&Pick<ScopedDailyPreimageScope,'posting_month'|'notice_sheet_id'|'notice_sheet_name'|
+type Scope=ReleaseCExecutionEvidence&Pick<ScopedDailyPreimageScope,'posting_month'|'notice_sheet_id'|'notice_sheet_name'|
   'daily_sheet_id'|'daily_sheet_name'|'raw_sheet_id'|'raw_sheet_name'|'detail_sheet_id'|'detail_sheet_name'>;
 
 const reconcile={outcome:'RECONCILE'} as const;
@@ -84,14 +83,7 @@ export async function dispatchReleaseCDaily(env:CDailyEnv,job:SheetsSyncJob,sele
     if(!p||!stable()||!/^[A-Za-z0-9_-]{1,256}$/.test(book))return reconcile;
     const target=await assertContinuousDailyActivated(sheets);
     if(target?.sheetId!==p.daily_sheet_id||target.sheet!==p.daily_sheet_name||p.notice_sheet_name!=='รายวัน'||!stable())return reconcile;
-    const pause=await db.prepare(`SELECT p.* FROM serial_pilot_release_c_pause_positive p WHERE p.spreadsheet_id=? AND p.round_id=?
-      AND p.receipt_digest=? AND p.c_pause_digest=? AND p.c_claim_token=? AND ${integrity}`)
-      .bind(book,p.round_id,p.receipt_digest,p.pause_digest,p.c_claim_token).first<ReleaseCPauseEvidence>();
-    if(!pause||!await verifyReleaseCAfterBAdoptionEvidence(book,{
-      roundId:p.round_id,fingerprint:p.incident_fingerprint,bJobId:p.b_job_id,bCloseToken:p.close_token,bCloseDigest:p.close_digest,
-      cJobId:p.c_job_id,cClaimToken:p.c_claim_token,cEpochId:p.c_epoch_id,cSourceDigest:p.c_source_digest,
-      reservationDigest:p.receipt_digest,pauseDigest:p.pause_digest,grantDigest:p.grant_digest,externalFenceDigest:p.external_fence_digest,
-    },p,pause)||!stable())return reconcile;
+    if(!await verifyReleaseCExecutionEvidence(db,book,p)||!stable())return reconcile;
     const live=`${authority} ${witness}`;
     const args=[...pins,p.c_claim_token,p.c_source_revision,p.c_source_digest,p.pause_digest,p.c_pause_stamp,p.notice_style_digest,
       p.origin_notice_identity,p.pacing_admitted_ms,p.pacing_total_admissions];

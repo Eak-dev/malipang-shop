@@ -808,8 +808,9 @@ WITH expected(kind,name,subject,ddl) AS (VALUES
   'CREATE TABLE serial_pilot_release_c_after_b_grants (
   grant_digest TEXT PRIMARY KEY CHECK(length(grant_digest)=64 AND grant_digest NOT GLOB ''*[^a-f0-9]*''),
   round_id TEXT NOT NULL REFERENCES serial_pilot_release_b_reservations(round_id),
-  b_close_token TEXT NOT NULL REFERENCES serial_pilot_release_b_final_closes(close_token),
-  b_close_digest TEXT NOT NULL REFERENCES serial_pilot_release_b_final_closes(close_digest),
+  b_close_token TEXT REFERENCES serial_pilot_release_b_final_closes(close_token),
+  b_close_digest TEXT REFERENCES serial_pilot_release_b_final_closes(close_digest),
+  park_bridge_digest TEXT UNIQUE CHECK(park_bridge_digest IS NULL OR (length(park_bridge_digest)=64 AND park_bridge_digest NOT GLOB ''*[^a-f0-9]*'')),
   c_job_id TEXT NOT NULL,
   c_expense_id TEXT NOT NULL CHECK(length(c_expense_id) BETWEEN 1 AND 256),
   c_trace_id TEXT NOT NULL CHECK(length(c_trace_id)>0),
@@ -823,14 +824,17 @@ WITH expected(kind,name,subject,ddl) AS (VALUES
   expires_at TEXT NOT NULL CHECK(strftime(''%Y-%m-%dT%H:%M:%fZ'',expires_at) IS expires_at AND expires_at>approved_at
     AND unixepoch(expires_at)-unixepoch(approved_at)<=900),
   revoked_at TEXT CHECK(revoked_at IS NULL OR (strftime(''%Y-%m-%dT%H:%M:%fZ'',revoked_at) IS revoked_at AND revoked_at>=approved_at)),
-  FOREIGN KEY(round_id,c_job_id) REFERENCES serial_pilot_round_items(round_id,job_id)
+  FOREIGN KEY(round_id,c_job_id) REFERENCES serial_pilot_round_items(round_id,job_id),
+  CHECK((park_bridge_digest IS NULL AND b_close_token IS NOT NULL AND b_close_digest IS NOT NULL)
+    OR (park_bridge_digest IS NOT NULL AND b_close_token IS NULL AND b_close_digest IS NULL))
 ) STRICT'),
  ('table','serial_pilot_release_c_after_b_reservations','serial_pilot_release_c_after_b_reservations',
   'CREATE TABLE serial_pilot_release_c_after_b_reservations (
   round_id TEXT PRIMARY KEY REFERENCES serial_pilot_release_b_reservations(round_id),
   grant_digest TEXT NOT NULL UNIQUE REFERENCES serial_pilot_release_c_after_b_grants(grant_digest),
-  b_close_token TEXT NOT NULL UNIQUE REFERENCES serial_pilot_release_b_final_closes(close_token),
-  b_close_digest TEXT NOT NULL UNIQUE REFERENCES serial_pilot_release_b_final_closes(close_digest),
+  b_close_token TEXT UNIQUE REFERENCES serial_pilot_release_b_final_closes(close_token),
+  b_close_digest TEXT UNIQUE REFERENCES serial_pilot_release_b_final_closes(close_digest),
+  park_bridge_digest TEXT UNIQUE CHECK(park_bridge_digest IS NULL OR (length(park_bridge_digest)=64 AND park_bridge_digest NOT GLOB ''*[^a-f0-9]*'')),
   c_job_id TEXT NOT NULL UNIQUE,
   c_expense_id TEXT NOT NULL UNIQUE CHECK(length(c_expense_id) BETWEEN 1 AND 256),
   c_claim_token TEXT NOT NULL UNIQUE CHECK(length(c_claim_token)=36),
@@ -840,7 +844,9 @@ WITH expected(kind,name,subject,ddl) AS (VALUES
   provider_digest TEXT NOT NULL CHECK(length(provider_digest)=64 AND provider_digest NOT GLOB ''*[^a-f0-9]*''),
   receipt_digest TEXT NOT NULL UNIQUE CHECK(length(receipt_digest)=64 AND receipt_digest NOT GLOB ''*[^a-f0-9]*''),
   reserved_at TEXT NOT NULL CHECK(strftime(''%Y-%m-%dT%H:%M:%fZ'',reserved_at) IS reserved_at),
-  FOREIGN KEY(round_id,c_job_id) REFERENCES serial_pilot_round_items(round_id,job_id)
+  FOREIGN KEY(round_id,c_job_id) REFERENCES serial_pilot_round_items(round_id,job_id),
+  CHECK((park_bridge_digest IS NULL AND b_close_token IS NOT NULL AND b_close_digest IS NOT NULL)
+    OR (park_bridge_digest IS NOT NULL AND b_close_token IS NULL AND b_close_digest IS NULL))
 ) STRICT'),
  ('view','serial_pilot_release_c_after_b_scope','serial_pilot_release_c_after_b_scope',
   'CREATE VIEW serial_pilot_release_c_after_b_scope AS

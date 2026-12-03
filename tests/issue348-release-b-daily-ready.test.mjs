@@ -3274,6 +3274,12 @@ async function setupFinalProof(t,{workerd=false,detail,pausedFinal}={}) {
     .bind(grantDigest,version,await releaseBFinalProofReaderDigest(email),externalFenceDigest,p.operation_token).run();
   const selection={roundId:round,fingerprint:p.incident_fingerprint,jobId,operationToken:p.operation_token,leaseToken:p.lease_token,
     admissionToken:p.admission_token,planDigest:p.plan_digest,pauseDigest:p.pause_digest,grantDigest,externalFenceDigest};
+  const fixture=await installReleaseProviderFixture(h,p,manifest);
+  return {...fixture,run:()=>observeReleaseBFinalProof(h.env,job,selection),
+    history:()=>readReleaseBFinalProof(h.env,selection,h.env.CF_VERSION_METADATA.id)};
+}
+
+async function installReleaseProviderFixture(h,p,manifest,{parked=false}={}) {
   const {combinedLedgerSpillFormulas}=await import('../scripts/combined-ledger-report-formulas.mjs');
   const {detailCarrierHeaders,ledgerCarrierFormulas}=require('../dist/sheets/atomic-expense-ledger-template.js');
   const blankDetail={formula:[[...detailCarrierHeaders]],effective:[[...detailCarrierHeaders]]};
@@ -3297,14 +3303,14 @@ async function setupFinalProof(t,{workerd=false,detail,pausedFinal}={}) {
   const date=(await h.read("SELECT transaction_date FROM expense_events WHERE expense_id='exp_b'")).transaction_date;
   const serial=Math.floor((Date.parse(date+'T00:00:00Z')-Date.UTC(1899,11,30))/86400000);
   const clean=[['Date','Expense_ID / Legacy row','Description','Amount','Wallet','Category','Source','Sales_Addback_Basis'],
-    [serial,'exp_b','B',1,'SHOP_BANK','ingredients','V52_CONFIRMED']];
+    ...parked?[]:[[serial,'exp_b','B',1,'SHOP_BANK','ingredients','V52_CONFIRMED']]];
   const matrix={
     [p.notice_sheet_name]:{formula:legacy(true),effective:legacy(false)},
     [p.daily_sheet_name]:h.daily,
     [p.raw_sheet_name]:raw,
     [p.detail_sheet_name]:detailGrid,
     report:{formula:[['=SUM(1,2)']],effective:[[3]]},
-    'V52_EXPENSE_RAW_ALL':{formula:[[views.raw]],effective:[['Expense_ID'],['exp_b']]},
+    'V52_EXPENSE_RAW_ALL':{formula:[[views.raw]],effective:[['Expense_ID'],...parked?[]:[['exp_b']]]},
     'V52_PURCHASE_DETAIL_ALL':{formula:[[views.detail]],effective:[['Purchase_Item_ID','Expense_ID'],...ordered.map(id=>[id,'exp_b'])]},
     '97_EXPENSE_CLEAN':{formula:clean,effective:clean},
   };
@@ -3318,7 +3324,7 @@ async function setupFinalProof(t,{workerd=false,detail,pausedFinal}={}) {
     gridProperties:{rowCount,columnCount,frozenRowCount:2}}}));
   const column=letters=>[...letters].reduce((n,ch)=>n*26+ch.charCodeAt(0)-64,0);
   let reads=0,posts=0,captures=0,drift,driftAt,closeTransport,cDailyFormat,groupedPauseDrift=0,noticeCarrierDrift=0,onFinalNotice;
-  h.mockReportHealth.mock.restore();
+  h.mockReportHealth?.mock.restore();
   globalThis.fetch.mock.mockImplementation(async(input,init)=>{
     const url=new URL(input),ranges=url.searchParams.getAll('ranges'),render=url.searchParams.get('valueRenderOption');
     assert.equal(url.origin,'https://sheets.googleapis.com');
@@ -3521,7 +3527,7 @@ async function setupFinalProof(t,{workerd=false,detail,pausedFinal}={}) {
       detailGrid.effective[victim]=[];
       return ()=>{[detailGrid.formula[victim],detailGrid.effective[victim]]=original;};
     },
-    run:()=>observeReleaseBFinalProof(h.env,job,selection),history:()=>readReleaseBFinalProof(h.env,selection,h.env.CF_VERSION_METADATA.id)};
+  };
 }
 
 test('release B FINAL proof records exact DAILY and RAW after a paired PAUSE with zero DETAIL',async t=>{
@@ -4209,8 +4215,99 @@ test('release C completed-B adoption retains a revoked committed lease for histo
   assert.deepEqual(await h.run(),{outcome:'RECONCILE'});
 });
 
-async function setupCDaily(t,{detail,workerd=false}={}){
-  const h=await setupCCompletedAdoption(t,{detail,workerd});
+async function setupCParkedExecution(t,{workerd=false}={}){
+  const {recordReleaseCPark}=require('../dist/admin/serial-round-c-reservation.js');
+  const {adoptReleaseC}=require('../dist/sheets/release-c-adoption.js');
+  const {bridgeReleaseCParkedAdoption,releaseCParkBridgeReaderDigest}=require('../dist/sheets/release-c-park-bridge.js');
+  const {readStableExpenseSource}=require('../dist/sheets/stable-expense-source.js');
+  const {rawCarrierHeaders,ledgerCarrierFormulas}=require('../dist/sheets/atomic-expense-ledger-template.js');
+  const oauth=require('../dist/sheets/google-auth.js');
+  const noticeModule=require('../dist/sheets/stable-edit-notice.js');
+  const before=[[],[],Array(7).fill(null).concat('เงินโอน')];
+  const report={sheetId:5,sheetName:'report',row:1,column:1,after:createHash('sha256').update('=SUM(1,2)').digest('hex')};
+  const h=releaseBFixture(t,{canonicalLegacy:true,views:reportViews,reports:[report],successor:true,originDailyBefore:before,
+    successorDetailItems:successorDetailFixtures.get(t),extraRoundMembers:true});
+  const {sqlite:sql,env}=h;
+  env.SHEET_EXPENSE_RAW='V52_EXPENSE_RAW';
+  env.SHEET_PURCHASE_DETAILS='รายละเอียดการซื้อ';
+  env.STABLE_RECOVERY_GATE_ENABLED='false';
+  env.MONTHLY_REPORT_OPERATOR_ENABLED='true';
+  const db=workerd?await workerdFixture(t,sql):h.DB;
+  env.DB=db;
+  const read=(query,...args)=>db.prepare(query).bind(...args).first();
+  const base=await read('SELECT * FROM serial_pilot_release_b_reservations WHERE round_id=?',round);
+  const sourceDate=(await read("SELECT transaction_date FROM expense_events WHERE expense_id='exp_a'")).transaction_date;
+  const [year,month]=sourceDate.split('-').map(Number);
+  const choices={
+    roundId:round,fingerprint:base.incident_fingerprint,bJobId:jobId,cJobId:successorJobId,
+    grantDigest:'af'.repeat(32),proofDigest:'ad'.repeat(32),externalFenceDigest:'ab'.repeat(32),pauseStyleDigest:base.notice_style_digest,
+  };
+  const now="strftime('%Y-%m-%dT%H:%M:%fZ','now')";
+  await db.prepare(`INSERT INTO serial_pilot_release_c_park_grants
+    (grant_digest,round_id,c_job_id,c_expense_id,c_trace_id,worker_version,writer_digest,external_fence_digest,proof_digest,approved_at,expires_at)
+    VALUES(?,?,?,'exp_c','trace-c',?,?,?,?,${now},strftime('%Y-%m-%dT%H:%M:%fZ','now','+5 minutes'))`)
+    .bind(choices.grantDigest,round,successorJobId,worker,base.writer_digest,choices.externalFenceDigest,choices.proofDigest).run();
+  const parked=await recordReleaseCPark(env,choices);
+  assert.equal(parked.outcome,'PARKED_UNADOPTED');
+  const native=await read('SELECT * FROM serial_pilot_release_c_park_reservations WHERE round_id=?',round);
+  const actor='77773333-2222-4222-8222-222222222222',bridgeActor='77773333-3333-4333-8333-333333333333';
+  const nativeGrant='8c'.repeat(32),bridgeGrant='8d'.repeat(32),fence='af'.repeat(32);
+  await db.prepare(`INSERT INTO serial_pilot_release_c_adoption_grants
+    (grant_digest,round_id,c_job_id,worker_version,writer_digest,external_fence_digest,approved_at,expires_at)
+    VALUES(?,?,?,?,?,?,${now},strftime('%Y-%m-%dT%H:%M:%fZ','now','+5 minutes'))`)
+    .bind(nativeGrant,round,successorJobId,actor,base.writer_digest,fence).run();
+  env.CF_VERSION_METADATA={id:actor};
+  t.mock.method(oauth,'createGoogleOAuthLease',async env=>new oauth.GoogleOAuthLease('synthetic-token',
+    env.GOOGLE_SERVICE_ACCOUNT_EMAIL,env.GOOGLE_PRIVATE_KEY_BASE64,env.GOOGLE_SPREADSHEET_ID,Date.now()+300000,Date.now()+60000));
+  t.mock.method(globalThis,'fetch',()=>{throw Error('provider fixture not initialized');});
+  let fakeStamp=base.origin_notice_stamp;
+  if(!workerd)t.mock.method(noticeModule,'stableNoticeTimestamp',()=>fakeStamp);
+  const daily={formula:[...before,[],h.originDaily.formula],effective:[...before,[],h.originDaily.effective]};
+  const rawHeaders=[...rawCarrierHeaders,'Sales_Addback_Basis'];
+  const rawGrid={formula:[rawHeaders.slice()],effective:[rawHeaders.slice()]};
+  for(let row=2;row<=20;row++){
+    const marker='MPL1_EMPTY_'+row+'_'+String(row).padStart(32,'0');
+    rawGrid.formula.push(Object.assign(Array(26).fill(''),ledgerCarrierFormulas('EXPENSE_RAW',row),{25:marker}));
+    rawGrid.effective.push(Object.assign(Array(26).fill(''),{25:marker}));
+  }
+  const legacy=formula=>[[],[],[],[],[year,month,null,'รายรับทั้งหมดในบัญชี',100],[],
+    ['รวม',month,null,null,null,null,null,null,formula?'=SUM(I6:I6)':0]];
+  const reports={...h,sql,db,read,daily,rawGrid,legacy,setFinalNoticeClock:stamp=>{fakeStamp=stamp;},
+    state:()=>Promise.all([read('SELECT * FROM sync_jobs WHERE job_id=?',successorJobId),
+      read("SELECT * FROM stable_workbook_claims WHERE spreadsheet_id='book'"),
+      read('SELECT * FROM stable_recovery_epochs WHERE epoch_id=?',native.c_epoch_id),
+      read('SELECT * FROM serial_pilot_release_c_park_reservations WHERE round_id=?',round)]),
+    pacing:()=>read("SELECT * FROM stable_sheet_pacing WHERE spreadsheet_id='book'"),
+    replacement:'77773333-4444-4444-8444-444444444444'};
+  const provider=await installReleaseProviderFixture(reports,{
+    item_count:0,plan_json:'[]',pause_stamp:base.origin_notice_stamp,notice_sheet_name:env.SHEET_EXPENSE_DAILY,
+    daily_sheet_name:env.CONTINUOUS_DAILY_SHEET,raw_sheet_name:env.CONTINUOUS_RAW_SHEET,detail_sheet_name:env.CONTINUOUS_DETAIL_SHEET,
+  },{projection_manifest:'[]'},{parked:true});
+  const cJob={kind:'SHEETS_SYNC',entityType:'EXPENSE',entityKey:'exp_c',entityVersion:1,traceId:'trace-c'};
+  const adopted=await adoptReleaseC(env,cJob,{roundId:round,fingerprint:base.incident_fingerprint,jobId:successorJobId,
+    grantDigest:nativeGrant,externalFenceDigest:fence});
+  assert.equal(adopted.outcome,'ADOPTED');
+  const source=await readStableExpenseSource(env,cJob,adopted.leaseToken,native.c_claim_token);
+  assert.ok(source);
+  env.CF_VERSION_METADATA={id:bridgeActor};
+  env.ISSUE348_ROUND_C_PARK_BRIDGE_ENABLED='true';
+  await db.prepare(`INSERT INTO serial_pilot_release_c_park_bridge_grants
+    (grant_digest,round_id,c_job_id,c_claim_token,c_epoch_id,lease_token,c_source_revision,c_source_digest,
+      worker_version,reader_digest,external_fence_digest,approved_at,expires_at)
+    VALUES(?,?,?,?,?,?,?,?,?,?,?,${now},strftime('%Y-%m-%dT%H:%M:%fZ','now','+5 minutes'))`)
+    .bind(bridgeGrant,round,successorJobId,native.c_claim_token,native.c_epoch_id,adopted.leaseToken,
+      source.revision,source.digest,bridgeActor,await releaseCParkBridgeReaderDigest(email),fence).run();
+  const bridge=await bridgeReleaseCParkedAdoption(env,cJob,{roundId:round,cJobId:successorJobId,claimToken:native.c_claim_token,
+    leaseToken:adopted.leaseToken,grantDigest:bridgeGrant,externalFenceDigest:fence});
+  assert.equal(bridge.outcome,'C_PARK_BRIDGE_RECORDED');
+  await db.prepare(`UPDATE serial_pilot_release_c_park_bridge_grants SET revoked_at=${now} WHERE grant_digest=?`)
+    .bind(bridgeGrant).run();
+  return {...provider,run:async()=>({outcome:'C_ADOPTED',leaseToken:adopted.leaseToken,
+    operationToken:native.c_claim_token,receiptDigest:bridge.receiptDigest})};
+}
+
+async function setupCDaily(t,{detail,workerd=false,parked=false}={}){
+  const h=parked?await setupCParkedExecution(t,{workerd}):await setupCCompletedAdoption(t,{detail,workerd});
   const adopted=await h.run();
   assert.equal(adopted.outcome,'C_ADOPTED');
   assert.ok(await h.read('SELECT verified FROM serial_pilot_release_c_daily_integrity'));
@@ -4334,16 +4431,16 @@ test('release C DAILY rechecks the current grant after a spend and retains the o
   assert.equal(h.posts(),posts);
 });
 
-async function setupCDailyProof(t,{detail,workerd=false,age=false}={}){
+async function setupCDailyProof(t,{detail,workerd=false,age=false,parked=false}={}){
   fullDailyCarrierFixtures.add(t);
-  const h=await setupCDaily(t,{detail,workerd});
+  const h=await setupCDaily(t,{detail,workerd,parked});
   assert.deepEqual(await h.run(),{outcome:'RECONCILE'});
   await assertCDailyRetained(h,true);
   const spent=await h.read('SELECT * FROM serial_pilot_release_c_daily_spent');
   assert.equal((await h.read('SELECT verified FROM serial_pilot_release_c_daily_proof_integrity'))?.verified,1);
   await h.revoke();
-  h.mockCarrier.mock.restore();
-  h.mockFormats.mock.restore();
+  h.mockCarrier?.mock.restore();
+  h.mockFormats?.mock.restore();
   const {observeReleaseCDailyProof,readReleaseCDailyProof,releaseCDailyProofReaderDigest}=require('../dist/sheets/release-c-daily-proof.js');
   const {InvocationBindingBudget}=require('../dist/sheets/invocation-binding-budget.js');
   const worker='78881111-1111-4111-8111-111111111111',replacement='79991111-1111-4111-8111-111111111111';
@@ -4451,8 +4548,8 @@ test('release C DAILY proof remains read-only with the original expired lease an
   assert.equal(h.posts(),posts);
 });
 
-async function setupCDailyReady(t,{detail,workerd=false,partial=false}={}){
-  const h=await setupCDailyProof(t,{detail,workerd});
+async function setupCDailyReady(t,{detail,workerd=false,partial=false,parked=false}={}){
+  const h=await setupCDailyProof(t,{detail,workerd,parked});
   await assertCDailyVerified(h,await h.run());
   await h.revokeProof();
   const proof=await h.read('SELECT * FROM serial_pilot_release_c_daily_proof_positive');
@@ -4607,8 +4704,8 @@ test('release C RAW admission installs an independently checked release schema',
   assert.equal(h.sqlite.prepare('SELECT count(*) AS count FROM serial_pilot_release_c_raw_admissions').get().count,0);
 });
 
-async function setupCRawAdmission(t,{detail,workerd=false,pace=true}={}){
-  const h=await setupCDailyReady(t,{detail,workerd});
+async function setupCRawAdmission(t,{detail,workerd=false,pace=true,parked=false}={}){
+  const h=await setupCDailyReady(t,{detail,workerd,parked});
   assert.deepEqual(await h.run('DISPATCH'),{outcome:'RECONCILE'});
   await h.chooseObserver();
   await assertCDailyReady(h,await h.run('OBSERVE'));
@@ -4776,8 +4873,8 @@ test('release C RAW PAUSE installs an independently checked release schema',t=>{
   assert.equal(h.sqlite.prepare('SELECT count(*) AS count FROM serial_pilot_release_c_raw_pause_results').get().count,0);
 });
 
-async function setupCRawPause(t,{detail,workerd=false,partial=false}={}){
-  const h=await setupCRawAdmission(t,{detail,workerd});
+async function setupCRawPause(t,{detail,workerd=false,partial=false,parked=false}={}){
+  const h=await setupCRawAdmission(t,{detail,workerd,parked});
   await assertCRawAdmitted(h,await h.run());
   await h.revoke();
   const p=await h.read('SELECT * FROM serial_pilot_release_c_raw_initial');
@@ -4944,8 +5041,8 @@ test('release C RAW ledger installs an independently checked release schema',t=>
   assert.equal(h.sqlite.prepare('SELECT count(*) AS count FROM serial_pilot_release_c_raw_ledger_preparations').get().count,0);
 });
 
-async function setupCRawLedger(t,{detail,workerd=false}={}){
-  const h=await setupCRawPause(t,{detail,workerd});
+async function setupCRawLedger(t,{detail,workerd=false,parked=false}={}){
+  const h=await setupCRawPause(t,{detail,workerd,parked});
   assert.deepEqual(await h.run('DISPATCH'),{outcome:'RECONCILE'});
   await h.chooseObserver();
   await assertCRawPauseAttached(h,await h.run('OBSERVE'));
@@ -5107,8 +5204,8 @@ test('release C RAW proof installs an independently checked release schema',t=>{
   assert.equal(h.sqlite.prepare('SELECT count(*) AS count FROM serial_pilot_release_c_raw_proofs').get().count,0);
 });
 
-async function setupCRawProof(t,{detail,workerd=false,append=false,ageHeldLease=false}={}){
-  const h=await setupCRawLedger(t,{detail,workerd});
+async function setupCRawProof(t,{detail,workerd=false,append=false,ageHeldLease=false,parked=false}={}){
+  const h=await setupCRawLedger(t,{detail,workerd,parked});
   if(append){
     h.raw.formula.at(-1)[17]='owner basis';
     h.raw.effective.at(-1)[17]='owner basis';
@@ -5253,10 +5350,10 @@ test('release C RAW READY installs an independently checked release schema',t=>{
   assert.equal(h.sqlite.prepare('SELECT verified FROM serial_pilot_release_c_raw_ready_integrity').get(),undefined);
 });
 
-async function setupCRawReady(t,{detail,workerd=false,append=false,partial=false}={}){
+async function setupCRawReady(t,{detail,workerd=false,append=false,partial=false,parked=false}={}){
   const {transitionReleaseCRawReady,readReleaseCRawReady,releaseCRawReadyReaderDigest}=require('../dist/sheets/release-c-raw-ready.js');
   const {InvocationBindingBudget}=require('../dist/sheets/invocation-binding-budget.js');
-  const h=await setupCRawProof(t,{detail,workerd,append});
+  const h=await setupCRawProof(t,{detail,workerd,append,parked});
   await assertCRawVerified(h,await h.run());
   await h.revokeProof();
   const p=await h.read('SELECT * FROM serial_pilot_release_c_raw_proof_positive');
@@ -5411,11 +5508,11 @@ test('release C DETAIL admission installs an independently checked release schem
 const successorDetailItems=[['item_c_a','2025-01-02'],['item_c_z','2025-01-01'],['item_c_b','2025-01-02']];
 const orderedSuccessorDetailIds=['item_c_z','item_c_a','item_c_b'];
 
-async function setupCDetailAdmission(t,{detail,workerd=false,append=false,items=[]}={}){
+async function setupCDetailAdmission(t,{detail,workerd=false,append=false,items=[],parked=false}={}){
   const {admitReleaseCDetail,readReleaseCDetailAdmission,releaseCDetailAdmissionReaderDigest}=require('../dist/sheets/release-c-detail-admission.js');
   const {InvocationBindingBudget}=require('../dist/sheets/invocation-binding-budget.js');
   successorDetailFixtures.set(t,items);
-  const h=await setupCRawReady(t,{detail,workerd,append});
+  const h=await setupCRawReady(t,{detail,workerd,append,parked});
   const posts=h.posts();
   assert.deepEqual(await h.run('DISPATCH'),{outcome:'RECONCILE'});
   assert.equal(h.posts(),posts+1);
@@ -6722,13 +6819,13 @@ test('release C recurring DETAIL ledger compiles live authority and catalogue se
   assert.deepEqual(receipt.results,[]);
 });
 
-async function setupCFinalAdmission(t,{withDetail=false,workerd=false,prodProfile=true}={}){
+async function setupCFinalAdmission(t,{withDetail=false,workerd=false,prodProfile=true,parked=false}={}){
   const {admitReleaseCFinal,readReleaseCFinalAdmission,releaseCFinalAdmissionReaderDigest}=
     require('../dist/sheets/release-c-final-admission.js');
   const {InvocationBindingBudget}=require('../dist/sheets/invocation-binding-budget.js');
   const h=withDetail
     ?await setupCDetailContinuation(t,{single:true,append:true,detailAppend:true,workerd,prodProfile})
-    :await setupCDetailAdmission(t,{workerd});
+    :await setupCDetailAdmission(t,{workerd,parked});
   if(withDetail){
     await assertCDetailContinued(h,await h.runContinuation(),true);
     await h.revokeContinuation();
@@ -6828,12 +6925,13 @@ for(const withDetail of [false,true]){
   });
 }
 
-for(const workerd of [false,true])test(`release C FINAL notice independently closes after paired PAUSE and READY (${workerd?'Workerd':'SQLite'})`,async t=>{
+for(const [workerd,parked] of [[false,false],[true,false],[true,true]])test(
+  `release C FINAL notice independently closes after paired PAUSE and READY (${parked?'parked B / ':''}${workerd?'Workerd':'SQLite'})`,async t=>{
   const {transitionReleaseCFinalNotice,readReleaseCFinalNotice,releaseCFinalNoticeReaderDigest}=
     require('../dist/sheets/release-c-final-notice.js');
   const {InvocationBindingBudget}=require('../dist/sheets/invocation-binding-budget.js');
   const {stableNoticeTimestamp}=require('../dist/sheets/stable-edit-notice.js');
-  const h=await setupCFinalAdmission(t,{workerd});
+  const h=await setupCFinalAdmission(t,{workerd,parked});
   const admission=await h.runFinal();
   assert.equal(admission.outcome,'C_FINAL_ADMITTED');
   await h.revokeFinal();
@@ -6982,10 +7080,34 @@ for(const workerd of [false,true])test(`release C FINAL notice independently clo
   const [first,second]=await Promise.all(both.map(r=>r.json()));
   assert.deepEqual(first,second);
   assert.equal(first.outcome,'CLOSED');
-  assert.equal(first.selected,2);
-  assert.deepEqual(first.results.map(r=>[r.jobId,r.category,r.successorJobId]),[
-    [jobId,'VERIFIED',successorJobId],[successorJobId,'VERIFIED',null],
-  ]);
+  const expected = [
+    [jobId,parked?'PARKED':'VERIFIED',successorJobId],
+    [successorJobId,'VERIFIED',null],
+  ];
+  if(parked) expected.push(
+    ['e1c2d333-3333-4333-8333-333333333333','RECONCILE',null],
+    ['e1c2d444-4444-4444-8444-444444444444','NOT_STARTED',null],
+  );
+  assert.equal(first.selected,expected.length);
+  assert.deepEqual(Object.fromEntries(first.results.map(r=>[r.jobId,[r.category,r.successorJobId]])),
+    Object.fromEntries(expected.map(([id,category,successor])=>[id,[category,successor]])));
+  if(parked){
+    const {decodeAtomicDailyPayload}=require('../dist/sheets/atomic-daily-template.js');
+    const {decodeLedgerCarrier}=require('../dist/sheets/atomic-expense-ledger-template.js');
+    const watched=['exp_b','exp_c','exp_reconcile','exp_not_started'];
+    const counts=expense=>[
+      h.daily.formula.filter(row=>decodeAtomicDailyPayload(row[24])?.expenseId===expense).length,
+      h.rawGrid.formula.filter(row=>decodeLedgerCarrier(row[25])?.expenseId===expense).length,
+      h.detailGrid.formula.filter(row=>decodeLedgerCarrier(row[25])?.expenseId===expense).length,
+    ];
+    const journals=await h.db.prepare(`SELECT entity_id,projection,state FROM stable_projection_writes
+      WHERE entity_type='EXPENSE' AND entity_id IN (?,?,?,?) ORDER BY entity_id,projection`).bind(...watched).all();
+    assert.deepEqual(watched.map(counts),[[0,0,0],[1,1,0],[0,0,0],[0,0,0]]);
+    assert.deepEqual(journals.results,[
+      {entity_id:'exp_c',projection:'DAILY',state:'VERIFIED'},
+      {entity_id:'exp_c',projection:'EXPENSE_RAW',state:'VERIFIED'},
+    ]);
+  }
   assert.equal((await h.read('SELECT count(*) AS total FROM serial_pilot_release_round_mixed_closes WHERE round_id=?',round)).total,1);
   h.env.CF_VERSION_METADATA={id:readyObserver};
   h.env.ISSUE348_ROUND_MIXED_CLOSE_ENABLED='false';

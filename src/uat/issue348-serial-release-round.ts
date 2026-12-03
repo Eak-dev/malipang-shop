@@ -40,6 +40,7 @@ export async function controlUatReleaseRound(request:Request,env:UatReleaseRound
   const scopedEnv={
     ...env,...uatWorkbookCutoverEnv(db,book,writer,key,ids),ADMIN_TOKEN:token,CF_VERSION_METADATA:env.CF_VERSION_METADATA,
     STABLE_RECOVERY_GATE_ENABLED:'false',STABLE_CANCELLATION_PREIMAGE_ENABLED:'true',SHEETS_SYNC_ENABLED:'true',
+    CONTINUOUS_DAILY_ENABLED:'true',STABLE_SCOPED_REVIEW_ENABLED:'true',
     MONTHLY_REPORT_OPERATOR_ENABLED:'true',TIMEZONE:'Asia/Bangkok',STABLE_SHEETS_READ_BUDGET_PER_MINUTE:'55',
   } as Env;
   const scopedRequest=new Request('https://malipang-issue348-serial-uat.invalid/admin/stable-sync/serial-round-recovery',{

@@ -24,7 +24,7 @@ const fence = 'e'.repeat(64);
 const source = 'f'.repeat(64);
 const job = { kind:'SHEETS_SYNC', entityType:'EXPENSE', entityKey:'exp_b', entityVersion:1, traceId:'trace-b' };
 
-export function releaseBFixture(t,{canonicalLegacy=false,reports,views,detailItems=[],successor=false,successorDetailItems=[],originDailyBefore}={}) {
+export function releaseBFixture(t,{canonicalLegacy=false,reports,views,detailItems=[],successor=false,successorDetailItems=[],originDailyBefore,extraRoundMembers=false}={}) {
   const legacy=canonicalLegacy ? 'รายวัน' : 'old';
   const h = expenseSqlite({ draft:false });
   t.after(() => h.close());
@@ -131,9 +131,23 @@ export function releaseBFixture(t,{canonicalLegacy=false,reports,views,detailIte
       for(const [id,created] of successorDetailItems) insert.run(id,created,created);
     }
   }
-  sql.prepare("INSERT INTO serial_pilot_rounds(round_id,selected_count,state,created_at) VALUES(?,?,'PREPARING','now')").run(round,successor?2:1);
+  const extras=extraRoundMembers?[
+    {id:'e1c2d333-3333-4333-8333-333333333333',expense:'exp_reconcile',state:'REVIEW'},
+    {id:'e1c2d444-4444-4444-8444-444444444444',expense:'exp_not_started',state:'PENDING'},
+  ]:[];
+  for(const member of extras){
+    sql.prepare(`INSERT INTO expense_events(expense_id,message_id,line_user_id,description,amount_satang,payment_key,source_wallet,category,
+      transaction_date,status,created_at,version) VALUES(?,?,'synthetic',?,100,'transfer','SHOP_BANK','ingredients',
+      date('now','+7 hours'),'CONFIRMED','now',1)`).run(member.expense,'msg_'+member.expense,member.expense);
+    sql.prepare(`INSERT INTO sync_jobs(job_id,entity_type,entity_key,entity_version,trace_id,status,updated_at)
+      VALUES(?,'EXPENSE',?,1,?,?,'now')`).run(member.id,member.expense,'trace_'+member.expense,member.state);
+  }
+  sql.prepare("INSERT INTO serial_pilot_rounds(round_id,selected_count,state,created_at) VALUES(?,?,'PREPARING','now')")
+    .run(round,(successor?2:1)+extras.length);
   sql.prepare('INSERT INTO serial_pilot_round_items VALUES(?,0,?)').run(round,jobId);
   if(successor) sql.prepare('INSERT INTO serial_pilot_round_items VALUES(?,1,?)').run(round,successorJobId);
+  for(const [index,member] of extras.entries()) sql.prepare('INSERT INTO serial_pilot_round_items VALUES(?,?,?)')
+    .run(round,(successor?2:1)+index,member.id);
   sql.prepare("INSERT INTO serial_pilot_round_bindings VALUES(?,'book',?)").run(round,fingerprint);
   sql.prepare("INSERT INTO serial_pilot_release_round_scopes SELECT ?,'book',?,revision FROM stable_source_revision").run(round,fingerprint);
   sql.prepare("INSERT INTO serial_pilot_release_round_open_receipts VALUES(?,'book','a-job','origin-a',?,?)").run(round,preimage,worker);

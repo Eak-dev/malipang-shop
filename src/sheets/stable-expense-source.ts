@@ -23,6 +23,9 @@ type ReleaseBRawReadyVerification={kind:'release-b-raw-ready';roundId:string;gra
  worker:string;reader:string;externalFenceDigest:string};
 type ReleaseBDetailAdmission={kind:'release-b-detail-admission';roundId:string;grantDigest:string;readyDigest:string;
  worker:string;reader:string;externalFenceDigest:string};
+type ReleaseBDetailPause={kind:'release-b-detail-pause';roundId:string;grantDigest:string;planDigest:string;
+ worker:string;reader:string;externalFenceDigest:string};
+
 
 
 /** Snapshot behind the current read/verify grant for the original scoped DAILY
@@ -53,6 +56,12 @@ export function readReleaseBRawReadySource(env:Env,job:SheetsSyncJob,claim:strin
 export function readReleaseBDetailAdmissionSource(env:Env,job:SheetsSyncJob,claim:string,scope:Omit<ReleaseBDetailAdmission,'kind'>):Promise<StableExpenseSource|null>{
  return readSource(env,job,claim,{...scope,kind:'release-b-detail-admission'});
 }
+
+/** Read the canonical current source under an exact first-item or successor PAUSE grant. */
+export function readReleaseBDetailPauseSource(env:Env,job:SheetsSyncJob,claim:string,scope:Omit<ReleaseBDetailPause,'kind'>):Promise<StableExpenseSource|null>{
+ return readSource(env,job,claim,{...scope,kind:'release-b-detail-pause'});
+}
+
 
 
 
@@ -125,7 +134,7 @@ export async function readHistoricalExpenseItemIds(env:Env,source:StableExpenseS
  });
 }
 
-async function readSource(env:Env,job:SheetsSyncJob,claim:string|null,mode:ReleaseBDailyVerification|ReleaseBDailyReadyVerification|ReleaseBRawVerification|ReleaseBRawReadyVerification|ReleaseBDetailAdmission|{kind:'leased';lease:string}|{kind:'review';authority:NormalNoticeAuthority}|{kind:'ledger-review';projection:'EXPENSE_RAW'|'DETAIL';entity:string;authority:NormalNoticeAuthority}|{kind:'final-handoff'}|{kind:'publication-handoff';transitionId:string}|{kind:'observed-incident';sourceDigest:string;marker:string;state:'IN_FLIGHT'|'VERIFIED';reason:ObservedDailyReason}|{kind:'completed-pilot';jobId:string;epochId:string}|{kind:'completed-canary';jobId:string;epochId:string}|{kind:'held-pre-cutover';jobId:string;afterAdmission:boolean}|{kind:'verified-neighbor';sourceDigest:string}):Promise<StableExpenseSource|null>{
+async function readSource(env:Env,job:SheetsSyncJob,claim:string|null,mode:ReleaseBDailyVerification|ReleaseBDailyReadyVerification|ReleaseBRawVerification|ReleaseBRawReadyVerification|ReleaseBDetailAdmission|ReleaseBDetailPause|{kind:'leased';lease:string}|{kind:'review';authority:NormalNoticeAuthority}|{kind:'ledger-review';projection:'EXPENSE_RAW'|'DETAIL';entity:string;authority:NormalNoticeAuthority}|{kind:'final-handoff'}|{kind:'publication-handoff';transitionId:string}|{kind:'observed-incident';sourceDigest:string;marker:string;state:'IN_FLIGHT'|'VERIFIED';reason:ObservedDailyReason}|{kind:'completed-pilot';jobId:string;epochId:string}|{kind:'completed-canary';jobId:string;epochId:string}|{kind:'held-pre-cutover';jobId:string;afterAdmission:boolean}|{kind:'verified-neighbor';sourceDigest:string}):Promise<StableExpenseSource|null>{
  const db=env.DB,book=env.GOOGLE_SPREADSHEET_ID;
  if(job.kind!=='SHEETS_SYNC'||job.entityType!=='EXPENSE'||!/^exp_[A-Za-z0-9_-]{1,128}$/.test(job.entityKey)||!Number.isSafeInteger(job.entityVersion)||job.entityVersion<1||!book||
    (mode.kind!=='completed-pilot'&&mode.kind!=='held-pre-cutover'&&mode.kind!=='verified-neighbor'&&!claim)||(mode.kind==='leased'&&!mode.lease))return null;
@@ -154,6 +163,11 @@ async function readSource(env:Env,job:SheetsSyncJob,claim:string|null,mode:Relea
       AND p.source_version=e.version AND p.trace_id=? AND p.raw_operation_token=? AND p.round_id=? AND p.detail_grant_digest=?
       AND p.detail_ready_digest=? AND p.detail_worker=? AND p.detail_reader=? AND p.detail_fence=?)
       AND EXISTS(SELECT 1 FROM serial_pilot_release_b_detail_admission_integrity)`
+  :mode.kind==='release-b-detail-pause'
+  ?`EXISTS(SELECT 1 FROM serial_pilot_release_b_detail_pause_authority p WHERE p.spreadsheet_id=? AND p.expense_id=e.expense_id
+      AND p.source_version=e.version AND p.trace_id=? AND p.operation_token=? AND p.round_id=? AND p.pause_grant_digest=?
+      AND p.plan_digest=? AND p.pause_worker=? AND p.pause_reader=? AND p.pause_fence=?)
+      AND EXISTS(SELECT 1 FROM serial_pilot_release_b_detail_pause_integrity)`
   :mode.kind==='held-pre-cutover'
   ?`EXISTS(SELECT 1 FROM sync_jobs j WHERE j.entity_type='EXPENSE' AND j.entity_key=e.expense_id AND j.entity_version=e.version
     AND j.job_id=? AND j.status='REVIEW' AND j.last_error=? AND j.attempt_count=?
@@ -200,6 +214,9 @@ async function readSource(env:Env,job:SheetsSyncJob,claim:string|null,mode:Relea
      mode.worker,mode.reader,mode.externalFenceDigest]
   :mode.kind==='release-b-detail-admission'
   ? [job.entityKey,job.entityVersion,job.entityKey,book,job.traceId,claim,mode.roundId,mode.grantDigest,mode.readyDigest,
+     mode.worker,mode.reader,mode.externalFenceDigest]
+  :mode.kind==='release-b-detail-pause'
+  ? [job.entityKey,job.entityVersion,job.entityKey,book,job.traceId,claim,mode.roundId,mode.grantDigest,mode.planDigest,
      mode.worker,mode.reader,mode.externalFenceDigest]
   :mode.kind==='held-pre-cutover'
   ? [job.entityKey,job.entityVersion,job.entityKey,mode.jobId,

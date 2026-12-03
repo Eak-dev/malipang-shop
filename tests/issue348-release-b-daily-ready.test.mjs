@@ -2793,6 +2793,19 @@ test('release B DETAIL continuation admits only the next immutable item and has 
     assert.equal(verify.posts(),0);
     assert.deepEqual(await verify.state(),beforePause);
     sub.diagnostic('FINAL proof D1 calls for 3 DETAIL items: '+finalBudget.snapshot().used.d1);
+    const close=await setupFinalClose(sub,{provedFinal:verify});
+    assert.deepEqual(await close.run('DISPATCH'),{outcome:'RECONCILE'});
+    assert.equal(close.posts(),1);
+    await close.switchReader();
+    const restoreOldest=verify.dropFirstDetail();
+    assert.deepEqual(await close.run('OBSERVE'),{outcome:'RECONCILE'});
+    assert.equal(await h.read('SELECT close_digest FROM serial_pilot_release_b_final_closes'),null);
+    assert.deepEqual(await close.state(),beforePause);
+    restoreOldest();
+    const closed=await close.run('OBSERVE');
+    assert.equal(closed.itemCount,3);
+    await assertFinalClosed(close,closed);
+    assert.equal(close.posts(),1);
   });
 });
 
@@ -3096,7 +3109,15 @@ async function setupFinalPause(t,{detail,admittedFinal,partial=false,workerd=fal
   const stableNotice=require('../dist/sheets/stable-edit-notice.js');
   if(detail?.advanceClock&&!workerd) await detail.advanceClock(1000);
   const clock=await h.read("SELECT strftime('%Y-%m-%d %H:%M:%S','now','+7 hours') AS stamp");
-  if(!workerd) t.mock.method(stableNotice,'stableNoticeTimestamp',()=>clock.stamp);
+  let setFinalNoticeClock;
+  if(!workerd){
+    setFinalNoticeClock=detail?.setNoticeClock;
+    if(!setFinalNoticeClock){
+      const mockClock=t.mock.method(stableNotice,'stableNoticeTimestamp',()=>clock.stamp);
+      setFinalNoticeClock=value=>mockClock.mock.mockImplementation(()=>value);
+    }
+    setFinalNoticeClock(clock.stamp);
+  }
   globalThis.fetch.mock.mockImplementation(async(input,init)=>{
     const url=new URL(input),ranges=url.searchParams.getAll('ranges');
     assert.equal(url.origin,'https://sheets.googleapis.com');
@@ -3127,7 +3148,7 @@ async function setupFinalPause(t,{detail,admittedFinal,partial=false,workerd=fal
       .map((name,i)=>({name,namedRangeId:['pause-status','pause-time'][i],range:{sheetId:1,startRowIndex:0,endRowIndex:1,
         startColumnIndex:i+1,endColumnIndex:i+2}}))});
   });
-  return {...h,admission,authorizeObserve,state,issue,version,reader,writerGrant,observerGrant,
+  return {...h,admission,authorizeObserve,state,issue,version,reader,writerGrant,observerGrant,setFinalNoticeClock,
     posts:()=>posts,reads:()=>reads,report:()=>report,drift:()=>{physicalDrift=true;},
     restoreReadyStamp:()=>{pair[1]=final.p.recorded_ready_stamp;},
     run:mode=>transitionReleaseBFinalPause(h.env,job,
@@ -3289,17 +3310,33 @@ async function setupFinalProof(t,{workerd=false,detail,pausedFinal}={}) {
   const tabs=properties.map(([title,sheetId,rowCount,columnCount])=>({properties:{title,sheetId,
     gridProperties:{rowCount,columnCount,frozenRowCount:2}}}));
   const column=letters=>[...letters].reduce((n,ch)=>n*26+ch.charCodeAt(0)-64,0);
-  let reads=0,posts=0,captures=0,drift;
+  let reads=0,posts=0,captures=0,drift,driftAt,closeTransport;
   h.mockReportHealth.mock.restore();
   globalThis.fetch.mock.mockImplementation(async(input,init)=>{
     const url=new URL(input),ranges=url.searchParams.getAll('ranges'),render=url.searchParams.get('valueRenderOption');
     assert.equal(url.origin,'https://sheets.googleapis.com');
     assert.equal(new Headers(init.headers).get('authorization'),'Bearer synthetic-token');
-    if(init.method==='POST'){posts++;throw Error('FINAL proof is read-only');}
+    if(init.method==='POST'){
+      posts++;
+      if(!closeTransport) throw Error('FINAL proof is read-only');
+      assert.equal(url.pathname,'/v4/spreadsheets/book:batchUpdate');
+      const a=await h.read('SELECT request_body FROM serial_pilot_release_b_final_close_attempts');
+      assert.equal(init.body,a.request_body);
+      assert.ok(await h.read('SELECT dispatch_token FROM serial_pilot_release_b_final_close_spends'));
+      const {requests}=JSON.parse(init.body);
+      assert.equal(requests.length,2);
+      assert.deepEqual(requests.map(({findReplace})=>findReplace.find),statusPair);
+      assert.deepEqual(requests.map(({findReplace})=>findReplace.range.sheetId),[1,1]);
+      const replacement=requests.map(({findReplace})=>findReplace.replacement);
+      statusPair[0]=replacement[0];
+      if(!closeTransport.partial) statusPair[1]=replacement[1];
+      for(const render of ['formula','effective']) matrix[p.notice_sheet_name][render][0]=[null,...statusPair];
+      throw new TypeError('synthetic committed FINAL READY reply lost');
+    }
     reads++;
     if(url.pathname==='/v4/spreadsheets/book/values:batchGet'){
-      if(render==='FORMULA'&&++captures===2&&drift==='daily') h.daily.formula[4][24]+='-expired';
-      if(render==='FORMULA'&&captures===2&&drift==='source'){
+      if(render==='FORMULA'&&++captures===driftAt&&drift==='daily') h.daily.formula[4][24]+='-expired';
+      if(render==='FORMULA'&&captures===driftAt&&drift==='source'){
         await h.db.prepare('UPDATE stable_source_revision SET revision=revision+1 WHERE singleton=1').run();
       }
       const valueRanges=ranges.map(range=>{
@@ -3320,7 +3357,8 @@ async function setupFinalProof(t,{workerd=false,detail,pausedFinal}={}) {
         startColumnIndex:index+1,endColumnIndex:index+2}}))});
   });
   return {...h,manifest:manifest.projection_manifest,reads:()=>reads,posts:()=>posts,captures:()=>captures,
-    driftLate:kind=>{drift=kind;},
+    driftLate:kind=>{drift=kind;driftAt=captures+2;},
+    configureClose:options=>{closeTransport=options;},
     dropFirstDetail:()=>{
       const victim=JSON.parse(manifest.projection_manifest)[2][9]-1;
       const original=[detailGrid.formula[victim],detailGrid.effective[victim]];
@@ -3375,4 +3413,164 @@ test('release B FINAL proof keeps the original hold when DAILY or source changes
     assert.equal(await h.read('SELECT proof_digest FROM serial_pilot_release_b_final_proofs'),null);
     assert.deepEqual(await h.state(),before);
   });
+});
+
+
+async function setupFinalClose(t,{detail,workerd=false,provedFinal,partial=false}={}) {
+  const h=provedFinal??await setupFinalProof(t,{detail,workerd});
+  if(!provedFinal) assert.equal((await h.run()).outcome,'FINAL_PROOF_RECORDED');
+  assert.ok(await h.read('SELECT verified FROM serial_pilot_release_b_final_close_integrity'));
+  const {transitionReleaseBFinalClose,readReleaseBFinalClose,releaseBFinalCloseReaderDigest}=require('../dist/sheets/release-b-final-close.js');
+  const p=await h.read('SELECT * FROM serial_pilot_release_b_final_proof_lineage');
+  assert.ok(p);
+  const writer='74449999-9999-4999-8999-999999999999',observer='75559999-9999-4999-8999-999999999999';
+  const writerGrant='8c'.repeat(32),readerGrant='8d'.repeat(32),fence='8e'.repeat(32);
+  const stableNotice=require('../dist/sheets/stable-edit-notice.js');
+  const now="strftime('%Y-%m-%dT%H:%M:%fZ','now')";
+  if(workerd){
+    if(stableNotice.stableNoticeTimestamp()===p.pause_stamp) await new Promise(resolve=>setTimeout(resolve,1050-Date.now()%1000));
+  } else {
+    const at=await h.read(`SELECT ${now} AS now`);
+    const clock=new DatabaseSync(':memory:'),time=new Date(Date.parse(at.now)+1000).toISOString();
+    t.after(()=>clock.close());
+    h.sql.function('strftime',{varargs:true},(...values)=>clock.prepare(
+      `SELECT strftime(${values.map(()=>'?').join(',')}) AS value`).get(...values.map(value=>value==='now'?time:value)).value);
+    const notice=await h.read("SELECT strftime('%Y-%m-%d %H:%M:%S','now','+7 hours') AS stamp");
+    h.setFinalNoticeClock(notice.stamp);
+  }
+  h.env.ISSUE348_ROUND_B_FINAL_CLOSE_ENABLED='true';
+  const issue=async(mode,grant,version,attempt=null)=>{
+    const reader=await releaseBFinalCloseReaderDigest(email,mode);
+    return h.db.prepare(`INSERT INTO serial_pilot_release_b_final_close_grants
+      (grant_digest,round_id,owner_grant_digest,stage_index,operation_token,lease_token,admission_token,final_seal_token,
+       final_proof_digest,pause_digest,plan_digest,worker_version,reader_digest,external_fence_digest,mode,observer_attempt_token,approved_at,expires_at)
+      SELECT ?,p.round_id,p.owner_grant_digest,p.stage_index,p.operation_token,p.lease_token,p.admission_token,p.seal_token,
+        p.proof_digest,p.pause_digest,p.plan_digest,?,?,?,?,?,${now},strftime('%Y-%m-%dT%H:%M:%fZ','now','+2 minutes')
+      FROM serial_pilot_release_b_final_proof_lineage p WHERE p.operation_token=?`)
+      .bind(grant,version,reader,fence,mode,attempt,p.operation_token).run();
+  };
+  h.env.CF_VERSION_METADATA={id:writer};
+  await issue('DISPATCH',writerGrant,writer);
+  const switchReader=async()=>{
+    const attempt=await h.read('SELECT attempt_token FROM serial_pilot_release_b_final_close_attempts');
+    await h.db.prepare(`UPDATE serial_pilot_release_b_final_close_grants SET revoked_at=${now} WHERE grant_digest=?`).bind(writerGrant).run();
+    h.env.CF_VERSION_METADATA={id:observer};
+    await issue('OBSERVE',readerGrant,observer,attempt.attempt_token);
+  };
+  const selection={roundId:round,fingerprint:p.incident_fingerprint,jobId,operationToken:p.operation_token,
+    leaseToken:p.lease_token,admissionToken:p.admission_token,planDigest:p.plan_digest,pauseDigest:p.pause_digest,
+    proofSealToken:p.seal_token,proofDigest:p.proof_digest,externalFenceDigest:fence};
+  h.configureClose({partial});
+  return {...h,p,writerGrant,readerGrant,switchReader,issue,writer,
+    run:mode=>transitionReleaseBFinalClose(h.env,job,{...selection,grantDigest:mode==='DISPATCH'?writerGrant:readerGrant},mode),
+    history:()=>readReleaseBFinalClose(h.env,{...selection,grantDigest:writerGrant},h.env.CF_VERSION_METADATA.id)};
+}
+
+async function assertFinalClosed(h,result){
+  assert.equal(result.outcome,'FINAL_CLOSED');
+  const [jobState,claimState,operationState,admissionState]=await h.state();
+  assert.equal(jobState.status,'COMPLETED');
+  assert.equal(jobState.lease_token,null);
+  assert.equal(jobState.lease_until,null);
+  assert.equal(jobState.attempt_count,h.p.stage_index+2);
+  assert.equal(claimState,null);
+  assert.equal(operationState.state,'VERIFIED');
+  assert.equal(admissionState.admission_token,h.p.admission_token);
+  assert.equal((await h.read("SELECT state FROM stable_recovery_epochs WHERE epoch_id=?",epoch)).state,'COMPLETE');
+  assert.equal((await h.read("SELECT state FROM serial_pilot_rounds WHERE round_id=?",round)).state,'OPEN');
+  assert.equal(await h.read('SELECT round_id FROM serial_pilot_release_c_park_reservations'),null);
+  assert.equal((await h.read('SELECT proof_digest FROM serial_pilot_release_b_final_proofs')).proof_digest,h.p.proof_digest);
+  assert.equal(h.queue.length,0);
+}
+
+test('release B closes FINAL only after independent paired READY observation',async t=>{
+  const h=await setupFinalClose(t);
+  const initial=await h.state();
+  await assert.rejects(h.db.prepare("UPDATE sync_jobs SET status='COMPLETED',lease_token=NULL,lease_until=NULL WHERE job_id=?").bind(jobId).run(),
+    /release B job mutation fenced/);
+  await assert.rejects(h.db.prepare("DELETE FROM stable_workbook_claims WHERE spreadsheet_id='book'").run(),/release B FINAL claim fenced/);
+  await assert.rejects(h.issue('DISPATCH','8f'.repeat(32),h.writer),/FINAL close grant unverified/);
+  const {InvocationBindingBudget}=require('../dist/sheets/invocation-binding-budget.js');
+  const dispatch=new InvocationBindingBudget({d1:50,queue:1}),observe=new InvocationBindingBudget({d1:50,queue:1});
+  h.env.DB=dispatch.wrapD1(h.db);
+  assert.deepEqual(await h.run('DISPATCH'),{outcome:'RECONCILE'});
+  h.env.DB=h.db;
+  assert.equal(h.posts(),1);
+  assert.deepEqual(await h.state(),initial);
+  assert.equal(await h.read('SELECT close_digest FROM serial_pilot_release_b_final_closes'),null);
+  assert.deepEqual(await h.run('DISPATCH'),{outcome:'RECONCILE'});
+  await h.switchReader();
+  const prepare=h.db.prepare;
+  h.db.prepare=function(sql){
+    const statement=prepare.call(this,sql);
+    if(sql.startsWith('INSERT INTO serial_pilot_release_b_final_closes')){
+      const run=statement.run.bind(statement);
+      statement.run=async()=>{await run();throw Error('synthetic committed FINAL close ACK lost');};
+    }
+    return statement;
+  };
+  h.env.DB=observe.wrapD1(h.db);
+  const result=await h.run('OBSERVE');
+  h.env.DB=h.db;
+  assert.equal(result.itemCount,0);
+  await assertFinalClosed(h,result);
+  const reads=h.reads();
+  assert.deepEqual(await h.run('OBSERVE'),result);
+  h.env.CF_VERSION_METADATA={id:'76669999-9999-4999-8999-999999999999'};
+  h.env.ISSUE348_ROUND_READ_ENABLED='true';
+  assert.deepEqual(await h.history(),result);
+  assert.equal(h.reads(),reads);
+  assert.equal(h.posts(),1);
+  t.diagnostic('FINAL close D1 calls dispatch='+dispatch.snapshot().used.d1+', observe='+observe.snapshot().used.d1);
+});
+
+test('release B FINAL close holds a partial READY or a post-send business drift',async t=>{
+  for(const kind of ['partial','daily']) await t.test(kind,async sub=>{
+    const h=await setupFinalClose(sub,{partial:kind==='partial'});
+    const initial=await h.state();
+    assert.deepEqual(await h.run('DISPATCH'),{outcome:'RECONCILE'});
+    assert.equal(h.posts(),1);
+    await h.switchReader();
+    if(kind==='daily') h.driftLate('daily');
+    assert.deepEqual(await h.run('OBSERVE'),{outcome:'RECONCILE'});
+    assert.equal(h.posts(),1);
+    assert.equal(await h.read('SELECT close_digest FROM serial_pilot_release_b_final_closes'),null);
+    assert.deepEqual(await h.state(),initial);
+    assert.equal((await h.read('SELECT state FROM stable_recovery_epochs WHERE epoch_id=?',epoch)).state,'ARMED');
+  });
+});
+
+test('release B FINAL READY retains the original spend when authority is revoked before the POST',async t=>{
+  const h=await setupFinalClose(t);
+  const initial=await h.state();
+  intercept({DB:h.db},'serial_pilot_release_b_final_close_spends',async run=>{
+    const spent=await run();
+    assert.ok(spent.dispatch_token);
+    await h.db.prepare(`UPDATE serial_pilot_release_b_final_close_grants
+      SET revoked_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE grant_digest=?`).bind(h.writerGrant).run();
+    return spent;
+  });
+  assert.deepEqual(await h.run('DISPATCH'),{outcome:'RECONCILE'});
+  assert.deepEqual(await h.run('DISPATCH'),{outcome:'RECONCILE'});
+  assert.equal(h.posts(),0);
+  assert.ok(await h.read('SELECT dispatch_token FROM serial_pilot_release_b_final_close_spends'));
+  assert.equal(await h.read('SELECT close_digest FROM serial_pilot_release_b_final_closes'),null);
+  assert.deepEqual(await h.state(),initial);
+});
+
+test('release B FINAL close rolls back job, operation and epoch if claim deletion fails',async t=>{
+  const h=await setupFinalClose(t);
+  const initial=await h.state();
+  assert.deepEqual(await h.run('DISPATCH'),{outcome:'RECONCILE'});
+  await h.switchReader();
+  h.sql.exec(`CREATE TRIGGER synthetic_scoped_final_claim_failure BEFORE DELETE ON stable_workbook_claims
+    WHEN EXISTS(SELECT 1 FROM serial_pilot_release_b_final_closes r WHERE r.operation_token=OLD.operation_token)
+    BEGIN SELECT RAISE(ABORT,'fixture claim release fails'); END;`);
+  assert.deepEqual(await h.run('OBSERVE'),{outcome:'RECONCILE'});
+  assert.equal(await h.read('SELECT close_digest FROM serial_pilot_release_b_final_closes'),null);
+  assert.deepEqual(await h.state(),initial);
+  assert.equal((await h.read('SELECT state FROM stable_recovery_epochs WHERE epoch_id=?',epoch)).state,'ARMED');
+  h.sql.exec('DROP TRIGGER synthetic_scoped_final_claim_failure');
+  await assertFinalClosed(h,await h.run('OBSERVE'));
+  assert.equal(h.posts(),1);
 });

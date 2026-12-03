@@ -12,12 +12,13 @@ import { planStableExpenseProjections } from './stable-expense-projection-plan';
 import { readReleaseBFinalProofSource } from './stable-expense-source';
 
 type ProofEnv=Env&{ ISSUE348_ROUND_B_FINAL_PROOF_ENABLED?:string };
-type Selection={
+export type ReleaseBFinalProofSelection={
   roundId:string;fingerprint:string;jobId:string;operationToken:string;leaseToken:string;admissionToken:string;
   planDigest:string;pauseDigest:string;grantDigest:string;externalFenceDigest:string;
 };
+type Selection=ReleaseBFinalProofSelection;
 type Scope=ReleaseBFinalPauseEvidence&{predecessor_ready_digest:string;dispatch_grant_digest:string;dispatch_fence:string;epoch_id:string;expense_id:string};
-type History=Scope&{seal_token:string;projection_manifest:string;manifest_digest:string;provider_digest:string;proof_digest:string};
+export type ReleaseBFinalProofEvidence=Scope&{seal_token:string;projection_manifest:string;manifest_digest:string;provider_digest:string;proof_digest:string};
 
 const reconcile={outcome:'RECONCILE'} as const;
 const digest=/^[a-f0-9]{64}$/;
@@ -82,6 +83,16 @@ function finalDigest(book:string,request:Selection,scope:Scope,seal:string,manif
     grantDigest,externalFenceDigest,scope.source_revision,scope.source_digest,scope.stage_index,scope.item_count,seal,manifest,provider]));
 }
 
+/** Authenticate the original seal and its ordered manifest for a later scoped stage. */
+export async function verifyReleaseBFinalProofEvidence(book:string,request:Selection,row:ReleaseBFinalProofEvidence) {
+  const ordered:unknown=JSON.parse(row.plan_json);
+  if(!Array.isArray(ordered)||
+    await releaseBDetailPlanDigest(book,request.roundId,row.plan_ready_digest,row.source_revision,row.source_digest,ordered)!==request.planDigest||
+    !await originalPauseMatches(book,request,row)||await hash(row.projection_manifest)!==row.manifest_digest||
+    await finalDigest(book,request,row,row.seal_token,row.manifest_digest,row.provider_digest)!==row.proof_digest) return null;
+  return readProjectionManifest(row.projection_manifest,row,ordered);
+}
+
 /** D1-only historical evidence after a replacement Worker or grant expiry. */
 export async function readReleaseBFinalProof(env:Env,selection:Selection,servedVersion:string) {
   const request={...selection},key=selectionKey(request),{DB:db,GOOGLE_SPREADSHEET_ID:book}=env;
@@ -92,13 +103,9 @@ export async function readReleaseBFinalProof(env:Env,selection:Selection,servedV
     const row=await db.prepare(`SELECT p.* FROM serial_pilot_release_b_final_proof_lineage p
       WHERE p.spreadsheet_id=? AND p.round_id=? AND p.incident_fingerprint=? AND p.job_id=? AND p.operation_token=?
         AND p.lease_token=? AND p.admission_token=? AND p.plan_digest=? AND p.pause_digest=?
-        AND p.final_proof_grant_digest=? AND p.final_proof_fence=? AND ${integrity}`).bind(book,...key).first<History>();
+        AND p.final_proof_grant_digest=? AND p.final_proof_fence=? AND ${integrity}`).bind(book,...key).first<ReleaseBFinalProofEvidence>();
     if(!row) return reconcile;
-    const ordered:unknown=JSON.parse(row.plan_json);
-    if(!Array.isArray(ordered)||!readProjectionManifest(row.projection_manifest,row,ordered)||
-      await releaseBDetailPlanDigest(book,request.roundId,row.plan_ready_digest,row.source_revision,row.source_digest,ordered)!==request.planDigest||
-      !await originalPauseMatches(book,request,row)||await hash(row.projection_manifest)!==row.manifest_digest||
-      await finalDigest(book,request,row,row.seal_token,row.manifest_digest,row.provider_digest)!==row.proof_digest||!stable()) return reconcile;
+    if(!await verifyReleaseBFinalProofEvidence(book,request,row)||!stable()) return reconcile;
     return {outcome:'FINAL_PROOF_HISTORY',stage:'FINAL',itemCount:row.item_count,proofDigest:row.proof_digest} as const;
   } catch {
     return reconcile;

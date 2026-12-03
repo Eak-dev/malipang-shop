@@ -974,7 +974,7 @@ test('release B RAW PAUSE consumes a lost D1 spend once and recovers its exact r
   });
 });
 
-async function setupRawLedger(t,{workerd=false,mode='ACK'}={}) {
+async function setupRawLedger(t,{workerd=false,mode='ACK',append=false}={}) {
   const {dispatchReleaseBRawLedger,releaseBRawLedgerWriterDigest,readReleaseBRawLedger}=require('../dist/sheets/release-b-raw-ledger.js');
   const h=await setupRawPause(t);
   assert.equal((await h.run('DISPATCH')).outcome,'RECONCILE');
@@ -991,6 +991,7 @@ async function setupRawLedger(t,{workerd=false,mode='ACK'}={}) {
   const db=workerd?await workerdFixture(t,h.sql):h.db;
   h.env.DB=db;
   h.env.ISSUE348_ROUND_B_RAW_LEDGER_ENABLED='true';
+  if(append) h.env.SHEET_EXPENSE_RAW='legacy_raw';
   const selection={roundId:round,jobId,fingerprint:'a'.repeat(64),operationToken:h.admitted.operationToken,
     leaseToken:h.admitted.leaseToken,pauseDigest:pause.observation_digest,grantDigest,externalFenceDigest};
   const {rawCarrierHeaders,ledgerCarrierFormulas}=require('../dist/sheets/atomic-expense-ledger-template.js');
@@ -1009,6 +1010,7 @@ async function setupRawLedger(t,{workerd=false,mode='ACK'}={}) {
     h.env.SHEET_EXPENSE_RAW='legacy RAW';
     formula[rowCount-1][17]=effective[rowCount-1][17]='owner basis';
   }
+  if(append) formula[rowCount-1][17]=effective[rowCount-1][17]=5;
   let posts=0,reads=0,rawFormulas=0,reportReads=0,noticeStructures=0;
   const read=(sql,...args)=>db.prepare(sql).bind(...args).first();
   globalThis.fetch.mock.mockImplementation(async(input,init)=>{
@@ -1030,9 +1032,15 @@ async function setupRawLedger(t,{workerd=false,mode='ACK'}={}) {
         return Response.json({replies:[{}]});
       }
       if(mode==='LOST'){
-        const [{findReplace}]=JSON.parse(init.body).requests;
-        formula[findReplace.range.startRowIndex][25]=findReplace.replacement;
-        effective[findReplace.range.startRowIndex][25]=findReplace.replacement;
+        const [{findReplace,appendCells}]=JSON.parse(init.body).requests;
+        if(appendCells){
+          const row=appendCells.rows[0].values.map(({userEnteredValue:v})=>v?.formulaValue??v?.stringValue??'');
+          formula.push(row);
+          effective.push(Object.assign(Array(26).fill(''),{25:row[25]}));
+        }else{
+          formula[findReplace.range.startRowIndex][25]=findReplace.replacement;
+          effective[findReplace.range.startRowIndex][25]=findReplace.replacement;
+        }
         throw new TypeError('synthetic accepted RAW and lost response');
       }
       return Response.json({replies:[{findReplace:{valuesChanged:1,occurrencesChanged:1}}]});
@@ -1057,7 +1065,7 @@ async function setupRawLedger(t,{workerd=false,mode='ACK'}={}) {
     const tabs=[h.env.SHEET_EXPENSE_DAILY,h.env.CONTINUOUS_DAILY_SHEET,h.env.CONTINUOUS_RAW_SHEET,
       h.env.CONTINUOUS_DETAIL_SHEET,'report'].map((title,index)=>({properties:{title,sheetId:index+1,
       gridProperties:{rowCount:index===2?rowCount:20,columnCount:index>=2?26:29,frozenRowCount:2}}}));
-    if(mode==='APPEND'){
+    if(mode==='APPEND'||append){
       tabs.push({properties:{title:h.env.SHEET_EXPENSE_RAW,sheetId:6,gridProperties:{rowCount:20,columnCount:26,frozenRowCount:2}}},
         {properties:{title:'V52_EXPENSE_RAW_ALL',sheetId:7,gridProperties:{rowCount:40,columnCount:26,frozenRowCount:2}}});
     }
@@ -1218,4 +1226,186 @@ test('release B RAW ledger migration reruns without changing the original prepar
   assert.equal(await h.read('SELECT verified FROM serial_pilot_release_b_raw_ledger_integrity'),null);
   assert.deepEqual(await h.readReleaseBRawLedger(h.env,h.selection),{outcome:'UNVERIFIED'});
 
+});
+
+async function setupRawProof(t,{workerd=false,drift,append=false,expired=false}={}) {
+  const h=await setupRawLedger(t,{mode:'LOST',append});
+  assert.deepEqual(await h.dispatch(),{outcome:'RECONCILE'});
+  assert.equal(h.posts(),1);
+  const sent=await h.read(`SELECT d.*,s.dispatch_token FROM serial_pilot_release_b_raw_ledger_retained d
+    JOIN serial_pilot_release_b_raw_ledger_spends s ON s.round_id=d.round_id`);
+  assert.ok(sent.dispatch_token);
+  const {decodeLedgerCarrier,ledgerCarrierDisplay,ledgerCarrierFormulas}=require('../dist/sheets/atomic-expense-ledger-template.js');
+  const target=sent.ledger_target_row-1;
+  const carrier=decodeLedgerCarrier(h.formula[target][25]);
+  assert.ok(carrier);
+  ledgerCarrierDisplay(carrier).forEach((value,index)=>{h.effective[target][index]=value});
+  if(drift==='append formula') Object.assign(h.formula[target],ledgerCarrierFormulas('EXPENSE_RAW',target+1));
+  h.sql.exec(readFileSync(new URL('../migrations/0085_issue348_release_b_raw_proof.sql',import.meta.url),'utf8'));
+  const {observeReleaseBRawProof,releaseBRawProofReaderDigest}=require('../dist/sheets/release-b-raw-proof.js');
+  const db=workerd?await workerdFixture(t,h.sql):h.db;
+  h.env.DB=db;
+  const workerVersion='79999999-9999-4999-8999-999999999999', grantDigest='e'.repeat(64), externalFenceDigest='f'.repeat(64);
+  h.env.CF_VERSION_METADATA={id:workerVersion};
+  h.env.ISSUE348_ROUND_B_RAW_PROOF_ENABLED='true';
+  const read=(sql,...args)=>db.prepare(sql).bind(...args).first();
+  const state=()=>Promise.all([
+    read('SELECT * FROM sync_jobs WHERE job_id=?',jobId),
+    read('SELECT * FROM stable_workbook_claims WHERE operation_token=?',h.admitted.operationToken),
+    read('SELECT * FROM stable_recovery_operations WHERE operation_token=?',h.admitted.operationToken),
+    read("SELECT * FROM stable_sheet_pacing WHERE spreadsheet_id='book'"),
+  ]);
+  if(expired) {
+    const clock=new DatabaseSync(':memory:');
+    const expiredNow=new Date(Date.now()+20*60*1000).toISOString();
+    t.after(()=>clock.close());
+    h.sql.function('strftime',{varargs:true},(...values)=>{
+      const args=values.map(value=>value==='now'?expiredNow:value);
+      return clock.prepare(`SELECT strftime(${args.map(()=>'?').join(',')}) AS value`).get(...args).value;
+    });
+  }
+  await db.prepare("UPDATE serial_pilot_release_b_raw_ledger_grants SET revoked_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')").run();
+  const grant=async (id=grantDigest,version=workerVersion)=>db.prepare(`INSERT INTO serial_pilot_release_b_raw_proof_grants
+    (grant_digest,round_id,owner_grant_digest,prepare_token,dispatch_token,request_digest,worker_version,reader_digest,
+     external_fence_digest,approved_at,expires_at)
+    SELECT ?,d.round_id,d.owner_grant_digest,d.ledger_prepare_token,s.dispatch_token,d.ledger_request_digest,?,?,?,
+      strftime('%Y-%m-%dT%H:%M:%fZ','now'),strftime('%Y-%m-%dT%H:%M:%fZ','now','+5 minutes')
+    FROM serial_pilot_release_b_raw_ledger_retained d JOIN serial_pilot_release_b_raw_ledger_spends s USING(round_id)`)
+    .bind(id,version,await releaseBRawProofReaderDigest(email),externalFenceDigest).run();
+  await grant();
+  let rawReads=0,proofPosts=0,reportRead=false,noticePairs=0;
+  globalThis.fetch.mock.mockImplementation(async(input,init)=>{
+    const url=new URL(input);
+    assert.equal(url.origin,'https://sheets.googleapis.com');
+    assert.equal(new Headers(init.headers).get('authorization'),'Bearer synthetic-token');
+    if(init.method==='POST'){proofPosts++;throw Error('RAW OBSERVE cannot POST')}
+    const ranges=url.searchParams.getAll('ranges');
+    if(url.pathname==='/v4/spreadsheets/book/values:batchGet') {
+      const isReport=ranges[0].includes("'report'!");
+      const formula=url.searchParams.get('valueRenderOption')==='FORMULA';
+      if(isReport) {
+        reportRead=true;
+        if(drift==='source') await db.prepare('UPDATE stable_source_revision SET revision=revision+1 WHERE singleton=1').run();
+        if(drift==='grant') await db.prepare("UPDATE serial_pilot_release_b_raw_proof_grants SET revoked_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')").run();
+      }
+      else if(formula) {
+        rawReads++;
+        if(reportRead&&drift==='row') h.effective[target][25]=h.formula[target+1]?.[25]??'changed';
+      }
+      const values=isReport?[['=SUM(1,2)']]:formula?h.formula:h.effective;
+      return Response.json({spreadsheetId:'book',valueRanges:ranges.map(range=>({range,majorDimension:'ROWS',values}))});
+    }
+    const tabs=[h.env.SHEET_EXPENSE_DAILY,h.env.CONTINUOUS_DAILY_SHEET,h.env.CONTINUOUS_RAW_SHEET,
+      h.env.CONTINUOUS_DETAIL_SHEET,'report'].map((title,index)=>({properties:{title,sheetId:index+1,
+      gridProperties:{rowCount:index===2?h.formula.length:20,columnCount:index>=2?26:29,frozenRowCount:2}}}));
+    if(append) tabs.push(...[h.env.SHEET_EXPENSE_RAW,'V52_EXPENSE_RAW_ALL'].map((title,index)=>({
+      properties:{sheetId:6+index,title,gridProperties:{rowCount:20+10*index,columnCount:26,frozenRowCount:1}},
+    })));
+    if(!ranges.length&&reportRead&&drift==='target'&&url.searchParams.get('fields')?.includes('namedRanges')) tabs[2].properties.title='late RAW rename';
+    if(ranges.length) noticePairs++;
+    const stamp=ranges.length&&reportRead&&drift==='pair'?sent.ready_stamp:sent.pause_stamp;
+    const sheet={...tabs[0],data:[paused,stamp].map((value,index)=>({startColumn:index+1,
+      rowData:[{values:[{userEnteredValue:{stringValue:value}}]}]}))};
+    return Response.json({spreadsheetId:'book',sheets:ranges.length?[sheet]:tabs,namedRanges:['MLP_DAILY_STATUS','MLP_DAILY_STATUS_TIME']
+      .map((name,index)=>({name,namedRangeId:['pause-status','pause-time'][index],
+        range:{sheetId:1,startRowIndex:0,endRowIndex:1,startColumnIndex:index+1,endColumnIndex:index+2}}))});
+  });
+  const selection={...h.selection,grantDigest,externalFenceDigest,prepareToken:sent.ledger_prepare_token,
+    dispatchToken:sent.dispatch_token,requestDigest:sent.ledger_request_digest};
+  return {...h,db,read,grant,sent,state,proofPosts:()=>proofPosts,rawReads:()=>rawReads,noticePairs:()=>noticePairs,reportsRead:()=>reportRead,
+    observe:()=>observeReleaseBRawProof(h.env,job,selection)};
+}
+
+test('release B RAW positive proof seals the original accepted spend exactly once in Workerd',async t=>{
+  const h=await setupRawProof(t,{workerd:true});
+  const {InvocationBindingBudget}=require('../dist/sheets/invocation-binding-budget.js');
+  const budget=new InvocationBindingBudget({d1:50,queue:1});
+  h.env.DB=budget.wrapD1(h.db);
+  const original=await h.state();
+  assert.deepEqual(await h.observe(),{outcome:'PROOF_RECORDED',stage:'EXPENSE_RAW'});
+  assert.equal((await h.read("SELECT state FROM stable_projection_writes WHERE projection='EXPENSE_RAW'")).state,'VERIFIED');
+  const proof=await h.read('SELECT * FROM serial_pilot_release_b_raw_proofs');
+  assert.equal(proof.dispatch_token,h.sent.dispatch_token);
+  assert.equal((await h.read("SELECT preimage_digest FROM stable_expense_projection_preimages WHERE projection='EXPENSE_RAW'")).preimage_digest,proof.preimage_digest);
+  assert.deepEqual(await h.state(),original);
+  assert.equal(h.posts(),1);
+  assert.equal(h.proofPosts(),0);
+  assert.equal(h.queue.length,0);
+  t.diagnostic('RAW proof D1 calls: '+budget.snapshot().used.d1);
+});
+
+test('release B RAW positive proof holds the exact journal after late provider or authority drift',async t=>{
+  for(const drift of ['row','target','pair','source','grant']) await t.test(drift,async sub=>{
+    const h=await setupRawProof(sub,{drift});
+    assert.deepEqual(await h.observe(),{outcome:'RECONCILE'});
+    assert.equal(h.reportsRead(),true);
+    assert.equal((await h.read("SELECT state FROM stable_projection_writes WHERE projection='EXPENSE_RAW'")).state,'IN_FLIGHT');
+    assert.equal(await h.read('SELECT * FROM serial_pilot_release_b_raw_proofs'),null);
+    assert.equal(h.proofPosts(),0);
+  });
+});
+
+test('release B RAW positive proof observes append under the same expired lease',async t=>{
+  const h=await setupRawProof(t,{append:true,expired:true});
+  assert.equal(h.sent.ledger_write_mode,'APPEND');
+  const prior=await h.state();
+  assert.ok(await h.read("SELECT 1 AS expired FROM sync_jobs WHERE job_id=? AND lease_until<=strftime('%Y-%m-%dT%H:%M:%fZ','now')",jobId));
+  assert.deepEqual(await h.observe(),{outcome:'PROOF_RECORDED',stage:'EXPENSE_RAW'});
+  assert.deepEqual(await h.state(),prior);
+  assert.equal(h.proofPosts(),0);
+});
+
+test('release B RAW positive proof rejects an equivalent but different APPEND formula',async t=>{
+  const h=await setupRawProof(t,{append:true,drift:'append formula'});
+  assert.deepEqual(await h.observe(),{outcome:'RECONCILE'});
+  assert.equal((await h.read("SELECT state FROM stable_projection_writes WHERE projection='EXPENSE_RAW'")).state,'IN_FLIGHT');
+  assert.equal(await h.read('SELECT * FROM serial_pilot_release_b_raw_proofs'),null);
+  assert.equal(h.proofPosts(),0);
+});
+
+test('release B RAW positive proof excludes overlapping authority and resolves the original D1 reply',async t=>{
+  const h=await setupRawProof(t);
+  await assert.rejects(h.grant('b'.repeat(64),'71111111-1111-4111-8111-111111111111'),/RAW proof grant unverified/);
+  const prepare=h.db.prepare;
+  h.db.prepare=function(sql){
+    const statement=prepare.call(this,sql);
+    if(sql.startsWith('INSERT INTO serial_pilot_release_b_raw_proofs')){
+      const run=statement.run.bind(statement);
+      statement.run=async()=>{await run();throw Error('synthetic lost proof apply reply')};
+    }
+    return statement;
+  };
+  assert.deepEqual(await h.observe(),{outcome:'PROOF_RECORDED',stage:'EXPENSE_RAW'});
+  const readCount=h.rawReads();
+  assert.deepEqual(await h.observe(),{outcome:'PROOF_RECORDED',stage:'EXPENSE_RAW'});
+  assert.equal(h.rawReads(),readCount);
+  const result=await h.read('SELECT * FROM serial_pilot_release_b_raw_proofs');
+  h.sql.exec(readFileSync(new URL('../migrations/0085_issue348_release_b_raw_proof.sql',import.meta.url),'utf8'));
+  assert.deepEqual(await h.read('SELECT * FROM serial_pilot_release_b_raw_proofs'),result);
+  assert.deepEqual(h.sql.prepare('PRAGMA foreign_key_check').all(),[]);
+});
+
+test('release B RAW positive proof rejects a same-table inert apply trigger',async t=>{
+  const h=await setupRawProof(t);
+  assert.throws(()=>h.sql.exec("UPDATE stable_projection_writes SET state='VERIFIED' WHERE projection='EXPENSE_RAW'"),/provider journal fenced/);
+  h.sql.exec(`DROP TRIGGER serial_pilot_release_b_raw_proof_apply;
+    CREATE TRIGGER serial_pilot_release_b_raw_proof_apply AFTER INSERT ON serial_pilot_release_b_raw_proofs BEGIN SELECT 1; END;`);
+  assert.deepEqual(await h.observe(),{outcome:'RECONCILE'});
+  assert.equal(h.rawReads(),0);
+  assert.equal(h.noticePairs(),0);
+  assert.equal(await h.read('SELECT * FROM serial_pilot_release_b_raw_proofs'),null);
+});
+
+test('release B RAW positive proof rolls back the journal and receipt if the canonical preimage fails',async t=>{
+  const h=await setupRawProof(t);
+  const prior=await h.state();
+  h.sql.exec(`CREATE TRIGGER synthetic_raw_preimage_failure BEFORE INSERT ON stable_expense_projection_preimages
+    WHEN NEW.projection='EXPENSE_RAW' BEGIN SELECT RAISE(ABORT,'synthetic RAW preimage failure'); END;`);
+  assert.deepEqual(await h.observe(),{outcome:'RECONCILE'});
+  assert.equal(h.reportsRead(),true);
+  assert.equal((await h.read("SELECT state FROM stable_projection_writes WHERE projection='EXPENSE_RAW'")).state,'IN_FLIGHT');
+  assert.equal(await h.read("SELECT preimage_digest FROM stable_expense_projection_preimages WHERE projection='EXPENSE_RAW'"),null);
+  assert.equal(await h.read('SELECT * FROM serial_pilot_release_b_raw_proofs'),null);
+  assert.deepEqual(await h.state(),prior);
+  assert.equal(h.proofPosts(),0);
 });

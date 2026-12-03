@@ -17,6 +17,8 @@ export async function readReviewedDailyExpenseSource(env:Env,job:SheetsSyncJob,c
  return readSource(env,job,claim,{kind:'review',authority});
 }
 type ReleaseBDailyVerification={kind:'release-b-daily-proof'; roundId:string; grantDigest:string; requestDigest:string; worker:string; reader:string};
+type ReleaseBRawVerification={kind:'release-b-raw-proof'; roundId:string; grantDigest:string; requestDigest:string;
+ dispatchToken:string; worker:string; reader:string; externalFenceDigest:string};
 
 /** Snapshot behind the current read/verify grant for the original scoped DAILY
  * spend. A retained lease may be expired and confers no dispatch authority. */
@@ -24,13 +26,17 @@ export function readReleaseBDailyProofSource(env:Env,job:SheetsSyncJob,claim:str
  return readSource(env,job,claim,{...scope,kind:'release-b-daily-proof'});
 }
 
-
 type ReleaseBDailyReadyVerification={kind:'release-b-daily-ready';roundId:string;grantDigest:string;
  proofDigest:string;externalFenceDigest:string;worker:string;reader:string};
 
 /** Source behind a current READY grant, independent of old verifier and lease TTL. */
 export function readReleaseBDailyReadySource(env:Env,job:SheetsSyncJob,claim:string,scope:Omit<ReleaseBDailyReadyVerification,'kind'>):Promise<StableExpenseSource|null>{
  return readSource(env,job,claim,{...scope,kind:'release-b-daily-ready'});
+}
+
+/** Read the original spent RAW source under current observation authority. */
+export function readReleaseBRawProofSource(env:Env,job:SheetsSyncJob,claim:string,scope:Omit<ReleaseBRawVerification,'kind'>):Promise<StableExpenseSource|null>{
+ return readSource(env,job,claim,{...scope,kind:'release-b-raw-proof'});
 }
 
 /** Read-only source for the one observed no-epoch DAILY incident. This does
@@ -102,7 +108,7 @@ export async function readHistoricalExpenseItemIds(env:Env,source:StableExpenseS
  });
 }
 
-async function readSource(env:Env,job:SheetsSyncJob,claim:string|null,mode:ReleaseBDailyVerification|ReleaseBDailyReadyVerification|{kind:'leased';lease:string}|{kind:'review';authority:NormalNoticeAuthority}|{kind:'ledger-review';projection:'EXPENSE_RAW'|'DETAIL';entity:string;authority:NormalNoticeAuthority}|{kind:'final-handoff'}|{kind:'publication-handoff';transitionId:string}|{kind:'observed-incident';sourceDigest:string;marker:string;state:'IN_FLIGHT'|'VERIFIED';reason:ObservedDailyReason}|{kind:'completed-pilot';jobId:string;epochId:string}|{kind:'completed-canary';jobId:string;epochId:string}|{kind:'held-pre-cutover';jobId:string;afterAdmission:boolean}|{kind:'verified-neighbor';sourceDigest:string}):Promise<StableExpenseSource|null>{
+async function readSource(env:Env,job:SheetsSyncJob,claim:string|null,mode:ReleaseBDailyVerification|ReleaseBDailyReadyVerification|ReleaseBRawVerification|{kind:'leased';lease:string}|{kind:'review';authority:NormalNoticeAuthority}|{kind:'ledger-review';projection:'EXPENSE_RAW'|'DETAIL';entity:string;authority:NormalNoticeAuthority}|{kind:'final-handoff'}|{kind:'publication-handoff';transitionId:string}|{kind:'observed-incident';sourceDigest:string;marker:string;state:'IN_FLIGHT'|'VERIFIED';reason:ObservedDailyReason}|{kind:'completed-pilot';jobId:string;epochId:string}|{kind:'completed-canary';jobId:string;epochId:string}|{kind:'held-pre-cutover';jobId:string;afterAdmission:boolean}|{kind:'verified-neighbor';sourceDigest:string}):Promise<StableExpenseSource|null>{
  const db=env.DB,book=env.GOOGLE_SPREADSHEET_ID;
  if(job.kind!=='SHEETS_SYNC'||job.entityType!=='EXPENSE'||!/^exp_[A-Za-z0-9_-]{1,128}$/.test(job.entityKey)||!Number.isSafeInteger(job.entityVersion)||job.entityVersion<1||!book||
    (mode.kind!=='completed-pilot'&&mode.kind!=='held-pre-cutover'&&mode.kind!=='verified-neighbor'&&!claim)||(mode.kind==='leased'&&!mode.lease))return null;
@@ -116,6 +122,11 @@ async function readSource(env:Env,job:SheetsSyncJob,claim:string|null,mode:Relea
       AND p.source_version=e.version AND p.trace_id=? AND p.claim_token=? AND p.round_id=? AND p.grant_digest=?
       AND p.request_digest=? AND p.verification_worker_version=? AND p.reader_digest=?)
       AND EXISTS(SELECT 1 FROM serial_pilot_release_b_daily_proof_integrity)`
+  :mode.kind==='release-b-raw-proof'
+  ?`EXISTS(SELECT 1 FROM serial_pilot_release_b_raw_proof_authority p WHERE p.spreadsheet_id=? AND p.expense_id=e.expense_id
+      AND p.source_version=e.version AND p.trace_id=? AND p.raw_operation_token=? AND p.round_id=? AND p.proof_grant_digest=?
+      AND p.ledger_request_digest=? AND p.ledger_dispatch_token=? AND p.proof_worker=? AND p.proof_reader=? AND p.proof_fence=?)
+      AND EXISTS(SELECT 1 FROM serial_pilot_release_b_raw_proof_integrity)`
   :mode.kind==='held-pre-cutover'
   ?`EXISTS(SELECT 1 FROM sync_jobs j WHERE j.entity_type='EXPENSE' AND j.entity_key=e.expense_id AND j.entity_version=e.version
     AND j.job_id=? AND j.status='REVIEW' AND j.last_error=? AND j.attempt_count=?
@@ -154,6 +165,9 @@ async function readSource(env:Env,job:SheetsSyncJob,claim:string|null,mode:Relea
      mode.proofDigest,mode.externalFenceDigest,mode.worker,mode.reader]
   :mode.kind==='release-b-daily-proof'
   ? [job.entityKey,job.entityVersion,job.entityKey,book,job.traceId,claim,mode.roundId,mode.grantDigest,mode.requestDigest,mode.worker,mode.reader]
+  :mode.kind==='release-b-raw-proof'
+  ? [job.entityKey,job.entityVersion,job.entityKey,book,job.traceId,claim,mode.roundId,mode.grantDigest,mode.requestDigest,
+     mode.dispatchToken,mode.worker,mode.reader,mode.externalFenceDigest]
   :mode.kind==='held-pre-cutover'
   ? [job.entityKey,job.entityVersion,job.entityKey,mode.jobId,
      mode.afterAdmission?historicalExpensePreflightReviewReason:'CONTINUOUS_PRE_CUTOVER_UNRECONCILED',mode.afterAdmission?2:1]

@@ -211,7 +211,17 @@ POST /admin/ot/finalize
 - ยอดจ่ายสุทธิ
 - Daily/Weekly Payroll
 
-ข้อมูลการเงินทั้งหมดดูใน Google Sheets สำหรับ Owner เท่านั้น
+ข้อมูลการเงินดูได้ตามสิทธิ์ใน Google Sheets ของเจ้าของและรายงาน Payroll ใน Admin
+
+### รายงานเวลาเข้าและค่าแรงที่บันทึก
+
+ใช้ `GET /admin/payroll/attendance-report?fromDate=2026-11-19&toDate=2026-12-01` พร้อมสิทธิ์ Admin ตามขั้นตอนเดิม รับข้อมูลรายคนและรายวันแบบ JSON เพิ่ม `&format=csv` เพื่อดาวน์โหลดตารางที่เปิดใน Google Sheets ได้ เลือกช่วงวันที่ทำงานในกรุงเทพฯ ได้สูงสุด 31 วันต่อครั้ง รายงานรวมพนักงานที่ใช้งานอยู่และพนักงานที่มีรายการในช่วงที่เลือก หากพนักงานไม่มีรายการ CSV จะแสดง `NO_RECORDED_PAYROLL`
+
+เกณฑ์ในรายงานเริ่มวันที่ 19 พ.ย. 2569 จันทร์–ศุกร์ใช้ 04:00 น. เสาร์–อาทิตย์ใช้ 03:30 น. เวลาเท่ากับเกณฑ์ถือว่าทัน เวลาเข้าที่ขาดหรืออ่านไม่ได้แสดงสถานะแยก ยอดค่าแรง ยอดยืนยัน ยอดรอตรวจ ยอดหักจริง และยอดสุทธิอ่านจากระเบียน D1 ที่บันทึกไว้ การออกรายงานใช้คำสั่งอ่านอย่างเดียว คำตัดสินเรื่องค่าปรับ 50 บาทและการลงยอดย้อนหลังอยู่ใน [#412](https://github.com/Eak-dev/malipang-shop/issues/412)
+
+สำหรับการเปิดใช้ครั้งแรก ให้เลือก `verify_payroll_attendance_report` ใน workflow Deploy เพื่อตรวจ health, readiness, การยืนยันตัวตน และ JSON/CSV ของรอบ 19 พ.ย.–1 ธ.ค. ขั้นตรวจผูก JSON และ CSV กับลายนิ้วมือ Worker ที่เพิ่ง deploy และยืนยันว่าทุกแถวใน CSV ตรงกับ JSON
+
+เทียบ `payroll_attendance_d1_projection_sha256` กับ D1 โดยอ่าน `attendance_daily` ในช่วงเดียวกันเฉพาะพนักงานที่อยู่ใน `employees` เรียงตาม `employee_id, work_date` แล้วคำนวณ SHA-256 ของ JSON แบบกระชับของแถวตามลำดับนี้ `employee_id, work_date, time_in, time_out, daily_wage_snapshot_satang` (ใช้ `daily_wage_satang` เมื่อไม่มี snapshot), `confirmed_wage_satang, pending_wage_satang, late_deduction_applied_satang, missing_punch_deduction_satang, net_pay_satang, pay_status, version` ค่าจำนวนเงินที่ว่างใช้ 0 เก็บผลเฉพาะจำนวนแถวและลายนิ้วมือ
 
 ## 7. Google Sheets
 

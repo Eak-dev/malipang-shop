@@ -6,6 +6,8 @@
 
 ทุกงานให้อ่าน [แผนผังระบบและคิวรายงาน](system-flow/README.md) ก่อนเริ่ม พร้อมอัปเดตส่วนที่เปลี่ยนใน PR เดียวกัน
 
+[#427](https://github.com/Eak-dev/malipang-shop/issues/427) เพิ่มรายงาน Admin แบบอ่านอย่างเดียวสำหรับเวลาเข้าและค่าแรงตามที่บันทึกใน D1 แสดงเกณฑ์วันทำงานกรุงเทพฯ 04:00/03:30 ตั้งแต่ 19 พ.ย. และดาวน์โหลด CSV ได้ ขั้นตรวจหลัง deploy และวิธีเปิดรายงานอยู่ใน [คู่มือ Payroll](14_PAYROLL_POLICY_WAGE_HISTORY_AND_FIXED_OT_TH.md#รายงานเวลาเข้าและค่าแรงที่บันทึก)
+
 เมนู LINE `รายการค้าง` สำหรับเจ้าของที่มีสิทธิ์แสดงเอกสารค่าใช้จ่ายทุกประเภทที่อยู่ใน `WAITING_REVIEW` พร้อมเหตุที่ค้างและสิ่งที่ต้องตรวจ แบ่งหน้าละ 8 เอกสาร Online Order เปิดหน้าตรวจเดิมได้จากรายการ ส่วนเอกสารประเภทอื่นเป็นข้อมูลอ่านอย่างเดียว ดู [คู่มือ LINE](05_LINE_FLEX_FLOW_TH.md#pending-expense-documents), [แผนผังหน้า 2](system-flow/system-map.html#p2) และ [Issue #401](https://github.com/Eak-dev/malipang-shop/issues/401)
 
 ชุด migration ที่ปล่อยจริงคือ `migrations/` (จบที่ `0068_issue296_historical_daily_audit.sql`) ส่วน schema serial ทดลอง 0068–0079 อยู่ที่ `migrations-draft/` สำหรับ local และเทสต์เท่านั้น ดู [README ข้อ 15](../README.md#draft-schema-local-only) และ [#356](https://github.com/Eak-dev/malipang-shop/pull/356)

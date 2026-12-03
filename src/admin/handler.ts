@@ -12,6 +12,7 @@ import {parseParkedPilot,operateParkedPilot} from './parked-expense-handover';
 import { recoverPendingSheetJobs } from "../db/repositories";
 import { getEvidence } from "../evidence/r2";
 import { finalizeMissingPunchPayrolls } from "../payroll/finalize";
+import { attendanceReportResponse } from "../payroll/attendance-report";
 import { applyPayrollRange,previewPayrollRange } from "../payroll/range";
 import { bootstrapSheets } from "../sheets/client";
 import type { EmployeeImportInput,Env } from "../types";
@@ -92,6 +93,7 @@ export async function handleAdmin(request:Request,env:Env,_ctx:ExecutionContext)
     if(request.method==="POST"&&url.pathname==="/admin/payroll/wage")return Response.json({ok:true,...await setEmployeeWage(env,await request.json())});
     if(request.method==="POST"&&url.pathname==="/admin/payroll/finalize-missing")return Response.json({ok:true,...await finalizeMissingPunchPayrolls(env,await request.json().catch(()=>({})) as never)});
     if(request.method==="POST"&&url.pathname==="/admin/payroll/preview")return Response.json({ok:true,...await previewPayrollRange(env,await request.json())});
+    if(request.method==="GET"&&url.pathname==="/admin/payroll/attendance-report")return await attendanceReportResponse(env,url.searchParams,served);
     if(request.method==="POST"&&url.pathname==="/admin/payroll/apply")return Response.json({ok:true,...await applyPayrollRange(env,await request.json())});
     if(request.method==="POST"&&url.pathname==="/admin/ot/request")return Response.json({ok:true,...await createFixedOtRequest(env,await request.json())});
     if(request.method==="POST"&&url.pathname==="/admin/ot/finalize")return Response.json({ok:true,...await finalizeFixedOt(env,await request.json())});

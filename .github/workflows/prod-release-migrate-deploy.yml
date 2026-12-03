@@ -88,6 +88,10 @@ on:
         description: "Protected deploy: successful backup/restore of this SHA within one hour"
         type: string
         required: false
+      verify_payroll_attendance_report:
+        description: Verify the authenticated Payroll attendance report and readiness after Deploy
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -225,4 +229,11 @@ jobs:
           MALIPANG_HISTORICAL_DAILY_PROBE: ${{ (inputs.historical_daily_probe || inputs.historical_daily_settlement || inputs.historical_daily_pilot || inputs.historical_daily_serial_bridge) && secrets.MALIPANG_HISTORICAL_DAILY_PROBE || '' }}
           MALIPANG_ADMIN_TOKEN: ${{ (inputs.historical_daily_pilot || inputs.historical_daily_serial_bridge) && secrets.MALIPANG_ADMIN_TOKEN || '' }}
           MALIPANG_WORKER_URL: ${{ (inputs.historical_daily_pilot || inputs.historical_daily_serial_bridge) && vars.MALIPANG_WORKER_URL || '' }}
-        run: node scripts/prod-release.mjs | tee -a "$GITHUB_STEP_SUMMARY"
+        run: node scripts/prod-release.mjs | tee -a "$GITHUB_STEP_SUMMARY" "$RUNNER_TEMP/production-release-proof.txt"
+      - name: Verify live Payroll attendance report
+        if: inputs.operation == 'deploy' && inputs.verify_payroll_attendance_report
+        shell: bash
+        env:
+          MALIPANG_ADMIN_TOKEN: ${{ secrets.MALIPANG_ADMIN_TOKEN }}
+          MALIPANG_WORKER_URL: ${{ vars.MALIPANG_WORKER_URL }}
+        run: node scripts/verify-prod-payroll-attendance-report.mjs "$RUNNER_TEMP/production-release-proof.txt" | tee -a "$GITHUB_STEP_SUMMARY"

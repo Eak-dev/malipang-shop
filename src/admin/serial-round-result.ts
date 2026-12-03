@@ -2,6 +2,7 @@ import type { Env } from '../types';
 import { readFailedDailyIncidentEvidence } from './exact-daily-proof-evidence';
 import { verifiedHeldDailyGuard } from './exact-daily-settlement';
 import { pilotUuid } from './serial-pilot-identity';
+import { closeMixedReleaseRound, hasScopedB, readMixedReleaseRound } from './serial-round-mixed-result';
 import type { RoundResult } from './serial-round-store';
 
 interface ResultRow {
@@ -104,6 +105,17 @@ export async function handleReleaseRoundResult(
   const stable = () => allowed() && env.DB === db && env.GOOGLE_SPREADSHEET_ID === workbook &&
     env.CF_VERSION_METADATA?.id === servedVersion;
   try {
+    if (!retiring) {
+      const retained=await readMixedReleaseRound(db,scope);
+      if(retained)return stable()?reply(200,{ok:true,...retained}):unverified();
+      const mixedEnabled=env.ISSUE348_ROUND_MIXED_CLOSE_ENABLED==='true';
+      if(closing&&mixedEnabled&&stable()&&await hasScopedB(db,scope)){
+        const stillAllowed=()=>stable()&&env.ISSUE348_ROUND_MIXED_CLOSE_ENABLED==='true';
+        await closeMixedReleaseRound(db,scope,stillAllowed).catch(()=>undefined);
+        const sealed=await readMixedReleaseRound(db,scope);
+        return sealed&&stillAllowed()?reply(200,{ok:true,...sealed}):unverified();
+      }
+    }
     let observed = await readRound(db, scope);
     if (!observed || !stable()) return unverified();
     if (closing && observed.receipt.outcome === 'OPEN') {

@@ -6966,6 +6966,34 @@ for(const workerd of [false,true])test(`release C FINAL notice independently clo
   assert.equal(h.reads(),observedReads);
   assert.equal(h.posts(),before.posts+2);
   t.diagnostic(`C FINAL READY D1 ${sentReady.d1}/${confirmed.d1} GET ${observedReads-after} POST 1/0`);
+
+  const {handleAdmin}=require('../dist/admin/handler.js');
+  h.env.ISSUE348_ROUND_CLOSE_ENABLED='true';
+  h.env.ISSUE348_ROUND_MIXED_CLOSE_ENABLED='true';
+  h.env.ADMIN_TOKEN='synthetic-scoped-close-token-only-for-test';
+  const fingerprint=(await h.read('SELECT fingerprint FROM serial_pilot_release_round_scopes WHERE round_id=?',round)).fingerprint;
+  const call=async action=>handleAdmin(new Request('https://example.invalid/admin/stable-sync/serial-round-recovery',{
+    method:'POST',
+    headers:{authorization:'Bearer '+h.env.ADMIN_TOKEN,'x-malipang-expected-worker-version':h.env.CF_VERSION_METADATA.id},
+    body:JSON.stringify({action,roundId:round,fingerprint})
+  }),h.env,{});
+  const both=await Promise.all([call('CLOSE_ROUND'),call('CLOSE_ROUND')]);
+  assert.deepEqual(both.map(r=>r.status),[200,200]);
+  const [first,second]=await Promise.all(both.map(r=>r.json()));
+  assert.deepEqual(first,second);
+  assert.equal(first.outcome,'CLOSED');
+  assert.equal(first.selected,2);
+  assert.deepEqual(first.results.map(r=>[r.jobId,r.category,r.successorJobId]),[
+    [jobId,'VERIFIED',successorJobId],[successorJobId,'VERIFIED',null],
+  ]);
+  assert.equal((await h.read('SELECT count(*) AS total FROM serial_pilot_release_round_mixed_closes WHERE round_id=?',round)).total,1);
+  h.env.CF_VERSION_METADATA={id:readyObserver};
+  h.env.ISSUE348_ROUND_MIXED_CLOSE_ENABLED='false';
+  const reread=await call('READ_ROUND_RESULT');
+  assert.equal(reread.status,200);
+  assert.deepEqual(await reread.json(),{...first,servedVersion:readyObserver});
+  assert.equal(h.reads(),observedReads);
+  assert.equal(h.posts(),before.posts+2);
 });
 
 test('release C recurring DETAIL READY installs immutable cursor and projection receipt schema',t=>{

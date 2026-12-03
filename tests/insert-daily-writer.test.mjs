@@ -5581,3 +5581,64 @@ test('release C adoption can use a newly granted worker, withholds a revoked los
  assert.deepEqual(await readOriginalReleaseCPark(h.env,request),p.parkReceipt);
  assert.equal(p.oauth.mock.callCount(),before+1);
 });
+
+for(const useWorkerd of [false,true])test(`release parked-B C bridge verifies only the original adoption (${useWorkerd?'Workerd':'SQLite'})`,async t=>{
+ const {adoptReleaseC}=require('../dist/sheets/release-c-adoption.js');
+ const {bridgeReleaseCParkedAdoption,readReleaseCParkBridge,releaseCParkBridgeReaderDigest}=
+  require('../dist/sheets/release-c-park-bridge.js');
+ const p=await releaseCAdoptionFixture(t);
+ p.grant();
+ const {h,sql,edge,job}=p;
+ if(useWorkerd)h.env.DB=await seededReleaseBWorkerd(t,sql);
+ const adopted=await adoptReleaseC(h.env,job,p.selection);
+ assert.equal(adopted.outcome,'ADOPTED');
+ const db=h.env.DB;
+ const read=(query,...args)=>db.prepare(query).bind(...args).first();
+ const source=await readStableExpenseSource(h.env,job,adopted.leaseToken,edge.c_claim_token);
+ assert.ok(source);
+ const before=await Promise.all([
+  read('SELECT * FROM sync_jobs WHERE job_id=?',p.b.job_id),
+  read('SELECT * FROM sync_jobs WHERE job_id=?',edge.c_job_id),
+  read('SELECT * FROM stable_workbook_claims WHERE operation_token=?',edge.c_claim_token),
+  read('SELECT * FROM stable_recovery_operations WHERE operation_token=?',edge.c_claim_token),
+  read("SELECT * FROM stable_sheet_pacing WHERE spreadsheet_id='book'"),
+ ]);
+ const current='30777777-7777-4777-8777-777777777777',replacement='30777777-6666-4666-8666-666666666666';
+ const selection={roundId:edge.round_id,cJobId:edge.c_job_id,claimToken:edge.c_claim_token,leaseToken:adopted.leaseToken,
+  grantDigest:'43'.repeat(32),externalFenceDigest:'44'.repeat(32)};
+ h.env.CF_VERSION_METADATA={id:current};
+ h.env.ISSUE348_ROUND_C_PARK_BRIDGE_ENABLED='true';
+ h.env.ISSUE348_ROUND_READ_ENABLED='true';
+ h.env.STABLE_RECOVERY_GATE_ENABLED='false';
+ h.env.MONTHLY_REPORT_OPERATOR_ENABLED='true';
+ const now="strftime('%Y-%m-%dT%H:%M:%fZ','now')";
+ const issue=async lease=>db.prepare(`INSERT INTO serial_pilot_release_c_park_bridge_grants
+  (grant_digest,round_id,c_job_id,c_claim_token,c_epoch_id,lease_token,c_source_revision,c_source_digest,
+   worker_version,reader_digest,external_fence_digest,approved_at,expires_at)
+  VALUES(?,?,?,?,?,?,?,?,?,?,?,${now},strftime('%Y-%m-%dT%H:%M:%fZ','now','+3 minutes'))`)
+  .bind(selection.grantDigest,edge.round_id,edge.c_job_id,edge.c_claim_token,edge.c_epoch_id,lease,source.revision,source.digest,
+   current,await releaseCParkBridgeReaderDigest(h.env.GOOGLE_SERVICE_ACCOUNT_EMAIL),selection.externalFenceDigest).run();
+ await assert.rejects(issue(replacement),/parked-B C bridge grant unverified/);
+ await issue(adopted.leaseToken);
+ const physical={calls:p.noticeReads(),writes:h.writes(),queued:h.queue.length};
+ assert.deepEqual(await bridgeReleaseCParkedAdoption(h.env,job,{...selection,leaseToken:replacement}),{outcome:'RECONCILE'});
+ assert.equal(p.noticeReads(),physical.calls);
+ const bridged=await bridgeReleaseCParkedAdoption(h.env,job,selection);
+ assert.equal(bridged.outcome,'C_PARK_BRIDGE_RECORDED');
+ const reads=p.noticeReads();
+ assert.ok(reads>physical.calls);
+ assert.deepEqual(await bridgeReleaseCParkedAdoption(h.env,job,selection),bridged);
+ assert.equal(p.noticeReads(),reads);
+ await db.prepare(`UPDATE serial_pilot_release_c_park_bridge_grants SET revoked_at=${now} WHERE grant_digest=?`).bind(selection.grantDigest).run();
+ h.env.CF_VERSION_METADATA={id:replacement};
+ assert.deepEqual(await readReleaseCParkBridge(h.env,selection,replacement),bridged);
+ assert.equal((await read('SELECT count(*) AS n FROM serial_pilot_release_c_park_bridges WHERE round_id=?',edge.round_id)).n,1);
+ assert.deepEqual(await Promise.all([
+  read('SELECT * FROM sync_jobs WHERE job_id=?',p.b.job_id),
+  read('SELECT * FROM sync_jobs WHERE job_id=?',edge.c_job_id),
+  read('SELECT * FROM stable_workbook_claims WHERE operation_token=?',edge.c_claim_token),
+  read('SELECT * FROM stable_recovery_operations WHERE operation_token=?',edge.c_claim_token),
+  read("SELECT * FROM stable_sheet_pacing WHERE spreadsheet_id='book'"),
+ ]),before);
+ assert.deepEqual([h.writes(),h.queue.length],[physical.writes,physical.queued]);
+});

@@ -18,12 +18,12 @@ const workbookBinding = createHash('sha256')
   .update(JSON.stringify(['malipang-issue348-serial-uat-v1', databaseId, spreadsheetId]))
   .digest('hex');
 
-async function fixture(t, enabled = true) {
+async function fixture(t, enabled = true, extraBindings = {}) {
   const mf = new Miniflare({
     modules: true, script: workerBundle(),
     compatibilityDate: '2026-07-20',
     d1Databases: { UAT_DB: 'issue348-serial-uat-test' },
-    bindings: { ISSUE348_UAT_IDENTITY_ENABLED: String(enabled), ISSUE348_UAT_IDENTITY_TOKEN: token },
+    bindings: { ISSUE348_UAT_IDENTITY_ENABLED: String(enabled), ISSUE348_UAT_IDENTITY_TOKEN: token, ...extraBindings },
   });
   t.after(() => mf.dispose());
   const db = await mf.getD1Database('UAT_DB');
@@ -32,10 +32,12 @@ async function fixture(t, enabled = true) {
     await db.batch(sql.trim().split(/;\r?\n\r?\n/).map(statement => db.prepare(statement)));
   }
   await db.prepare('INSERT INTO issue348_uat_binding_guard (singleton, binding_sha256) VALUES (1, ?)').bind(workbookBinding).run();
-  const call = (path, { authorization = `Bearer ${token}`, key = runKey, scopeHash = scope, bindingHash = workbookBinding, method = 'POST' } = {}) =>
+  const call = (path, { authorization = `Bearer ${token}`, key = runKey, scopeHash = scope,
+    bindingHash = workbookBinding, method = 'POST', version = '', body } = {}) =>
     mf.dispatchFetch(`http://local${path}`, {
-      method,
-      headers: { Authorization: authorization, 'x-uat-run-key': key, 'x-uat-scope-sha256': scopeHash, 'x-uat-binding-sha256': bindingHash },
+      method, body,
+      headers: { Authorization: authorization, 'x-uat-run-key': key, 'x-uat-scope-sha256': scopeHash,
+        'x-uat-binding-sha256': bindingHash, 'x-uat-worker-version': version },
     });
   return { db, call, origin: (await mf.ready).origin };
 }
@@ -62,6 +64,7 @@ test('the UAT Worker profile has no public routes and only a placeholder UAT bin
     migrations_dir: 'migrations-uat',
   }]);
   assert.deepEqual(config.vars, { ISSUE348_UAT_IDENTITY_ENABLED: 'false', ISSUE348_UAT_SEED_ENABLED: 'false', ISSUE348_UAT_OPEN_ENABLED: 'false', ISSUE348_UAT_FAULTS_ENABLED: 'false',
+    ISSUE348_UAT_RELEASE_ROUND_ENABLED: 'false',
     ISSUE348_UAT_ORIGIN_ENABLED: 'false', ISSUE348_UAT_VIEWS_ENABLED: 'false', ISSUE348_UAT_CUTOVER_START_ENABLED: 'false',
     ISSUE348_UAT_REPORT_STAGES_ENABLED:'false', ISSUE348_UAT_FINALIZE_ENABLED:'false',
     ISSUE348_UAT_PROVENANCE_ENABLED:'false', ISSUE348_UAT_ORIGIN_DISPATCH_ENABLED:'false',
@@ -70,6 +73,28 @@ test('the UAT Worker profile has no public routes and only a placeholder UAT bin
     ISSUE348_UAT_CANARY_DAILY_PROOF_ENABLED:'false', ISSUE348_UAT_CANARY_DAILY_RELEASE_ENABLED:'false', ISSUE348_UAT_CANARY_PROJECTION_PAUSE_ENABLED:'false', ISSUE348_UAT_CANARY_PROJECTION_SEND_ENABLED:'false', ISSUE348_UAT_CANARY_PROJECTION_RELEASE_ENABLED:'false', ISSUE348_UAT_CANARY_FINAL_ENABLED:'false', ISSUE348_UAT_CANARY_FINAL_CLOSE_ENABLED:'false', ISSUE348_UAT_CANARY_DUPLICATE_ENABLED:'false',
     ISSUE348_UAT_CANARY_UNDO_ENABLED:'false', ISSUE348_UAT_CANARY_UNDO_PAUSE_ENABLED:'false', ISSUE348_UAT_CANARY_UNDO_SEND_ENABLED:'false', ISSUE348_UAT_CANARY_UNDO_PROOF_ENABLED:'false', ISSUE348_UAT_CANARY_UNDO_RELEASE_ENABLED:'false', ISSUE348_UAT_CANARY_UNDO_FINAL_ENABLED:'false', ISSUE348_UAT_CANARY_UNDO_FINAL_CLOSE_ENABLED:'false', ISSUE348_UAT_ROUND_FENCE_ENABLED:'false', ISSUE348_UAT_B_ADOPTION_ENABLED:'false', ISSUE348_UAT_B_DAILY_SEND_ENABLED:'false', ISSUE348_UAT_B_DAILY_PROOF_ENABLED:'false', ISSUE348_UAT_B_DAILY_READY_ENABLED:'false', ISSUE348_UAT_B_PROJECTION_PAUSE_ENABLED:'false', ISSUE348_UAT_B_PROJECTION_SEND_ENABLED:'false', ISSUE348_UAT_B_PROJECTION_PROOF_ENABLED:'false', ISSUE348_UAT_B_PROJECTION_READY_ENABLED:'false', ISSUE348_UAT_B_FINAL_ENABLED:'false', ISSUE348_UAT_B_FINAL_CLOSE_ENABLED:'false', ISSUE348_UAT_C_RESERVATION_ENABLED:'false', ISSUE348_UAT_PARK_B_ENABLED:'false', ISSUE348_UAT_C_DAILY_PAUSE_ENABLED:'false', ISSUE348_UAT_C_DAILY_SEND_ENABLED:'false', ISSUE348_UAT_C_DAILY_PROOF_ENABLED:'false', ISSUE348_UAT_C_DAILY_READY_ENABLED:'false', ISSUE348_UAT_C_PROJECTION_PAUSE_ENABLED:'false', ISSUE348_UAT_C_PROJECTION_SEND_ENABLED:'false', ISSUE348_UAT_C_PROJECTION_PROOF_ENABLED:'false', ISSUE348_UAT_C_PROJECTION_READY_ENABLED:'false', ISSUE348_UAT_C_FINAL_ENABLED:'false', ISSUE348_UAT_ROUND_CLOSE_ENABLED:'false', ISSUE348_UAT_C_FINAL_CLOSE_ENABLED:'false' });
   assert.deepEqual(config.version_metadata, { binding: 'CF_VERSION_METADATA' });
+});
+
+test('the private UAT release route keeps the version, workbook and authentication guards', async t => {
+  const inactive = await fixture(t);
+  assert.equal((await inactive.call('/round-release')).status, 404);
+  const version = '72727272-2727-4727-8272-727272727272';
+  const {call} = await fixture(t,true,{
+    ISSUE348_UAT_RELEASE_ROUND_ENABLED:'true',
+    ISSUE348_UAT_D1_ID:databaseId,ISSUE348_UAT_SPREADSHEET_ID:spreadsheetId,
+    ISSUE348_UAT_CUTOVER_TABS:JSON.stringify({rawId:1,detailId:2,rawViewId:3,detailViewId:4,
+      legacyRawId:5,legacyDetailId:6,dailyId:7,legacyDailyId:8}),
+    ISSUE348_UAT_GOOGLE_SERVICE_ACCOUNT_EMAIL:'test-uat@example.iam.gserviceaccount.com',
+    ISSUE348_UAT_GOOGLE_PRIVATE_KEY_BASE64:'fixture-key-unused',CF_VERSION_METADATA:{id:version},ISSUE348_ROUND_READ_ENABLED:'true',
+  });
+  const request={version,body:JSON.stringify({action:'READ_ROUND_RESULT'})};
+  assert.equal((await call('/round-release',{...request,authorization:''})).status,401);
+  assert.equal((await (await call('/round-release',{...request,version:databaseId})).json()).error,'WORKER_VERSION_MISMATCH');
+  assert.equal((await (await call('/round-release',{...request,bindingHash:'f'.repeat(64)})).json()).error,'BINDING_CONFLICT');
+  assert.equal((await (await call('/round-release',{...request,body:'{"action":"RECONCILE"}'})).json()).error,'RELEASE_ROUND_INPUT_INVALID');
+  const forwarded=await call('/round-release',request);
+  assert.equal(forwarded.status,400);
+  assert.equal((await forwarded.json()).servedVersion,version);
 });
 
 test('concurrent UAT identity claims have one winner and a recoverable durable receipt', async t => {

@@ -36,8 +36,9 @@ import {controlUatCProjectionReady,type UatCProjectionReadyEnv} from './issue348
 
 import {controlUatCFinal,type UatCFinalEnv} from './issue348-serial-c-final';
 import {controlUatCFinalClose,type UatCFinalCloseEnv} from './issue348-serial-c-final-close';
+import { controlUatReleaseRound, uatReleaseRoundPath, type UatReleaseRoundEnv } from './issue348-serial-release-round';
 
-interface IdentityEnv extends UatRoundFenceEnv, UatCutoverStartEnv, UatViewsEnv, UatReportStagesEnv, UatFinalizeEnv, UatProvenanceEnv, UatOriginDispatchEnv, UatReserveBEnv, UatCanarySetupEnv, UatAdoptionEnv, UatBDailySendEnv, UatBDailyProofEnv, UatBDailyReadyEnv, UatBProjectionPauseEnv, UatBProjectionSendEnv, UatBProjectionProofEnv, UatBProjectionReadyEnv, UatBFinalEnv, UatBFinalCloseEnv, UatReserveCEnv, UatParkBEnv, UatCDailyPauseEnv, UatCDailySendEnv, UatCDailyProofEnv, UatCDailyReadyEnv, UatCProjectionPauseEnv, UatCProjectionSendEnv, UatCProjectionProofEnv, UatCProjectionReadyEnv, UatCFinalEnv, UatCFinalCloseEnv {
+interface IdentityEnv extends UatRoundFenceEnv, UatCutoverStartEnv, UatViewsEnv, UatReportStagesEnv, UatFinalizeEnv, UatProvenanceEnv, UatOriginDispatchEnv, UatReserveBEnv, UatCanarySetupEnv, UatAdoptionEnv, UatBDailySendEnv, UatBDailyProofEnv, UatBDailyReadyEnv, UatBProjectionPauseEnv, UatBProjectionSendEnv, UatBProjectionProofEnv, UatBProjectionReadyEnv, UatBFinalEnv, UatBFinalCloseEnv, UatReserveCEnv, UatParkBEnv, UatCDailyPauseEnv, UatCDailySendEnv, UatCDailyProofEnv, UatCDailyReadyEnv, UatCProjectionPauseEnv, UatCProjectionSendEnv, UatCProjectionProofEnv, UatCProjectionReadyEnv, UatCFinalEnv, UatCFinalCloseEnv, UatReleaseRoundEnv {
   ISSUE348_UAT_IDENTITY_ENABLED?: string;
   ISSUE348_UAT_ROUND_CLOSE_ENABLED?: string;
   ISSUE348_UAT_IDENTITY_TOKEN?: string;
@@ -358,14 +359,15 @@ async function fixtureAction(action: FixtureAction, request: Request, env: Ident
 }
 
 export default {
-  async fetch(request: Request, env: IdentityEnv): Promise<Response> {
+  async fetch(request: Request, env: IdentityEnv, ctx:ExecutionContext): Promise<Response> {
     const path = new URL(request.url).pathname;
     const action = actions.get(path),viewsAction=viewsActions.get(path),reportStage=parseUatReportStagePath(path),finalize=parseUatFinalizePath(path);
     const recoverStart=path===`${cutoverStartPath}/read`,cutoverStart=path===cutoverStartPath||recoverStart;
     const provenanceRead=path===`${uatProvenancePath}/read`,provenance=provenanceRead||path===`${uatProvenancePath}/apply`;
     const roundFenceRead=path===`${uatRoundFencePath}/read`,roundFence=roundFenceRead||path===`${uatRoundFencePath}/apply`;
     const canarySetup=parseUatCanarySetupPath(path);
-    if (!action && !viewsAction && !cutoverStart && !reportStage && !finalize && !provenance && !roundFence && !canarySetup && !['/round-identity/claim', '/round-identity/read'].includes(path)) {
+    if (!action && !viewsAction && !cutoverStart && !reportStage && !finalize && !provenance && !roundFence && !canarySetup &&
+        ![uatReleaseRoundPath,'/round-identity/claim','/round-identity/read'].includes(path)) {
       return reply(404, { error: 'NOT_FOUND' });
     }
     if (request.method !== 'POST') return reply(405, { error: 'METHOD_NOT_ALLOWED' });
@@ -376,6 +378,7 @@ export default {
     if (!authorized(request, token)) return reply(401, { error: 'UNAUTHORIZED' });
 
     const binding = request.headers.get('x-uat-binding-sha256') ?? '';
+    if(path===uatReleaseRoundPath)return controlUatReleaseRound(request,env,binding,ctx);
     if (canarySetup) {
       if (!digest.test(binding)) return reply(400,{error:'CANARY_SETUP_INPUT_INVALID'});
       try {

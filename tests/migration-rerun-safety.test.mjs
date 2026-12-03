@@ -68,11 +68,13 @@ const ROUND_C_FINAL_ADMISSION_MIGRATION='0116_issue348_release_c_final_admission
 const ROUND_C_FINAL_NOTICE_MIGRATION='0117_issue348_release_c_final_notice.sql';
 const ROUND_C_FINAL_CLOSE_MIGRATION='0118_issue348_release_c_final_close.sql';
 const ROUND_C_RECURRING_READY_MIGRATION='0119_issue348_release_c_detail_recurring_ready.sql';
+const ROUND_MIXED_CLOSE_MIGRATION='0120_issue348_release_round_mixed_close.sql';
+const ROUND_C_PARK_BRIDGE_MIGRATION='0121_issue348_release_c_park_bridge.sql';
 const RELEASE_ROUND_MIGRATIONS=[SCOPED_ROUND_MIGRATION,ROUND_OPEN_MIGRATION,ROUND_LEGACY_FENCE_MIGRATION,
   ROUND_RETIREMENT_MIGRATION,ROUND_B_RESERVATION_MIGRATION,ROUND_B_GRANTS_MIGRATION,ROUND_B_FAILURE_FENCE_MIGRATION,
   ROUND_B_ADOPTION_MIGRATION,ROUND_B_DAILY_INTENT_MIGRATION,ROUND_C_PARK_MIGRATION,
   ROUND_B_DAILY_PROOF_MIGRATION,ROUND_C_ADOPTION_MIGRATION,ROUND_B_DAILY_READY_MIGRATION,ROUND_B_RAW_ADMISSION_MIGRATION,
-  ROUND_B_RAW_PAUSE_MIGRATION,ROUND_B_RAW_LEDGER_MIGRATION,ROUND_B_RAW_PROOF_MIGRATION,ROUND_B_RAW_READY_MIGRATION,ROUND_B_DETAIL_ADMISSION_MIGRATION,ROUND_B_DETAIL_PAUSE_MIGRATION,ROUND_B_DETAIL_LEDGER_MIGRATION,ROUND_B_DETAIL_PROOF_MIGRATION,ROUND_B_DETAIL_READY_MIGRATION,ROUND_B_DETAIL_CONTINUATION_MIGRATION,ROUND_B_FINAL_ADMISSION_MIGRATION,ROUND_B_FINAL_PAUSE_MIGRATION,ROUND_B_FINAL_PROOF_MIGRATION,ROUND_B_FINAL_CLOSE_MIGRATION,ROUND_C_AFTER_B_MIGRATION,ROUND_C_PAUSE_MIGRATION,ROUND_C_AFTER_B_ADOPTION_MIGRATION,ROUND_C_DAILY_INTENT_MIGRATION,ROUND_C_DAILY_PROOF_MIGRATION,ROUND_C_DAILY_READY_MIGRATION,ROUND_C_RAW_ADMISSION_MIGRATION,ROUND_C_RAW_PAUSE_MIGRATION,ROUND_C_RAW_LEDGER_MIGRATION,ROUND_C_RAW_PROOF_MIGRATION,ROUND_C_RAW_READY_MIGRATION,ROUND_C_DETAIL_ADMISSION_MIGRATION,ROUND_C_DETAIL_PAUSE_MIGRATION,ROUND_C_DETAIL_LEDGER_MIGRATION,ROUND_C_DETAIL_PROOF_MIGRATION,ROUND_C_DETAIL_READY_MIGRATION,ROUND_C_DETAIL_CONTINUATION_MIGRATION,ROUND_C_DETAIL_RECURRING_PAUSE_MIGRATION,ROUND_C_DETAIL_RECURRING_LEDGER_MIGRATION,ROUND_C_FINAL_ADMISSION_MIGRATION,ROUND_C_FINAL_NOTICE_MIGRATION,ROUND_C_FINAL_CLOSE_MIGRATION,ROUND_C_RECURRING_READY_MIGRATION];
+  ROUND_B_RAW_PAUSE_MIGRATION,ROUND_B_RAW_LEDGER_MIGRATION,ROUND_B_RAW_PROOF_MIGRATION,ROUND_B_RAW_READY_MIGRATION,ROUND_B_DETAIL_ADMISSION_MIGRATION,ROUND_B_DETAIL_PAUSE_MIGRATION,ROUND_B_DETAIL_LEDGER_MIGRATION,ROUND_B_DETAIL_PROOF_MIGRATION,ROUND_B_DETAIL_READY_MIGRATION,ROUND_B_DETAIL_CONTINUATION_MIGRATION,ROUND_B_FINAL_ADMISSION_MIGRATION,ROUND_B_FINAL_PAUSE_MIGRATION,ROUND_B_FINAL_PROOF_MIGRATION,ROUND_B_FINAL_CLOSE_MIGRATION,ROUND_C_AFTER_B_MIGRATION,ROUND_C_PAUSE_MIGRATION,ROUND_C_AFTER_B_ADOPTION_MIGRATION,ROUND_C_DAILY_INTENT_MIGRATION,ROUND_C_DAILY_PROOF_MIGRATION,ROUND_C_DAILY_READY_MIGRATION,ROUND_C_RAW_ADMISSION_MIGRATION,ROUND_C_RAW_PAUSE_MIGRATION,ROUND_C_RAW_LEDGER_MIGRATION,ROUND_C_RAW_PROOF_MIGRATION,ROUND_C_RAW_READY_MIGRATION,ROUND_C_DETAIL_ADMISSION_MIGRATION,ROUND_C_DETAIL_PAUSE_MIGRATION,ROUND_C_DETAIL_LEDGER_MIGRATION,ROUND_C_DETAIL_PROOF_MIGRATION,ROUND_C_DETAIL_READY_MIGRATION,ROUND_C_DETAIL_CONTINUATION_MIGRATION,ROUND_C_DETAIL_RECURRING_PAUSE_MIGRATION,ROUND_C_DETAIL_RECURRING_LEDGER_MIGRATION,ROUND_C_FINAL_ADMISSION_MIGRATION,ROUND_C_FINAL_NOTICE_MIGRATION,ROUND_C_FINAL_CLOSE_MIGRATION,ROUND_C_RECURRING_READY_MIGRATION,ROUND_MIXED_CLOSE_MIGRATION,ROUND_C_PARK_BRIDGE_MIGRATION];
 const baselineNames=names.filter(n=>Number(n.slice(0,4))<=61);
 const read=n=>readFileSync(urls.get(n),'utf8');
 // Pinned from main b9c3e00 (before this change) so CI needs no git history:
@@ -521,7 +523,15 @@ test('the scoped round migrations are additive and retry-safe on existing releas
   const successorRecurringReady=schema(db);
   const successorFinalCloseNames=new Set(successorFinalClose.map(entry=>entry.name));
   assert.deepEqual(successorRecurringReady.filter(entry=>successorFinalCloseNames.has(entry.name)),successorFinalClose);
-  for(const integrity of ['c_park','c_adoption','b_final_close','c_after_b','c_pause','c_after_b_adoption','c_daily','c_daily_proof','c_daily_ready','c_raw','c_raw_pause','c_raw_ledger','c_raw_proof','c_raw_ready','c_detail_admission','c_detail_pause','c_detail_ledger','c_detail_proof','c_detail_ready','c_detail_continuation','c_detail_recurring_pause','c_detail_recurring_ledger','c_final_admission','c_final_notice','c_final_close','c_detail_recurring_ready']){
+  db.exec(read(ROUND_MIXED_CLOSE_MIGRATION));
+  db.exec(read(ROUND_C_PARK_BRIDGE_MIGRATION));
+  const roundMixedClose=schema(db);
+  const mixedChanged=new Set(['serial_pilot_release_close_guard','serial_pilot_release_reconcile_result']);
+  const unchangedBeforeMixed=successorRecurringReady.filter(entry=>!mixedChanged.has(entry.name));
+  const unchangedBeforeMixedNames=new Set(unchangedBeforeMixed.map(entry=>entry.name));
+  assert.deepEqual(roundMixedClose.filter(entry=>unchangedBeforeMixedNames.has(entry.name)),unchangedBeforeMixed);
+  assert.equal(db.prepare('SELECT verified FROM serial_pilot_release_round_mixed_integrity').get()?.verified,1);
+  for(const integrity of ['c_park','c_adoption','b_final_close','c_after_b','c_pause','c_after_b_adoption','c_daily','c_daily_proof','c_daily_ready','c_raw','c_raw_pause','c_raw_ledger','c_raw_proof','c_raw_ready','c_detail_admission','c_detail_pause','c_detail_ledger','c_detail_proof','c_detail_ready','c_detail_continuation','c_detail_recurring_pause','c_detail_recurring_ledger','c_final_admission','c_final_notice','c_final_close','c_detail_recurring_ready','c_park_bridge']){
     assert.equal(db.prepare(`SELECT verified FROM serial_pilot_release_${integrity}_integrity`).get().verified,1);
   }
 
@@ -576,7 +586,9 @@ test('the scoped round migrations are additive and retry-safe on existing releas
   db.exec(read(ROUND_C_FINAL_NOTICE_MIGRATION));
   db.exec(read(ROUND_C_FINAL_CLOSE_MIGRATION));
   db.exec(read(ROUND_C_RECURRING_READY_MIGRATION));
-  assert.deepEqual(schema(db),successorRecurringReady);
+  db.exec(read(ROUND_MIXED_CLOSE_MIGRATION));
+  db.exec(read(ROUND_C_PARK_BRIDGE_MIGRATION));
+  assert.deepEqual(schema(db),roundMixedClose);
   assert.deepEqual(audit.all(),rows);
   assert.equal(db.prepare('PRAGMA integrity_check').get().integrity_check,'ok');
   assert.deepEqual(db.prepare('PRAGMA foreign_key_check').all(),[]);

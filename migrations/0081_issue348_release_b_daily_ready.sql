@@ -113,13 +113,18 @@ FROM serial_pilot_release_b_daily_ready_scope b
 JOIN serial_pilot_release_b_daily_ready_grants g ON g.round_id=b.round_id AND g.proof_digest=b.proof_digest
   AND g.owner_grant_digest=b.owner_grant_digest AND g.approved_at>=b.proof_verified_at
 WHERE g.revoked_at IS NULL AND g.approved_at<=strftime('%Y-%m-%dT%H:%M:%fZ','now')
-  AND g.expires_at>strftime('%Y-%m-%dT%H:%M:%fZ','now');
+  AND g.expires_at>strftime('%Y-%m-%dT%H:%M:%fZ','now')
+  AND NOT EXISTS(SELECT 1 FROM serial_pilot_release_b_daily_ready_grants other WHERE other.round_id=g.round_id
+    AND other.grant_digest<>g.grant_digest AND other.revoked_at IS NULL
+    AND other.approved_at<=strftime('%Y-%m-%dT%H:%M:%fZ','now') AND other.expires_at>strftime('%Y-%m-%dT%H:%M:%fZ','now'));
 
 CREATE TRIGGER IF NOT EXISTS serial_pilot_release_b_daily_ready_grant_insert
 BEFORE INSERT ON serial_pilot_release_b_daily_ready_grants
 WHEN NEW.revoked_at IS NOT NULL OR NEW.approved_at>strftime('%Y-%m-%dT%H:%M:%fZ','now')
  OR NEW.expires_at<=strftime('%Y-%m-%dT%H:%M:%fZ','now')
- OR EXISTS(SELECT 1 FROM serial_pilot_release_b_daily_ready_grants g WHERE g.rowid=NEW.rowid OR g.grant_digest=NEW.grant_digest)
+ OR EXISTS(SELECT 1 FROM serial_pilot_release_b_daily_ready_grants g WHERE g.rowid=NEW.rowid OR g.grant_digest=NEW.grant_digest
+   OR (g.round_id=NEW.round_id AND g.revoked_at IS NULL AND g.approved_at<=strftime('%Y-%m-%dT%H:%M:%fZ','now')
+     AND g.expires_at>strftime('%Y-%m-%dT%H:%M:%fZ','now')))
  OR NOT EXISTS(SELECT 1 FROM serial_pilot_release_b_daily_ready_integrity)
  OR NOT EXISTS(SELECT 1 FROM serial_pilot_release_b_daily_ready_scope i WHERE i.round_id=NEW.round_id
    AND i.proof_digest=NEW.proof_digest AND i.owner_grant_digest=NEW.owner_grant_digest AND i.proof_verified_at<=NEW.approved_at)
@@ -291,15 +296,29 @@ WHEN EXISTS(SELECT 1 FROM serial_pilot_release_b_reservations b
 BEGIN SELECT RAISE(ABORT,'release B provider operation fenced'); END;
 
 CREATE VIEW IF NOT EXISTS serial_pilot_release_b_daily_ready_integrity AS
+WITH required(name,target,event,action) AS (VALUES
+  ('serial_pilot_release_b_daily_ready_grant_insert','serial_pilot_release_b_daily_ready_grants','BEFORE INSERT','release B READY grant fenced'),
+  ('serial_pilot_release_b_daily_ready_grant_update','serial_pilot_release_b_daily_ready_grants','BEFORE UPDATE','release B READY grant retained'),
+  ('serial_pilot_release_b_daily_ready_grant_no_delete','serial_pilot_release_b_daily_ready_grants','BEFORE DELETE','release B READY grant retained'),
+  ('serial_pilot_release_b_daily_ready_attempt_insert','serial_pilot_release_b_daily_ready_attempts','BEFORE INSERT','release B READY attempt fenced'),
+  ('serial_pilot_release_b_daily_ready_attempt_no_update','serial_pilot_release_b_daily_ready_attempts','BEFORE UPDATE','release B READY attempt immutable'),
+  ('serial_pilot_release_b_daily_ready_attempt_no_delete','serial_pilot_release_b_daily_ready_attempts','BEFORE DELETE','release B READY attempt retained'),
+  ('serial_pilot_release_b_daily_ready_spend_insert','serial_pilot_release_b_daily_ready_spends','BEFORE INSERT','release B READY spend fenced'),
+  ('serial_pilot_release_b_daily_ready_spend_no_update','serial_pilot_release_b_daily_ready_spends','BEFORE UPDATE','release B READY spend immutable'),
+  ('serial_pilot_release_b_daily_ready_spend_no_delete','serial_pilot_release_b_daily_ready_spends','BEFORE DELETE','release B READY spend retained'),
+  ('serial_pilot_release_b_daily_ready_result_insert','serial_pilot_release_b_daily_ready_results','BEFORE INSERT','release B READY result fenced'),
+  ('serial_pilot_release_b_daily_ready_result_apply','serial_pilot_release_b_daily_ready_results','AFTER INSERT','UPDATE sync_jobs SET status='),
+  ('serial_pilot_release_b_daily_ready_result_no_update','serial_pilot_release_b_daily_ready_results','BEFORE UPDATE','release B READY result immutable'),
+  ('serial_pilot_release_b_daily_ready_result_no_delete','serial_pilot_release_b_daily_ready_results','BEFORE DELETE','release B READY result retained'),
+  ('serial_pilot_release_b_job_update','sync_jobs','BEFORE UPDATE','release B job mutation fenced'),
+  ('serial_pilot_release_b_adoption_no_operation_update','stable_recovery_operations','BEFORE UPDATE','release B provider operation fenced')
+)
 SELECT verified FROM serial_pilot_release_b_daily_proof_integrity
 WHERE (SELECT count(*) FROM sqlite_schema WHERE type='view' AND name IN (
   'serial_pilot_release_b_daily_ready_scope','serial_pilot_release_b_daily_ready_authority'))=2
- AND (SELECT count(*) FROM sqlite_schema WHERE type='trigger' AND name IN (
-   'serial_pilot_release_b_daily_ready_grant_insert','serial_pilot_release_b_daily_ready_grant_update',
-   'serial_pilot_release_b_daily_ready_grant_no_delete','serial_pilot_release_b_daily_ready_attempt_insert',
-   'serial_pilot_release_b_daily_ready_attempt_no_update','serial_pilot_release_b_daily_ready_attempt_no_delete',
-   'serial_pilot_release_b_daily_ready_spend_insert','serial_pilot_release_b_daily_ready_spend_no_update',
-   'serial_pilot_release_b_daily_ready_spend_no_delete','serial_pilot_release_b_daily_ready_result_insert',
-   'serial_pilot_release_b_daily_ready_result_apply','serial_pilot_release_b_daily_ready_result_no_update',
-   'serial_pilot_release_b_daily_ready_result_no_delete','serial_pilot_release_b_job_update',
-   'serial_pilot_release_b_adoption_no_operation_update'))=15;
+ AND NOT EXISTS(SELECT 1 FROM required r WHERE NOT EXISTS(SELECT 1 FROM sqlite_schema s
+   WHERE s.type='trigger' AND s.name=r.name AND s.tbl_name=r.target
+     AND instr(s.sql,r.event||' ON '||r.target)>0 AND instr(s.sql,r.action)>0))
+ AND EXISTS(SELECT 1 FROM sqlite_schema s WHERE s.type='trigger' AND s.name='serial_pilot_release_b_daily_ready_result_apply'
+   AND instr(s.sql,'UPDATE stable_recovery_operations SET state=')>0
+   AND instr(s.sql,'release B READY job unapplied')>0 AND instr(s.sql,'release B READY operation unapplied')>0);

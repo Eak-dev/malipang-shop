@@ -22,6 +22,7 @@ type ScopedDailyReadback={
  legacySheetId:number;
  verifyRequest?:(payload:string,growth:number)=>Promise<boolean>;
  recheckPostimageAfterReports?:true;
+ verifyNoticeBeforeFinalPostimage?:true;
 };
 /** Read-only formula/effective and scoped target-format proof, not full CellData.
  * Notes, validation, protection and comment anchors are outside this proof.
@@ -104,6 +105,9 @@ export async function proveDailyProviderPostimage(env:Env,job:SheetsSyncJob,oper
  // Verify the committed carrier after the report sweep can no longer obscure later edits.
  const postimageLast=scoped?.recheckPostimageAfterReports===true;
  if(postimageLast&&!await recheckFormatAndReports())return null;
+ // READY requires the notice checked before the last exact grid/legacy sweep.
+ const noticeBeforeFinalPostimage=scoped?.verifyNoticeBeforeFinalPostimage===true;
+ if(noticeBeforeFinalPostimage&&!await verifyNotice())return null;
  if(historical)mark('FINAL_DAILY_GRID');
  const finalCapture=await batch?.();
  if(JSON.stringify(await take(finalCapture))!==JSON.stringify(snapshot))return null;
@@ -113,6 +117,6 @@ export async function proveDailyProviderPostimage(env:Env,job:SheetsSyncJob,oper
  if(JSON.stringify(await readIds(finalCapture))!==JSON.stringify(legacyIds))return null;
  if(!postimageLast&&(repeatFormatAndReports||historical)&&!await recheckFormatAndReports())return null;
  if(historical)mark('FINAL_NOTICE');
- if(!await verifyNotice()||!sameScope())return null;
+ if((!noticeBeforeFinalPostimage&&!await verifyNotice())||!sameScope())return null;
  return {snapshot};
 }

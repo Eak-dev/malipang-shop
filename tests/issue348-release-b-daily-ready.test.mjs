@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import {createHash} from 'node:crypto';
 import {createRequire} from 'node:module';
 import {readFileSync} from 'node:fs';
+import {DatabaseSync} from 'node:sqlite';
 import test from 'node:test';
 import {releaseBFixture,claim,email,epoch,identity,job,jobId,round,stamp,worker,workerdFixture} from './helpers/issue348-release-b-fixture.mjs';
 
@@ -10,16 +11,14 @@ const digest=value=>createHash('sha256').update(JSON.stringify(value)).digest('h
 const style=digest(Array.from({length:2},()=>Array(5).fill(null)));
 const readyGrant='1'.repeat(64);
 const proofGrant='2'.repeat(64);
-const proofDigest='3'.repeat(64);
 const fenceDigest='4'.repeat(64);
-const preimageDigest='5'.repeat(64);
 const owner='b'.repeat(64);
 const readyWorker='76666666-6666-4666-8666-666666666666';
 const paused='พักแก้ไฟล์';
 const heldReady='พร้อมแก้ไข • มีรายการรอตรวจ';
 
 async function setup(t,mode='ack',workerd=false) {
-  const h=releaseBFixture(t);
+  const h=releaseBFixture(t,{canonicalLegacy:true});
   const sql=h.sqlite;
   const oauth=require('../dist/sheets/google-auth.js');
   const {adoptReleaseB}=require('../dist/sheets/release-b-adoption.js');
@@ -27,7 +26,7 @@ async function setup(t,mode='ack',workerd=false) {
   const {settleReleaseBDailyReady,releaseBDailyReadyReaderDigest}=require('../dist/sheets/release-b-daily-ready.js');
   t.mock.method(oauth,'createGoogleOAuthLease',async env=>new oauth.GoogleOAuthLease('synthetic-token',
     env.GOOGLE_SERVICE_ACCOUNT_EMAIL,env.GOOGLE_PRIVATE_KEY_BASE64,env.GOOGLE_SPREADSHEET_ID,Date.now()+300000,Date.now()+60000));
-  const props=['old','draft','raw_new','detail_new'].map((title,index)=>({title,sheetId:index+1,rowCount:20,columnCount:29}));
+  const props=['รายวัน','draft','raw_new','detail_new'].map((title,index)=>({title,sheetId:index+1,rowCount:index===1 ? 10 : 20,columnCount:29}));
   const notice=require('../dist/sheets/stable-edit-notice.js');
   const client=require('../dist/sheets/client.js');
   const metadata=t.mock.method(client,'getSpreadsheetSheetProperties',async()=>props);
@@ -41,7 +40,55 @@ async function setup(t,mode='ack',workerd=false) {
   const prepared=await prepareReleaseBDailyIntent(h.env,job,adopted,grid);
   assert.equal(prepared.outcome,'PREPARED');
   assert.equal(await prepared.authorizeDispatch(prepared.requestBody,grid),true);
-  const sent=sql.prepare('SELECT dispatch_token,request_digest FROM serial_pilot_release_b_daily_dispatches').get();
+  const sent=sql.prepare(`SELECT s.dispatch_token,s.request_digest,d.source_revision,d.source_digest,d.marker,
+    d.before_digest,d.payload_digest FROM serial_pilot_release_b_daily_dispatches s
+    JOIN serial_pilot_release_b_daily_preparations d USING(round_id)`).get();
+  const {transaction_date:date}=sql.prepare("SELECT transaction_date FROM expense_events WHERE expense_id='exp_b'").get();
+  const [year,month,day]=date.split('-').map(Number);
+  const {encodeAtomicDailyPayload}=require('../dist/sheets/atomic-daily-template.js');
+  const {appendDailyRowFormulas}=require('../dist/sheets/append-daily-template.js');
+  const {verifiedInsertDailyPayment}=require('../dist/sheets/insert-daily-writer.js');
+  const {legacySourceWallet}=require('../dist/sheets/daily-expense.js');
+  const {stableDailyExpenseKey}=require('../dist/sheets/daily-stable-row-plan.js');
+  const {stableExpensePreimageDigest}=require('../dist/sheets/stable-expense-preimage.js');
+  const payment=verifiedInsertDailyPayment(before,'transfer',year,month,day);
+  const wallet=legacySourceWallet('transfer','SHOP_BANK');
+  const payload=encodeAtomicDailyPayload({expenseId:job.entityKey,postingYear:payment.postingYear,postingMonth:payment.postingMonth,
+    postingDay:payment.postingDay,description:'B',amountColumn:payment.amountColumn,amountSatang:100,
+    category:'ingredients',wallet,operationMarker:sent.marker});
+  const row=Object.assign(Array(25).fill(null),appendDailyRowFormulas(),{24:payload});
+  const evaluated=Object.assign(Array(25).fill(null),{
+    0:payment.postingYear,1:payment.postingMonth,2:payment.postingDay,3:'B',8:1,9:99,18:99,
+    20:Math.floor((Date.UTC(payment.postingYear,payment.postingMonth-1,payment.postingDay)-Date.UTC(1899,11,30))/86400000),
+    21:'ingredients',22:wallet,23:stableDailyExpenseKey(job.entityKey),24:payload,
+    [payment.amountColumn.charCodeAt(0)-65]:1,
+  });
+  const daily={formula:[...before,[],row],effective:[...before,[],evaluated]};
+  const legacy=formula=>[[],[],[],[],[year,month,null,'รายรับทั้งหมดในบัญชี',100],[],
+    ['รวม',month,null,null,null,null,null,null,formula ? '=SUM(I6:I6)' : 0]];
+  const formats=Array.from({length:17},(_value,i)=>i<15?{type:'NUMBER',pattern:'#,##0.00'}:i===16?{type:'DATE',pattern:'dd/MM/yyyy'}:null);
+  t.mock.method(client,'getSheetCellNumberFormats',async (_env,sheet,id,position,policy)=>{
+    assert.deepEqual([sheet,id,position],['draft',2,5]);
+    policy.budget.consumeRead();
+    return formats;
+  });
+  t.mock.method(require('../dist/sheets/daily-carrier-auth.js'),'verifyDailyCarrierEvidence',async env=>{
+    await env.DB.prepare('SELECT 1 AS ok').first();
+    return true;
+  });
+  let reportSweeps=0;
+  t.mock.method(require('../dist/sheets/continuous-report-health.js'),'readContinuousReportHealth',async (env,_expect,_pub,policy)=>{
+    for (let read=0;read<5;read++) {
+      assert.ok(await policy.authorizeRead());
+      policy.budget.consumeRead();
+    }
+    for (let manifest=0;manifest<2;manifest++) await env.DB.prepare('SELECT 1 AS ok').first();
+    if (++reportSweeps===2 && mode==='late-report-drift') changeDaily();
+    return 'OK';
+  });
+  const preimageDigest=await stableExpensePreimageDigest(row,29);
+  const proofDigest=digest(['MP348_RELEASE_B_DAILY_PROOF_V1','book',round,proofGrant,sent.dispatch_token,sent.request_digest,
+    sent.source_revision,sent.source_digest,sent.marker,sent.before_digest,sent.payload_digest,preimageDigest]);
   sql.prepare(`INSERT INTO serial_pilot_release_b_daily_verification_grants
     VALUES(?,?,?,?,?,?,strftime('%Y-%m-%dT%H:%M:%fZ','now','-1 second'),strftime('%Y-%m-%dT%H:%M:%fZ','now','+5 minutes'),NULL)`)
     .run(proofGrant,round,sent.dispatch_token,sent.request_digest,worker,'a'.repeat(64));
@@ -59,6 +106,9 @@ async function setup(t,mode='ack',workerd=false) {
   const selection={roundId:round,grantDigest:readyGrant,proofDigest,externalFenceDigest:fenceDigest};
   const sentinel=sql.prepare('SELECT * FROM stable_workbook_claims WHERE operation_token=?').get(claim);
   let status=paused,time=stamp,posts=0,reads=0;
+  const deleteDaily=()=>{daily.formula[4]=[];daily.effective[4]=[];};
+  const changeDaily=()=>{daily.formula[4][24]=payload+'-changed';};
+  const duplicateDaily=()=>{daily.formula[5]=[...row];daily.effective[5]=[...evaluated];};
   t.mock.method(globalThis,'fetch',async (input,init)=>{
     const url=new URL(input);
     assert.equal(url.origin,'https://sheets.googleapis.com');
@@ -73,6 +123,7 @@ async function setup(t,mode='ack',workerd=false) {
       assert.equal(attempt.ready_status,heldReady);
       status=attempt.ready_status;
       if (mode!=='partial') time=attempt.ready_stamp;
+      if (mode==='after-send') changeDaily();
       if (mode==='lost') throw new TypeError('synthetic connection lost');
       if (mode==='malformed') return new Response('not-json');
       return Response.json({replies:[{findReplace:{valuesChanged:1,occurrencesChanged:1}},
@@ -80,16 +131,27 @@ async function setup(t,mode='ack',workerd=false) {
     }
     reads++;
     assert.equal(init.method??'GET','GET');
+    if(url.pathname==='/v4/spreadsheets/book/values:batchGet') {
+      const isFormula=url.searchParams.get('valueRenderOption')==='FORMULA';
+      const valueRanges=url.searchParams.getAll('ranges').map(range=>({
+        range,majorDimension:'ROWS',values:range.startsWith("'draft'!") ? (isFormula ? daily.formula : daily.effective)
+          : range.startsWith("'รายวัน'!X") ? [] : legacy(isFormula),
+      }));
+      return Response.json({spreadsheetId:'book',valueRanges});
+    }
     assert.equal(url.pathname,'/v4/spreadsheets/book');
+    if(url.searchParams.get('fields')?.startsWith('spreadsheetId,sheets.properties')) return Response.json({
+      spreadsheetId:'book',sheets:props.map(({title,sheetId,rowCount,columnCount})=>({properties:{title,sheetId,gridProperties:{rowCount,columnCount}}})),
+    });
     const ranged=url.searchParams.has('ranges');
-    const sheet={properties:{title:'old',sheetId:1,gridProperties:{rowCount:20,columnCount:29,frozenRowCount:2}},
+    const sheet={properties:{title:'รายวัน',sheetId:1,gridProperties:{rowCount:20,columnCount:29,frozenRowCount:2}},
       ...(ranged?{data:[status,time].map((value,index)=>({startColumn:index+1,rowData:[{values:[{userEnteredValue:{stringValue:value},
         ...(mode==='changed-style'&&status!==paused ? {userEnteredFormat:{textFormat:{bold:true}}} : {})}]}]}))}:{})};
     return Response.json({spreadsheetId:'book',sheets:[sheet],namedRanges:['MLP_DAILY_STATUS','MLP_DAILY_STATUS_TIME']
       .map((name,index)=>({name,namedRangeId:['pause-status','pause-time'][index],
         range:{sheetId:1,startRowIndex:0,endRowIndex:1,startColumnIndex:index+1,endColumnIndex:index+2}}))});
   });
-  return {...h,sql,sentinel,selection,read,settleReleaseBDailyReady,releaseBDailyReadyReaderDigest,posts:()=>posts,reads:()=>reads,
+  return {...h,sql,sentinel,selection,read,settleReleaseBDailyReady,releaseBDailyReadyReaderDigest,deleteDaily,changeDaily,duplicateDaily,posts:()=>posts,reads:()=>reads,
     run:kind=>settleReleaseBDailyReady(h.env,selection,readyWorker,kind)};
 }
 
@@ -104,8 +166,10 @@ function completed(h) {
 test('release B DAILY READY acknowledges at most one exact POST and commits only a verified RAW cursor',async t=>{
   const h=await setup(t);
   h.sql.exec("UPDATE serial_pilot_release_b_writer_grants SET revoked_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')");
-  assert.equal((await h.run('DISPATCH')).outcome,'READY_RECORDED');
+  assert.equal((await h.run('DISPATCH')).outcome,'RECONCILE');
   assert.equal(h.posts(),1);
+  assert.equal((await h.read('SELECT status FROM sync_jobs WHERE job_id=?',jobId)).status,'PROCESSING');
+  assert.equal((await h.run('OBSERVE')).outcome,'READY_RECORDED');
   completed(h);
   assert.equal((await h.run('DISPATCH')).outcome,'READY_RECORDED');
   assert.equal(h.posts(),1);
@@ -113,14 +177,14 @@ test('release B DAILY READY acknowledges at most one exact POST and commits only
 });
 
 test('release B DAILY READY reconciles a lost or malformed ACK without another POST',async t=>{
-  for(const mode of ['lost','malformed','partial','changed-style']) await t.test(mode,async t=>{
+  for(const mode of ['lost','malformed','partial','changed-style','after-send']) await t.test(mode,async t=>{
     const h=await setup(t,mode);
     assert.equal((await h.run('DISPATCH')).outcome,'RECONCILE');
     assert.equal(h.posts(),1);
     assert.equal((await h.run('DISPATCH')).outcome,'RECONCILE');
     const result=await h.run('OBSERVE');
     assert.equal(h.posts(),1);
-    if(mode==='partial'||mode==='changed-style') {
+    if(mode==='partial'||mode==='changed-style'||mode==='after-send') {
       assert.equal(result.outcome,'RECONCILE');
       assert.equal(h.sql.prepare('SELECT state FROM stable_recovery_operations WHERE epoch_id=?').get(epoch).state,'ADMITTED');
       assert.equal(h.sql.prepare('SELECT count(*) AS n FROM serial_pilot_release_b_daily_ready_results').get().n,0);
@@ -190,7 +254,7 @@ test('release B DAILY READY uses a fresh observation grant after the old writer 
   h.sql.prepare(`INSERT INTO serial_pilot_release_b_daily_ready_grants
     (grant_digest,round_id,proof_digest,owner_grant_digest,worker_version,reader_digest,external_fence_digest,mode,attempt_token,approved_at,expires_at)
     VALUES(?,?,?,?,?,?,?,'OBSERVE',?,strftime('%Y-%m-%dT%H:%M:%fZ','now'),strftime('%Y-%m-%dT%H:%M:%fZ','now','+5 minutes'))`)
-    .run(observerGrant,round,proofDigest,owner,observerWorker,reader,observerFence,attempt.attempt_token);
+    .run(observerGrant,round,h.selection.proofDigest,owner,observerWorker,reader,observerFence,attempt.attempt_token);
   const selection={...h.selection,grantDigest:observerGrant,externalFenceDigest:observerFence};
   assert.equal((await h.settleReleaseBDailyReady(h.env,selection,observerWorker,'DISPATCH')).outcome,'RECONCILE');
   assert.equal((await h.settleReleaseBDailyReady(h.env,{...selection,externalFenceDigest:fenceDigest},observerWorker,'OBSERVE')).outcome,'RECONCILE');
@@ -211,6 +275,7 @@ test('release B DAILY READY retains the grant at a destination rowid and rolls b
     WHEN NEW.state='VERIFIED' BEGIN SELECT RAISE(ABORT,'synthetic operation failure'); END`);
   assert.equal((await h.run('DISPATCH')).outcome,'RECONCILE');
   assert.equal(h.posts(),1);
+  assert.equal((await h.run('OBSERVE')).outcome,'RECONCILE');
   assert.equal((await h.read('SELECT status FROM sync_jobs WHERE job_id=?',jobId)).status,'PROCESSING');
   assert.equal(await h.read('SELECT next_stage FROM serial_pilot_release_b_daily_ready_results'),null);
   assert.deepEqual(await h.read('SELECT * FROM stable_workbook_claims WHERE operation_token=?',claim),h.sentinel);
@@ -218,12 +283,21 @@ test('release B DAILY READY retains the grant at a destination rowid and rolls b
 
 test('release B DAILY READY in Workerd leaves the old claim fence, with ordinary #296 operations intact',async t=>{
   const h=await setup(t,'ack',true);
-  assert.equal((await h.run('DISPATCH')).outcome,'READY_RECORDED');
+  const {InvocationBindingBudget}=require('../dist/sheets/invocation-binding-budget.js');
+  const db=h.env.DB;
+  const send=new InvocationBindingBudget({d1:50,queue:1});
+  h.env.DB=send.wrapD1(db);
+  assert.equal((await h.run('DISPATCH')).outcome,'RECONCILE');
   assert.equal(h.posts(),1);
+  const observe=new InvocationBindingBudget({d1:50,queue:1});
+  h.env.DB=observe.wrapD1(db);
+  assert.equal((await h.run('OBSERVE')).outcome,'READY_RECORDED');
+  t.diagnostic('READY D1 calls (including synthetic proof binding charges): dispatch='+send.snapshot().used.d1+
+    ' observe='+observe.snapshot().used.d1);
+  h.env.DB=db;
   assert.equal((await h.read('SELECT next_stage FROM serial_pilot_release_b_daily_ready_results')).next_stage,'EXPENSE_RAW');
   assert.equal((await h.read('SELECT status FROM sync_jobs WHERE job_id=?',jobId)).status,'PENDING');
   assert.deepEqual({...await h.read('SELECT * FROM stable_workbook_claims WHERE operation_token=?',claim)},{...h.sentinel});
-  const db=h.env.DB;
   await assert.rejects(db.prepare("INSERT OR REPLACE INTO stable_workbook_claims(spreadsheet_id,operation_token,state,created_at,updated_at) VALUES('book','stale-worker','HELD','now','now')").run(),/release B workbook claim retained/);
   await db.prepare("INSERT INTO stable_recovery_epochs VALUES('normal_pilot296_legacy','legacy-book','ARMED','EXPENSE','exp_legacy',1,'now','now')").run();
   await db.prepare("INSERT INTO stable_recovery_operations VALUES('legacy-296-op','normal_pilot296_legacy','ADMITTED','now',NULL)").run();
@@ -235,13 +309,15 @@ test('release B DAILY READY never dispatches twice across concurrent attempts',a
   const h=await setup(t);
   const results=await Promise.all([h.run('DISPATCH'),h.run('DISPATCH')]);
   assert.equal(h.posts(),1);
-  assert.ok(results.some(result=>result.outcome==='READY_RECORDED'));
+  assert.ok(results.every(result=>result.outcome==='RECONCILE'));
+  assert.equal((await h.run('OBSERVE')).outcome,'READY_RECORDED');
   completed(h);
 });
 
 test('release B DAILY READY migration reruns without changing existing ready history',async t=>{
   const h=await setup(t);
-  assert.equal((await h.run('DISPATCH')).outcome,'READY_RECORDED');
+  assert.equal((await h.run('DISPATCH')).outcome,'RECONCILE');
+  assert.equal((await h.run('OBSERVE')).outcome,'READY_RECORDED');
   const schema=h.sql.prepare("SELECT name,sql FROM sqlite_schema WHERE sql IS NOT NULL ORDER BY name");
   const oldSchema=schema.all();
   const proof=await h.read('SELECT * FROM serial_pilot_release_b_daily_ready_results');
@@ -251,4 +327,128 @@ test('release B DAILY READY migration reruns without changing existing ready his
   completed(h);
   assert.equal(h.sql.prepare('PRAGMA integrity_check').get().integrity_check,'ok');
   assert.deepEqual(h.sql.prepare('PRAGMA foreign_key_check').all(),[]);
+});
+
+test('READY refuses to advance after Google-only DAILY carrier drift',async t=>{
+  for(const mutate of ['deleteDaily','changeDaily','duplicateDaily']) await t.test(mutate,async t=>{
+    const h=await setup(t);
+    h[mutate]();
+    assert.equal((await h.run('DISPATCH')).outcome,'RECONCILE');
+    assert.equal(h.posts(),0);
+    assert.equal(await h.read('SELECT next_stage FROM serial_pilot_release_b_daily_ready_results'),null);
+  });
+  await t.test('a late edit during final reports',async t=>{
+    const h=await setup(t,'late-report-drift');
+    assert.equal((await h.run('DISPATCH')).outcome,'RECONCILE');
+    assert.equal(h.posts(),0);
+    assert.equal(await h.read('SELECT dispatch_token FROM serial_pilot_release_b_daily_ready_spends'),null);
+  });
+  await t.test('OBSERVE after a lost READY reply',async t=>{
+    const h=await setup(t,'lost');
+    assert.equal((await h.run('DISPATCH')).outcome,'RECONCILE');
+    assert.equal(h.posts(),1);
+    h.deleteDaily();
+    assert.equal((await h.run('OBSERVE')).outcome,'RECONCILE');
+    assert.equal(await h.read('SELECT next_stage FROM serial_pilot_release_b_daily_ready_results'),null);
+  });
+});
+
+test('READY rejects a missing apply action even if its trigger name survives on grants',async t=>{
+  const h=await setup(t);
+  h.sql.exec(`DROP TRIGGER serial_pilot_release_b_daily_ready_result_apply;
+    CREATE TRIGGER serial_pilot_release_b_daily_ready_result_apply AFTER INSERT ON serial_pilot_release_b_daily_ready_grants
+    BEGIN SELECT 1; END`);
+  assert.equal((await h.run('DISPATCH')).outcome,'RECONCILE');
+  assert.equal(h.posts(),0);
+  assert.equal((await h.read('SELECT status FROM sync_jobs WHERE job_id=?',jobId)).status,'PROCESSING');
+  assert.equal(await h.read('SELECT next_stage FROM serial_pilot_release_b_daily_ready_results'),null);
+});
+
+test('READY refuses overlapping live dispatch grants for different Workers',async t=>{
+  const h=await setup(t);
+  const issue=()=>h.sql.prepare(`INSERT INTO serial_pilot_release_b_daily_ready_grants
+    (grant_digest,round_id,proof_digest,owner_grant_digest,worker_version,reader_digest,external_fence_digest,mode,attempt_token,approved_at,expires_at)
+    SELECT ?,round_id,proof_digest,owner_grant_digest,?,reader_digest,external_fence_digest,mode,attempt_token,
+      strftime('%Y-%m-%dT%H:%M:%fZ','now'),expires_at FROM serial_pilot_release_b_daily_ready_grants WHERE grant_digest=?`)
+    .run('8'.repeat(64),'78888888-8888-4888-8888-888888888888',readyGrant);
+  assert.throws(issue,/release B READY grant fenced/);
+  const insert='serial_pilot_release_b_daily_ready_grant_insert';
+  const stored=h.sql.prepare('SELECT sql FROM sqlite_schema WHERE name=?').get(insert).sql;
+  h.sql.exec(`DROP TRIGGER ${insert}`);
+  try { issue(); } finally { h.sql.exec(stored); }
+  assert.equal((await h.run('DISPATCH')).outcome,'RECONCILE');
+  assert.equal(h.posts(),0);
+  h.sql.prepare("UPDATE serial_pilot_release_b_daily_ready_grants SET revoked_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE grant_digest=?").run(readyGrant);
+  const newWorker='78888888-8888-4888-8888-888888888888';
+  h.env.CF_VERSION_METADATA={id:newWorker};
+  const selection={...h.selection,grantDigest:'8'.repeat(64)};
+  assert.equal((await h.settleReleaseBDailyReady(h.env,selection,newWorker,'DISPATCH')).outcome,'RECONCILE');
+  assert.equal(h.posts(),1);
+});
+
+test('READY never reports a current cursor from an inert result trigger or a historical receipt',async t=>{
+  await t.test('inert trigger on the correct table',async t=>{
+    const h=await setup(t);
+    assert.equal((await h.run('DISPATCH')).outcome,'RECONCILE');
+    const name='serial_pilot_release_b_daily_ready_result_apply';
+    const canonical=h.sql.prepare('SELECT sql FROM sqlite_schema WHERE name=?').get(name).sql;
+    h.sql.exec(`DROP TRIGGER ${name}; ${canonical.replace('BEGIN','WHEN 0 BEGIN')}`);
+    assert.equal((await h.run('OBSERVE')).outcome,'RECONCILE');
+    assert.equal((await h.read('SELECT status FROM sync_jobs WHERE job_id=?',jobId)).status,'PROCESSING');
+    assert.equal((await h.read('SELECT state FROM stable_recovery_operations WHERE epoch_id=?',epoch)).state,'ADMITTED');
+  });
+  await t.test('advanced job sees only historical READY proof',async t=>{
+    const h=await setup(t);
+    assert.equal((await h.run('DISPATCH')).outcome,'RECONCILE');
+    assert.equal((await h.run('OBSERVE')).outcome,'READY_RECORDED');
+    const name='serial_pilot_release_b_job_update';
+    const canonical=h.sql.prepare('SELECT sql FROM sqlite_schema WHERE name=?').get(name).sql;
+    h.sql.exec(`DROP TRIGGER ${name}; UPDATE sync_jobs SET status='PROCESSING',attempt_count=2,lease_token='synthetic-RAW'
+      WHERE job_id='${jobId}'; ${canonical}`);
+    const reads=h.reads();
+    assert.equal((await h.run('OBSERVE')).outcome,'READY_HISTORY');
+    assert.equal(h.reads(),reads);
+    assert.equal(h.posts(),1);
+  });
+});
+
+test('READY cannot replace a prepared attempt with no recorded spend',async t=>{
+  const h=await setup(t);
+  intercept(h,'serial_pilot_release_b_daily_ready_attempts',async run=>{
+    await run();
+    throw Error('synthetic committed prepare response lost');
+  });
+  assert.equal((await h.run('DISPATCH')).outcome,'RECONCILE');
+  assert.equal(h.posts(),0);
+  const attempt=await h.read('SELECT attempt_token FROM serial_pilot_release_b_daily_ready_attempts');
+  const issue=(mode,token)=>h.sql.prepare(`INSERT INTO serial_pilot_release_b_daily_ready_grants
+    (grant_digest,round_id,proof_digest,owner_grant_digest,worker_version,reader_digest,external_fence_digest,mode,attempt_token,approved_at,expires_at)
+    SELECT ?,round_id,proof_digest,owner_grant_digest,worker_version,reader_digest,external_fence_digest,?,?,
+      strftime('%Y-%m-%dT%H:%M:%fZ','now'),expires_at FROM serial_pilot_release_b_daily_ready_grants WHERE grant_digest=?`)
+    .run('8'.repeat(64),mode,token,readyGrant);
+  h.sql.exec("UPDATE serial_pilot_release_b_daily_ready_grants SET revoked_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')");
+  assert.throws(()=>issue('DISPATCH',null),/release B READY grant fenced/);
+  assert.throws(()=>issue('OBSERVE',attempt.attempt_token),/release B READY grant fenced/);
+});
+
+test('READY proves the current source with a replacement verifier after the DAILY lease and verification grant expire',async t=>{
+  const h=await setup(t);
+  const clock=new DatabaseSync(':memory:');
+  t.after(()=>clock.close());
+  const future=new Date(Date.now()+16*60_000).toISOString();
+  h.sql.function('strftime',{deterministic:true,varargs:true},(format,time,...modifiers)=>
+    clock.prepare(`SELECT strftime(${['?','?',...modifiers.map(()=>'?')].join(',')}) AS at`)
+      .get(format,time==='now'?future:time,...modifiers).at);
+  assert.equal((await h.read("SELECT lease_until<strftime('%Y-%m-%dT%H:%M:%fZ','now') AS expired FROM serial_pilot_release_b_first_leases")).expired,1);
+  const newGrant='b'.repeat(63)+'1';
+  h.sql.prepare(`INSERT INTO serial_pilot_release_b_daily_ready_grants
+    (grant_digest,round_id,proof_digest,owner_grant_digest,worker_version,reader_digest,external_fence_digest,mode,attempt_token,approved_at,expires_at)
+    SELECT ?,round_id,proof_digest,owner_grant_digest,worker_version,reader_digest,external_fence_digest,mode,attempt_token,
+      strftime('%Y-%m-%dT%H:%M:%fZ','now'),strftime('%Y-%m-%dT%H:%M:%fZ','now','+2 minutes')
+    FROM serial_pilot_release_b_daily_ready_grants WHERE grant_digest=?`).run(newGrant,readyGrant);
+  const run=kind=>h.settleReleaseBDailyReady(h.env,{...h.selection,grantDigest:newGrant},readyWorker,kind);
+  assert.equal((await run('DISPATCH')).outcome,'RECONCILE');
+  assert.equal(h.posts(),1);
+  assert.equal((await run('OBSERVE')).outcome,'READY_RECORDED');
+  completed(h);
 });

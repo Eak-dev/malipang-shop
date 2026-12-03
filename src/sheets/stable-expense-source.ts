@@ -24,6 +24,15 @@ export function readReleaseBDailyProofSource(env:Env,job:SheetsSyncJob,claim:str
  return readSource(env,job,claim,{...scope,kind:'release-b-daily-proof'});
 }
 
+
+type ReleaseBDailyReadyVerification={kind:'release-b-daily-ready';roundId:string;grantDigest:string;
+ proofDigest:string;externalFenceDigest:string;worker:string;reader:string};
+
+/** Source behind a current READY grant, independent of old verifier and lease TTL. */
+export function readReleaseBDailyReadySource(env:Env,job:SheetsSyncJob,claim:string,scope:Omit<ReleaseBDailyReadyVerification,'kind'>):Promise<StableExpenseSource|null>{
+ return readSource(env,job,claim,{...scope,kind:'release-b-daily-ready'});
+}
+
 /** Read-only source for the one observed no-epoch DAILY incident. This does
  * not admit an operation, resolve a failed job or authorize a Sheets write. */
 type ObservedDailyReason='INSERT_DAILY_SNAPSHOT_UNVERIFIED'|'INSERT_DAILY_PRE_DISPATCH_CHANGED';
@@ -93,11 +102,16 @@ export async function readHistoricalExpenseItemIds(env:Env,source:StableExpenseS
  });
 }
 
-async function readSource(env:Env,job:SheetsSyncJob,claim:string|null,mode:ReleaseBDailyVerification|{kind:'leased';lease:string}|{kind:'review';authority:NormalNoticeAuthority}|{kind:'ledger-review';projection:'EXPENSE_RAW'|'DETAIL';entity:string;authority:NormalNoticeAuthority}|{kind:'final-handoff'}|{kind:'publication-handoff';transitionId:string}|{kind:'observed-incident';sourceDigest:string;marker:string;state:'IN_FLIGHT'|'VERIFIED';reason:ObservedDailyReason}|{kind:'completed-pilot';jobId:string;epochId:string}|{kind:'completed-canary';jobId:string;epochId:string}|{kind:'held-pre-cutover';jobId:string;afterAdmission:boolean}|{kind:'verified-neighbor';sourceDigest:string}):Promise<StableExpenseSource|null>{
+async function readSource(env:Env,job:SheetsSyncJob,claim:string|null,mode:ReleaseBDailyVerification|ReleaseBDailyReadyVerification|{kind:'leased';lease:string}|{kind:'review';authority:NormalNoticeAuthority}|{kind:'ledger-review';projection:'EXPENSE_RAW'|'DETAIL';entity:string;authority:NormalNoticeAuthority}|{kind:'final-handoff'}|{kind:'publication-handoff';transitionId:string}|{kind:'observed-incident';sourceDigest:string;marker:string;state:'IN_FLIGHT'|'VERIFIED';reason:ObservedDailyReason}|{kind:'completed-pilot';jobId:string;epochId:string}|{kind:'completed-canary';jobId:string;epochId:string}|{kind:'held-pre-cutover';jobId:string;afterAdmission:boolean}|{kind:'verified-neighbor';sourceDigest:string}):Promise<StableExpenseSource|null>{
  const db=env.DB,book=env.GOOGLE_SPREADSHEET_ID;
  if(job.kind!=='SHEETS_SYNC'||job.entityType!=='EXPENSE'||!/^exp_[A-Za-z0-9_-]{1,128}$/.test(job.entityKey)||!Number.isSafeInteger(job.entityVersion)||job.entityVersion<1||!book||
    (mode.kind!=='completed-pilot'&&mode.kind!=='held-pre-cutover'&&mode.kind!=='verified-neighbor'&&!claim)||(mode.kind==='leased'&&!mode.lease))return null;
- const authority=mode.kind==='release-b-daily-proof'
+ const authority=mode.kind==='release-b-daily-ready'
+  ?`EXISTS(SELECT 1 FROM serial_pilot_release_b_daily_ready_authority b WHERE b.spreadsheet_id=? AND b.expense_id=e.expense_id
+      AND b.source_version=e.version AND b.trace_id=? AND b.claim_token=? AND b.round_id=? AND b.grant_digest=?
+      AND b.proof_digest=? AND b.external_fence_digest=? AND b.ready_worker_version=? AND b.reader_digest=?)
+      AND EXISTS(SELECT 1 FROM serial_pilot_release_b_daily_ready_integrity)`
+  :mode.kind==='release-b-daily-proof'
   ?`EXISTS(SELECT 1 FROM serial_pilot_release_b_daily_proof_candidates p WHERE p.spreadsheet_id=? AND p.expense_id=e.expense_id
       AND p.source_version=e.version AND p.trace_id=? AND p.claim_token=? AND p.round_id=? AND p.grant_digest=?
       AND p.request_digest=? AND p.verification_worker_version=? AND p.reader_digest=?)
@@ -135,7 +149,10 @@ async function readSource(env:Env,job:SheetsSyncJob,claim:string|null,mode:Relea
   :mode.kind==='ledger-review'
   ?`EXISTS(SELECT 1 FROM sync_jobs j WHERE j.entity_type='EXPENSE' AND j.entity_key=e.expense_id AND j.entity_version=e.version AND ${reviewedJobState('j',mode.authority)}) AND EXISTS(SELECT 1 FROM stable_workbook_claims c JOIN stable_recovery_epochs epoch ON epoch.spreadsheet_id=c.spreadsheet_id JOIN stable_recovery_operations op ON op.epoch_id=epoch.epoch_id AND op.operation_token=c.operation_token JOIN stable_projection_writes p ON p.spreadsheet_id=c.spreadsheet_id AND p.entity_type='EXPENSE' AND p.entity_id=? AND p.projection=? AND p.source_version=e.version AND p.operation_token=c.operation_token JOIN continuous_ledger_write_evidence proof ON proof.spreadsheet_id=p.spreadsheet_id AND proof.entity_id=p.entity_id AND proof.projection=p.projection AND proof.operation_kind='CONFIRM' AND proof.source_version=p.source_version AND proof.operation_token=p.operation_token WHERE c.spreadsheet_id=? AND c.operation_token=? AND ${reviewedClaimState('c',mode.authority)} AND epoch.state IN ('ARMED','REVIEW') AND epoch.target_type='EXPENSE' AND epoch.target_key=e.expense_id AND epoch.target_version=e.version AND op.state='ADMITTED' AND p.state IN ('IN_FLIGHT','VERIFIED'))`
   :`EXISTS(SELECT 1 FROM sync_jobs j WHERE j.entity_type='EXPENSE' AND j.entity_key=e.expense_id AND j.entity_version=e.version AND ${reviewedJobState('j',mode.authority)}) AND EXISTS(SELECT 1 FROM stable_workbook_claims c JOIN stable_recovery_epochs epoch ON epoch.spreadsheet_id=c.spreadsheet_id JOIN stable_recovery_operations op ON op.epoch_id=epoch.epoch_id AND op.operation_token=c.operation_token JOIN stable_projection_writes p ON p.spreadsheet_id=c.spreadsheet_id AND p.entity_type='EXPENSE' AND p.entity_id=e.expense_id AND p.projection='DAILY' AND p.source_version=e.version AND p.operation_token=c.operation_token JOIN continuous_daily_write_evidence proof ON proof.spreadsheet_id=p.spreadsheet_id AND proof.entity_id=p.entity_id AND proof.source_version=p.source_version AND proof.operation_token=p.operation_token WHERE c.spreadsheet_id=? AND c.operation_token=? AND ${reviewedClaimState('c',mode.authority)} AND epoch.state IN ('ARMED','REVIEW') AND epoch.target_type='EXPENSE' AND epoch.target_key=e.expense_id AND epoch.target_version=e.version AND op.state='ADMITTED' AND p.state IN ('IN_FLIGHT','VERIFIED'))`;
- const args=mode.kind==='release-b-daily-proof'
+ const args=mode.kind==='release-b-daily-ready'
+  ? [job.entityKey,job.entityVersion,job.entityKey,book,job.traceId,claim,mode.roundId,mode.grantDigest,
+     mode.proofDigest,mode.externalFenceDigest,mode.worker,mode.reader]
+  :mode.kind==='release-b-daily-proof'
   ? [job.entityKey,job.entityVersion,job.entityKey,book,job.traceId,claim,mode.roundId,mode.grantDigest,mode.requestDigest,mode.worker,mode.reader]
   :mode.kind==='held-pre-cutover'
   ? [job.entityKey,job.entityVersion,job.entityKey,mode.jobId,

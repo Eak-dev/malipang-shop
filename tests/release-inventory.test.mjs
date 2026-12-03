@@ -45,10 +45,11 @@ const successorRawAdmission='0103_issue348_release_c_raw_admission.sql';
 const successorRawPause='0104_issue348_release_c_raw_pause.sql';
 const successorRawLedger='0105_issue348_release_c_raw_ledger.sql';
 const successorRawProof='0106_issue348_release_c_raw_proof.sql';
+const successorRawReady='0107_issue348_release_c_raw_ready.sql';
 const expectedTail=[historicalAudit,scopedRounds,roundOpen,legacyFence,retirement,reservation,writerGrants,failureFence,
-  adoption,dailyIntent,parkedSuccessor,dailyProof,successorAdoption,dailyReady,rawAdmission,rawPause,rawLedger,rawProof,rawReady,detailAdmission,detailPause,detailLedger,detailProof,detailReady,detailContinuation,finalAdmission,finalPause,finalProof,finalClose,successorAfterCompletion,successorPause,successorAdoptionAfterB,successorDailyIntent,successorDailyProof,successorDailyReady,successorRawAdmission,successorRawPause,successorRawLedger,successorRawProof];
+  adoption,dailyIntent,parkedSuccessor,dailyProof,successorAdoption,dailyReady,rawAdmission,rawPause,rawLedger,rawProof,rawReady,detailAdmission,detailPause,detailLedger,detailProof,detailReady,detailContinuation,finalAdmission,finalPause,finalProof,finalClose,successorAfterCompletion,successorPause,successorAdoptionAfterB,successorDailyIntent,successorDailyProof,successorDailyReady,successorRawAdmission,successorRawPause,successorRawLedger,successorRawProof,successorRawReady];
 
-test('release inventory includes scoped C RAW proof and excludes all serial drafts',()=>{
+test('release inventory includes scoped C RAW READY and excludes all serial drafts',()=>{
   const local=localMigrations();
   const drafts=migrationFiles({draft:true}).filter(file=>file.url.pathname.includes('/migrations-draft/'));
   assert.deepEqual(local.slice(-expectedTail.length),expectedTail);

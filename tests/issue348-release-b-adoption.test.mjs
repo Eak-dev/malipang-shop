@@ -340,7 +340,7 @@ test('Workerd commits adoption once after lost ACK and rejects old worker lease 
   const { adoptReleaseB } = require('../dist/sheets/release-b-adoption.js');
   const { claimSheetSyncJob } = require('../dist/sheets/sync.js');
   const legacy = {...h.env,DB:db,STABLE_PHASE1_ENABLED:'false',CF_VERSION_METADATA:{id:'77777777-7777-4777-8777-777777777777'}};
-  assert.equal(await claimSheetSyncJob(legacy,job),null);
+  await assert.rejects(claimSheetSyncJob(legacy,job),/RELEASE_B_QUEUE_FENCED/);
   await assert.rejects(db.prepare("INSERT INTO stable_recovery_operations VALUES(?,?,'ADMITTED','now',NULL)").bind(claim,epoch).run(),
     /release B provider operation fenced/);
   let lost = 0, unexpectedBatchError;
@@ -359,7 +359,7 @@ test('Workerd commits adoption once after lost ACK and rejects old worker lease 
   assert.equal(adopted.outcome,'ADOPTED');
   assert.equal(lost,1);
   assert.equal((await db.prepare('SELECT lease_token FROM serial_pilot_release_b_adoptions').first()).lease_token,adopted.leaseToken);
-  assert.equal(await claimSheetSyncJob(legacy,job,Date.now()+16*60000),null);
+  await assert.rejects(claimSheetSyncJob(legacy,job,Date.now()+16*60000),/RELEASE_B_QUEUE_FENCED/);
   await assert.rejects(db.prepare("UPDATE stable_workbook_claims SET phase='PILOT_ADOPTED' WHERE operation_token=?").bind(claim).run(),
     /release B workbook claim retained/);
   await assert.rejects(db.prepare("UPDATE stable_recovery_operations SET state='VERIFIED',verified_at='now' WHERE operation_token=?").bind(claim).run(),

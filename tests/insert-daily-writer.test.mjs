@@ -4998,9 +4998,15 @@ test('release B readback treats in-flight and apparently verified projection jou
  const reserved = await p.reserve();
  assert.equal(reserved.outcome, 'RESERVED');
  const {expense_id, claim_token} = p.sql.prepare('SELECT expense_id,claim_token FROM serial_pilot_release_b_reservations').get();
- p.sql.prepare(`INSERT INTO stable_projection_writes
+ const insertJournal = () => p.sql.prepare(`INSERT INTO stable_projection_writes
   (spreadsheet_id,entity_type,entity_id,projection,sheet_id,sheet_name,source_version,source_digest,operation_token,state,updated_at)
   VALUES('book','EXPENSE',?,'DAILY',2,?,1,?,?,'IN_FLIGHT','now')`).run(expense_id,p.h.env.CONTINUOUS_DAILY_SHEET,'c'.repeat(64),claim_token);
+ const fenceName = 'serial_pilot_release_b_adoption_no_projection';
+ const fence = p.sql.prepare('SELECT sql FROM sqlite_schema WHERE name=?').get(fenceName).sql;
+ assert.throws(insertJournal, /release B provider journal fenced/);
+ // Seed a pre-existing journal in this fixture to exercise read-only reconciliation.
+ p.sql.exec(`DROP TRIGGER ${fenceName}`);
+ try { insertJournal(); } finally { p.sql.exec(fence); }
  await assertReleaseBObservation(p, 'PROVIDER_HISTORY_UNPROVEN', reserved.receipt);
  p.sql.prepare("UPDATE stable_projection_writes SET state='VERIFIED' WHERE operation_token=?").run(claim_token);
  await assertReleaseBObservation(p, 'PROVIDER_HISTORY_UNPROVEN', reserved.receipt);

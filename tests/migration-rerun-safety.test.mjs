@@ -21,7 +21,8 @@ const SCOPED_ROUND_MIGRATION='0069_issue348_scoped_round_results.sql';
 const ROUND_OPEN_MIGRATION='0070_issue348_scoped_round_open.sql';
 const ROUND_LEGACY_FENCE_MIGRATION='0071_issue348_scoped_round_legacy_fence.sql';
 const ROUND_RETIREMENT_MIGRATION='0072_issue348_scoped_round_retirement.sql';
-const RELEASE_ROUND_MIGRATIONS=[SCOPED_ROUND_MIGRATION,ROUND_OPEN_MIGRATION,ROUND_LEGACY_FENCE_MIGRATION,ROUND_RETIREMENT_MIGRATION];
+const ROUND_B_RESERVATION_MIGRATION='0073_issue348_release_b_reservation.sql';
+const RELEASE_ROUND_MIGRATIONS=[SCOPED_ROUND_MIGRATION,ROUND_OPEN_MIGRATION,ROUND_LEGACY_FENCE_MIGRATION,ROUND_RETIREMENT_MIGRATION,ROUND_B_RESERVATION_MIGRATION];
 const baselineNames=names.filter(n=>Number(n.slice(0,4))<=61);
 const read=n=>readFileSync(urls.get(n),'utf8');
 // Pinned from main b9c3e00 (before this change) so CI needs no git history:
@@ -149,14 +150,19 @@ test('the scoped round migrations are additive and retry-safe on existing releas
   assert.deepEqual(audit.all(),rows);
   assert.equal(db.prepare('SELECT verified FROM serial_pilot_release_round_open_fenced').get().verified,1);
   db.exec(read(ROUND_RETIREMENT_MIGRATION));
-  const final=schema(db);
-  assert.deepEqual(final.filter(entry=>current.some(before=>before.name===entry.name) &&
+  const retirement=schema(db);
+  assert.deepEqual(retirement.filter(entry=>current.some(before=>before.name===entry.name) &&
     entry.name!=='serial_pilot_release_receipt_insert'),current.filter(entry=>entry.name!=='serial_pilot_release_receipt_insert'));
   assert.equal(db.prepare('SELECT verified FROM serial_pilot_release_round_retirement_integrity').get().verified,1);
+  db.exec(read(ROUND_B_RESERVATION_MIGRATION));
+  const final=schema(db);
+  assert.deepEqual(final.filter(entry=>retirement.some(before=>before.name===entry.name)),retirement);
+  assert.equal(db.prepare('SELECT verified FROM serial_pilot_release_b_integrity').get().verified,1);
   db.exec(read(SCOPED_ROUND_MIGRATION));
   db.exec(read(ROUND_OPEN_MIGRATION));
   db.exec(read(ROUND_LEGACY_FENCE_MIGRATION));
   db.exec(read(ROUND_RETIREMENT_MIGRATION));
+  db.exec(read(ROUND_B_RESERVATION_MIGRATION));
   assert.deepEqual(schema(db),final);
   assert.deepEqual(audit.all(),rows);
   assert.equal(db.prepare('PRAGMA integrity_check').get().integrity_check,'ok');

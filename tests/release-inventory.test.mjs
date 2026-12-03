@@ -11,9 +11,10 @@ const scopedRounds='0069_issue348_scoped_round_results.sql';
 const roundOpen='0070_issue348_scoped_round_open.sql';
 const legacyFence='0071_issue348_scoped_round_legacy_fence.sql';
 const retirement='0072_issue348_scoped_round_retirement.sql';
-const expectedTail=[historicalAudit,scopedRounds,roundOpen,legacyFence,retirement];
+const reservation='0073_issue348_release_b_reservation.sql';
+const expectedTail=[historicalAudit,scopedRounds,roundOpen,legacyFence,retirement,reservation];
 
-test('release inventory ends at scoped retirement and excludes all serial drafts',()=>{
+test('release inventory ends at scoped B reservation and excludes all serial drafts',()=>{
   const local=localMigrations();
   const drafts=migrationFiles({draft:true}).filter(file=>file.url.pathname.includes('/migrations-draft/'));
   assert.deepEqual(local.slice(-expectedTail.length),expectedTail);

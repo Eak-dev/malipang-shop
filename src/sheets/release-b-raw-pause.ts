@@ -97,22 +97,21 @@ export async function transitionReleaseBRawPause(env: PauseEnv, job: SheetsSyncJ
       const allow=async ()=>stable() && (await db.prepare(`SELECT 1 AS ok ${authority} AND ${predicate}`)
         .bind(...pins,...parameters).first<{ok:number}>())?.ok===1 && stable();
       const policy={kind:'continuous-expense',budget,oauthLease:oauth,authorizeRead:allow,authorizeOnceWithOAuthLease:true,exactRanges:true} as const;
-      const exactNotice=()=>stableNoticeStyleFingerprint(env,scope.origin_notice_identity,status,stamp,
-        budget,true,scope.notice_sheet_id,allow,oauth);
-      const properties=()=>withProviderReadAuthority(env,policy,approved=>getSpreadsheetSheetProperties(env,approved));
       const tabs=[
-        [scope.notice_sheet_id,scope.notice_sheet_name],[scope.daily_sheet_id,scope.daily_sheet_name],
-        [scope.raw_sheet_id,scope.raw_sheet_name],[scope.detail_sheet_id,scope.detail_sheet_name],
+        {sheetId:scope.notice_sheet_id,title:scope.notice_sheet_name,ledger:false},
+        {sheetId:scope.daily_sheet_id,title:scope.daily_sheet_name,ledger:false},
+        {sheetId:scope.raw_sheet_id,title:scope.raw_sheet_name,ledger:true},
+        {sheetId:scope.detail_sheet_id,title:scope.detail_sheet_name,ledger:true},
       ] as const;
-      const matches=(sheets:Awaited<ReturnType<typeof properties>>)=>tabs.every(([id,title],index)=>
-        sheets.filter(sheet=>sheet.sheetId===id || sheet.title===title).length===1 &&
-        sheets.some(sheet=>sheet.sheetId===id && sheet.title===title &&
-          (index<2 || sheet.columnCount===26 && sheet.rowCount>=2 && sheet.rowCount<=5000)));
+      const exactNotice=()=>stableNoticeStyleFingerprint(env,scope.origin_notice_identity,status,stamp,
+        budget,true,scope.notice_sheet_id,allow,oauth,tabs);
       if (await exactNotice()!==scope.notice_style_digest) return false;
-      const before=await properties();
-      if (!matches(before)) return false;
-      await verifyInstalledReportFormulas(env,before,policy);
-      return matches(await properties()) && await exactNotice()===scope.notice_style_digest && stable();
+      const properties=await withProviderReadAuthority(env,policy,approved=>getSpreadsheetSheetProperties(env,approved));
+      if (!tabs.every(({sheetId,title,ledger})=>properties.filter(sheet=>sheet.sheetId===sheetId || sheet.title===title).length===1 &&
+        properties.some(sheet=>sheet.sheetId===sheetId && sheet.title===title &&
+          (!ledger || sheet.columnCount===26 && sheet.rowCount>=2 && sheet.rowCount<=5000)))) return false;
+      await verifyInstalledReportFormulas(env,properties,policy);
+      return await exactNotice()===scope.notice_style_digest && stable();
     };
 
     if (mode==='OBSERVE' && existing?.dispatch_token) {

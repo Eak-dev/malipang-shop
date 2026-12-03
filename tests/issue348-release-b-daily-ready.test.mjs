@@ -808,7 +808,7 @@ async function setupRawPause(t,{workerd=false,mode='ACK'}={}) {
     read("SELECT * FROM stable_sheet_pacing WHERE spreadsheet_id='book'"),
   ]);
   const before=await state();
-  let pair=[h.ready.ready_status,h.ready.ready_stamp],posts=0,tabChanged=false,latePair=null,afterReport;
+  let pair=[h.ready.ready_status,h.ready.ready_stamp],posts=0,tabChanged=false,latePair=null,afterReport,finalTargetDrift;
   const stampReady=pair[1];
   const noticeIdentity=['pause-status','pause-time'];
   t.mock.method(globalThis,'fetch',async (input,init)=>{
@@ -834,10 +834,13 @@ async function setupRawPause(t,{workerd=false,mode='ACK'}={}) {
       return Response.json({spreadsheetId:'book',valueRanges:[{range:'report!A1:A1',majorDimension:'ROWS',values:[['=SUM(1,2)']]}]});
     }
     assert.equal(url.pathname,'/v4/spreadsheets/book');
-    const tabs=['old','draft',tabChanged?'wrong':'raw_new','detail_new','report'].map((title,index)=>({
+    const titles=[h.env.SHEET_EXPENSE_DAILY,h.env.CONTINUOUS_DAILY_SHEET,
+      tabChanged?'wrong':h.env.CONTINUOUS_RAW_SHEET,h.env.CONTINUOUS_DETAIL_SHEET,'report'];
+    const tabs=titles.map((title,index)=>({
       properties:{title,sheetId:index+1,gridProperties:{rowCount:20,columnCount:index>=2?26:29,frozenRowCount:2}},
     }));
     const ranged=url.searchParams.has('ranges');
+    if (!ranged && url.searchParams.get('fields').includes('namedRanges(')) finalTargetDrift?.(tabs);
     const sheet={...tabs[0],data:pair.map((value,index)=>({startColumn:index+1,
       rowData:[{values:[{userEnteredValue:{stringValue:value}}]}]}))};
     return Response.json({spreadsheetId:'book',sheets:ranged?[sheet]:tabs,namedRanges:['MLP_DAILY_STATUS','MLP_DAILY_STATUS_TIME']
@@ -853,6 +856,7 @@ async function setupRawPause(t,{workerd=false,mode='ACK'}={}) {
   return {...h,env:h.env,db,admitted,before,read,state,grant,writer,reader,observeGrant,posts:()=>posts,
     driftNotice:()=>{latePair=[pair[0],stampReady]},afterReport:callback=>{afterReport=callback},
     driftTarget:()=>{tabChanged=true},
+    driftTargetInNotice:change=>{finalTargetDrift=change},
     run:(mode,digest=mode==='DISPATCH'?writer:reader)=>transitionReleaseBRawPause(h.env,job,select(digest),mode)};
 }
 
@@ -884,6 +888,30 @@ test('release B RAW PAUSE retains the lease and prevents replay when PAUSE is pa
     if (mode==='LATE') h.driftNotice();
     await h.observeGrant();
     assert.deepEqual(await h.run('OBSERVE'),{outcome:'RECONCILE'});
+    assert.equal(await h.read('SELECT * FROM serial_pilot_release_b_raw_pause_results'),null);
+    assert.deepEqual(await h.state(),h.before);
+  });
+});
+
+test('release B RAW PAUSE rejects target drift revealed only by the final notice structure',async t=>{
+  for (const mode of ['DISPATCH','OBSERVE','grid']) await t.test(mode,async t=>{
+    const h=await setupRawPause(t);
+    if (mode==='OBSERVE') {
+      assert.deepEqual(await h.run('DISPATCH'),{outcome:'RECONCILE'});
+      assert.equal(h.posts(),1);
+      await h.observeGrant();
+    }
+    let driftReads=0;
+    h.afterReport(()=>h.driftTargetInNotice(tabs=>{
+      driftReads++;
+      if (mode==='grid') tabs[3].properties.gridProperties.columnCount=27;
+      else tabs[2].properties.title='renamed-raw';
+    }));
+    const outcome=await h.run(mode==='grid'?'DISPATCH':mode);
+    assert.equal(driftReads,1);
+    assert.deepEqual(outcome,{outcome:'RECONCILE'});
+    assert.equal(h.posts(),mode==='OBSERVE'?1:0);
+    assert.equal(!!await h.read('SELECT dispatch_token FROM serial_pilot_release_b_raw_pause_spends'),mode==='OBSERVE');
     assert.equal(await h.read('SELECT * FROM serial_pilot_release_b_raw_pause_results'),null);
     assert.deepEqual(await h.state(),h.before);
   });

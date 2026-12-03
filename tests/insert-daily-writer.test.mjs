@@ -1992,6 +1992,82 @@ function seedPilotCutoverPrerequisites(sqlite){
   UPDATE continuous_canary_operator SET state='CONFIRMING';UPDATE continuous_canary_operator SET state='CONFIRMED';UPDATE continuous_canary_operator SET state='ARMED_CONFIRM';
   UPDATE continuous_canary_operator SET state='DUPLICATE_ARMED',duplicate_epoch_id='duplicate_epoch';UPDATE continuous_canary_operator SET state='DUPLICATE_SEEN';UPDATE continuous_canary_operator SET state='DUPLICATE_VERIFIED';UPDATE continuous_canary_operator SET state='UNDOING';UPDATE continuous_canary_operator SET state='UNDONE';UPDATE continuous_canary_operator SET state='ARMED_UNDO';UPDATE continuous_canary_operator SET state='VERIFIED';`);
 }
+
+test('a new release round retains the exact held incident and ordered eligible jobs after a lost open reply', async t => {
+ const jobId='sync_30303030-3030-4030-8030-303030303030';
+ const roundId='40404040-4040-4040-8040-404040404040';
+ const version='50505050-5050-4050-8050-505050505050';
+ const token='synthetic-admin-token'.repeat(2);
+ const h=await failedDailyProbeFixture('รายวันต่อเนื่อง_แบบร่าง',jobId);
+ t.after(()=>h.close());
+ Object.assign(h.env,{ADMIN_TOKEN:token,CF_VERSION_METADATA:{id:version},ISSUE348_ROUND_OPEN_ENABLED:'true'});
+ const {stableExpensePreimageDigest}=require('../dist/sheets/stable-expense-preimage.js');
+ const row=h.sqlite.prepare(DAILY_FAILED_INCIDENT_EVIDENCE_SQL).get('book');
+ const preimageDigest=await stableExpensePreimageDigest(h.formula()[row.target_row-1],row.before_columns);
+ h.sqlite.prepare("UPDATE stable_projection_writes SET state='VERIFIED' WHERE operation_token=?").run(h.claim);
+ h.sqlite.prepare(`INSERT INTO stable_expense_projection_preimages
+  (spreadsheet_id,entity_id,projection,sheet_id,sheet_name,source_version,source_digest,preimage_width,preimage_digest,created_at)
+  VALUES ('book',?,'DAILY',?,?,?,?,?,?, 'now')`).run(row.entity_id,row.sheet_id,row.sheet_name,row.source_version,row.source_digest,row.before_columns,preimageDigest);
+ h.sqlite.prepare(`INSERT INTO admin_audit(id,action,entity_key,reason,before_json,after_json,created_at)
+  VALUES('previous-pilot','ISSUE296_PAUSED_NOTICE_HANDOVER','previous-job','old','{}','{}','now')`).run();
+ const fingerprint=await failedDailyIncidentFingerprint(row);
+ const {handleAdmin}=require('../dist/admin/handler.js');
+ const request={action:'OPEN_SCOPED_ROUND',roundId,fingerprint,preimageDigest,jobs:[jobId]};
+ const call=(body=request)=>handleAdmin(new Request('https://example.invalid/admin/stable-sync/serial-round-recovery',{
+  method:'POST',headers:{authorization:'Bearer '+token,'x-malipang-expected-worker-version':h.env.CF_VERSION_METADATA.id},body:JSON.stringify(body),
+ }),h.env,{});
+ h.env.ISSUE348_ROUND_OPEN_ENABLED='false';
+ assert.equal((await call()).status,404);
+ h.env.ISSUE348_ROUND_OPEN_ENABLED='true';
+ assert.equal((await call({...request,jobs:[jobId,jobId]})).status,400);
+ assert.equal((await call({...request,preimageDigest:'f'.repeat(64)})).status,409);
+ assert.equal((await call({...request,jobs:[]})).status,409);
+ const previouslyFailed='sync_20202020-2020-4020-8020-202020202020';
+ h.sqlite.exec(`INSERT INTO expense_events
+   (expense_id,message_id,line_user_id,description,amount_satang,payment_key,source_wallet,category,transaction_date,status,created_at,version)
+   SELECT 'exp_prior_failure','msg_prior_failure',line_user_id,description,amount_satang,payment_key,source_wallet,category,transaction_date,
+     'CONFIRMED','now',1 FROM expense_events WHERE expense_id='exp_pilot';
+   INSERT INTO failed_jobs(id,queue_name,trace_id,job_key,payload_json,error,status,attempt_count,created_at,updated_at)
+   VALUES('prior-failure','malipang-jobs','prior','EXPENSE:exp_prior_failure:1','{}','prior terminal failure','RESOLVED',1,'now','now')`);
+ h.sqlite.prepare(`INSERT INTO sync_jobs(job_id,entity_type,entity_key,entity_version,trace_id,status,updated_at)
+  VALUES(?,'EXPENSE','exp_prior_failure',1,'prior','PENDING','earlier')`).run(previouslyFailed);
+ const refreshed=h.sqlite.prepare(DAILY_FAILED_INCIDENT_EVIDENCE_SQL).get('book');
+ request.fingerprint=await failedDailyIncidentFingerprint(refreshed);
+ assert.equal((await call({...request,jobs:[previouslyFailed,jobId]})).status,409);
+ assert.equal(h.sqlite.prepare('SELECT count(*) n FROM serial_pilot_rounds').get().n,0);
+ const ordinalGuard=h.DB.batch;
+ let committed=0;
+ h.DB.batch=async function(statements){
+  if(statements.some(statement=>statement.sql.includes('serial_pilot_release_round_open_receipts'))){
+   this.failAfterCommit=++committed===1;
+   try{return await ordinalGuard.call(this,statements);}
+   finally{this.failAfterCommit=false;}
+  }
+  return ordinalGuard.call(this,statements);
+ };
+ const opened=await call();
+ assert.equal(opened.status,200);
+ const first=await opened.json();
+ assert.equal(first.outcome,'OPEN');
+ assert.equal(first.selected,1);
+ const conflict='60606060-6060-4060-8060-606060606060';
+ assert.equal((await call({...request,roundId:conflict})).status,409);
+ h.sqlite.prepare("UPDATE sync_jobs SET next_attempt_at='2099-01-01T00:00:00.000Z' WHERE job_id=?").run(jobId);
+ assert.deepEqual(await (await call()).json(),first);
+ const replacement='70707070-7070-4070-8070-707070707070';
+ h.env.CF_VERSION_METADATA={id:replacement};
+ assert.deepEqual(await (await call()).json(),{...first,servedVersion:replacement});
+ assert.equal(committed,2);
+ assert.deepEqual(h.sqlite.prepare('SELECT opened_by_version FROM serial_pilot_release_round_open_receipts').all().map(row=>row.opened_by_version),[version]);
+ assert.equal(h.sqlite.prepare('SELECT job_id FROM serial_pilot_round_items').get().job_id,jobId);
+ assert.equal(h.sqlite.prepare("SELECT status FROM sync_jobs WHERE job_id=?").get(jobId).status,'PENDING');
+ assert.equal(h.sqlite.prepare('SELECT operation_token FROM stable_workbook_claims').get().operation_token,h.claim);
+ assert.equal(h.sqlite.prepare("SELECT action FROM admin_audit WHERE id='previous-pilot'").get().action,'ISSUE296_PAUSED_NOTICE_HANDOVER');
+ assert.equal(h.writes(),1);
+ h.sqlite.exec('DROP TRIGGER serial_pilot_release_open_receipt_no_update');
+ assert.equal((await call()).status,409);
+ assert.equal(h.sqlite.prepare('SELECT count(*) n FROM serial_pilot_release_round_open_receipts').get().n,1);
+});
 test('failed-hold provider probe is read-only and rejects changed failed row',async()=>{const h=await failedDailyProbeFixture(),oldStyle=notice.stableNoticeStyleFingerprint;try{
  h.formula().push(Array(29).fill(null));h.effective().push(Array(29).fill(null));
  const row=h.sqlite.prepare(DAILY_FAILED_INCIDENT_EVIDENCE_SQL).get('book'),hash=await failedDailyIncidentFingerprint(row);notice.stableNoticeStyleFingerprint=async()=> 'a'.repeat(64);

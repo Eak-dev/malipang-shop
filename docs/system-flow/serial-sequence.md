@@ -243,9 +243,16 @@ sequenceDiagram
     participant O as ผู้ดูแล
     participant W as Admin API ของ Worker
     participant D as D1
+    O->>W: OPEN_SCOPED_ROUND ด้วยหลักฐาน A และชุดงานเรียงลำดับ
+    W->>D: ทวน claim, preimage และสมาชิกในธุรกรรมเดียว
+    D-->>O: ใบรับเปิดรอบ พร้อมคง claim ของ A
+    opt คำตอบเปิดรอบขาด
+        O->>W: ส่งคำขอเปิดเดิมและ roundId เดิม
+        W-->>O: ใบรับเดิม
+    end
     O->>W: CLOSE_ROUND ตรึงรุ่น Worker, roundId, fingerprint
     W->>D: ตรวจสมุดและ scope ของรอบที่เปิด
-    alt สมาชิกอยู่ใน REVIEW และไม่มี lease, claim หรือใบจองที่เกี่ยวข้อง
+    alt สมุดไม่มี claim ค้าง และสมาชิก REVIEW ไม่มี lease หรือใบจองที่เกี่ยวข้อง
         W->>D: บันทึก RECONCILE และปิดรอบในธุรกรรมเดียว
         D-->>W: CLOSED และกั้นการจองที่ตรงกับรอบ
         W-->>O: ผลที่บันทึกไว้
@@ -259,7 +266,7 @@ sequenceDiagram
     end
 ```
 
-`ISSUE348_ROUND_READ_ENABLED` และ `ISSUE348_ROUND_CLOSE_ENABLED` เริ่มต้นปิดและควบคุมคนละคำสั่ง ชุดแรกบันทึกเฉพาะผล `RECONCILE` หรือปิดชุดว่าง งานที่มี claim หรือใบจองต้องผ่านการตรวจหลักฐานของเส้นทางนั้นก่อนปิดรอบ การอนุมัติปล่อยจริงอ้าง SHA และหลักฐานใน Production Change
+`ISSUE348_ROUND_OPEN_ENABLED`, `ISSUE348_ROUND_READ_ENABLED` และ `ISSUE348_ROUND_CLOSE_ENABLED` เริ่มต้นปิดและควบคุมคนละคำสั่ง ใบรับเปิดรอบคง claim ของ A ไว้ ขั้นปิดผลส่วนนี้บันทึก `RECONCILE` หรือปิดชุดว่าง งานที่มี claim หรือใบจองต้องผ่านการตรวจหลักฐานของเส้นทางนั้นก่อนปิดรอบ การอนุมัติปล่อยจริงอ้าง SHA และหลักฐานใน Production Change
 
 ## 7. กู้ DAILY ย้อนหลังแล้วจอง B หนึ่งรายการ
 

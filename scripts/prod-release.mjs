@@ -216,9 +216,10 @@ function verifyHeldRawState(run,activation){
 }
 
 function verifyActivationLedger(applied,local,activation){
-  const historicalAudit='0068_issue296_historical_daily_audit.sql';
-  const scopedRounds='0069_issue348_scoped_round_results.sql';
-  const approvedHead=local.at(-1)===historicalAudit||(local.at(-2)===historicalAudit&&local.at(-1)===scopedRounds);
+  const approvedTail=['0068_issue296_historical_daily_audit.sql','0069_issue348_scoped_round_results.sql',
+    '0070_issue348_scoped_round_open.sql'];
+  const start=local.indexOf(approvedTail[0]);
+  const approvedHead=start>=0&&local.slice(start).every((name,i)=>name===approvedTail[i]);
   if(!approvedHead||applied.length!==local.length||
      applied.some((name,i)=>name!==local[i]))stop(activationError(activation,'LEDGER_MISMATCH'));
 }

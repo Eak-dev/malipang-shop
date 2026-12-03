@@ -1,4 +1,5 @@
 import type {Env} from '../types';
+import {normalExpensePreparedWorkbookSql,normalExpenseNoPriorWorkSql,unwrittenExpenseSql} from '../sheets/normal-expense-admission-sql';
 
 // Bookkeeping only: callers must independently prove every outcome. These
 // records never grant permission to write Sheets or reserve a successor.
@@ -16,7 +17,7 @@ const maxItems=100;
 const categories=new Set(['VERIFIED','PARKED','RECONCILE','NOT_STARTED']);
 const guard=(db:Env['DB'])=>db.prepare("SELECT CASE WHEN changes()=1 THEN 1 ELSE json_extract('invalid','$') END AS ok");
 /** Guard the exact ordered candidate set at the transaction boundary. */
-export function serialSelectionGuard(db:Env['DB'],book:string,jobs:string[]){
+function guardSelection(db:Env['DB'],book:string,jobs:string[],releaseEligibility:string){
  return db.prepare(`SELECT CASE WHEN (SELECT json_group_array(job_id) FROM (
   SELECT j.job_id FROM sync_jobs j JOIN expense_events e ON j.entity_type='EXPENSE' AND j.entity_key=e.expense_id AND j.entity_version=e.version
   JOIN continuous_daily_post_cutover_expenses p ON p.expense_id=e.expense_id AND p.spreadsheet_id=?
@@ -25,7 +26,16 @@ export function serialSelectionGuard(db:Env['DB'],book:string,jobs:string[]){
    AND (j.next_attempt_at IS NULL OR j.next_attempt_at<=strftime('%Y-%m-%dT%H:%M:%fZ','now'))
    AND e.status='CONFIRMED' AND e.version=1 AND substr(e.transaction_date,1,7)=strftime('%Y-%m','now','+7 hours')
    AND length(e.transaction_date)=10 AND date(e.transaction_date,'+0 days')=e.transaction_date
+   ${releaseEligibility}
   ORDER BY j.updated_at,j.entity_key))=? THEN 1 ELSE json_extract('invalid','$') END AS ok`).bind(book,JSON.stringify(jobs));
+}
+
+export function serialSelectionGuard(db:Env['DB'],book:string,jobs:string[]){
+ return guardSelection(db,book,jobs,'');
+}
+
+export function releaseSerialSelectionGuard(db:Env['DB'],book:string,jobs:string[]){
+ return guardSelection(db,book,jobs,`AND ${normalExpensePreparedWorkbookSql} AND ${normalExpenseNoPriorWorkSql} AND ${unwrittenExpenseSql}`);
 }
 async function snapshot(db:Env['DB'],roundId:string){
  const [r,i,o,b,v]=await Promise.all([

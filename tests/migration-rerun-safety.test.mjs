@@ -20,6 +20,8 @@ const HISTORICAL_AUDIT_MIGRATION='0068_issue296_historical_daily_audit.sql';
 const SCOPED_ROUND_MIGRATION='0069_issue348_scoped_round_results.sql';
 const ROUND_OPEN_MIGRATION='0070_issue348_scoped_round_open.sql';
 const ROUND_LEGACY_FENCE_MIGRATION='0071_issue348_scoped_round_legacy_fence.sql';
+const ROUND_RETIREMENT_MIGRATION='0072_issue348_scoped_round_retirement.sql';
+const RELEASE_ROUND_MIGRATIONS=[SCOPED_ROUND_MIGRATION,ROUND_OPEN_MIGRATION,ROUND_LEGACY_FENCE_MIGRATION,ROUND_RETIREMENT_MIGRATION];
 const baselineNames=names.filter(n=>Number(n.slice(0,4))<=61);
 const read=n=>readFileSync(urls.get(n),'utf8');
 // Pinned from main b9c3e00 (before this change) so CI needs no git history:
@@ -82,13 +84,13 @@ test('the forward-fix keeps missing columns and refuses unsupported or incomplet
 test('issue296 incident migrations are append-only and preserve trigger names on rerun',()=>{
  const incident=[INCIDENT_MIGRATION,CANARY_INCIDENT_MIGRATION,NOTICE_PREFIX_MIGRATION,COMPLETED_CANARY_MIGRATION,SCOPED_HOLD_MIGRATION,MONTHLY_REPORT_MIGRATION,HISTORICAL_AUDIT_MIGRATION];
  assert.deepEqual(names.slice(baselineNames.length,baselineNames.length+incident.length),incident);
- const scoped=[SCOPED_ROUND_MIGRATION,ROUND_OPEN_MIGRATION,ROUND_LEGACY_FENCE_MIGRATION];
+ const scoped=RELEASE_ROUND_MIGRATIONS;
  const offset=baselineNames.length+incident.length;
  assert.deepEqual(names.slice(offset,offset+scoped.length),scoped);
  assert.deepEqual(names.slice(offset+scoped.length).map(n=>Number(n.slice(0,4))),Array.from({length:12},(_,i)=>68+i));
  // Release and draft files may share a number; Wrangler sees only the release directory.
  const sql=dir=>readdirSync(dir).filter(n=>n.endsWith('.sql')).sort();
- assert.deepEqual(sql(RELEASE_DIR).slice(-4),[HISTORICAL_AUDIT_MIGRATION,...scoped]);
+ assert.deepEqual(sql(RELEASE_DIR).slice(-(1+scoped.length)),[HISTORICAL_AUDIT_MIGRATION,...scoped]);
  assert.deepEqual(sql(DRAFT_DIR).map(n=>Number(n.slice(0,4))),Array.from({length:12},(_,i)=>68+i));
  const db=build(read);
  assert.equal(db.prepare("SELECT count(*) n FROM sqlite_master WHERE type='trigger' AND tbl_name='continuous_cutover_operator'").get().n,4);
@@ -146,10 +148,16 @@ test('the scoped round migrations are additive and retry-safe on existing releas
   assert.deepEqual(current.filter(entry=>openSchema.some(before=>before.name===entry.name)),openSchema);
   assert.deepEqual(audit.all(),rows);
   assert.equal(db.prepare('SELECT verified FROM serial_pilot_release_round_open_fenced').get().verified,1);
+  db.exec(read(ROUND_RETIREMENT_MIGRATION));
+  const final=schema(db);
+  assert.deepEqual(final.filter(entry=>current.some(before=>before.name===entry.name) &&
+    entry.name!=='serial_pilot_release_receipt_insert'),current.filter(entry=>entry.name!=='serial_pilot_release_receipt_insert'));
+  assert.equal(db.prepare('SELECT verified FROM serial_pilot_release_round_retirement_integrity').get().verified,1);
   db.exec(read(SCOPED_ROUND_MIGRATION));
   db.exec(read(ROUND_OPEN_MIGRATION));
   db.exec(read(ROUND_LEGACY_FENCE_MIGRATION));
-  assert.deepEqual(schema(db),current);
+  db.exec(read(ROUND_RETIREMENT_MIGRATION));
+  assert.deepEqual(schema(db),final);
   assert.deepEqual(audit.all(),rows);
   assert.equal(db.prepare('PRAGMA integrity_check').get().integrity_check,'ok');
   assert.deepEqual(db.prepare('PRAGMA foreign_key_check').all(),[]);

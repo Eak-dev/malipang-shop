@@ -238,6 +238,8 @@ sequenceDiagram
 
 ### อ่านและปิดผลที่ต้องกระทบยอดใน release schema
 
+การเปิด เก็บรอบเดิม และเปิดรอบถัดไปในขั้นนี้ใช้ฐานข้อมูลที่ติดตั้งเฉพาะ release schema
+
 ```mermaid
 sequenceDiagram
     participant O as ผู้ดูแล
@@ -252,6 +254,17 @@ sequenceDiagram
     opt คำตอบเปิดรอบขาด
         O->>W: ส่งคำขอเปิดเดิมและ roundId เดิม
         W-->>O: ใบรับเดิม
+    end
+    opt เปลี่ยนชุดงานก่อนจอง โดยตรวจได้ว่า A ยังถือ claim เดิม
+        O->>W: RETIRE_SCOPED_ROUND ด้วย roundId และ fingerprint ของรอบเดิม
+        W->>D: ตรวจหลักฐาน A และยืนยันว่ารอบยังไม่มีใบจองหรือ lease
+        D-->>O: ผนึก RECONCILE พร้อมเก็บ claim ของ A และกันช่องทางเดิม
+        alt D1 พบ Undo ของ A ตรงกับรุ่นที่ถูกแทน
+            D-->>O: เก็บผลรอบเดิมและคง claim ของ A ให้กระทบยอด
+        else A ยังยืนยันได้
+            O->>W: REOPEN_SCOPED_ROUND ระบุรอบต้นทาง หลักฐานปัจจุบัน และชุดงานใหม่
+            W->>D: เก็บใบรับรอบถัดไปได้หนึ่งรอบต่อรอบต้นทาง
+        end
     end
     O->>W: CLOSE_ROUND ตรึงรุ่น Worker, roundId, fingerprint
     W->>D: ตรวจสมุดและ scope ของรอบที่เปิด

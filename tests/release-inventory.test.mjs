@@ -10,24 +10,24 @@ const historicalAudit='0068_issue296_historical_daily_audit.sql';
 const scopedRounds='0069_issue348_scoped_round_results.sql';
 const roundOpen='0070_issue348_scoped_round_open.sql';
 const legacyFence='0071_issue348_scoped_round_legacy_fence.sql';
+const retirement='0072_issue348_scoped_round_retirement.sql';
+const expectedTail=[historicalAudit,scopedRounds,roundOpen,legacyFence,retirement];
 
-test('release inventory ends at the scoped round open fence and excludes all serial drafts',()=>{
+test('release inventory ends at scoped retirement and excludes all serial drafts',()=>{
   const local=localMigrations();
   const drafts=migrationFiles({draft:true}).filter(file=>file.url.pathname.includes('/migrations-draft/'));
-  assert.deepEqual(local.slice(-4),[historicalAudit,scopedRounds,roundOpen,legacyFence]);
+  assert.deepEqual(local.slice(-expectedTail.length),expectedTail);
   assert.ok(drafts.every(file=>!local.includes(file.name)));
   assert.ok(drafts.some(file=>file.name==='0068_serial_round_evidence.sql'));
   const config=readFileSync(new URL('../wrangler.jsonc',import.meta.url),'utf8');
   assert.match(config,/"migrations_dir":\s*"migrations"/,'wrangler applies migrations/ only');
 });
 
-test('the release ledger requires historical audit, scoped round results, open and fence in order',()=>{
+test('the release ledger requires historical audit and all scoped round migrations in order',()=>{
   const local=localMigrations();
   assert.deepEqual(pendingMigrations(local.slice(),local),[]);
-  assert.deepEqual(pendingMigrations(local.slice(0,-1),local),[legacyFence]);
-  assert.deepEqual(pendingMigrations(local.slice(0,-2),local),[roundOpen,legacyFence]);
-  assert.deepEqual(pendingMigrations(local.slice(0,-3),local),[scopedRounds,roundOpen,legacyFence]);
-  assert.deepEqual(pendingMigrations(local.slice(0,-4),local),[historicalAudit,scopedRounds,roundOpen,legacyFence]);
+  for(let count=1;count<=expectedTail.length;count++)
+    assert.deepEqual(pendingMigrations(local.slice(0,-count),local),expectedTail.slice(-count));
 });
 
 test('the default test schema applies canonical release files before the twelve serial drafts',()=>{

@@ -33,9 +33,9 @@ const simulatedReadiness=require('../dist/sheets/continuous-notice-readiness.js'
 simulatedReadiness.noticeReadinessFingerprint=async()=> 'f'.repeat(64);
 simulatedReadiness.noticeReadinessReady=async()=>true;
 simulatedReadiness.noticeReadinessSql='(? IS NOT NULL AND ? IS NOT NULL AND ? IS NOT NULL AND ? IS NOT NULL)';
-async function fixture(preCutover=false,createAdmission=true,claim='claim',includeItem=false,dailySheet='draft',postingDate='2026-11-15',includePreCutoverUndo=false,{includeLegacyNeighbor=false,ledgerRows=6,itemCount=1}={}){
+async function fixture(preCutover=false,createAdmission=true,claim='claim',includeItem=false,dailySheet='draft',postingDate='2026-11-15',includePreCutoverUndo=false,{includeLegacyNeighbor=false,ledgerRows=6,itemCount=1,draft}={}){
  const [year,month,day]=postingDate.split('-').map(Number);
- const h=expenseSqlite(),names=['getSheetGridInfo','getSpreadsheetSheetProperties','getSheetCellNumberFormats','batchGetSheetFormulaValues','batchGetSheetEffectiveSerialValues','batchUpdateSpreadsheetWithReply'],saved=Object.fromEntries(names.map(k=>[k,client[k]])),originalRoute=route.continuousDailyTarget,originalOwned=claimApi.stableWorkbookClaimOwned,originalCoverage=coverage.readLegacyDailyCoverage,prepare=h.DB.prepare,batch=h.DB.batch;
+ const h=expenseSqlite({draft}),names=['getSheetGridInfo','getSpreadsheetSheetProperties','getSheetCellNumberFormats','batchGetSheetFormulaValues','batchGetSheetEffectiveSerialValues','batchUpdateSpreadsheetWithReply'],saved=Object.fromEntries(names.map(k=>[k,client[k]])),originalRoute=route.continuousDailyTarget,originalOwned=claimApi.stableWorkbookClaimOwned,originalCoverage=coverage.readLegacyDailyCoverage,prepare=h.DB.prepare,batch=h.DB.batch;
  h.DB.prepare=function(sql){const stmt=prepare.call(this,sql),run=stmt.run,all=stmt.all;stmt.run=async function(){return{...await run.call(this),success:true};};stmt.all=async function(){return{...await all.call(this),success:true};};return stmt;};h.DB.batch=async function(stmts){return(await batch.call(this,stmts)).map(x=>({...x,success:true}));};
  Object.assign(h.env,{GOOGLE_SPREADSHEET_ID:'book',SHEET_EXPENSE_DAILY:'รายวัน',SHEET_EXPENSE_RAW:'V52_EXPENSE_RAW',SHEET_PURCHASE_DETAILS:'รายละเอียดการซื้อ',APP_ENV:'test',RUNTIME_MODE:'shadow',STABLE_PHASE1_ENABLED:'true',STABLE_CANCELLATION_PREIMAGE_ENABLED:'true',CONTINUOUS_DAILY_ENABLED:'true',CONTINUOUS_DAILY_SHEET:dailySheet,CONTINUOUS_DAILY_SHEET_ID:'2',CONTINUOUS_RAW_SHEET:'raw_new',CONTINUOUS_RAW_SHEET_ID:'3',CONTINUOUS_DETAIL_SHEET:'detail_new',CONTINUOUS_DETAIL_SHEET_ID:'4'});
  h.sqlite.exec("UPDATE stable_sync_cutover SET state='ACTIVE',activated_at='now'");h.sqlite.prepare("INSERT INTO stable_workbook_claims(spreadsheet_id,operation_token,state,created_at,updated_at) VALUES('book',?,'HELD','now','now')").run(claim);
@@ -1907,9 +1907,9 @@ test('failed-hold read-only proof selects exactly one pinned row and rejects all
 
  assert.equal(h.writes(),1);
  }finally{h.close();}}});
-async function failedDailyProbeFixture(dailySheet,pilotJobId){
+async function failedDailyProbeFixture(dailySheet,pilotJobId,draft){
  const pilotDate=pilotJobId?new Date(Date.now()+7*3600000).toISOString().slice(0,10):undefined;
- const h=await fixture(false,true,'claim-token-recovery',false,dailySheet,pilotDate);
+ const h=await fixture(false,true,'claim-token-recovery',false,dailySheet,pilotDate,false,{draft});
  try{
   h.setMode('timeout');await assert.rejects(h.run(),/synthetic lost response/);
   if(pilotJobId){
@@ -1998,7 +1998,7 @@ test('a new release round retains the exact held incident and ordered eligible j
  const roundId='40404040-4040-4040-8040-404040404040';
  const version='50505050-5050-4050-8050-505050505050';
  const token='synthetic-admin-token'.repeat(2);
- const h=await failedDailyProbeFixture('รายวันต่อเนื่อง_แบบร่าง',jobId);
+ const h=await failedDailyProbeFixture('รายวันต่อเนื่อง_แบบร่าง',jobId,false);
  t.after(()=>h.close());
  Object.assign(h.env,{ADMIN_TOKEN:token,CF_VERSION_METADATA:{id:version},ISSUE348_ROUND_OPEN_ENABLED:'true'});
  const {stableExpensePreimageDigest}=require('../dist/sheets/stable-expense-preimage.js');
@@ -2035,6 +2035,10 @@ test('a new release round retains the exact held incident and ordered eligible j
  request.fingerprint=await failedDailyIncidentFingerprint(refreshed);
  assert.equal((await call({...request,jobs:[previouslyFailed,jobId]})).status,409);
  assert.equal(h.sqlite.prepare('SELECT count(*) n FROM serial_pilot_rounds').get().n,0);
+ h.sqlite.exec('CREATE TABLE serial_pilot_round_fence_activation(singleton INTEGER PRIMARY KEY)');
+ assert.equal((await call()).status,409);
+ assert.equal(h.sqlite.prepare('SELECT count(*) n FROM serial_pilot_rounds').get().n,0);
+ h.sqlite.exec('DROP TABLE serial_pilot_round_fence_activation');
  const ordinalGuard=h.DB.batch;
  let committed=0;
  h.DB.batch=async function(statements){
@@ -2088,9 +2092,88 @@ test('a new release round retains the exact held incident and ordered eligible j
  h.sqlite.exec('DROP TRIGGER serial_pilot_release_open_legacy_root_fence');
  assert.equal((await call()).status,409);
  h.sqlite.exec(fence);
+ const receiptGuard=h.sqlite.prepare("SELECT sql FROM sqlite_schema WHERE type='trigger' AND name='serial_pilot_release_open_receipt_no_update'").get().sql;
  h.sqlite.exec('DROP TRIGGER serial_pilot_release_open_receipt_no_update');
  assert.equal((await call()).status,409);
  assert.equal(h.sqlite.prepare('SELECT count(*) n FROM serial_pilot_release_round_open_receipts').get().n,1);
+ h.sqlite.exec(receiptGuard);
+
+ const closeBody={action:'CLOSE_ROUND',roundId,fingerprint:request.fingerprint};
+ const retireBody={...closeBody,action:'RETIRE_SCOPED_ROUND'};
+ h.env.ISSUE348_ROUND_CLOSE_ENABLED='false';
+ assert.equal((await call(retireBody)).status,404);
+ h.env.ISSUE348_ROUND_CLOSE_ENABLED='true';
+ h.env.ISSUE348_ROUND_READ_ENABLED='true';
+ assert.equal((await call(closeBody)).status,409);
+ h.sqlite.exec("UPDATE expense_events SET description='new source revision before retirement' WHERE expense_id='exp_prior_failure'");
+ const originalClaim=h.sqlite.prepare('SELECT * FROM stable_workbook_claims').get();
+ const originalJobs=h.sqlite.prepare('SELECT * FROM sync_jobs ORDER BY job_id').all();
+ const currentBatch=h.DB.batch;
+ h.DB.batch=function(statements){
+  if(statements.some(statement=>statement.sql.includes('INSERT INTO serial_pilot_release_round_retirements'))){
+   h.sqlite.prepare("UPDATE sync_jobs SET status='PROCESSING',lease_token='late-lease',lease_until='2099-01-01T00:00:00.000Z' WHERE job_id=?").run(jobId);
+  }
+  return currentBatch.call(this,statements);
+ };
+ assert.equal((await call(retireBody)).status,409);
+ assert.equal(h.sqlite.prepare('SELECT count(*) AS n FROM serial_pilot_release_round_retirements').get().n,0);
+ assert.equal(h.sqlite.prepare('SELECT count(*) AS n FROM serial_pilot_round_results').get().n,0);
+ assert.deepEqual(h.sqlite.prepare('SELECT * FROM stable_workbook_claims').get(),originalClaim);
+ h.sqlite.prepare("UPDATE sync_jobs SET status='PENDING',lease_token=NULL,lease_until=NULL WHERE job_id=?").run(jobId);
+ const lostRecoveries=new Set();
+ h.DB.batch=async function(statements){
+  const receipt=['serial_pilot_release_round_retirements','serial_pilot_release_round_reopens'].find(table=>
+   statements.some(statement=>statement.sql.includes('INSERT INTO '+table)));
+  if(!receipt||lostRecoveries.has(receipt))return currentBatch.call(this,statements);
+  lostRecoveries.add(receipt);
+  this.failAfterCommit=true;
+  try{return await currentBatch.call(this,statements);}
+  finally{this.failAfterCommit=false;}
+ };
+ const retired=await call(retireBody);
+ assert.equal(retired.status,200);
+ const result=await retired.json();
+ assert.equal(result.outcome,'CLOSED');
+ assert.equal(result.retired,true);
+ assert.deepEqual(result.results,[{jobId,category:'RECONCILE',evidence:'UNVERIFIED',successorJobId:null}]);
+ assert.deepEqual(await (await call(retireBody)).json(),result);
+ assert.deepEqual(await (await call({...retireBody,action:'READ_ROUND_RESULT'})).json(),result);
+ assert.deepEqual(h.sqlite.prepare('SELECT * FROM stable_workbook_claims').get(),originalClaim);
+ assert.deepEqual(h.sqlite.prepare('SELECT * FROM sync_jobs ORDER BY job_id').all(),originalJobs);
+ assert.throws(()=>legacyRoot(),/release round owns original claim/);
+ h.sqlite.prepare('UPDATE sync_jobs SET next_attempt_at=NULL WHERE job_id=?').run(jobId);
+ const liveIncident=await failedDailyIncidentFingerprint(h.sqlite.prepare(DAILY_FAILED_INCIDENT_EVIDENCE_SQL).get('book'));
+ assert.notEqual(liveIncident,request.fingerprint);
+ const reopenedBody={action:'REOPEN_SCOPED_ROUND',roundId:conflict,previousRoundId:roundId,
+  fingerprint:liveIncident,preimageDigest,jobs:[jobId]};
+ assert.equal((await call({...reopenedBody,fingerprint:request.fingerprint})).status,409);
+ const reopened=await call(reopenedBody);
+ assert.equal(reopened.status,200);
+ const successor=await reopened.json();
+ assert.equal(successor.outcome,'OPEN');
+ assert.equal(successor.previousRoundId,roundId);
+ assert.deepEqual(await (await call(reopenedBody)).json(),successor);
+ assert.equal((await call({...reopenedBody,roundId:'80808080-8080-4080-8080-808080808080'})).status,409);
+ assert.equal(h.sqlite.prepare("SELECT count(*) AS n FROM serial_pilot_rounds WHERE state='OPEN'").get().n,1);
+ assert.deepEqual(h.sqlite.prepare('SELECT * FROM stable_workbook_claims').get(),originalClaim);
+ assert.throws(()=>legacyRoot({incident:liveIncident}),/release round owns original claim/);
+ assert.equal(lostRecoveries.size,2);
+ const {undoConfirmedExpense}=require('../dist/expense/undo.js');
+ const lineUserId=h.sqlite.prepare('SELECT line_user_id FROM expense_events WHERE expense_id=?').get(row.entity_id).line_user_id;
+ assert.equal(await undoConfirmedExpense(h.env,{expenseId:row.entity_id,lineUserId,traceId:row.trace_id,
+  actorEmployeeId:null,branchId:null},{auditId:'undo-scoped-origin',expectedVersion:1}),2);
+ const pendingUndo=h.sqlite.prepare('SELECT job_id,status,lease_token FROM sync_jobs WHERE entity_key=? AND entity_version=2').get(row.entity_id);
+ const successorRetire={action:'RETIRE_SCOPED_ROUND',roundId:conflict,fingerprint:liveIncident};
+ const retiredUndo=await call(successorRetire);
+ assert.equal(retiredUndo.status,200);
+ const terminalProof=await retiredUndo.json();
+ assert.equal(terminalProof.retired,true);
+ assert.equal(terminalProof.originSuperseded,true);
+ assert.deepEqual(await (await call(successorRetire)).json(),terminalProof);
+ assert.deepEqual(h.sqlite.prepare('SELECT job_id,status,lease_token FROM sync_jobs WHERE entity_key=? AND entity_version=2').get(row.entity_id),pendingUndo);
+ assert.deepEqual(h.sqlite.prepare('SELECT * FROM stable_workbook_claims').get(),originalClaim);
+ assert.equal((await call({...reopenedBody,previousRoundId:conflict,roundId:'80808080-8080-4080-8080-808080808080'})).status,409);
+ assert.equal(h.writes(),1);
 });
 test('failed-hold provider probe is read-only and rejects changed failed row',async()=>{const h=await failedDailyProbeFixture(),oldStyle=notice.stableNoticeStyleFingerprint;try{
  h.formula().push(Array(29).fill(null));h.effective().push(Array(29).fill(null));

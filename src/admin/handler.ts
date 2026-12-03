@@ -156,8 +156,10 @@ export async function handleAdmin(request:Request,env:Env,_ctx:ExecutionContext)
     if(request.method==='POST'&&url.pathname==='/admin/stable-sync/serial-round-recovery'&&
       (env.ISSUE348_ROUND_READ_ENABLED==='true'||env.ISSUE348_ROUND_CLOSE_ENABLED==='true'||env.ISSUE348_ROUND_OPEN_ENABLED==='true')){
       const body=await request.clone().json().catch(()=>null) as Record<string,unknown>|null;
-      if(body?.action==='OPEN_SCOPED_ROUND')return handleReleaseRoundOpen(env,body,served);
-      if(body&&(body.action==='READ_ROUND_RESULT'||body.action==='CLOSE_ROUND'))return handleReleaseRoundResult(env,body,served);
+      if(body&&(body.action==='OPEN_SCOPED_ROUND'||body.action==='REOPEN_SCOPED_ROUND'))
+        return handleReleaseRoundOpen(env,body,served);
+      if(body&&(body.action==='READ_ROUND_RESULT'||body.action==='CLOSE_ROUND'||body.action==='RETIRE_SCOPED_ROUND'))
+        return handleReleaseRoundResult(env,body,served);
     }
     if(request.method==='POST'&&url.pathname==='/admin/stable-sync/serial-round-recovery'&&env.CONTINUOUS_NORMAL_QUEUE_PILOT_ENABLED==='true'){
       const db=env.DB,book=env.GOOGLE_SPREADSHEET_ID,version=env.CF_VERSION_METADATA?.id,scope=dailyIncidentScope(env);

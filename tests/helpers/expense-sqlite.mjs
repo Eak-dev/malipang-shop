@@ -15,9 +15,9 @@ class Statement{
   }
   async run(){this.db.runs.push(this);return this.runSync();}
 }
-export function expenseSqlite(){
+export function expenseSqlite({draft}={}){
   const sqlite=new DatabaseSync(':memory:');sqlite.exec('PRAGMA foreign_keys=ON');
-  for(const {url} of migrationFiles())sqlite.exec(readFileSync(url,'utf8'));
+  for(const {url} of migrationFiles({draft}))sqlite.exec(readFileSync(url,'utf8'));
   const DB={sqlite,runs:[],batches:[],failAt:null,failAfterCommit:false,
     prepare(sql){return new Statement(this,sql);},
     async batch(statements){

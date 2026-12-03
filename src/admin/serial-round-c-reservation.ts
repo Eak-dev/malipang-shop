@@ -31,7 +31,7 @@ function selectionKey(book: string, selection: ParkSelection) {
   return [roundId, book, fingerprint, bJobId, cJobId, grantDigest, proofDigest, externalFenceDigest, pauseStyleDigest];
 }
 
-async function readReceipt(db: D1Database, key: string[]) {
+async function readReceipt(db: D1Database, key: string[], current = true) {
   const result = await db.prepare(`SELECT p.round_id AS roundId,b.job_id AS predecessorJobId,p.c_job_id AS successorJobId,
     g.worker_version AS reservedByVersion,p.parked_at AS reservedAt
     FROM serial_pilot_release_c_park_reservations p
@@ -40,30 +40,37 @@ async function readReceipt(db: D1Database, key: string[]) {
       AND g.c_job_id=p.c_job_id AND g.c_expense_id=p.c_expense_id AND g.worker_version=b.worker_version
       AND g.writer_digest=b.writer_digest
     JOIN serial_pilot_release_b_unadopted u ON u.round_id=b.round_id
-    JOIN sync_jobs j ON j.job_id=b.job_id AND j.status='REVIEW' AND j.last_error='ISSUE348_RELEASE_B_PARKED_UNADOPTED'
-    JOIN sync_jobs successor ON successor.job_id=p.c_job_id AND successor.entity_type='EXPENSE' AND successor.entity_key=p.c_expense_id
-      AND successor.entity_version=1 AND successor.trace_id=g.c_trace_id AND successor.status='PENDING'
-      AND successor.attempt_count=0 AND successor.lease_token IS NULL AND successor.lease_until IS NULL AND successor.last_error IS NULL
-    JOIN stable_recovery_epochs previous ON previous.epoch_id=b.epoch_id AND previous.state='CLOSED'
+    JOIN sync_jobs j ON j.job_id=b.job_id AND j.entity_type='EXPENSE' AND j.entity_key=b.expense_id
+      AND j.entity_version=b.source_version AND j.trace_id=b.trace_id AND j.status='REVIEW'
+      AND j.last_error='ISSUE348_RELEASE_B_PARKED_UNADOPTED' AND j.updated_at=p.parked_at
+    JOIN stable_recovery_epochs previous ON previous.epoch_id=b.epoch_id AND previous.spreadsheet_id=b.spreadsheet_id
+      AND previous.state='CLOSED' AND previous.target_type='EXPENSE' AND previous.target_key=b.expense_id
+      AND previous.target_version=b.source_version AND previous.updated_at=p.parked_at
     JOIN stable_recovery_epochs next ON next.epoch_id=p.c_epoch_id AND next.spreadsheet_id=b.spreadsheet_id
-      AND next.state='ARMED' AND next.target_type='EXPENSE' AND next.target_key=p.c_expense_id AND next.target_version=1
+      AND next.target_type='EXPENSE' AND next.target_key=p.c_expense_id AND next.target_version=1 AND next.created_at=p.parked_at
     JOIN continuous_normal_recovery_admissions a ON a.epoch_id=next.epoch_id AND a.spreadsheet_id=next.spreadsheet_id
-      AND a.expense_id=next.target_key AND a.source_version=next.target_version
-    JOIN stable_workbook_claims c ON c.spreadsheet_id=next.spreadsheet_id AND c.operation_token=p.c_claim_token
-      AND c.state='HELD' AND c.phase='SERIAL_PILOT_ADOPTED' AND c.notice_identity IS NULL AND c.notice_stamp IS NULL
-      AND c.review_reason IS NULL
+      AND a.expense_id=next.target_key AND a.source_version=next.target_version AND a.created_at=p.parked_at
+    JOIN serial_pilot_round_items member ON member.round_id=p.round_id AND member.ordinal=1 AND member.job_id=p.c_job_id
     WHERE p.round_id=? AND b.spreadsheet_id=? AND b.incident_fingerprint=? AND b.job_id=? AND p.c_job_id=?
       AND p.grant_digest=? AND g.proof_digest=? AND g.external_fence_digest=? AND p.pause_style_digest=?
       AND NOT EXISTS(SELECT 1 FROM serial_pilot_release_b_daily_preparations WHERE round_id=b.round_id)
       AND NOT EXISTS(SELECT 1 FROM serial_pilot_release_b_daily_dispatches WHERE round_id=b.round_id)
-      AND EXISTS(SELECT 1 FROM serial_pilot_release_c_park_integrity)`).bind(...key).first<Receipt>();
+      AND EXISTS(SELECT 1 FROM serial_pilot_release_c_park_integrity)
+      ${current ? `AND next.state='ARMED'
+        AND EXISTS(SELECT 1 FROM sync_jobs successor WHERE successor.job_id=p.c_job_id AND successor.entity_type='EXPENSE'
+          AND successor.entity_key=p.c_expense_id AND successor.entity_version=1 AND successor.trace_id=g.c_trace_id
+          AND successor.status='PENDING' AND successor.attempt_count=0 AND successor.lease_token IS NULL
+          AND successor.lease_until IS NULL AND successor.last_error IS NULL)
+        AND EXISTS(SELECT 1 FROM stable_workbook_claims c WHERE c.spreadsheet_id=next.spreadsheet_id AND c.operation_token=p.c_claim_token
+          AND c.state='HELD' AND c.phase='SERIAL_PILOT_ADOPTED' AND c.notice_identity IS NULL AND c.notice_stamp IS NULL
+          AND c.review_reason IS NULL)` : ''}`).bind(...key).first<Receipt>();
   return result ? { outcome: 'PARKED_UNADOPTED', ...result } as const : reconcile;
 }
 
-async function observeReceipt(env: Env, db: D1Database, book: string, key: string[]) {
+async function observeReceipt(env: Env, db: D1Database, book: string, key: string[], current = true) {
   if (env.DB !== db || env.GOOGLE_SPREADSHEET_ID !== book) return reconcile;
   try {
-    const receipt = await readReceipt(db, key);
+    const receipt = await readReceipt(db, key, current);
     return env.DB === db && env.GOOGLE_SPREADSHEET_ID === book ? receipt : reconcile;
   } catch {
     return reconcile;
@@ -74,6 +81,13 @@ export async function readReleaseCPark(env: Env, selection: ParkSelection) {
   const { DB: db, GOOGLE_SPREADSHEET_ID: book } = env;
   const key = book && selectionKey(book, selection);
   return book && key ? observeReceipt(env, db, book, key) : reconcile;
+}
+
+/** Historical B park and its original ordinal-one edge. Carries no current C authority. */
+export async function readOriginalReleaseCPark(env: Env, selection: ParkSelection) {
+  const { DB: db, GOOGLE_SPREADSHEET_ID: book } = env;
+  const key = book && selectionKey(book, selection);
+  return book && key ? observeReceipt(env, db, book, key, false) : reconcile;
 }
 
 /** Internal, unconnected D1 stage. The caller must have positively observed the exact
@@ -104,6 +118,8 @@ export async function recordReleaseCPark(env: ParkedPilotEnv, selection: ParkSel
     if (prior.outcome === 'PARKED_UNADOPTED') {
       return env.DB === db && env.GOOGLE_SPREADSHEET_ID === book ? prior : reconcile;
     }
+    // The exact edge remains reserved even after its untouched-C observation ends.
+    if ((await readReceipt(db, key, false)).outcome === 'PARKED_UNADOPTED') return reconcile;
     if (!version || !pilotUuid.test(version) || !email || !/^[a-z0-9-]+@[a-z0-9-]+\.iam\.gserviceaccount\.com$/.test(email) ||
       !notice || !daily || !raw || !detail || ![dailyId, rawId, detailId].every(
         id => id && /^(0|[1-9]\d*)$/.test(id) && Number(id) <= 2147483647) ||

@@ -5335,3 +5335,201 @@ test('release C has an exact Workerd receipt after a lost response and fences st
  assert.equal((await prepare('SELECT count(*) AS n FROM serial_pilot_release_c_park_reservations').first()).n,1);
  assert.deepEqual([p.oauth.mock.callCount(),h.writes(),h.queue.length],[oauth,writes,queue]);
 });
+
+async function releaseCAdoptionFixture(t) {
+ const p=await releaseCParkFixture(t);
+ p.grant();
+ const {recordReleaseCPark}=require('../dist/admin/serial-round-c-reservation.js');
+ const parkReceipt=await recordReleaseCPark(p.h.env,p.request);
+ assert.equal(parkReceipt.outcome,'PARKED_UNADOPTED');
+ const edge=p.sql.prepare('SELECT * FROM serial_pilot_release_c_park_reservations').get();
+ const selection={roundId:p.request.roundId,fingerprint:p.request.fingerprint,jobId:p.request.cJobId,
+  grantDigest:'5'.repeat(64),externalFenceDigest:'6'.repeat(64)};
+ const job={kind:'SHEETS_SYNC',entityType:'EXPENSE',entityKey:'exp_successor',entityVersion:1,traceId:'trace-c'};
+ p.h.env.STABLE_CANCELLATION_PREIMAGE_ENABLED='true';
+ const grant=({expiry='+5 minutes',workerVersion=p.worker,writer=p.b.writer_digest}={})=>p.sql.prepare(`
+  INSERT INTO serial_pilot_release_c_adoption_grants
+   (grant_digest,round_id,c_job_id,worker_version,writer_digest,external_fence_digest,approved_at,expires_at)
+  VALUES(?,?,?,?,?,?,?,strftime('%Y-%m-%dT%H:%M:%fZ','now',?))`)
+  .run(selection.grantDigest,selection.roundId,selection.jobId,workerVersion,writer,selection.externalFenceDigest,edge.parked_at,expiry);
+ return {...p,edge,parkReceipt,selection,job,grant};
+}
+
+test('release C adoption reads the inherited Pause and gives one invocation the first lease',async t=>{
+ const {adoptReleaseC}=require('../dist/sheets/release-c-adoption.js');
+ const p=await releaseCAdoptionFixture(t);
+ p.grant();
+ const {h,sql,b,edge,job,selection}=p;
+ const reads=p.noticeReads(),writes=h.writes(),queue=h.queue.length;
+ const before=sql.prepare("SELECT * FROM sync_jobs WHERE job_id=?").get(b.job_id);
+ const results=await Promise.all([adoptReleaseC(h.env,job,selection),adoptReleaseC(h.env,job,selection)]);
+ const own=results.filter(r=>r.outcome==='ADOPTED');
+ assert.equal(own.length,1);
+ assert.deepEqual(await adoptReleaseC(h.env,job,selection),{outcome:'UNVERIFIED'});
+ const receipt=sql.prepare('SELECT * FROM serial_pilot_release_c_adoptions').get();
+ assert.equal(receipt.lease_token,own[0].leaseToken);
+ assert.equal(receipt.round_id,edge.round_id);
+ assert.deepEqual({...sql.prepare("SELECT status,attempt_count,lease_token FROM sync_jobs WHERE job_id=?").get(edge.c_job_id)},
+  {status:'PROCESSING',attempt_count:1,lease_token:own[0].leaseToken});
+ assert.deepEqual({...sql.prepare("SELECT notice_stamp,notice_identity FROM stable_workbook_claims WHERE operation_token=?")
+  .get(edge.c_claim_token)},{notice_stamp:b.origin_notice_stamp,notice_identity:b.origin_notice_identity});
+ assert.deepEqual({...sql.prepare("SELECT epoch_id,state FROM stable_recovery_operations WHERE operation_token=?").get(edge.c_claim_token)},
+  {epoch_id:edge.c_epoch_id,state:'ADMITTED'});
+ assert.deepEqual(sql.prepare("SELECT * FROM sync_jobs WHERE job_id=?").get(b.job_id),before);
+ assert.ok(p.noticeReads()>reads);
+ const noticeArgs=notice.stableNoticeStyleFingerprint.mock.calls.at(-1).arguments;
+ assert.deepEqual(noticeArgs.slice(1,4),[b.origin_notice_identity,'พักแก้ไฟล์',b.origin_notice_stamp]);
+ assert.equal(noticeArgs[6],b.notice_sheet_id);
+ assert.deepEqual([h.writes(),h.queue.length],[writes,queue]);
+
+ const {readOriginalReleaseCPark}=require('../dist/admin/serial-round-c-reservation.js');
+ assert.deepEqual(await readOriginalReleaseCPark(h.env,p.request),p.parkReceipt);
+ const retain=sql.prepare("SELECT sql FROM sqlite_schema WHERE name='continuous_normal_recovery_no_delete'").get().sql;
+ sql.exec('DROP TRIGGER continuous_normal_recovery_no_delete');
+ sql.prepare('DELETE FROM continuous_normal_recovery_admissions WHERE epoch_id=?').run(edge.c_epoch_id);
+ sql.exec(retain);
+ assert.deepEqual(await readOriginalReleaseCPark(h.env,p.request),{outcome:'RECONCILE'});
+
+});
+
+function releaseCAdoptionState(sql) {
+ return {
+  park:releaseCParkSnapshot(sql),
+  receipts:sql.prepare('SELECT * FROM serial_pilot_release_c_adoptions ORDER BY round_id').all(),
+  operations:sql.prepare('SELECT * FROM stable_recovery_operations ORDER BY operation_token').all(),
+  pacing:sql.prepare('SELECT * FROM stable_sheet_pacing ORDER BY spreadsheet_id').all(),
+ };
+}
+
+test('release C adoption fails closed before OAuth on expired, revoked or misbound authority',async t=>{
+ const {adoptReleaseC}=require('../dist/sheets/release-c-adoption.js');
+ const cases={
+  'expired':async p=>{p.grant({expiry:'0.02 seconds'});await new Promise(resolve=>setTimeout(resolve,30));},
+  'revoked':p=>{p.grant();p.sql.exec("UPDATE serial_pilot_release_c_adoption_grants SET revoked_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')");},
+  'someone else’s worker':p=>p.grant({workerVersion:'70444444-4444-4444-8444-444444444444'}),
+  'different writer':p=>p.grant({writer:'7'.repeat(64)}),
+  'wrong exact external fence':p=>{p.grant();p.selection.externalFenceDigest='7'.repeat(64);},
+  'source revision drift':p=>{p.grant();p.sql.exec('UPDATE stable_source_revision SET revision=revision+1 WHERE singleton=1');},
+  'required C provider fence missing':p=>{p.grant();p.sql.exec('DROP TRIGGER serial_pilot_release_c_no_projection');},
+ };
+ for(const [name,setup] of Object.entries(cases))await t.test(name,async sub=>{
+  const p=await releaseCAdoptionFixture(sub);
+  await setup(p);
+  const before=releaseCAdoptionState(p.sql),oauth=p.oauth.mock.callCount();
+  assert.deepEqual(await adoptReleaseC(p.h.env,p.job,p.selection),{outcome:'UNVERIFIED'});
+  assert.deepEqual(releaseCAdoptionState(p.sql),before);
+  assert.equal(p.oauth.mock.callCount(),oauth);
+ });
+});
+
+test('release C adoption rechecks the inherited Pause and rolls back pacing and adoption on D1 failure',async t=>{
+ const {adoptReleaseC}=require('../dist/sheets/release-c-adoption.js');
+ const cases={
+  'physical tab drift':p=>p.properties.mock.mockImplementation(async (...args)=>
+    (await p.correctProperties(...args)).map(tab=>tab.sheetId===p.b.notice_sheet_id?{...tab,title:'changed'}:tab)),
+  'changed inherited style':(_p,sub)=>sub.mock.method(notice,'stableNoticeStyleFingerprint',async ()=>'f'.repeat(64)),
+  'mid-read worker change':p=>p.properties.mock.mockImplementation(async (...args)=>{
+    p.h.env.CF_VERSION_METADATA={id:'70444444-4444-4444-8444-444444444444'};
+    return p.correctProperties(...args);
+  }),
+  'revoked just before batch':p=>{
+    const batch=p.h.DB.batch;
+    p.h.DB.batch=async statements=>{
+     p.sql.exec("UPDATE serial_pilot_release_c_adoption_grants SET revoked_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')");
+     return batch.call(p.h.DB,statements);
+    };
+  },
+  'operation creation fails after leasing':p=>p.sql.exec(`CREATE TRIGGER synthetic_c_admission_failure
+    BEFORE INSERT ON stable_recovery_operations WHEN NEW.epoch_id GLOB 'normal_scoped348_c_*'
+    BEGIN SELECT RAISE(ABORT,'synthetic unconfirmed operation'); END;`),
+  'pacing unavailable until next window':p=>{
+    const now=Date.now();
+    p.sql.prepare("INSERT INTO stable_sheet_pacing VALUES('book',?,52,?,1)").run(Math.floor(now/60000),now);
+  },
+ };
+ for(const [name,setup] of Object.entries(cases))await t.test(name,async sub=>{
+  const p=await releaseCAdoptionFixture(sub);
+  p.grant();
+  setup(p,sub);
+  const before=releaseCAdoptionState(p.sql),writes=p.h.writes(),queue=p.h.queue.length;
+  assert.deepEqual(await adoptReleaseC(p.h.env,p.job,p.selection),{outcome:'UNVERIFIED'});
+  assert.deepEqual(releaseCAdoptionState(p.sql),before);
+  assert.deepEqual([p.h.writes(),p.h.queue.length],[writes,queue]);
+ });
+});
+
+test('release C adoption recovers a Workerd lost ACK once and retains the original park across replacement',async t=>{
+ const {adoptReleaseC}=require('../dist/sheets/release-c-adoption.js');
+ const {readReleaseCPark,readOriginalReleaseCPark,recordReleaseCPark}=require('../dist/admin/serial-round-c-reservation.js');
+ const {claimSheetSyncJob}=require('../dist/sheets/sync.js');
+ const p=await releaseCAdoptionFixture(t);
+ p.grant();
+ const {h,sql,edge,job,selection,request}=p;
+ const db=await seededReleaseBWorkerd(t,sql);
+ let committed=0;
+ h.env.DB=new Proxy(db,{get(target,member){
+  if(member==='batch')return async statements=>{
+   await target.batch(statements);
+   committed++;
+   throw Error('synthetic committed response lost');
+  };
+  const value=target[member];
+  return typeof value==='function'?value.bind(target):value;
+ }});
+ const writes=h.writes(),queue=h.queue.length;
+ const results=await Promise.all([adoptReleaseC(h.env,job,selection),adoptReleaseC(h.env,job,selection)]);
+ const owned=results.filter(result=>result.outcome==='ADOPTED');
+ assert.equal(committed,1);
+ assert.equal(owned.length,1);
+ assert.equal((await db.prepare('SELECT lease_token FROM serial_pilot_release_c_adoptions').first()).lease_token,owned[0].leaseToken);
+ h.env.DB=db;
+ assert.deepEqual(await readReleaseCPark(h.env,request),{outcome:'RECONCILE'});
+ await db.prepare("UPDATE serial_pilot_release_c_adoption_grants SET revoked_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')").run();
+ await db.prepare("UPDATE serial_pilot_release_c_park_grants SET revoked_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')").run();
+ Object.assign(h.env,{CF_VERSION_METADATA:{id:'70444444-4444-4444-8444-444444444444'}});
+ assert.deepEqual(await readOriginalReleaseCPark(h.env,request),p.parkReceipt);
+ assert.deepEqual(await readOriginalReleaseCPark(h.env,{...request,proofDigest:'a'.repeat(64)}),{outcome:'RECONCILE'});
+ assert.deepEqual(await recordReleaseCPark(h.env,request),{outcome:'RECONCILE'});
+ assert.deepEqual(await adoptReleaseC(h.env,job,selection),{outcome:'UNVERIFIED'});
+ assert.equal((await db.prepare('SELECT count(*) AS n FROM serial_pilot_release_c_park_reservations').first()).n,1);
+ assert.equal((await db.prepare('SELECT count(*) AS n FROM serial_pilot_release_c_adoptions').first()).n,1);
+ const stale={...h.env,STABLE_PHASE1_ENABLED:'false',ISSUE348_ROUND_B_RESERVATION_ENABLED:'false'};
+ await assert.rejects(claimSheetSyncJob(stale,job,Date.now()+16*60000),/RELEASE_B_QUEUE_FENCED/);
+ await assert.rejects(db.prepare("UPDATE stable_recovery_operations SET state='VERIFIED',verified_at='now' WHERE operation_token=?")
+  .bind(edge.c_claim_token).run(),/release C provider operation fenced/);
+ await assert.rejects(db.prepare("UPDATE stable_workbook_claims SET phase='OPERATION' WHERE operation_token=?")
+  .bind(edge.c_claim_token).run(),/release C claim fenced/);
+ await assert.rejects(db.prepare("INSERT INTO atomic_daily_marker_reservations VALUES('book',2,'synthetic','exp_successor',1,?,'now')")
+  .bind(edge.c_claim_token).run(),/release C provider marker fenced/);
+ await assert.rejects(db.prepare(`INSERT INTO stable_projection_writes VALUES
+  ('book','EXPENSE','exp_successor','DAILY',2,?,1,?,?,'IN_FLIGHT','now')`)
+  .bind(h.env.CONTINUOUS_DAILY_SHEET,'0'.repeat(64),edge.c_claim_token).run(),/release C provider projection fenced/);
+ assert.ok(await claimSheetSyncJob(stale,{...job,entityKey:'unscoped',traceId:'old-trace'}));
+ assert.deepEqual([h.writes(),h.queue.length],[writes,queue]);
+});
+
+test('release C adoption can use a newly granted worker, withholds a revoked lost ACK and preserves the same receipt',async t=>{
+ const {adoptReleaseC}=require('../dist/sheets/release-c-adoption.js');
+ const {readOriginalReleaseCPark}=require('../dist/admin/serial-round-c-reservation.js');
+ const p=await releaseCAdoptionFixture(t);
+ const {h,sql,job,selection,request}=p;
+ const workerVersion='70444444-4444-4444-8444-444444444444';
+ p.grant({workerVersion});
+ const before=p.oauth.mock.callCount();
+ assert.deepEqual(await adoptReleaseC(h.env,job,selection),{outcome:'UNVERIFIED'});
+ assert.equal(p.oauth.mock.callCount(),before);
+ h.env.CF_VERSION_METADATA={id:workerVersion};
+ const batch=h.DB.batch;
+ h.DB.batch=async statements=>{
+  await batch.call(h.DB,statements);
+  sql.exec("UPDATE serial_pilot_release_c_adoption_grants SET revoked_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')");
+  throw Error('synthetic committed response lost after grant revocation');
+ };
+ assert.deepEqual(await adoptReleaseC(h.env,job,selection),{outcome:'UNVERIFIED'});
+ const receipt=sql.prepare('SELECT * FROM serial_pilot_release_c_adoptions').get();
+ assert.ok(receipt.lease_token);
+ assert.deepEqual(await adoptReleaseC(h.env,job,selection),{outcome:'UNVERIFIED'});
+ assert.deepEqual(sql.prepare('SELECT * FROM serial_pilot_release_c_adoptions').get(),receipt);
+ assert.deepEqual(await readOriginalReleaseCPark(h.env,request),p.parkReceipt);
+ assert.equal(p.oauth.mock.callCount(),before+1);
+});

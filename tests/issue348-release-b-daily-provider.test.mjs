@@ -50,6 +50,7 @@ async function setup(t, mode='ok', workerd=false) {
     ['รวม',month,null,null,null,null,null,null,form ? '=SUM(I6:I6)' : 0],
     ...(duplicate ? [Object.assign(Array(24).fill(null),{23:'MALIPANG_EXPENSE:exp_b'})] : []),
   ];
+  let latePauseDrift=false;
   const report=t.mock.method(require('../dist/sheets/continuous-report-health.js'),'readContinuousReportHealth',
     async (_env,expectation,_publication,policy) => {
       assert.deepEqual(expectation,{expenseId:job.entityKey,absent:true,absentFromViews:true,itemIds:[]});
@@ -61,6 +62,7 @@ async function setup(t, mode='ok', workerd=false) {
         policy.budget.consumeRead();
       }
       for (let manifest=0;manifest<2;manifest++) await _env.DB.prepare('SELECT 1 AS ok').first();
+      if (mode==='late-pause-drift' && await prepared()) latePauseDrift=true;
       return mode==='report-drift' && await prepared() ? 'CAPACITY' : 'OK';
     });
   const carriers=t.mock.method(require('../dist/sheets/daily-carrier-auth.js'),'verifyDailyCarrierEvidence',
@@ -105,7 +107,7 @@ async function setup(t, mode='ok', workerd=false) {
       }))});
     }
     assert.equal(url.pathname,'/v4/spreadsheets/book');
-    const drift=mode==='pause-drift' && await prepared();
+    const drift=latePauseDrift || (mode==='pause-drift' && await prepared());
     const movedTab=mode==='tab-drift' && await prepared();
     const ranged=url.searchParams.has('ranges');
     const namedRanges=names.map((name,index)=>({name,namedRangeId:['pause-status','pause-time'][index],
@@ -143,11 +145,12 @@ test('release B provider dispatches canonical DAILY at most once even without a 
 });
 
 test('release B provider withholds the POST when final grid, pause, report, or profile changes', async t => {
-  for (const mode of ['grid-drift','legacy-id','tab-drift','pause-drift','report-drift','profile-drift']) await t.test(mode,async t => {
+  for (const mode of ['grid-drift','legacy-id','tab-drift','pause-drift','late-pause-drift','report-drift','profile-drift']) await t.test(mode,async t => {
     const h=await setup(t,mode);
     const result=await h.dispatchReleaseBDaily(h.env,job,h.adopted);
     assert.equal(result.outcome,mode==='profile-drift' ? 'UNVERIFIED' : 'RECONCILE');
     assert.equal(await h.prepared(),mode!=='profile-drift');
+    if (mode==='late-pause-drift') assert.equal(h.report.mock.callCount(),2);
     assert.equal(h.posts.length,0);
     assert.equal(h.sqlite.prepare('SELECT count(*) AS n FROM serial_pilot_release_b_daily_dispatches').get().n,0);
     assert.equal(h.sqlite.prepare('SELECT notice_stamp FROM stable_workbook_claims WHERE operation_token=?').get(claim).notice_stamp,stamp);

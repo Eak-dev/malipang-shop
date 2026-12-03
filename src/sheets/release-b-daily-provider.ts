@@ -98,9 +98,6 @@ export async function dispatchReleaseBDaily(env: Env, job: SheetsSyncJob, adopte
       return {tabs:selected,legacy:selected[0]!,daily:selected[1]!};
     };
     const capture = async () => {
-      const style = await stableNoticeStyleFingerprint(env,scope.origin_notice_identity,'พักแก้ไฟล์',scope.origin_notice_stamp,
-        budget,true,scope.notice_sheet_id,authorizeRead,oauth);
-      if (style!==scope.notice_style_digest) throw Error('RELEASE_B_DAILY_PAUSE_UNVERIFIED');
       const {tabs,legacy,daily} = await metadata();
       const {sheetId,title:sheetName,rowCount,columnCount} = daily;
       if (rowCount<5 || rowCount>=5000 || columnCount<29 || columnCount>100 ||
@@ -141,6 +138,9 @@ export async function dispatchReleaseBDaily(env: Env, job: SheetsSyncJob, adopte
       const freshSource = await readStableExpenseSource(env,job,leaseToken,scope.claim_token);
       if (freshSource?.digest!==source.digest || freshSource.revision!==source.revision ||
           freshSource.fingerprint!==source.fingerprint || !stable()) throw Error('RELEASE_B_DAILY_SOURCE_DRIFT');
+      const style = await stableNoticeStyleFingerprint(env,scope.origin_notice_identity,'พักแก้ไฟล์',scope.origin_notice_stamp,
+        budget,true,scope.notice_sheet_id,authorizeRead,oauth);
+      if (style!==scope.notice_style_digest || !stable()) throw Error('RELEASE_B_DAILY_PAUSE_UNVERIFIED');
       return {grid:{sheetId,sheetName,rowCount,columnCount,before},legacy:{formula:legacyFormula,effective:legacyEffective},tabs};
     };
 

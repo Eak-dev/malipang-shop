@@ -71,11 +71,13 @@ const ROUND_C_RECURRING_READY_MIGRATION='0119_issue348_release_c_detail_recurrin
 const ROUND_MIXED_CLOSE_MIGRATION='0120_issue348_release_round_mixed_close.sql';
 const ROUND_C_PARK_BRIDGE_MIGRATION='0121_issue348_release_c_park_bridge.sql';
 const ROUND_C_PARK_EXECUTION_MIGRATION='0122_issue348_release_c_park_execution.sql';
+const ROUND_C_RECURRING_CONTINUATION_MIGRATION='0123_issue348_release_c_detail_recurring_continuation.sql';
+const ROUND_C_RECURRING_FINAL_MIGRATION='0124_issue348_release_c_final_recurring.sql';
 const RELEASE_ROUND_MIGRATIONS=[SCOPED_ROUND_MIGRATION,ROUND_OPEN_MIGRATION,ROUND_LEGACY_FENCE_MIGRATION,
   ROUND_RETIREMENT_MIGRATION,ROUND_B_RESERVATION_MIGRATION,ROUND_B_GRANTS_MIGRATION,ROUND_B_FAILURE_FENCE_MIGRATION,
   ROUND_B_ADOPTION_MIGRATION,ROUND_B_DAILY_INTENT_MIGRATION,ROUND_C_PARK_MIGRATION,
   ROUND_B_DAILY_PROOF_MIGRATION,ROUND_C_ADOPTION_MIGRATION,ROUND_B_DAILY_READY_MIGRATION,ROUND_B_RAW_ADMISSION_MIGRATION,
-  ROUND_B_RAW_PAUSE_MIGRATION,ROUND_B_RAW_LEDGER_MIGRATION,ROUND_B_RAW_PROOF_MIGRATION,ROUND_B_RAW_READY_MIGRATION,ROUND_B_DETAIL_ADMISSION_MIGRATION,ROUND_B_DETAIL_PAUSE_MIGRATION,ROUND_B_DETAIL_LEDGER_MIGRATION,ROUND_B_DETAIL_PROOF_MIGRATION,ROUND_B_DETAIL_READY_MIGRATION,ROUND_B_DETAIL_CONTINUATION_MIGRATION,ROUND_B_FINAL_ADMISSION_MIGRATION,ROUND_B_FINAL_PAUSE_MIGRATION,ROUND_B_FINAL_PROOF_MIGRATION,ROUND_B_FINAL_CLOSE_MIGRATION,ROUND_C_AFTER_B_MIGRATION,ROUND_C_PAUSE_MIGRATION,ROUND_C_AFTER_B_ADOPTION_MIGRATION,ROUND_C_DAILY_INTENT_MIGRATION,ROUND_C_DAILY_PROOF_MIGRATION,ROUND_C_DAILY_READY_MIGRATION,ROUND_C_RAW_ADMISSION_MIGRATION,ROUND_C_RAW_PAUSE_MIGRATION,ROUND_C_RAW_LEDGER_MIGRATION,ROUND_C_RAW_PROOF_MIGRATION,ROUND_C_RAW_READY_MIGRATION,ROUND_C_DETAIL_ADMISSION_MIGRATION,ROUND_C_DETAIL_PAUSE_MIGRATION,ROUND_C_DETAIL_LEDGER_MIGRATION,ROUND_C_DETAIL_PROOF_MIGRATION,ROUND_C_DETAIL_READY_MIGRATION,ROUND_C_DETAIL_CONTINUATION_MIGRATION,ROUND_C_DETAIL_RECURRING_PAUSE_MIGRATION,ROUND_C_DETAIL_RECURRING_LEDGER_MIGRATION,ROUND_C_FINAL_ADMISSION_MIGRATION,ROUND_C_FINAL_NOTICE_MIGRATION,ROUND_C_FINAL_CLOSE_MIGRATION,ROUND_C_RECURRING_READY_MIGRATION,ROUND_MIXED_CLOSE_MIGRATION,ROUND_C_PARK_BRIDGE_MIGRATION,ROUND_C_PARK_EXECUTION_MIGRATION];
+  ROUND_B_RAW_PAUSE_MIGRATION,ROUND_B_RAW_LEDGER_MIGRATION,ROUND_B_RAW_PROOF_MIGRATION,ROUND_B_RAW_READY_MIGRATION,ROUND_B_DETAIL_ADMISSION_MIGRATION,ROUND_B_DETAIL_PAUSE_MIGRATION,ROUND_B_DETAIL_LEDGER_MIGRATION,ROUND_B_DETAIL_PROOF_MIGRATION,ROUND_B_DETAIL_READY_MIGRATION,ROUND_B_DETAIL_CONTINUATION_MIGRATION,ROUND_B_FINAL_ADMISSION_MIGRATION,ROUND_B_FINAL_PAUSE_MIGRATION,ROUND_B_FINAL_PROOF_MIGRATION,ROUND_B_FINAL_CLOSE_MIGRATION,ROUND_C_AFTER_B_MIGRATION,ROUND_C_PAUSE_MIGRATION,ROUND_C_AFTER_B_ADOPTION_MIGRATION,ROUND_C_DAILY_INTENT_MIGRATION,ROUND_C_DAILY_PROOF_MIGRATION,ROUND_C_DAILY_READY_MIGRATION,ROUND_C_RAW_ADMISSION_MIGRATION,ROUND_C_RAW_PAUSE_MIGRATION,ROUND_C_RAW_LEDGER_MIGRATION,ROUND_C_RAW_PROOF_MIGRATION,ROUND_C_RAW_READY_MIGRATION,ROUND_C_DETAIL_ADMISSION_MIGRATION,ROUND_C_DETAIL_PAUSE_MIGRATION,ROUND_C_DETAIL_LEDGER_MIGRATION,ROUND_C_DETAIL_PROOF_MIGRATION,ROUND_C_DETAIL_READY_MIGRATION,ROUND_C_DETAIL_CONTINUATION_MIGRATION,ROUND_C_DETAIL_RECURRING_PAUSE_MIGRATION,ROUND_C_DETAIL_RECURRING_LEDGER_MIGRATION,ROUND_C_FINAL_ADMISSION_MIGRATION,ROUND_C_FINAL_NOTICE_MIGRATION,ROUND_C_FINAL_CLOSE_MIGRATION,ROUND_C_RECURRING_READY_MIGRATION,ROUND_MIXED_CLOSE_MIGRATION,ROUND_C_PARK_BRIDGE_MIGRATION,ROUND_C_PARK_EXECUTION_MIGRATION,ROUND_C_RECURRING_CONTINUATION_MIGRATION,ROUND_C_RECURRING_FINAL_MIGRATION];
 const baselineNames=names.filter(n=>Number(n.slice(0,4))<=61);
 const read=n=>readFileSync(urls.get(n),'utf8');
 // Pinned from main b9c3e00 (before this change) so CI needs no git history:
@@ -554,7 +556,42 @@ test('the scoped round migrations are additive and retry-safe on existing releas
   const unchangedBeforePark=roundMixedClose.filter(entry=>!parkExecutionChanged.has(entry.name));
   const unchangedBeforeParkNames=new Set(unchangedBeforePark.map(entry=>entry.name));
   assert.deepEqual(successorParkExecution.filter(entry=>unchangedBeforeParkNames.has(entry.name)),unchangedBeforePark);
-  for(const integrity of ['c_park','c_adoption','b_final_close','c_after_b','c_pause','c_after_b_adoption','c_daily','c_daily_proof','c_daily_ready','c_raw','c_raw_pause','c_raw_ledger','c_raw_proof','c_raw_ready','c_detail_admission','c_detail_pause','c_detail_ledger','c_detail_proof','c_detail_ready','c_detail_continuation','c_detail_recurring_pause','c_detail_recurring_ledger','c_final_admission','c_final_notice','c_final_close','c_detail_recurring_ready','c_park_bridge','c_park_bridge_integration']){
+  db.exec(read(ROUND_C_RECURRING_CONTINUATION_MIGRATION));
+  const successorRecurringContinuation=schema(db);
+  const successorRecurringContinuationChanged=new Set([
+    'serial_pilot_release_c_after_b_adoption_catalogue','serial_pilot_release_c_after_b_adoption_no_operation_update',
+    'serial_pilot_release_c_after_b_catalogue','serial_pilot_release_c_after_b_job_update',
+    'serial_pilot_release_c_after_b_no_operation','serial_pilot_release_c_daily_ready_catalogue',
+    'serial_pilot_release_c_detail_admission_integrity','serial_pilot_release_c_detail_claim_update',
+    'serial_pilot_release_c_detail_continuation_claim_delete','serial_pilot_release_c_detail_continuation_claim_insert',
+    'serial_pilot_release_c_detail_continuation_claim_update','serial_pilot_release_c_detail_continuation_integrity',
+    'serial_pilot_release_c_detail_continuation_no_cancellation','serial_pilot_release_c_detail_continuation_no_ledger_evidence',
+    'serial_pilot_release_c_detail_continuation_no_marker','serial_pilot_release_c_detail_continuation_no_notice',
+    'serial_pilot_release_c_detail_continuation_no_projection','serial_pilot_release_c_detail_continuation_no_publication',
+    'serial_pilot_release_c_detail_pause_integrity','serial_pilot_release_c_detail_recurring_hold',
+    'serial_pilot_release_c_detail_recurring_ledger_integrity','serial_pilot_release_c_detail_recurring_ledger_scope',
+    'serial_pilot_release_c_detail_recurring_lineage','serial_pilot_release_c_detail_recurring_pause_integrity',
+    'serial_pilot_release_c_detail_recurring_ready_hold','serial_pilot_release_c_detail_recurring_ready_integrity',
+    'serial_pilot_release_c_final_close_integrity','serial_pilot_release_c_park_bridge_integration_schema_4',
+    'serial_pilot_release_c_raw_catalogue',
+  ]);
+  assert.equal(successorParkExecution.filter(entry=>successorRecurringContinuationChanged.has(entry.name)).length,successorRecurringContinuationChanged.size);
+  assert.equal(successorRecurringContinuation.filter(entry=>successorRecurringContinuationChanged.has(entry.name)).length,successorRecurringContinuationChanged.size);
+  const unchangedsuccessorRecurringContinuation=successorParkExecution.filter(entry=>!successorRecurringContinuationChanged.has(entry.name));
+  const unchangedsuccessorRecurringContinuationNames=new Set(unchangedsuccessorRecurringContinuation.map(entry=>entry.name));
+  assert.deepEqual(successorRecurringContinuation.filter(entry=>unchangedsuccessorRecurringContinuationNames.has(entry.name)),unchangedsuccessorRecurringContinuation);
+  db.exec(read(ROUND_C_RECURRING_FINAL_MIGRATION));
+  const successorRecurringFinal=schema(db);
+  const successorRecurringFinalChanged=new Set([
+    'serial_pilot_release_c_final_admission_detail_guard','serial_pilot_release_c_final_admission_grant_detail',
+    'serial_pilot_release_c_final_admission_integrity','serial_pilot_release_c_final_admission_manifest_guard',
+  ]);
+  assert.equal(successorRecurringContinuation.filter(entry=>successorRecurringFinalChanged.has(entry.name)).length,successorRecurringFinalChanged.size);
+  assert.equal(successorRecurringFinal.filter(entry=>successorRecurringFinalChanged.has(entry.name)).length,successorRecurringFinalChanged.size);
+  const unchangedsuccessorRecurringFinal=successorRecurringContinuation.filter(entry=>!successorRecurringFinalChanged.has(entry.name));
+  const unchangedsuccessorRecurringFinalNames=new Set(unchangedsuccessorRecurringFinal.map(entry=>entry.name));
+  assert.deepEqual(successorRecurringFinal.filter(entry=>unchangedsuccessorRecurringFinalNames.has(entry.name)),unchangedsuccessorRecurringFinal);
+  for(const integrity of ['c_park','c_adoption','b_final_close','c_after_b','c_pause','c_after_b_adoption','c_daily','c_daily_proof','c_daily_ready','c_raw','c_raw_pause','c_raw_ledger','c_raw_proof','c_raw_ready','c_detail_admission','c_detail_pause','c_detail_ledger','c_detail_proof','c_detail_ready','c_detail_continuation','c_detail_recurring_pause','c_detail_recurring_ledger','c_final_admission','c_final_notice','c_final_close','c_detail_recurring_ready','c_park_bridge','c_park_bridge_integration','c_detail_recurring_continuation']){
     assert.equal(db.prepare(`SELECT verified FROM serial_pilot_release_${integrity}_integrity`).get().verified,1);
   }
 
@@ -612,7 +649,9 @@ test('the scoped round migrations are additive and retry-safe on existing releas
   db.exec(read(ROUND_MIXED_CLOSE_MIGRATION));
   db.exec(read(ROUND_C_PARK_BRIDGE_MIGRATION));
   db.exec(read(ROUND_C_PARK_EXECUTION_MIGRATION));
-  assert.deepEqual(schema(db),successorParkExecution);
+  db.exec(read(ROUND_C_RECURRING_CONTINUATION_MIGRATION));
+  db.exec(read(ROUND_C_RECURRING_FINAL_MIGRATION));
+  assert.deepEqual(schema(db),successorRecurringFinal);
   assert.deepEqual(audit.all(),rows);
   assert.equal(db.prepare('PRAGMA integrity_check').get().integrity_check,'ok');
   assert.deepEqual(db.prepare('PRAGMA foreign_key_check').all(),[]);

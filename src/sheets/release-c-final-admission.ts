@@ -97,8 +97,16 @@ export async function admitReleaseCFinal(env:FinalEnv,job:SheetsSyncJob,selectio
     const [book,,,expense,trace,...tabs]=bound.args;
     if(typeof book!=='string')return reconcile;
     if(!(await db.prepare(`SELECT 1 AS ok WHERE ${integrity}`).first<{ok:number}>())?.ok||!stable())return reconcile;
+    let cursorView:string=cursorViews[request.predecessor];
+    if(request.predecessor==='DETAIL'){
+      const plan=await db.prepare(`SELECT item_count FROM serial_pilot_release_c_detail_plans
+        WHERE round_id=? AND plan_digest=? AND receipt_digest=?`).bind(request.roundId,request.planDigest,request.receiptDigest)
+        .first<{item_count:number}>();
+      if(!plan||plan.item_count<1||!stable())return reconcile;
+      if(plan.item_count>1)cursorView='serial_pilot_release_c_final_recurring_predecessor';
+    }
     const reader=await releaseCFinalAdmissionReaderDigest(email);
-    const authority=`FROM ${cursorViews[request.predecessor]} p
+    const authority=`FROM ${cursorView} p
       JOIN serial_pilot_release_c_final_admission_grants g ON g.round_id=p.round_id AND g.spreadsheet_id=p.spreadsheet_id
         AND g.c_job_id=p.c_job_id AND g.cursor_digest=p.cursor_digest AND g.plan_digest=p.plan_digest
         AND g.receipt_digest=p.receipt_digest AND g.operation_token=p.operation_token AND g.lease_token=p.lease_token

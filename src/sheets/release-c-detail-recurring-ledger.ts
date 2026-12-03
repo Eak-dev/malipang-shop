@@ -154,7 +154,7 @@ async function bindLedgerScope(env:LedgerEnv,job:SheetsSyncJob,request:Selection
   if(!bound)return null;
   const stable=()=>bound.stable()&&profile()&&env.CF_VERSION_METADATA?.id===version&&env.GOOGLE_SERVICE_ACCOUNT_EMAIL===email&&
     env.ISSUE348_ROUND_C_DETAIL_RECURRING_LEDGER_ENABLED==='true';
-  const sheets={...env,DB:new InvocationBindingBudget({d1:50,queue:1}).wrapD1(bound.db)};
+  const sheets={...env,DB:new InvocationBindingBudget({d1:49,queue:1}).wrapD1(bound.db)};
   const {DB:db,GOOGLE_SPREADSHEET_ID:book}=sheets,[,,,...physical]=bound.args;
   const actor=await releaseCRecurringDetailLedgerAuthorityDigest(email,mode);
   const pins=[book,version,actor,...physical,...key,mode];

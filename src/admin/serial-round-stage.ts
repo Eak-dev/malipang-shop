@@ -47,12 +47,13 @@ import { readReleaseCRecurringDetailPause, transitionReleaseCRecurringDetailPaus
 import { dispatchReleaseCRecurringDetailLedger, observeReleaseCRecurringDetailLedger,
   readReleaseCRecurringDetailLedgerProof } from '../sheets/release-c-detail-recurring-ledger';
 import { readReleaseCRecurringDetailReady, transitionReleaseCRecurringDetailReady } from '../sheets/release-c-detail-recurring-ready';
+import { continueReleaseCRecurringDetail, readReleaseCRecurringDetailContinuation } from '../sheets/release-c-detail-recurring-continuation';
 import { isPilotJobId, pilotUuid } from './serial-pilot-identity';
 
 type Mode='RUN'|'DISPATCH'|'OBSERVE'|'READ';
 type Executor<S>=(env:Env,job:SheetsSyncJob,selection:S,version:string)=>Promise<object>;
 type Call=Record<Mode,Executor<never>|undefined>;
-type Rule='job'|'uuid'|'sha'|'cEpoch'|'predecessor'|'noticePhase'|'sourceStage'|'ordinal'|'recurringOrdinal'|'item';
+type Rule='job'|'uuid'|'sha'|'cEpoch'|'predecessor'|'noticePhase'|'sourceStage'|'ordinal'|'recurringOrdinal'|'continuedOrdinal'|'item';
 type Stage={ordinal:0|1;fields:Record<string,Rule>;actions:Partial<Call>};
 const hash=/^[a-f0-9]{64}$/;
 const allowed={
@@ -64,6 +65,7 @@ const allowed={
   sourceStage:(value:unknown)=>value==='EXPENSE_RAW'||value==='DETAIL',
   ordinal:(value:unknown)=>typeof value==='number'&&Number.isInteger(value)&&value>=1&&value<=500,
   recurringOrdinal:(value:unknown)=>typeof value==='number'&&Number.isInteger(value)&&value>=2&&value<=500,
+  continuedOrdinal:(value:unknown)=>typeof value==='number'&&Number.isInteger(value)&&value>=2&&value<500,
   item:(value:unknown)=>typeof value==='string'&&/^item_[A-Za-z0-9_-]{1,128}$/.test(value),
   noticePhase:(value:unknown)=>value==='PAUSE'||value==='READY',
 } satisfies Record<Rule,(value:unknown)=>boolean>;
@@ -250,6 +252,12 @@ const stages:Record<string,Stage>={
     {DISPATCH:(env,job,selection)=>transitionReleaseCRecurringDetailReady(env,job,selection,'DISPATCH'),
       OBSERVE:(env,job,selection)=>transitionReleaseCRecurringDetailReady(env,job,selection,'OBSERVE'),
       READ:(env,_job,selection,version)=>readReleaseCRecurringDetailReady(env,selection,version)}),
+  C_DETAIL_RECURRING_CONTINUE:stage<Parameters<typeof continueReleaseCRecurringDetail>[2]>(1,
+    {roundId:'uuid',cJobId:'job',receiptDigest:'sha',planDigest:'sha',continuationDigest:'sha',priorOperationToken:'uuid',
+      priorLeaseToken:'uuid',priorStageIndex:'continuedOrdinal',priorItemId:'item',priorReadyDigest:'sha',priorProofDigest:'sha',
+      grantDigest:'sha',externalFenceDigest:'sha'},
+    {RUN:continueReleaseCRecurringDetail,
+      READ:(env,_job,selection,version)=>readReleaseCRecurringDetailContinuation(env,selection,version)}),
   C_FROM_PARK:stage<Parameters<typeof recordReleaseCPark>[1]>(1,
     {roundId:'uuid',fingerprint:'sha',bJobId:'job',cJobId:'job',grantDigest:'sha',proofDigest:'sha',
       externalFenceDigest:'sha',pauseStyleDigest:'sha'},

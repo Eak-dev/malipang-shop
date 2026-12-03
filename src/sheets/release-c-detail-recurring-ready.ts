@@ -155,6 +155,19 @@ function loadHistory(db:D1Database,book:string,key:NonNullable<ReturnType<typeof
     .bind(book,...key,...(current?[]:[key[11],key[12]])));
 }
 
+export type ReleaseCRecurringDetailReadyCheckpointSelection=Omit<Selection,'grantDigest'|'externalFenceDigest'>&{readyDigest:string};
+
+/** Authenticate retained READY against the independently verified original DETAIL proof. */
+export async function loadReleaseCRecurringDetailReadyCheckpoint(db:D1Database,book:string,request:ReleaseCRecurringDetailReadyCheckpointSelection) {
+  const p=await checkedRow<ReleaseCRecurringDetailReadyEvidence>(db,db.prepare(`SELECT a.* FROM ${prefix}positive a
+    WHERE a.spreadsheet_id=? AND a.round_id=? AND a.operation_token=? AND a.detail_ready_digest=?`)
+    .bind(book,request.roundId,request.operationToken,request.readyDigest));
+  if(!p)return null;
+  const original={...request,grantDigest:p.detail_ready_observer_grant_digest,externalFenceDigest:p.detail_ready_observer_fence};
+  const key=selectionKey(original),proof=key&&await loadLedgerProof(db,book,original,key);
+  return proof&&await verifyReleaseCRecurringDetailReadyEvidence(book,original,p,proof)?{ready:p,proof}:null;
+}
+
 function receipt(p:ReleaseCRecurringDetailReadyEvidence) {
   return {stage:'DETAIL',stageIndex:p.stage_index,itemId:p.item_id,successorJobId:p.c_job_id,readyDigest:p.detail_ready_digest,
     verifiedAt:p.detail_ready_verified_at,nextStage:p.next_stage,nextStageIndex:p.next_stage_index,nextItemId:p.next_item_id} as const;
@@ -173,6 +186,27 @@ export async function readReleaseCRecurringDetailReady(env:Env,selection:Selecti
   } catch { return reconcile; }
 }
 
+export async function proveReleaseCRecurringDetailReadyPhysical(sheets:Env,job:SheetsSyncJob,p:Proof,
+  context:NonNullable<Awaited<ReturnType<typeof loadReleaseCRecurringDetailPhysical>>>,
+  provider:Parameters<typeof proveReleaseCRawPhysical>[6],notice:{status:string;stamp:string}) {
+  const {budget,oauth,stable,readSource,authorize}=provider,{status,stamp}=notice;
+  const source=await readSource(),item=source&&planStableExpenseProjections(source).details[p.stage_index-1];
+  if(!source||!item||item.itemId!==p.item_id||source.revision!==p.c_source_revision||source.digest!==p.c_source_digest||
+    p.ledger_entity_id!==`${job.entityKey}|${item.itemId}`||!stable())return false;
+  const ledger={...p,expense_id:job.entityKey,item_id:item.itemId},plan=releaseDetailLedgerPostimagePlan(ledger,item.values);
+  if(plan.body!==p.request_body||!stable())return false;
+  const captured:{snapshot?:PublicationBatchSnapshot}={};
+  const {ready,parent,target,ordered}=context;
+  const image=await proveReleaseCRawPhysical(sheets,job,ready,parent,source,target,{budget,oauth,stable,readSource,
+    authorize},{status,stamp},ordered,snapshot=>{captured.snapshot=snapshot;},
+    {completedPrefix:p.stage_index-1,pendingItemId:item.itemId});
+  const snapshot=captured.snapshot,index=snapshot?.specs.findIndex(spec=>spec.sheetId===p.detail_sheet_id)??-1,grid=snapshot?.specs[index];
+  if(image!==ready.raw_preimage_digest||!snapshot||grid?.rows!==plan.rowCount||grid.columns!==26||!stable())return false;
+  const confirmed=await verifyDetailLedgerPostimage(sheets,ledger,p.operation_token!,
+    {formula:snapshot.formula[index]!,effective:snapshot.effective[index]!},plan);
+  return confirmed===p.detail_preimage_digest&&stable();
+}
+
 /** Prepare and privately spend one notice-only body, or independently observe that same original pair. */
 export async function transitionReleaseCRecurringDetailReady(env:ReadyEnv,job:SheetsSyncJob,selection:Selection,mode:Mode) {
   try {
@@ -186,7 +220,7 @@ export async function transitionReleaseCRecurringDetailReady(env:ReadyEnv,job:Sh
     const stable=()=>bound.stable()&&profile()&&env.CF_VERSION_METADATA?.id===version&&env.GOOGLE_SERVICE_ACCOUNT_EMAIL===email&&
       env.ISSUE348_ROUND_C_DETAIL_RECURRING_READY_ENABLED==='true';
     const [,,,...physical]=bound.args;
-    const sheets={...env,DB:new InvocationBindingBudget({d1:50,queue:1}).wrapD1(bound.db)};
+    const sheets={...env,DB:new InvocationBindingBudget({d1:49,queue:1}).wrapD1(bound.db)};
     const {DB:db,GOOGLE_SPREADSHEET_ID:book}=sheets,reader=await releaseCRecurringDetailReadyReaderDigest(email,mode);
     const pins=[book,version,reader,...physical,...key,mode];
     const live=await checkedRow<Live>(db,db.prepare(`SELECT a.c_epoch_id,a.c_source_revision,a.c_source_digest,a.detail_pause_stamp,
@@ -209,24 +243,8 @@ export async function transitionReleaseCRecurringDetailReady(env:ReadyEnv,job:Sh
       (await checkedRow<{ok:number}>(db,db.prepare(`SELECT 1 AS ok ${authority} ${witness} AND ${predicate}`).bind(...args,...values)))?.ok===1&&stable();
     const readSource=()=>readReleaseCRecurringDetailReadySource(sheets,job,request.operationToken,{...request,worker:version,reader,mode});
     const budget=new ReviewRequestBudget(36,'invocation'),oauth=await createGoogleOAuthLease(sheets,budget,60_000);
-    const prove=async(status:string,stamp:string,predicate:string,values:string[])=>{
-      const source=await readSource(),item=source&&planStableExpenseProjections(source).details[p.stage_index-1];
-      if(!source||!item||item.itemId!==p.item_id||source.revision!==p.c_source_revision||source.digest!==p.c_source_digest||
-        p.ledger_entity_id!==`${job.entityKey}|${item.itemId}`||!stable())return false;
-      const ledger={...p,expense_id:job.entityKey,item_id:item.itemId},plan=releaseDetailLedgerPostimagePlan(ledger,item.values);
-      if(plan.body!==p.request_body||!stable())return false;
-      const captured:{snapshot?:PublicationBatchSnapshot}={};
-      const {ready,parent,target,ordered}=context;
-      const image=await proveReleaseCRawPhysical(sheets,job,ready,parent,source,target,{budget,oauth,stable,readSource,
-        authorize:()=>allow(predicate,values)},{status,stamp},ordered,snapshot=>{captured.snapshot=snapshot;},
-        {completedPrefix:p.stage_index-1,pendingItemId:item.itemId});
-      const snapshot=captured.snapshot,index=snapshot?.specs.findIndex(spec=>spec.sheetId===p.detail_sheet_id)??-1,grid=snapshot?.specs[index];
-      if(image!==ready.raw_preimage_digest||!snapshot||grid?.rows!==plan.rowCount||grid.columns!==26||!stable())return false;
-      const confirmed=await verifyDetailLedgerPostimage(sheets,ledger,request.operationToken,
-        {formula:snapshot.formula[index]!,effective:snapshot.effective[index]!},plan);
-      return confirmed===p.detail_preimage_digest&&stable();
-    };
-
+    const prove=(status:string,stamp:string,predicate:string,values:string[])=>proveReleaseCRecurringDetailReadyPhysical(sheets,job,p,context,
+      {budget,oauth,stable,readSource,authorize:()=>allow(predicate,values)},{status,stamp});
     if(mode==='OBSERVE'){
       const s=await db.prepare(`SELECT attempt_token,ready_status,ready_stamp,request_body,request_digest,dispatch_token,
         dispatch_grant_digest,dispatch_fence,dispatch_worker,dispatch_reader FROM ${prefix}spent

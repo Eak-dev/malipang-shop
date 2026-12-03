@@ -3670,6 +3670,34 @@ test('release B closes FINAL only after independent paired READY observation',as
   t.diagnostic('FINAL close D1 calls dispatch='+dispatch.snapshot().used.d1+', observe='+observe.snapshot().used.d1);
 });
 
+test('release B queue acknowledges the original delivery only after a typed FINAL receipt',async t=>{
+  const h=await setupFinalClose(t);
+  const {default:workerEntry}=require('../dist/index.js');
+  h.env.STABLE_RECOVERY_GATE_ENABLED='false';
+  h.env.MONTHLY_REPORT_OPERATOR_ENABLED='true';
+  const deliver=async (name,body=job)=>{
+    let acknowledged=0,retried=0;
+    const message={body,attempts:3,ack(){acknowledged++;},retry(){retried++;}};
+    await workerEntry.queue({queue:name,messages:[message]},h.env,{});
+    return {acknowledged,retried};
+  };
+  const DLQ='malipang-jobs-dlq';
+  const queueName='malipang-jobs';
+  assert.deepEqual(await deliver(queueName),{acknowledged:0,retried:1});
+  assert.deepEqual(await h.run('DISPATCH'),{outcome:'RECONCILE'});
+  assert.deepEqual(await deliver(DLQ),{acknowledged:0,retried:1});
+  await h.switchReader();
+  await assertFinalClosed(h,await h.run('OBSERVE'));
+  const existing=await h.state(),posts=h.posts(),reads=h.reads();
+  assert.deepEqual(await deliver(queueName),{acknowledged:1,retried:0});
+  assert.deepEqual(await deliver(DLQ),{acknowledged:1,retried:0});
+  assert.deepEqual(await deliver(queueName,{...job,traceId:'unrelated-delivery'}),{acknowledged:0,retried:1});
+  assert.deepEqual(await deliver(queueName,{...job,traceId:undefined}),{acknowledged:0,retried:1});
+  assert.deepEqual(await h.state(),existing);
+  assert.equal(h.posts(),posts);
+  assert.equal(h.reads(),reads);
+});
+
 test('release B FINAL close holds a partial READY or a post-send business drift',async t=>{
   for(const kind of ['partial','daily']) await t.test(kind,async sub=>{
     const h=await setupFinalClose(sub,{partial:kind==='partial'});

@@ -8,7 +8,7 @@ import { processInbound } from "./router/process-event";
 import { missingRuntimeConfig } from "./shared/env";
 import { deletedExpenseOutboxAbsent,ensureSheetSyncOutbox,sheetSyncOutboxStatement,SHEET_SYNC_BUSY_RETRY_SECONDS,syncJob } from "./sheets/sync";
 import {dispatchStablePhase1,isStableWorkbookBusy,isStableWorkbookReview} from './sheets/stable-phase1-dispatch';
-import {isReleaseBEpoch,isReleaseBFailureFence,isReleaseBQueueFence,isReleaseBSource,readReleaseBTargets,releaseBDeliveryRequiresRetry,releaseBQueueChecksEnabled} from './sheets/release-b-queue';
+import {isReleaseBEpoch,isReleaseBFailureFence,isReleaseBQueueFence,isReleaseBSource,readReleaseBTargets,readCompletedReleaseBDeliveries,releaseBDeliveryRequiresRetry,releaseBQueueChecksEnabled} from './sheets/release-b-queue';
 import {CONTINUOUS_CANCEL_PRE_CUTOVER_HOLD_UNCERTAIN} from './sheets/continuous-pre-cutover-undo-review';
 import {withStableWorkbookClaim,STABLE_NOTICE_READ_DEFERRED} from './sheets/stable-workbook-claim';
 import {stableRecoveryGateBlocked,STABLE_RECOVERY_BLOCKED,recoveryGateConfigured,recoveryGateValid,activeStableRecoveryTarget,isRecoveryTarget,reserveArmedTargetRedelivery} from './sheets/stable-recovery-admission';
@@ -65,19 +65,29 @@ export default{
     let bindingBudget=env.CONTINUOUS_PUBLICATION_ENABLED==='true'&&single?.kind==='SHEETS_SYNC'&&single.entityType==='EXPENSE'?new InvocationBindingBudget({d1:850,queue:8}):undefined;
     if(bindingBudget){const scope=bindingBudget.invocationScope();env={...env,DB:bindingBudget.wrapD1(env.DB,scope),JOB_QUEUE:bindingBudget.wrapQueue(env.JOB_QUEUE,scope),...(env.NOTICE_QUEUE?{NOTICE_QUEUE:bindingBudget.wrapQueue(env.NOTICE_QUEUE,scope)}:{})};}
     // Exclude scoped B before either queue can park, retry through a legacy
-    // writer, or write a terminal DLQ record. An unreadable lookup is kept
-    // for retry too. A later slice must handle the typed state explicitly.
+    // writer, or write a terminal DLQ record. Only an exact completed
+    // delivery can ACK here. A missing receipt keeps the delivery for retry.
     const releaseBKeys = releaseBQueueChecksEnabled(env) ? scopedExpenseKeys(batch.messages) : [];
+    let scopedReads = 0;
     if (releaseBKeys.length) {
-      const held = await readReleaseBTargets(env.DB, releaseBKeys).catch(() => new Set(releaseBKeys));
-      if (held.size) {
+      scopedReads++;
+      const targets = await readReleaseBTargets(env.DB, releaseBKeys).catch(() => new Set(releaseBKeys));
+      if (targets.size) {
+        scopedReads++;
+        const completed = await readCompletedReleaseBDeliveries(env, targets).catch(() => new Map<string,string>());
+        let pending = false;
         const remaining = batch.messages.filter(message => {
           const job = message.body;
-          if (job.kind !== 'SHEETS_SYNC' || !isReleaseBSource(job) || !held.has(job.entityKey)) return true;
-          message.retry({delaySeconds: SHEET_SYNC_BUSY_RETRY_SECONDS});
+          if (job.kind !== 'SHEETS_SYNC' || !isReleaseBSource(job) || !targets.has(job.entityKey)) return true;
+          const completeTrace = completed.get(job.entityKey);
+          if (completeTrace && completeTrace===job.traceId) message.ack();
+          else {
+            pending = true;
+            message.retry({delaySeconds: SHEET_SYNC_BUSY_RETRY_SECONDS});
+          }
           return false;
         });
-        if (batch.queue === 'malipang-jobs-dlq') console.warn('RELEASE_B_QUEUE_RECONCILIATION_REQUIRED');
+        if (pending && batch.queue === 'malipang-jobs-dlq') console.warn('RELEASE_B_QUEUE_RECONCILIATION_REQUIRED');
         if (!remaining.length) return;
         batch = {queue: batch.queue, messages: remaining};
       }
@@ -161,12 +171,12 @@ export default{
     }
     // A paced workbook-only batch also has one writer. Account conservatively
     // for pre-wrap D1 calls (recovery target, fairness CAS, parked batch,
-    // and one scoped B read for expense hints). All other messages are
+    // and scoped B reads for expense hints). All other messages are
     // already persisted and only ack or retry. Never grant this evidence to
     // a LINE batch, invalid pacing, a failed park, unknown job, or an HR writer.
     const selected=chosenSheet?.body as WorkbookQueueJob|undefined;
     if(!bindingBudget&&env.CONTINUOUS_PUBLICATION_ENABLED==='true'&&batch.queue==='malipang-jobs'&&stablePacingValid(env)&&!includesLine&&!parkedBatchFailed&&selected?.kind==='SHEETS_SYNC'&&selected.entityType==='EXPENSE'&&batch.messages.every(m=>isWorkbookQueueJob(m.body as WorkbookQueueJob))&&parked.every(m=>parkedReady.get(m)===true)){
-      bindingBudget=new InvocationBindingBudget({d1:850,queue:8});for(let i=0;i<(releaseBKeys.length?4:3);i++)bindingBudget.consume('d1');const scope=bindingBudget.invocationScope();
+      bindingBudget=new InvocationBindingBudget({d1:850,queue:8});for(let i=0;i<3+scopedReads;i++)bindingBudget.consume('d1');const scope=bindingBudget.invocationScope();
       env={...env,DB:bindingBudget.wrapD1(env.DB,scope),JOB_QUEUE:bindingBudget.wrapQueue(env.JOB_QUEUE,scope),...(env.NOTICE_QUEUE?{NOTICE_QUEUE:bindingBudget.wrapQueue(env.NOTICE_QUEUE,scope)}:{})};
     }
     try{

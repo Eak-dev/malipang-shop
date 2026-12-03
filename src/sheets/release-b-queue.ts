@@ -25,6 +25,39 @@ export const isReleaseBEpoch = (epochId: string): boolean => epochId.startsWith(
 export const isReleaseBSource = (job: SheetsSyncJob): boolean =>
   job.entityType === 'EXPENSE' && job.entityVersion === 1;
 
+/** A completed typed receipt acknowledges only its own original delivery.
+ * A stale or unverifiable delivery stays in the existing retry path. */
+export async function readCompletedReleaseBDeliveries(env: Env, keys: ReadonlySet<string>) {
+  const {DB:db,GOOGLE_SPREADSHEET_ID:book} = env;
+  if (!book || !keys.size) return new Map<string,string>();
+  const result = await db.prepare(`WITH requested AS (SELECT value FROM json_each(?))
+    SELECT b.expense_id,b.trace_id FROM serial_pilot_release_b_reservations b
+    JOIN serial_pilot_release_b_final_closes f ON f.round_id=b.round_id
+    JOIN serial_pilot_release_b_final_admissions a ON a.round_id=f.round_id
+      AND a.operation_token=f.operation_token AND a.admission_token=f.admission_token AND a.lease_token=f.lease_token
+      AND a.stage_index=f.stage_index
+    JOIN sync_jobs j ON j.job_id=b.job_id AND j.entity_type='EXPENSE' AND j.entity_key=b.expense_id
+      AND j.entity_version=b.source_version AND j.trace_id=b.trace_id AND j.status='COMPLETED'
+      AND j.updated_at=f.closed_at AND j.lease_token IS NULL AND j.lease_until IS NULL
+      AND j.attempt_count=f.stage_index+2 AND j.last_error IS NULL AND j.next_attempt_at IS NULL
+    JOIN stable_recovery_epochs e ON e.epoch_id=b.epoch_id AND e.spreadsheet_id=b.spreadsheet_id
+      AND e.target_type='EXPENSE' AND e.target_key=b.expense_id AND e.target_version=b.source_version
+      AND e.state='COMPLETE' AND e.updated_at=f.closed_at
+    JOIN stable_recovery_operations o ON o.epoch_id=e.epoch_id AND o.operation_token=f.operation_token
+      AND o.state='VERIFIED' AND o.admitted_at=a.admitted_at AND o.verified_at=f.closed_at
+    WHERE b.spreadsheet_id=? AND b.source_version=1 AND b.expense_id IN (SELECT value FROM requested)
+      AND NOT EXISTS(SELECT 1 FROM stable_workbook_claims c WHERE c.operation_token=o.operation_token)
+      AND ${releaseBQueueIntegrity}
+      AND EXISTS(SELECT 1 FROM serial_pilot_release_b_final_close_integrity)`)
+    .bind(JSON.stringify([...keys]), book)
+    .all<{expense_id:string;trace_id:string}>();
+  if (env.DB!==db || env.GOOGLE_SPREADSHEET_ID!==book || !releaseBQueueChecksEnabled(env) ||
+      result.success!==true || !Array.isArray(result.results) ||
+      result.results.some(row=>!keys.has(row.expense_id)||!row.trace_id))
+    throw Error('RELEASE_B_QUEUE_TARGET_UNVERIFIED');
+  return new Map(result.results.map(row=>[row.expense_id,row.trace_id]));
+}
+
 /** Read the exact scope and its schema proof in one opt-in D1 snapshot.
  * An epoch or receipt excludes work regardless of delivery trace. Missing
  * or inconsistent scoped storage must retry, never look like an empty set. */

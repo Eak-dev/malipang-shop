@@ -67,7 +67,7 @@ export function captureReleaseBAdoptionProfile(env: AdoptionEnv): (() => boolean
 
 /** Internal, read-only Sheets adoption. No route or queue caller enables it.
  * An old reply can be observed only with the token minted by this invocation. */
-export async function adoptReleaseB(env: AdoptionEnv, job: SheetsSyncJob) {
+export async function adoptReleaseB(env: AdoptionEnv, job: SheetsSyncJob, roundId?:string) {
   const unverified = { outcome:'UNVERIFIED' } as const;
   try {
     const profileUnchanged = captureReleaseBAdoptionProfile(env);
@@ -82,7 +82,7 @@ export async function adoptReleaseB(env: AdoptionEnv, job: SheetsSyncJob) {
     const row = await db.prepare(`SELECT b.round_id,b.claim_token,b.origin_notice_stamp,b.origin_notice_identity,b.notice_style_digest,
       g.notice_sheet_id,g.notice_sheet_name,g.daily_sheet_id,g.daily_sheet_name,g.raw_sheet_id,g.raw_sheet_name,
       g.detail_sheet_id,g.detail_sheet_name ${unadopted}`).bind(...args).first<Candidate>();
-    if (!row || !stable()) return unverified;
+    if (!row || (roundId!==undefined&&row.round_id!==roundId) || !stable()) return unverified;
 
     const pinned = `${unadopted} AND b.round_id=? AND b.claim_token=? AND b.origin_notice_stamp=?
       AND b.origin_notice_identity=? AND b.notice_style_digest=?`;

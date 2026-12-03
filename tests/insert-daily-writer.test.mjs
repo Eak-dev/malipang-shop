@@ -5642,3 +5642,40 @@ for(const useWorkerd of [false,true])test(`release parked-B C bridge verifies on
  ]),before);
  assert.deepEqual([h.writes(),h.queue.length],[physical.writes,physical.queued]);
 });
+
+test('production scoped stage authenticates the exact round member and recovers the original B lease',async t=>{
+ const {handleAdmin}=require('../dist/admin/handler.js');
+ const p=await releaseBAuthorityFixture(t);
+ p.insert();
+ const reserved=await p.reserve();
+ assert.equal(reserved.outcome,'RESERVED');
+ const {h,worker}=p;
+ const {roundId,jobId}=reserved.receipt;
+ const payload={action:'RUN_SCOPED_STAGE',stage:'B_ADOPT',mode:'RUN',jobId,selection:{roundId}};
+ const request=(body=payload,version=worker,auth=h.env.ADMIN_TOKEN)=>handleAdmin(new Request(
+  'https://example.invalid/admin/stable-sync/serial-round-recovery',{
+   method:'POST',headers:{authorization:'Bearer '+auth,'x-malipang-expected-worker-version':version},
+   body:JSON.stringify(body)
+  }),h.env,{});
+ assert.equal((await request()).status,404);
+ h.env.ISSUE348_ROUND_TYPED_STAGES_ENABLED='true';
+ h.env.ISSUE348_ROUND_READ_ENABLED='true';
+ h.env.STABLE_CANCELLATION_PREIMAGE_ENABLED='true';
+ const reads=p.oauth.mock.callCount(),writes=h.writes();
+ assert.equal((await request(payload,worker,'synthetic-invalid-token')).status,401);
+ assert.equal((await request(payload,'9a222222-2222-4222-8222-222222222222')).status,409);
+ assert.equal((await request({...payload,stage:'__proto__'})).status,400);
+ assert.equal((await request({...payload,selection:{roundId,spreadsheetId:'unrelated'}})).status,400);
+ assert.equal((await request({...payload,jobId:'sync_fd222222-2222-4222-8222-222222222222'})).status,409);
+ assert.equal(p.oauth.mock.callCount(),reads);
+ const adopted=await request();
+ assert.equal(adopted.status,200);
+ const first=await adopted.json();
+ assert.equal(first.outcome,'ADOPTED');
+ assert.equal(first.roundId,roundId);
+ assert.ok(first.leaseToken);
+ const repeat=await request({...payload,mode:'READ'});
+ assert.equal(repeat.status,200);
+ assert.deepEqual(await repeat.json(),first);
+ assert.equal(h.writes(),writes);
+});

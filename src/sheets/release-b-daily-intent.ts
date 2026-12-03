@@ -11,11 +11,12 @@ export type ReleaseBDailyAdoption = { outcome:'ADOPTED'; roundId:string; leaseTo
 export type ReleaseBDailyGrid = { sheetId:number; sheetName:string; rowCount:number; columnCount:number; before:DailyWriteSnapshot };
 type DailyScope = { claim_token:string; source_revision:number; posting_month:string };
 
-export const releaseBAdoptedDailyScope = `FROM serial_pilot_release_b_adopted_daily_scope b
+export const releaseBAdoptedDailyOwnerScope = `FROM serial_pilot_release_b_adopted_daily_scope b
   WHERE b.spreadsheet_id=? AND b.worker_version=? AND b.writer_digest=? AND b.expense_id=? AND b.trace_id=?
     AND b.notice_sheet_name=? AND b.daily_sheet_id=? AND b.daily_sheet_name=?
     AND b.raw_sheet_id=? AND b.raw_sheet_name=? AND b.detail_sheet_id=? AND b.detail_sheet_name=?
-    AND b.round_id=? AND b.lease_token=?`;
+    AND b.round_id=?`;
+export const releaseBAdoptedDailyScope = `${releaseBAdoptedDailyOwnerScope} AND b.lease_token=?`;
 export const releaseBDailyIntegrity = 'EXISTS(SELECT 1 FROM serial_pilot_release_b_daily_integrity)';
 const lockTime = "strftime('%Y-%m-%dT%H:%M:%fZ','now')";
 

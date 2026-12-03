@@ -16,18 +16,20 @@ import { readReleaseBFinalCloseSource } from './stable-expense-source';
 
 type CloseEnv=Env&{ ISSUE348_ROUND_B_FINAL_CLOSE_ENABLED?:string };
 type Mode='DISPATCH'|'OBSERVE';
-type Selection={
+export type ReleaseBFinalCloseSelection={
   roundId:string;fingerprint:string;jobId:string;operationToken:string;leaseToken:string;admissionToken:string;
   planDigest:string;pauseDigest:string;proofSealToken:string;proofDigest:string;grantDigest:string;externalFenceDigest:string;
 };
+type Selection=ReleaseBFinalCloseSelection;
 type Proof=ReleaseBFinalProofEvidence&{final_proof_grant_digest:string;final_proof_fence:string};
 type Scope=Proof&{next_ready_status:string;observer_attempt_token:string|null};
 type Attempt={attempt_token:string;ready_status:string;ready_stamp:string;request_body:string;request_digest:string;dispatch_token:string|null};
-type History=Proof&{
+export type ReleaseBFinalCloseEvidence=Proof&{
   close_token:string;close_digest:string;recorded_ready_status:string;recorded_ready_stamp:string;
   ready_attempt_token:string;ready_dispatch_token:string;ready_request_body:string;ready_request_digest:string;
   close_observer_grant_digest:string;close_observer_fence:string;
 };
+type History=ReleaseBFinalCloseEvidence;
 
 const reconcile={outcome:'RECONCILE'} as const;
 const digest=/^[a-f0-9]{64}$/;
@@ -99,14 +101,16 @@ async function loadHistory(db:D1Database,book:string,key:NonNullable<ReturnType<
     .bind(book,...key,...(version?[version]:[key[10],key[11]])).first<History>();
 }
 
-async function verifiedHistory(book:string,request:Selection,p:History) {
+/** Verify the sealed READY transition and return the bound original projection evidence. */
+export async function verifyReleaseBFinalCloseEvidence(book:string,request:Selection,p:ReleaseBFinalCloseEvidence) {
   const originalObserver={...request,grantDigest:p.close_observer_grant_digest,externalFenceDigest:p.close_observer_fence};
   const attempt={attempt_token:p.ready_attempt_token,dispatch_token:p.ready_dispatch_token,request_body:p.ready_request_body,
     request_digest:p.ready_request_digest,ready_status:p.recorded_ready_status,ready_stamp:p.recorded_ready_stamp};
-  return !!await proofEvidence(book,request,p)&&
-    JSON.stringify({requests:readyRequest(p,attempt.ready_status,attempt.ready_stamp)})===attempt.request_body&&
-    await readyRequestDigest(book,request,p,attempt.request_body)===attempt.request_digest&&
-    await closeDigest(book,originalObserver,p,attempt,p.close_token)===p.close_digest;
+  const projects=await proofEvidence(book,request,p);
+  if(!projects||JSON.stringify({requests:readyRequest(p,attempt.ready_status,attempt.ready_stamp)})!==attempt.request_body||
+    await readyRequestDigest(book,request,p,attempt.request_body)!==attempt.request_digest||
+    await closeDigest(book,originalObserver,p,attempt,p.close_token)!==p.close_digest) return null;
+  return projects;
 }
 
 /** Read the exact applied receipt without reacquiring a lease or provider authority. */
@@ -117,7 +121,7 @@ export async function readReleaseBFinalClose(env:Env,selection:Selection,servedV
   if(!key||!book||!pilotUuid.test(servedVersion)||!stable()) return reconcile;
   try {
     const known=await loadHistory(db,book,key);
-    return known&&await verifiedHistory(book,request,known)&&stable()?receipt(known):reconcile;
+    return known&&await verifyReleaseBFinalCloseEvidence(book,request,known)&&stable()?receipt(known):reconcile;
   } catch {
     return reconcile;
   }
@@ -142,7 +146,7 @@ export async function transitionReleaseBFinalClose(env:CloseEnv,job:SheetsSyncJo
     const p=await db.prepare(`SELECT p.* ${authority}`).bind(...pins).first<Scope>();
     if(!p&&mode==='OBSERVE'&&stable()){
       const known=await loadHistory(db,book,key,version);
-      return known&&await verifiedHistory(book,request,known)&&stable()?receipt(known):reconcile;
+      return known&&await verifyReleaseBFinalCloseEvidence(book,request,known)&&stable()?receipt(known):reconcile;
     }
     if(!p||!stable()||!await assertContinuousDailyActivated(sheets)||!stable()) return reconcile;
     const {roundId,operationToken,admissionToken,planDigest,pauseDigest,grantDigest,externalFenceDigest,proofSealToken,proofDigest}=request;

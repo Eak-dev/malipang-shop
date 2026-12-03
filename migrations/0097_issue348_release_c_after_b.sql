@@ -1,0 +1,749 @@
+-- The completed B edge reserves the next C without an inherited PAUSE or lease.
+CREATE TABLE IF NOT EXISTS serial_pilot_release_c_after_b_grants (
+  grant_digest TEXT PRIMARY KEY CHECK(length(grant_digest)=64 AND grant_digest NOT GLOB '*[^a-f0-9]*'),
+  round_id TEXT NOT NULL REFERENCES serial_pilot_release_b_reservations(round_id),
+  b_close_token TEXT NOT NULL REFERENCES serial_pilot_release_b_final_closes(close_token),
+  b_close_digest TEXT NOT NULL REFERENCES serial_pilot_release_b_final_closes(close_digest),
+  c_job_id TEXT NOT NULL,
+  c_expense_id TEXT NOT NULL CHECK(length(c_expense_id) BETWEEN 1 AND 256),
+  c_trace_id TEXT NOT NULL CHECK(length(c_trace_id)>0),
+  c_updated_at TEXT NOT NULL CHECK(length(c_updated_at)>0),
+  c_source_revision INTEGER NOT NULL CHECK(c_source_revision>=0),
+  c_source_digest TEXT NOT NULL CHECK(length(c_source_digest)=64 AND c_source_digest NOT GLOB '*[^a-f0-9]*'),
+  worker_version TEXT NOT NULL CHECK(length(worker_version)=36),
+  reader_digest TEXT NOT NULL CHECK(length(reader_digest)=64 AND reader_digest NOT GLOB '*[^a-f0-9]*'),
+  external_fence_digest TEXT NOT NULL CHECK(length(external_fence_digest)=64 AND external_fence_digest NOT GLOB '*[^a-f0-9]*'),
+  approved_at TEXT NOT NULL CHECK(strftime('%Y-%m-%dT%H:%M:%fZ',approved_at) IS approved_at),
+  expires_at TEXT NOT NULL CHECK(strftime('%Y-%m-%dT%H:%M:%fZ',expires_at) IS expires_at AND expires_at>approved_at
+    AND unixepoch(expires_at)-unixepoch(approved_at)<=900),
+  revoked_at TEXT CHECK(revoked_at IS NULL OR (strftime('%Y-%m-%dT%H:%M:%fZ',revoked_at) IS revoked_at AND revoked_at>=approved_at)),
+  FOREIGN KEY(round_id,c_job_id) REFERENCES serial_pilot_round_items(round_id,job_id)
+) STRICT;
+
+CREATE TABLE IF NOT EXISTS serial_pilot_release_c_after_b_reservations (
+  round_id TEXT PRIMARY KEY REFERENCES serial_pilot_release_b_reservations(round_id),
+  grant_digest TEXT NOT NULL UNIQUE REFERENCES serial_pilot_release_c_after_b_grants(grant_digest),
+  b_close_token TEXT NOT NULL UNIQUE REFERENCES serial_pilot_release_b_final_closes(close_token),
+  b_close_digest TEXT NOT NULL UNIQUE REFERENCES serial_pilot_release_b_final_closes(close_digest),
+  c_job_id TEXT NOT NULL UNIQUE,
+  c_expense_id TEXT NOT NULL UNIQUE CHECK(length(c_expense_id) BETWEEN 1 AND 256),
+  c_claim_token TEXT NOT NULL UNIQUE CHECK(length(c_claim_token)=36),
+  c_epoch_id TEXT NOT NULL UNIQUE CHECK(c_epoch_id='normal_scoped348_c_'||round_id),
+  c_source_revision INTEGER NOT NULL CHECK(c_source_revision>=0),
+  c_source_digest TEXT NOT NULL CHECK(length(c_source_digest)=64 AND c_source_digest NOT GLOB '*[^a-f0-9]*'),
+  provider_digest TEXT NOT NULL CHECK(length(provider_digest)=64 AND provider_digest NOT GLOB '*[^a-f0-9]*'),
+  receipt_digest TEXT NOT NULL UNIQUE CHECK(length(receipt_digest)=64 AND receipt_digest NOT GLOB '*[^a-f0-9]*'),
+  reserved_at TEXT NOT NULL CHECK(strftime('%Y-%m-%dT%H:%M:%fZ',reserved_at) IS reserved_at),
+  FOREIGN KEY(round_id,c_job_id) REFERENCES serial_pilot_round_items(round_id,job_id)
+) STRICT;
+
+CREATE VIEW IF NOT EXISTS serial_pilot_release_c_after_b_scope AS
+SELECT b.*,c.job_id AS c_job_id,c.entity_key AS c_expense_id,c.trace_id AS c_trace_id,c.updated_at AS c_updated_at
+FROM serial_pilot_release_b_final_close_lineage b
+JOIN serial_pilot_rounds r ON r.round_id=b.round_id AND r.state='OPEN' AND r.selected_count>=2
+JOIN serial_pilot_release_round_scopes s ON s.round_id=r.round_id AND s.spreadsheet_id=b.spreadsheet_id
+  AND s.fingerprint=b.incident_fingerprint AND s.source_revision=b.source_revision
+JOIN stable_source_revision v ON v.singleton=1 AND v.revision=b.source_revision
+JOIN stable_sync_cutover cutover ON cutover.singleton=1 AND cutover.state='ACTIVE'
+JOIN serial_pilot_round_items i ON i.round_id=r.round_id AND i.ordinal=0 AND i.job_id=b.job_id
+JOIN serial_pilot_round_items next ON next.round_id=r.round_id AND next.ordinal=i.ordinal+1
+JOIN sync_jobs c ON c.job_id=next.job_id AND c.entity_type='EXPENSE' AND c.entity_version=1
+  AND c.job_id<>b.job_id AND c.entity_key<>b.expense_id AND c.status='PENDING' AND c.attempt_count=0
+  AND c.lease_token IS NULL AND c.lease_until IS NULL AND c.last_error IS NULL
+  AND (c.next_attempt_at IS NULL OR c.next_attempt_at<=strftime('%Y-%m-%dT%H:%M:%fZ','now'))
+JOIN expense_events expense ON expense.expense_id=c.entity_key AND expense.version=1 AND expense.status='CONFIRMED'
+  AND date(expense.transaction_date,'+0 days')=expense.transaction_date AND substr(expense.transaction_date,1,7)=b.posting_month
+JOIN expense_events previous ON previous.expense_id=b.expense_id AND previous.version=b.source_version AND previous.status='CONFIRMED'
+  AND date(previous.transaction_date,'+0 days')=previous.transaction_date AND substr(previous.transaction_date,1,7)=b.posting_month
+JOIN continuous_daily_post_cutover_expenses post ON post.spreadsheet_id=b.spreadsheet_id AND post.expense_id=c.entity_key
+JOIN continuous_daily_post_cutover_expenses prior ON prior.spreadsheet_id=b.spreadsheet_id AND prior.expense_id=b.expense_id
+JOIN continuous_daily_cutovers cut ON cut.spreadsheet_id=b.spreadsheet_id AND cut.state='ACTIVE'
+  AND cut.legacy_sheet_id=b.notice_sheet_id AND cut.legacy_sheet_name=b.notice_sheet_name
+  AND cut.continuous_sheet_id=b.daily_sheet_id AND cut.continuous_sheet_name=b.daily_sheet_name
+  AND cut.raw_sheet_id=b.raw_sheet_id AND cut.raw_sheet_name=b.raw_sheet_name
+  AND cut.detail_sheet_id=b.detail_sheet_id AND cut.detail_sheet_name=b.detail_sheet_name
+WHERE b.source_version=1 AND b.posting_month=strftime('%Y-%m','now','+7 hours')
+  AND (SELECT count(*) FROM serial_pilot_round_items member WHERE member.round_id=r.round_id)=r.selected_count
+  AND NOT EXISTS(SELECT 1 FROM serial_pilot_release_round_closes q WHERE q.round_id=b.round_id)
+  AND NOT EXISTS(SELECT 1 FROM serial_pilot_release_round_retirements q WHERE q.round_id=b.round_id)
+  AND NOT EXISTS(SELECT 1 FROM serial_pilot_release_c_park_reservations q WHERE q.round_id=b.round_id OR q.c_job_id=c.job_id OR q.c_expense_id=c.entity_key)
+  AND NOT EXISTS(SELECT 1 FROM serial_pilot_release_c_after_b_reservations q WHERE q.round_id=b.round_id OR q.c_job_id=c.job_id OR q.c_expense_id=c.entity_key)
+  AND NOT EXISTS(SELECT 1 FROM serial_pilot_round_results q WHERE q.round_id=b.round_id)
+  AND NOT EXISTS(SELECT 1 FROM stable_workbook_claims q WHERE q.spreadsheet_id=b.spreadsheet_id)
+  AND NOT EXISTS(SELECT 1 FROM sync_jobs q WHERE q.status='PROCESSING')
+  AND NOT EXISTS(SELECT 1 FROM staff_config_sync_outbox q WHERE q.status='PROCESSING')
+  AND NOT EXISTS(SELECT 1 FROM stable_recovery_epochs e WHERE e.spreadsheet_id=b.spreadsheet_id
+    AND (e.state IN ('ARMED','REVIEW') OR (e.target_type='EXPENSE' AND e.target_key=c.entity_key AND e.target_version=1)))
+  AND NOT EXISTS(SELECT 1 FROM stable_recovery_operations o JOIN stable_recovery_epochs e ON e.epoch_id=o.epoch_id
+    WHERE e.spreadsheet_id=b.spreadsheet_id AND o.state='ADMITTED')
+  AND NOT EXISTS(SELECT 1 FROM stable_pre_cutover_sources pre WHERE pre.entity_type='EXPENSE' AND pre.entity_id=c.entity_key)
+  AND NOT EXISTS(SELECT 1 FROM sync_jobs q WHERE q.entity_type='EXPENSE' AND q.entity_key IN (b.expense_id,c.entity_key) AND q.entity_version<>1)
+  AND NOT EXISTS(SELECT 1 FROM failed_jobs f WHERE f.queue_name='malipang-jobs' AND f.job_key IN
+    ('EXPENSE:'||b.expense_id||':1','EXPENSE:'||b.expense_id||':2','EXPENSE:'||c.entity_key||':1','EXPENSE:'||c.entity_key||':2'))
+  AND NOT EXISTS(SELECT 1 FROM stable_projection_writes w WHERE w.entity_type='EXPENSE'
+    AND (w.entity_id=c.entity_key OR substr(w.entity_id,1,length(c.entity_key)+1)=c.entity_key||'|'))
+  AND NOT EXISTS(SELECT 1 FROM stable_expense_cancellation_writes w WHERE w.entity_type='EXPENSE'
+    AND (w.entity_id IN (c.entity_key,b.expense_id)
+     OR substr(w.entity_id,1,length(c.entity_key)+1)=c.entity_key||'|' OR substr(w.entity_id,1,length(b.expense_id)+1)=b.expense_id||'|'))
+  AND NOT EXISTS(SELECT 1 FROM stable_expense_projection_preimages w WHERE w.entity_type='EXPENSE'
+    AND (w.entity_id=c.entity_key OR substr(w.entity_id,1,length(c.entity_key)+1)=c.entity_key||'|'))
+  AND NOT EXISTS(SELECT 1 FROM continuous_daily_write_evidence w WHERE w.entity_id=c.entity_key)
+  AND NOT EXISTS(SELECT 1 FROM continuous_ledger_write_evidence w
+    WHERE w.entity_id=c.entity_key OR substr(w.entity_id,1,length(c.entity_key)+1)=c.entity_key||'|')
+  AND NOT EXISTS(SELECT 1 FROM atomic_daily_marker_reservations w
+    WHERE w.entity_id=c.entity_key OR substr(w.entity_id,1,length(c.entity_key)+1)=c.entity_key||'|')
+  AND NOT EXISTS(SELECT 1 FROM sheet_row_index i
+    WHERE i.entity_key=c.entity_key OR substr(i.entity_key,1,length(c.entity_key)+1)=c.entity_key||'|')
+  AND NOT EXISTS(SELECT 1 FROM continuous_normal_notice_handoffs h WHERE h.expense_id=c.entity_key)
+  AND NOT EXISTS(SELECT 1 FROM continuous_final_notice_evidence h WHERE h.expense_id=c.entity_key)
+  AND NOT EXISTS(SELECT 1 FROM continuous_notice_dispatches h WHERE h.expense_id=c.entity_key)
+  AND NOT EXISTS(SELECT 1 FROM continuous_publication_intents w WHERE w.entity_id IN (c.entity_key,b.expense_id)
+    OR (w.spreadsheet_id=b.spreadsheet_id AND w.state IN ('IN_FLIGHT','REVIEW')))
+  AND (SELECT count(*) FROM continuous_report_cutover_attempts report WHERE report.spreadsheet_id=b.spreadsheet_id
+    AND report.stage IN ('VIEWS','DAILY_J','REPORTS') AND report.state='VERIFIED')=3;
+
+CREATE VIEW IF NOT EXISTS serial_pilot_release_c_after_b_authority AS
+SELECT p.*,g.grant_digest AS successor_grant_digest,g.worker_version AS successor_worker,g.reader_digest AS successor_reader,
+  g.external_fence_digest AS successor_fence,g.c_source_digest
+FROM serial_pilot_release_c_after_b_scope p
+JOIN serial_pilot_release_c_after_b_grants g ON g.round_id=p.round_id AND g.b_close_token=p.close_token AND g.b_close_digest=p.close_digest
+  AND g.c_job_id=p.c_job_id AND g.c_expense_id=p.c_expense_id AND g.c_trace_id=p.c_trace_id AND g.c_updated_at=p.c_updated_at
+  AND g.c_source_revision=p.source_revision AND p.closed_at<=g.approved_at
+WHERE g.revoked_at IS NULL AND g.approved_at<=strftime('%Y-%m-%dT%H:%M:%fZ','now') AND g.expires_at>strftime('%Y-%m-%dT%H:%M:%fZ','now')
+  AND NOT EXISTS(SELECT 1 FROM serial_pilot_release_c_after_b_grants other
+    WHERE (other.round_id=g.round_id OR other.c_job_id=g.c_job_id) AND other.grant_digest<>g.grant_digest
+      AND other.revoked_at IS NULL AND other.expires_at>strftime('%Y-%m-%dT%H:%M:%fZ','now'));
+
+CREATE VIEW IF NOT EXISTS serial_pilot_release_c_after_b_lineage AS
+SELECT p.*,r.c_job_id,r.c_expense_id,r.c_claim_token,r.c_epoch_id,r.c_source_digest,r.c_source_revision,r.receipt_digest,r.reserved_at,
+  g.c_trace_id,g.c_updated_at,g.grant_digest AS successor_grant_digest,g.worker_version AS successor_worker,
+  g.reader_digest AS successor_reader,g.external_fence_digest AS successor_fence
+FROM serial_pilot_release_b_final_close_lineage p
+JOIN serial_pilot_release_c_after_b_reservations r ON r.round_id=p.round_id AND r.b_close_token=p.close_token AND r.b_close_digest=p.close_digest
+  AND r.c_source_revision=p.source_revision AND r.provider_digest=p.provider_digest
+JOIN serial_pilot_release_c_after_b_grants g ON g.grant_digest=r.grant_digest AND g.round_id=r.round_id
+  AND g.b_close_token=r.b_close_token AND g.b_close_digest=r.b_close_digest AND g.c_job_id=r.c_job_id AND g.c_expense_id=r.c_expense_id
+  AND g.c_source_revision=r.c_source_revision AND g.c_source_digest=r.c_source_digest
+  AND p.closed_at<=g.approved_at AND g.approved_at<=r.reserved_at AND r.reserved_at<g.expires_at
+  AND (g.revoked_at IS NULL OR r.reserved_at<=g.revoked_at)
+JOIN serial_pilot_round_items member ON member.round_id=r.round_id AND member.ordinal=1 AND member.job_id=r.c_job_id
+JOIN stable_recovery_epochs e ON e.epoch_id=r.c_epoch_id AND e.spreadsheet_id=p.spreadsheet_id AND e.target_type='EXPENSE'
+  AND e.target_key=r.c_expense_id AND e.target_version=1 AND e.created_at=r.reserved_at
+JOIN continuous_normal_recovery_admissions a ON a.epoch_id=e.epoch_id AND a.spreadsheet_id=e.spreadsheet_id
+  AND a.expense_id=e.target_key AND a.source_version=e.target_version AND a.created_at=r.reserved_at;
+
+CREATE TRIGGER IF NOT EXISTS serial_pilot_release_c_after_b_grant_guard
+BEFORE INSERT ON serial_pilot_release_c_after_b_grants
+WHEN NEW.revoked_at IS NOT NULL OR NEW.approved_at>strftime('%Y-%m-%dT%H:%M:%fZ','now')
+ OR NEW.expires_at<=strftime('%Y-%m-%dT%H:%M:%fZ','now')
+ OR EXISTS(SELECT 1 FROM serial_pilot_release_c_after_b_grants g WHERE g.rowid=NEW.rowid OR g.grant_digest=NEW.grant_digest
+    OR ((g.round_id=NEW.round_id OR g.c_job_id=NEW.c_job_id) AND g.revoked_at IS NULL AND g.expires_at>strftime('%Y-%m-%dT%H:%M:%fZ','now')))
+ OR NOT EXISTS(SELECT 1 FROM serial_pilot_release_c_after_b_integrity)
+ OR NOT EXISTS(SELECT 1 FROM serial_pilot_release_c_after_b_scope p WHERE p.round_id=NEW.round_id AND p.close_token=NEW.b_close_token
+   AND p.close_digest=NEW.b_close_digest AND p.c_job_id=NEW.c_job_id AND p.c_expense_id=NEW.c_expense_id
+   AND p.c_trace_id=NEW.c_trace_id AND p.c_updated_at=NEW.c_updated_at AND p.source_revision=NEW.c_source_revision AND p.closed_at<=NEW.approved_at)
+BEGIN SELECT RAISE(ABORT,'release C completed-B grant unverified'); END;
+
+CREATE TRIGGER IF NOT EXISTS serial_pilot_release_c_after_b_grant_update
+BEFORE UPDATE ON serial_pilot_release_c_after_b_grants
+WHEN OLD.rowid<>NEW.rowid OR OLD.grant_digest<>NEW.grant_digest OR OLD.round_id<>NEW.round_id
+ OR OLD.b_close_token<>NEW.b_close_token OR OLD.b_close_digest<>NEW.b_close_digest OR OLD.c_job_id<>NEW.c_job_id
+ OR OLD.c_expense_id<>NEW.c_expense_id OR OLD.c_trace_id<>NEW.c_trace_id OR OLD.c_updated_at<>NEW.c_updated_at
+ OR OLD.c_source_revision<>NEW.c_source_revision OR OLD.c_source_digest<>NEW.c_source_digest
+ OR OLD.worker_version<>NEW.worker_version OR OLD.reader_digest<>NEW.reader_digest OR OLD.external_fence_digest<>NEW.external_fence_digest
+ OR OLD.approved_at<>NEW.approved_at OR OLD.expires_at<>NEW.expires_at OR OLD.revoked_at IS NOT NULL
+ OR NEW.revoked_at IS NULL OR NEW.revoked_at>strftime('%Y-%m-%dT%H:%M:%fZ','now')
+BEGIN SELECT RAISE(ABORT,'release C completed-B grant retained'); END;
+
+CREATE TRIGGER IF NOT EXISTS serial_pilot_release_c_after_b_grant_no_delete
+BEFORE DELETE ON serial_pilot_release_c_after_b_grants
+BEGIN SELECT RAISE(ABORT,'release C completed-B grant retained'); END;
+
+CREATE TRIGGER IF NOT EXISTS serial_pilot_release_c_after_b_guard
+BEFORE INSERT ON serial_pilot_release_c_after_b_reservations
+WHEN NEW.reserved_at<>strftime('%Y-%m-%dT%H:%M:%fZ','now')
+ OR EXISTS(SELECT 1 FROM serial_pilot_release_c_after_b_reservations r WHERE r.rowid=NEW.rowid OR r.round_id=NEW.round_id OR r.grant_digest=NEW.grant_digest
+   OR r.b_close_token=NEW.b_close_token OR r.b_close_digest=NEW.b_close_digest OR r.c_job_id=NEW.c_job_id OR r.c_expense_id=NEW.c_expense_id
+   OR r.c_claim_token=NEW.c_claim_token OR r.c_epoch_id=NEW.c_epoch_id OR r.receipt_digest=NEW.receipt_digest)
+ OR EXISTS(SELECT 1 FROM stable_recovery_epochs e WHERE e.epoch_id=NEW.c_epoch_id)
+ OR EXISTS(SELECT 1 FROM stable_recovery_operations o WHERE o.operation_token=NEW.c_claim_token)
+ OR EXISTS(SELECT 1 FROM stable_workbook_claims c WHERE c.operation_token=NEW.c_claim_token)
+ OR NOT EXISTS(SELECT 1 FROM serial_pilot_release_c_after_b_integrity)
+ OR NOT EXISTS(SELECT 1 FROM serial_pilot_release_c_after_b_authority p WHERE p.round_id=NEW.round_id AND p.close_token=NEW.b_close_token
+   AND p.close_digest=NEW.b_close_digest AND p.c_job_id=NEW.c_job_id AND p.c_expense_id=NEW.c_expense_id
+   AND p.successor_grant_digest=NEW.grant_digest AND p.source_revision=NEW.c_source_revision AND p.c_source_digest=NEW.c_source_digest
+   AND p.provider_digest=NEW.provider_digest AND NEW.c_claim_token NOT IN (p.operation_token,p.admission_token,p.lease_token,p.close_token))
+ OR NOT EXISTS(SELECT 1 FROM serial_pilot_release_b_final_proofs p JOIN serial_pilot_release_b_final_closes c ON c.operation_token=p.operation_token
+   JOIN serial_pilot_release_b_final_proof_manifests m ON m.round_id=p.round_id AND m.operation_token=p.operation_token
+     AND m.projection_manifest=p.projection_manifest
+   WHERE c.round_id=NEW.round_id AND c.close_token=NEW.b_close_token AND c.close_digest=NEW.b_close_digest)
+BEGIN SELECT RAISE(ABORT,'release C completed-B reservation unverified'); END;
+
+CREATE TRIGGER IF NOT EXISTS serial_pilot_release_c_after_b_apply
+AFTER INSERT ON serial_pilot_release_c_after_b_reservations
+BEGIN
+  SELECT CASE WHEN NOT EXISTS(SELECT 1 FROM serial_pilot_release_c_after_b_integrity)
+    THEN RAISE(ABORT,'release C completed-B schema unverified') END;
+  INSERT INTO stable_workbook_claims(spreadsheet_id,operation_token,state,phase,created_at,updated_at)
+    SELECT spreadsheet_id,NEW.c_claim_token,'HELD','SERIAL_PILOT_ADOPTED',NEW.reserved_at,NEW.reserved_at
+    FROM serial_pilot_release_b_reservations WHERE round_id=NEW.round_id;
+  SELECT CASE WHEN changes()<>1 THEN RAISE(ABORT,'release C completed-B claim unapplied') END;
+  INSERT INTO stable_recovery_epochs(epoch_id,spreadsheet_id,state,target_type,target_key,target_version,created_at,updated_at)
+    SELECT NEW.c_epoch_id,spreadsheet_id,'ARMED','EXPENSE',NEW.c_expense_id,1,NEW.reserved_at,NEW.reserved_at
+    FROM serial_pilot_release_b_reservations WHERE round_id=NEW.round_id;
+  SELECT CASE WHEN changes()<>1 THEN RAISE(ABORT,'release C completed-B epoch unapplied') END;
+  INSERT INTO continuous_normal_recovery_admissions(epoch_id,spreadsheet_id,expense_id,source_version,created_at)
+    SELECT NEW.c_epoch_id,spreadsheet_id,NEW.c_expense_id,1,NEW.reserved_at
+    FROM serial_pilot_release_b_reservations WHERE round_id=NEW.round_id;
+  SELECT CASE WHEN changes()<>1 THEN RAISE(ABORT,'release C completed-B admission unapplied') END;
+END;
+
+CREATE TRIGGER IF NOT EXISTS serial_pilot_release_c_after_b_no_update
+BEFORE UPDATE ON serial_pilot_release_c_after_b_reservations
+BEGIN SELECT RAISE(ABORT,'release C completed-B receipt immutable'); END;
+
+CREATE TRIGGER IF NOT EXISTS serial_pilot_release_c_after_b_no_delete
+BEFORE DELETE ON serial_pilot_release_c_after_b_reservations
+BEGIN SELECT RAISE(ABORT,'release C completed-B receipt retained'); END;
+
+CREATE TRIGGER IF NOT EXISTS serial_pilot_release_c_after_b_job_insert
+BEFORE INSERT ON sync_jobs
+WHEN EXISTS(SELECT 1 FROM serial_pilot_release_c_after_b_reservations p
+  WHERE p.c_job_id=NEW.job_id OR (NEW.entity_type='EXPENSE' AND p.c_expense_id=NEW.entity_key AND NEW.entity_version=1)
+     OR EXISTS(SELECT 1 FROM sync_jobs j WHERE j.job_id=p.c_job_id AND j.rowid=NEW.rowid))
+BEGIN SELECT RAISE(ABORT,'RELEASE_B_QUEUE_FENCED'); END;
+
+CREATE TRIGGER IF NOT EXISTS serial_pilot_release_c_after_b_job_update
+BEFORE UPDATE ON sync_jobs
+WHEN EXISTS(SELECT 1 FROM serial_pilot_release_c_after_b_reservations p
+  WHERE p.c_job_id IN (OLD.job_id,NEW.job_id)
+     OR (NEW.entity_type='EXPENSE' AND p.c_expense_id=NEW.entity_key AND NEW.entity_version=1)
+     OR EXISTS(SELECT 1 FROM sync_jobs j WHERE j.job_id=p.c_job_id AND j.rowid=NEW.rowid))
+BEGIN SELECT RAISE(ABORT,'RELEASE_B_QUEUE_FENCED'); END;
+
+CREATE TRIGGER IF NOT EXISTS serial_pilot_release_c_after_b_job_delete
+BEFORE DELETE ON sync_jobs
+WHEN EXISTS(SELECT 1 FROM serial_pilot_release_c_after_b_reservations WHERE c_job_id=OLD.job_id)
+BEGIN SELECT RAISE(ABORT,'RELEASE_B_QUEUE_FENCED'); END;
+
+CREATE TRIGGER IF NOT EXISTS serial_pilot_release_c_after_b_claim_insert
+BEFORE INSERT ON stable_workbook_claims
+WHEN EXISTS(SELECT 1 FROM serial_pilot_release_c_after_b_reservations p
+  JOIN serial_pilot_release_b_reservations b ON b.round_id=p.round_id
+  WHERE (NEW.operation_token=p.c_claim_token OR NEW.spreadsheet_id=b.spreadsheet_id)
+    AND NOT (NEW.operation_token=p.c_claim_token AND NEW.spreadsheet_id=b.spreadsheet_id
+      AND NEW.state='HELD' AND NEW.phase='SERIAL_PILOT_ADOPTED' AND NEW.notice_stamp IS NULL
+      AND NEW.notice_identity IS NULL AND NEW.review_reason IS NULL
+      AND NEW.created_at=p.reserved_at AND NEW.updated_at=p.reserved_at
+      AND NOT EXISTS(SELECT 1 FROM stable_workbook_claims c WHERE c.rowid=NEW.rowid OR c.spreadsheet_id=b.spreadsheet_id)))
+ OR EXISTS(SELECT 1 FROM stable_workbook_claims c JOIN serial_pilot_release_c_after_b_reservations p ON p.c_claim_token=c.operation_token
+   WHERE c.rowid=NEW.rowid)
+BEGIN SELECT RAISE(ABORT,'release C claim fenced'); END;
+
+CREATE TRIGGER IF NOT EXISTS serial_pilot_release_c_after_b_claim_update
+BEFORE UPDATE ON stable_workbook_claims
+WHEN EXISTS(SELECT 1 FROM stable_workbook_claims c JOIN serial_pilot_release_c_after_b_reservations p ON p.c_claim_token=c.operation_token
+  WHERE c.rowid IN (OLD.rowid,NEW.rowid) OR c.spreadsheet_id IN (OLD.spreadsheet_id,NEW.spreadsheet_id)
+      OR c.operation_token IN (OLD.operation_token,NEW.operation_token))
+BEGIN SELECT RAISE(ABORT,'release C claim fenced'); END;
+
+CREATE TRIGGER IF NOT EXISTS serial_pilot_release_c_after_b_claim_delete
+BEFORE DELETE ON stable_workbook_claims
+WHEN EXISTS(SELECT 1 FROM serial_pilot_release_c_after_b_reservations WHERE c_claim_token=OLD.operation_token)
+BEGIN SELECT RAISE(ABORT,'release C claim fenced'); END;
+
+CREATE TRIGGER IF NOT EXISTS serial_pilot_release_c_after_b_epoch_insert
+BEFORE INSERT ON stable_recovery_epochs
+WHEN EXISTS(SELECT 1 FROM serial_pilot_release_c_after_b_reservations p
+  JOIN serial_pilot_release_b_reservations b ON b.round_id=p.round_id
+  WHERE (NEW.epoch_id=p.c_epoch_id OR (NEW.spreadsheet_id=b.spreadsheet_id AND NEW.state IN ('ARMED','REVIEW')))
+    AND NOT (NEW.epoch_id=p.c_epoch_id AND NEW.spreadsheet_id=b.spreadsheet_id AND NEW.state='ARMED'
+      AND NEW.target_type='EXPENSE' AND NEW.target_key=p.c_expense_id AND NEW.target_version=1
+      AND NEW.created_at=p.reserved_at AND NEW.updated_at=p.reserved_at
+      AND NOT EXISTS(SELECT 1 FROM stable_recovery_epochs e WHERE e.rowid=NEW.rowid OR e.epoch_id=p.c_epoch_id)))
+ OR EXISTS(SELECT 1 FROM stable_recovery_epochs e JOIN serial_pilot_release_c_after_b_reservations p ON p.c_epoch_id=e.epoch_id
+   WHERE e.rowid=NEW.rowid)
+BEGIN SELECT RAISE(ABORT,'release C epoch fenced'); END;
+
+CREATE TRIGGER IF NOT EXISTS serial_pilot_release_c_after_b_epoch_update
+BEFORE UPDATE ON stable_recovery_epochs
+WHEN EXISTS(SELECT 1 FROM serial_pilot_release_c_after_b_reservations p JOIN stable_recovery_epochs e ON e.epoch_id=p.c_epoch_id
+  WHERE e.rowid IN (OLD.rowid,NEW.rowid) OR e.epoch_id IN (OLD.epoch_id,NEW.epoch_id)
+    OR (e.spreadsheet_id=NEW.spreadsheet_id AND e.state IN ('ARMED','REVIEW') AND NEW.state IN ('ARMED','REVIEW')))
+BEGIN SELECT RAISE(ABORT,'release C epoch fenced'); END;
+
+CREATE TRIGGER IF NOT EXISTS serial_pilot_release_c_after_b_no_operation
+BEFORE INSERT ON stable_recovery_operations
+WHEN EXISTS(SELECT 1 FROM serial_pilot_release_c_after_b_reservations WHERE c_epoch_id=NEW.epoch_id OR c_claim_token=NEW.operation_token
+    OR EXISTS(SELECT 1 FROM stable_recovery_operations o WHERE o.rowid=NEW.rowid
+      AND (o.epoch_id=c_epoch_id OR o.operation_token=c_claim_token)))
+BEGIN SELECT RAISE(ABORT,'release C provider operation fenced'); END;
+
+CREATE TRIGGER IF NOT EXISTS serial_pilot_release_c_after_b_no_projection
+BEFORE INSERT ON stable_projection_writes
+WHEN EXISTS(SELECT 1 FROM serial_pilot_release_c_after_b_reservations p WHERE p.c_claim_token=NEW.operation_token
+  OR (NEW.entity_type='EXPENSE' AND (p.c_expense_id=NEW.entity_id OR substr(NEW.entity_id,1,length(p.c_expense_id)+1)=p.c_expense_id||'|')))
+BEGIN SELECT RAISE(ABORT,'release C provider projection fenced'); END;
+
+CREATE TRIGGER IF NOT EXISTS serial_pilot_release_c_after_b_no_marker
+BEFORE INSERT ON atomic_daily_marker_reservations
+WHEN EXISTS(SELECT 1 FROM serial_pilot_release_c_after_b_reservations p
+  JOIN serial_pilot_release_b_reservations b ON b.round_id=p.round_id
+  WHERE NEW.operation_token=p.c_claim_token OR (NEW.spreadsheet_id=b.spreadsheet_id AND NEW.entity_id=p.c_expense_id))
+BEGIN SELECT RAISE(ABORT,'release C provider marker fenced'); END;
+
+CREATE TRIGGER IF NOT EXISTS serial_pilot_release_c_after_b_no_cancel
+BEFORE INSERT ON stable_expense_cancellation_writes
+WHEN EXISTS(SELECT 1 FROM serial_pilot_release_c_after_b_reservations p
+  WHERE p.c_claim_token=NEW.operation_token OR (NEW.entity_type='EXPENSE' AND (p.c_expense_id=NEW.entity_id
+    OR substr(NEW.entity_id,1,length(p.c_expense_id)+1)=p.c_expense_id||'|')))
+BEGIN SELECT RAISE(ABORT,'release C provider evidence fenced'); END;
+
+CREATE TRIGGER IF NOT EXISTS serial_pilot_release_c_after_b_no_daily_evidence
+BEFORE INSERT ON continuous_daily_write_evidence
+WHEN EXISTS(SELECT 1 FROM serial_pilot_release_c_after_b_reservations p
+  WHERE p.c_claim_token=NEW.operation_token OR (1 AND (p.c_expense_id=NEW.entity_id
+    OR substr(NEW.entity_id,1,length(p.c_expense_id)+1)=p.c_expense_id||'|')))
+BEGIN SELECT RAISE(ABORT,'release C provider evidence fenced'); END;
+
+CREATE TRIGGER IF NOT EXISTS serial_pilot_release_c_after_b_no_ledger_evidence
+BEFORE INSERT ON continuous_ledger_write_evidence
+WHEN EXISTS(SELECT 1 FROM serial_pilot_release_c_after_b_reservations p
+  WHERE p.c_claim_token=NEW.operation_token OR (1 AND (p.c_expense_id=NEW.entity_id
+    OR substr(NEW.entity_id,1,length(p.c_expense_id)+1)=p.c_expense_id||'|')))
+BEGIN SELECT RAISE(ABORT,'release C provider evidence fenced'); END;
+
+CREATE TRIGGER IF NOT EXISTS serial_pilot_release_c_after_b_no_publication
+BEFORE INSERT ON continuous_publication_intents
+WHEN EXISTS(SELECT 1 FROM serial_pilot_release_c_after_b_reservations p
+  WHERE p.c_claim_token=NEW.claim_token OR (1 AND (p.c_expense_id=NEW.entity_id
+    OR substr(NEW.entity_id,1,length(p.c_expense_id)+1)=p.c_expense_id||'|')))
+BEGIN SELECT RAISE(ABORT,'release C provider evidence fenced'); END;
+
+CREATE TRIGGER IF NOT EXISTS serial_pilot_release_c_after_b_no_notice
+BEFORE INSERT ON continuous_notice_dispatches
+WHEN EXISTS(SELECT 1 FROM serial_pilot_release_c_after_b_reservations p
+  WHERE p.c_claim_token=NEW.operation_token OR (1 AND (p.c_expense_id=NEW.expense_id
+    OR substr(NEW.expense_id,1,length(p.c_expense_id)+1)=p.c_expense_id||'|')))
+BEGIN SELECT RAISE(ABORT,'release C provider evidence fenced'); END;
+
+CREATE TRIGGER IF NOT EXISTS serial_pilot_release_c_after_b_no_handoff
+BEFORE INSERT ON continuous_normal_notice_handoffs
+WHEN EXISTS(SELECT 1 FROM serial_pilot_release_c_after_b_reservations p
+  WHERE p.c_claim_token=NEW.operation_token OR (1 AND (p.c_expense_id=NEW.expense_id
+    OR substr(NEW.expense_id,1,length(p.c_expense_id)+1)=p.c_expense_id||'|')))
+BEGIN SELECT RAISE(ABORT,'release C provider evidence fenced'); END;
+
+CREATE TRIGGER IF NOT EXISTS serial_pilot_release_c_after_b_no_final_notice
+BEFORE INSERT ON continuous_final_notice_evidence
+WHEN EXISTS(SELECT 1 FROM serial_pilot_release_c_after_b_reservations p
+  WHERE p.c_claim_token=NEW.operation_token OR (1 AND (p.c_expense_id=NEW.expense_id
+    OR substr(NEW.expense_id,1,length(p.c_expense_id)+1)=p.c_expense_id||'|')))
+BEGIN SELECT RAISE(ABORT,'release C provider evidence fenced'); END;
+
+DROP TRIGGER IF EXISTS serial_pilot_release_b_raw_claim_replace;
+CREATE TRIGGER serial_pilot_release_b_raw_claim_replace
+BEFORE INSERT ON stable_workbook_claims
+WHEN EXISTS(SELECT 1 FROM serial_pilot_release_b_raw_admissions a
+  JOIN serial_pilot_release_b_reservations b ON b.round_id=a.round_id
+  WHERE b.spreadsheet_id=NEW.spreadsheet_id OR a.operation_token=NEW.operation_token
+    OR EXISTS(SELECT 1 FROM stable_workbook_claims c WHERE c.rowid=NEW.rowid AND c.operation_token=a.operation_token))
+ AND NOT EXISTS(SELECT 1 FROM serial_pilot_release_c_after_b_reservations p
+  JOIN serial_pilot_release_b_reservations b ON b.round_id=p.round_id AND b.spreadsheet_id=NEW.spreadsheet_id
+  JOIN serial_pilot_release_b_final_closes terminal ON terminal.round_id=p.round_id AND terminal.close_token=p.b_close_token
+    AND terminal.close_digest=p.b_close_digest
+  WHERE p.c_claim_token=NEW.operation_token AND NEW.state='HELD' AND NEW.phase='SERIAL_PILOT_ADOPTED'
+    AND NEW.notice_stamp IS NULL AND NEW.notice_identity IS NULL AND NEW.review_reason IS NULL
+    AND NEW.created_at=p.reserved_at AND NEW.updated_at=p.reserved_at
+    AND NOT EXISTS(SELECT 1 FROM stable_workbook_claims c
+      WHERE c.rowid=NEW.rowid OR c.spreadsheet_id=NEW.spreadsheet_id OR c.operation_token=NEW.operation_token))
+BEGIN SELECT RAISE(ABORT,'release B RAW claim fenced'); END;
+
+DROP VIEW IF EXISTS serial_pilot_release_b_protected_failures;
+CREATE VIEW serial_pilot_release_b_protected_failures AS
+SELECT 'malipang-jobs' AS queue_name, 'EXPENSE:'||b.expense_id||':'||b.source_version AS job_key
+FROM serial_pilot_release_b_reservations b
+WHERE NOT EXISTS(SELECT 1 FROM serial_pilot_rounds r WHERE r.round_id=b.round_id AND r.state='CLOSED')
+UNION ALL
+SELECT 'malipang-jobs','EXPENSE:'||c.c_expense_id||':1' FROM serial_pilot_release_c_park_reservations c
+UNION ALL
+SELECT 'malipang-jobs','EXPENSE:'||c.c_expense_id||':1' FROM serial_pilot_release_c_after_b_reservations c;
+
+CREATE VIEW IF NOT EXISTS serial_pilot_release_c_after_b_catalogue AS
+WITH expected(kind,name,subject,ddl) AS (VALUES
+ ('table','serial_pilot_release_c_after_b_grants','serial_pilot_release_c_after_b_grants',
+  'CREATE TABLE serial_pilot_release_c_after_b_grants (
+  grant_digest TEXT PRIMARY KEY CHECK(length(grant_digest)=64 AND grant_digest NOT GLOB ''*[^a-f0-9]*''),
+  round_id TEXT NOT NULL REFERENCES serial_pilot_release_b_reservations(round_id),
+  b_close_token TEXT NOT NULL REFERENCES serial_pilot_release_b_final_closes(close_token),
+  b_close_digest TEXT NOT NULL REFERENCES serial_pilot_release_b_final_closes(close_digest),
+  c_job_id TEXT NOT NULL,
+  c_expense_id TEXT NOT NULL CHECK(length(c_expense_id) BETWEEN 1 AND 256),
+  c_trace_id TEXT NOT NULL CHECK(length(c_trace_id)>0),
+  c_updated_at TEXT NOT NULL CHECK(length(c_updated_at)>0),
+  c_source_revision INTEGER NOT NULL CHECK(c_source_revision>=0),
+  c_source_digest TEXT NOT NULL CHECK(length(c_source_digest)=64 AND c_source_digest NOT GLOB ''*[^a-f0-9]*''),
+  worker_version TEXT NOT NULL CHECK(length(worker_version)=36),
+  reader_digest TEXT NOT NULL CHECK(length(reader_digest)=64 AND reader_digest NOT GLOB ''*[^a-f0-9]*''),
+  external_fence_digest TEXT NOT NULL CHECK(length(external_fence_digest)=64 AND external_fence_digest NOT GLOB ''*[^a-f0-9]*''),
+  approved_at TEXT NOT NULL CHECK(strftime(''%Y-%m-%dT%H:%M:%fZ'',approved_at) IS approved_at),
+  expires_at TEXT NOT NULL CHECK(strftime(''%Y-%m-%dT%H:%M:%fZ'',expires_at) IS expires_at AND expires_at>approved_at
+    AND unixepoch(expires_at)-unixepoch(approved_at)<=900),
+  revoked_at TEXT CHECK(revoked_at IS NULL OR (strftime(''%Y-%m-%dT%H:%M:%fZ'',revoked_at) IS revoked_at AND revoked_at>=approved_at)),
+  FOREIGN KEY(round_id,c_job_id) REFERENCES serial_pilot_round_items(round_id,job_id)
+) STRICT'),
+ ('table','serial_pilot_release_c_after_b_reservations','serial_pilot_release_c_after_b_reservations',
+  'CREATE TABLE serial_pilot_release_c_after_b_reservations (
+  round_id TEXT PRIMARY KEY REFERENCES serial_pilot_release_b_reservations(round_id),
+  grant_digest TEXT NOT NULL UNIQUE REFERENCES serial_pilot_release_c_after_b_grants(grant_digest),
+  b_close_token TEXT NOT NULL UNIQUE REFERENCES serial_pilot_release_b_final_closes(close_token),
+  b_close_digest TEXT NOT NULL UNIQUE REFERENCES serial_pilot_release_b_final_closes(close_digest),
+  c_job_id TEXT NOT NULL UNIQUE,
+  c_expense_id TEXT NOT NULL UNIQUE CHECK(length(c_expense_id) BETWEEN 1 AND 256),
+  c_claim_token TEXT NOT NULL UNIQUE CHECK(length(c_claim_token)=36),
+  c_epoch_id TEXT NOT NULL UNIQUE CHECK(c_epoch_id=''normal_scoped348_c_''||round_id),
+  c_source_revision INTEGER NOT NULL CHECK(c_source_revision>=0),
+  c_source_digest TEXT NOT NULL CHECK(length(c_source_digest)=64 AND c_source_digest NOT GLOB ''*[^a-f0-9]*''),
+  provider_digest TEXT NOT NULL CHECK(length(provider_digest)=64 AND provider_digest NOT GLOB ''*[^a-f0-9]*''),
+  receipt_digest TEXT NOT NULL UNIQUE CHECK(length(receipt_digest)=64 AND receipt_digest NOT GLOB ''*[^a-f0-9]*''),
+  reserved_at TEXT NOT NULL CHECK(strftime(''%Y-%m-%dT%H:%M:%fZ'',reserved_at) IS reserved_at),
+  FOREIGN KEY(round_id,c_job_id) REFERENCES serial_pilot_round_items(round_id,job_id)
+) STRICT'),
+ ('view','serial_pilot_release_c_after_b_scope','serial_pilot_release_c_after_b_scope',
+  'CREATE VIEW serial_pilot_release_c_after_b_scope AS
+SELECT b.*,c.job_id AS c_job_id,c.entity_key AS c_expense_id,c.trace_id AS c_trace_id,c.updated_at AS c_updated_at
+FROM serial_pilot_release_b_final_close_lineage b
+JOIN serial_pilot_rounds r ON r.round_id=b.round_id AND r.state=''OPEN'' AND r.selected_count>=2
+JOIN serial_pilot_release_round_scopes s ON s.round_id=r.round_id AND s.spreadsheet_id=b.spreadsheet_id
+  AND s.fingerprint=b.incident_fingerprint AND s.source_revision=b.source_revision
+JOIN stable_source_revision v ON v.singleton=1 AND v.revision=b.source_revision
+JOIN stable_sync_cutover cutover ON cutover.singleton=1 AND cutover.state=''ACTIVE''
+JOIN serial_pilot_round_items i ON i.round_id=r.round_id AND i.ordinal=0 AND i.job_id=b.job_id
+JOIN serial_pilot_round_items next ON next.round_id=r.round_id AND next.ordinal=i.ordinal+1
+JOIN sync_jobs c ON c.job_id=next.job_id AND c.entity_type=''EXPENSE'' AND c.entity_version=1
+  AND c.job_id<>b.job_id AND c.entity_key<>b.expense_id AND c.status=''PENDING'' AND c.attempt_count=0
+  AND c.lease_token IS NULL AND c.lease_until IS NULL AND c.last_error IS NULL
+  AND (c.next_attempt_at IS NULL OR c.next_attempt_at<=strftime(''%Y-%m-%dT%H:%M:%fZ'',''now''))
+JOIN expense_events expense ON expense.expense_id=c.entity_key AND expense.version=1 AND expense.status=''CONFIRMED''
+  AND date(expense.transaction_date,''+0 days'')=expense.transaction_date AND substr(expense.transaction_date,1,7)=b.posting_month
+JOIN expense_events previous ON previous.expense_id=b.expense_id AND previous.version=b.source_version AND previous.status=''CONFIRMED''
+  AND date(previous.transaction_date,''+0 days'')=previous.transaction_date AND substr(previous.transaction_date,1,7)=b.posting_month
+JOIN continuous_daily_post_cutover_expenses post ON post.spreadsheet_id=b.spreadsheet_id AND post.expense_id=c.entity_key
+JOIN continuous_daily_post_cutover_expenses prior ON prior.spreadsheet_id=b.spreadsheet_id AND prior.expense_id=b.expense_id
+JOIN continuous_daily_cutovers cut ON cut.spreadsheet_id=b.spreadsheet_id AND cut.state=''ACTIVE''
+  AND cut.legacy_sheet_id=b.notice_sheet_id AND cut.legacy_sheet_name=b.notice_sheet_name
+  AND cut.continuous_sheet_id=b.daily_sheet_id AND cut.continuous_sheet_name=b.daily_sheet_name
+  AND cut.raw_sheet_id=b.raw_sheet_id AND cut.raw_sheet_name=b.raw_sheet_name
+  AND cut.detail_sheet_id=b.detail_sheet_id AND cut.detail_sheet_name=b.detail_sheet_name
+WHERE b.source_version=1 AND b.posting_month=strftime(''%Y-%m'',''now'',''+7 hours'')
+  AND (SELECT count(*) FROM serial_pilot_round_items member WHERE member.round_id=r.round_id)=r.selected_count
+  AND NOT EXISTS(SELECT 1 FROM serial_pilot_release_round_closes q WHERE q.round_id=b.round_id)
+  AND NOT EXISTS(SELECT 1 FROM serial_pilot_release_round_retirements q WHERE q.round_id=b.round_id)
+  AND NOT EXISTS(SELECT 1 FROM serial_pilot_release_c_park_reservations q WHERE q.round_id=b.round_id OR q.c_job_id=c.job_id OR q.c_expense_id=c.entity_key)
+  AND NOT EXISTS(SELECT 1 FROM serial_pilot_release_c_after_b_reservations q WHERE q.round_id=b.round_id OR q.c_job_id=c.job_id OR q.c_expense_id=c.entity_key)
+  AND NOT EXISTS(SELECT 1 FROM serial_pilot_round_results q WHERE q.round_id=b.round_id)
+  AND NOT EXISTS(SELECT 1 FROM stable_workbook_claims q WHERE q.spreadsheet_id=b.spreadsheet_id)
+  AND NOT EXISTS(SELECT 1 FROM sync_jobs q WHERE q.status=''PROCESSING'')
+  AND NOT EXISTS(SELECT 1 FROM staff_config_sync_outbox q WHERE q.status=''PROCESSING'')
+  AND NOT EXISTS(SELECT 1 FROM stable_recovery_epochs e WHERE e.spreadsheet_id=b.spreadsheet_id
+    AND (e.state IN (''ARMED'',''REVIEW'') OR (e.target_type=''EXPENSE'' AND e.target_key=c.entity_key AND e.target_version=1)))
+  AND NOT EXISTS(SELECT 1 FROM stable_recovery_operations o JOIN stable_recovery_epochs e ON e.epoch_id=o.epoch_id
+    WHERE e.spreadsheet_id=b.spreadsheet_id AND o.state=''ADMITTED'')
+  AND NOT EXISTS(SELECT 1 FROM stable_pre_cutover_sources pre WHERE pre.entity_type=''EXPENSE'' AND pre.entity_id=c.entity_key)
+  AND NOT EXISTS(SELECT 1 FROM sync_jobs q WHERE q.entity_type=''EXPENSE'' AND q.entity_key IN (b.expense_id,c.entity_key) AND q.entity_version<>1)
+  AND NOT EXISTS(SELECT 1 FROM failed_jobs f WHERE f.queue_name=''malipang-jobs'' AND f.job_key IN
+    (''EXPENSE:''||b.expense_id||'':1'',''EXPENSE:''||b.expense_id||'':2'',''EXPENSE:''||c.entity_key||'':1'',''EXPENSE:''||c.entity_key||'':2''))
+  AND NOT EXISTS(SELECT 1 FROM stable_projection_writes w WHERE w.entity_type=''EXPENSE''
+    AND (w.entity_id=c.entity_key OR substr(w.entity_id,1,length(c.entity_key)+1)=c.entity_key||''|''))
+  AND NOT EXISTS(SELECT 1 FROM stable_expense_cancellation_writes w WHERE w.entity_type=''EXPENSE''
+    AND (w.entity_id IN (c.entity_key,b.expense_id)
+     OR substr(w.entity_id,1,length(c.entity_key)+1)=c.entity_key||''|'' OR substr(w.entity_id,1,length(b.expense_id)+1)=b.expense_id||''|''))
+  AND NOT EXISTS(SELECT 1 FROM stable_expense_projection_preimages w WHERE w.entity_type=''EXPENSE''
+    AND (w.entity_id=c.entity_key OR substr(w.entity_id,1,length(c.entity_key)+1)=c.entity_key||''|''))
+  AND NOT EXISTS(SELECT 1 FROM continuous_daily_write_evidence w WHERE w.entity_id=c.entity_key)
+  AND NOT EXISTS(SELECT 1 FROM continuous_ledger_write_evidence w
+    WHERE w.entity_id=c.entity_key OR substr(w.entity_id,1,length(c.entity_key)+1)=c.entity_key||''|'')
+  AND NOT EXISTS(SELECT 1 FROM atomic_daily_marker_reservations w
+    WHERE w.entity_id=c.entity_key OR substr(w.entity_id,1,length(c.entity_key)+1)=c.entity_key||''|'')
+  AND NOT EXISTS(SELECT 1 FROM sheet_row_index i
+    WHERE i.entity_key=c.entity_key OR substr(i.entity_key,1,length(c.entity_key)+1)=c.entity_key||''|'')
+  AND NOT EXISTS(SELECT 1 FROM continuous_normal_notice_handoffs h WHERE h.expense_id=c.entity_key)
+  AND NOT EXISTS(SELECT 1 FROM continuous_final_notice_evidence h WHERE h.expense_id=c.entity_key)
+  AND NOT EXISTS(SELECT 1 FROM continuous_notice_dispatches h WHERE h.expense_id=c.entity_key)
+  AND NOT EXISTS(SELECT 1 FROM continuous_publication_intents w WHERE w.entity_id IN (c.entity_key,b.expense_id)
+    OR (w.spreadsheet_id=b.spreadsheet_id AND w.state IN (''IN_FLIGHT'',''REVIEW'')))
+  AND (SELECT count(*) FROM continuous_report_cutover_attempts report WHERE report.spreadsheet_id=b.spreadsheet_id
+    AND report.stage IN (''VIEWS'',''DAILY_J'',''REPORTS'') AND report.state=''VERIFIED'')=3'),
+ ('view','serial_pilot_release_c_after_b_authority','serial_pilot_release_c_after_b_authority',
+  'CREATE VIEW serial_pilot_release_c_after_b_authority AS
+SELECT p.*,g.grant_digest AS successor_grant_digest,g.worker_version AS successor_worker,g.reader_digest AS successor_reader,
+  g.external_fence_digest AS successor_fence,g.c_source_digest
+FROM serial_pilot_release_c_after_b_scope p
+JOIN serial_pilot_release_c_after_b_grants g ON g.round_id=p.round_id AND g.b_close_token=p.close_token AND g.b_close_digest=p.close_digest
+  AND g.c_job_id=p.c_job_id AND g.c_expense_id=p.c_expense_id AND g.c_trace_id=p.c_trace_id AND g.c_updated_at=p.c_updated_at
+  AND g.c_source_revision=p.source_revision AND p.closed_at<=g.approved_at
+WHERE g.revoked_at IS NULL AND g.approved_at<=strftime(''%Y-%m-%dT%H:%M:%fZ'',''now'') AND g.expires_at>strftime(''%Y-%m-%dT%H:%M:%fZ'',''now'')
+  AND NOT EXISTS(SELECT 1 FROM serial_pilot_release_c_after_b_grants other
+    WHERE (other.round_id=g.round_id OR other.c_job_id=g.c_job_id) AND other.grant_digest<>g.grant_digest
+      AND other.revoked_at IS NULL AND other.expires_at>strftime(''%Y-%m-%dT%H:%M:%fZ'',''now''))'),
+ ('view','serial_pilot_release_c_after_b_lineage','serial_pilot_release_c_after_b_lineage',
+  'CREATE VIEW serial_pilot_release_c_after_b_lineage AS
+SELECT p.*,r.c_job_id,r.c_expense_id,r.c_claim_token,r.c_epoch_id,r.c_source_digest,r.c_source_revision,r.receipt_digest,r.reserved_at,
+  g.c_trace_id,g.c_updated_at,g.grant_digest AS successor_grant_digest,g.worker_version AS successor_worker,
+  g.reader_digest AS successor_reader,g.external_fence_digest AS successor_fence
+FROM serial_pilot_release_b_final_close_lineage p
+JOIN serial_pilot_release_c_after_b_reservations r ON r.round_id=p.round_id AND r.b_close_token=p.close_token AND r.b_close_digest=p.close_digest
+  AND r.c_source_revision=p.source_revision AND r.provider_digest=p.provider_digest
+JOIN serial_pilot_release_c_after_b_grants g ON g.grant_digest=r.grant_digest AND g.round_id=r.round_id
+  AND g.b_close_token=r.b_close_token AND g.b_close_digest=r.b_close_digest AND g.c_job_id=r.c_job_id AND g.c_expense_id=r.c_expense_id
+  AND g.c_source_revision=r.c_source_revision AND g.c_source_digest=r.c_source_digest
+  AND p.closed_at<=g.approved_at AND g.approved_at<=r.reserved_at AND r.reserved_at<g.expires_at
+  AND (g.revoked_at IS NULL OR r.reserved_at<=g.revoked_at)
+JOIN serial_pilot_round_items member ON member.round_id=r.round_id AND member.ordinal=1 AND member.job_id=r.c_job_id
+JOIN stable_recovery_epochs e ON e.epoch_id=r.c_epoch_id AND e.spreadsheet_id=p.spreadsheet_id AND e.target_type=''EXPENSE''
+  AND e.target_key=r.c_expense_id AND e.target_version=1 AND e.created_at=r.reserved_at
+JOIN continuous_normal_recovery_admissions a ON a.epoch_id=e.epoch_id AND a.spreadsheet_id=e.spreadsheet_id
+  AND a.expense_id=e.target_key AND a.source_version=e.target_version AND a.created_at=r.reserved_at'),
+ ('trigger','serial_pilot_release_c_after_b_grant_guard','serial_pilot_release_c_after_b_grants',
+  'CREATE TRIGGER serial_pilot_release_c_after_b_grant_guard
+BEFORE INSERT ON serial_pilot_release_c_after_b_grants
+WHEN NEW.revoked_at IS NOT NULL OR NEW.approved_at>strftime(''%Y-%m-%dT%H:%M:%fZ'',''now'')
+ OR NEW.expires_at<=strftime(''%Y-%m-%dT%H:%M:%fZ'',''now'')
+ OR EXISTS(SELECT 1 FROM serial_pilot_release_c_after_b_grants g WHERE g.rowid=NEW.rowid OR g.grant_digest=NEW.grant_digest
+    OR ((g.round_id=NEW.round_id OR g.c_job_id=NEW.c_job_id) AND g.revoked_at IS NULL AND g.expires_at>strftime(''%Y-%m-%dT%H:%M:%fZ'',''now'')))
+ OR NOT EXISTS(SELECT 1 FROM serial_pilot_release_c_after_b_integrity)
+ OR NOT EXISTS(SELECT 1 FROM serial_pilot_release_c_after_b_scope p WHERE p.round_id=NEW.round_id AND p.close_token=NEW.b_close_token
+   AND p.close_digest=NEW.b_close_digest AND p.c_job_id=NEW.c_job_id AND p.c_expense_id=NEW.c_expense_id
+   AND p.c_trace_id=NEW.c_trace_id AND p.c_updated_at=NEW.c_updated_at AND p.source_revision=NEW.c_source_revision AND p.closed_at<=NEW.approved_at)
+BEGIN SELECT RAISE(ABORT,''release C completed-B grant unverified''); END'),
+ ('trigger','serial_pilot_release_c_after_b_grant_update','serial_pilot_release_c_after_b_grants',
+  'CREATE TRIGGER serial_pilot_release_c_after_b_grant_update
+BEFORE UPDATE ON serial_pilot_release_c_after_b_grants
+WHEN OLD.rowid<>NEW.rowid OR OLD.grant_digest<>NEW.grant_digest OR OLD.round_id<>NEW.round_id
+ OR OLD.b_close_token<>NEW.b_close_token OR OLD.b_close_digest<>NEW.b_close_digest OR OLD.c_job_id<>NEW.c_job_id
+ OR OLD.c_expense_id<>NEW.c_expense_id OR OLD.c_trace_id<>NEW.c_trace_id OR OLD.c_updated_at<>NEW.c_updated_at
+ OR OLD.c_source_revision<>NEW.c_source_revision OR OLD.c_source_digest<>NEW.c_source_digest
+ OR OLD.worker_version<>NEW.worker_version OR OLD.reader_digest<>NEW.reader_digest OR OLD.external_fence_digest<>NEW.external_fence_digest
+ OR OLD.approved_at<>NEW.approved_at OR OLD.expires_at<>NEW.expires_at OR OLD.revoked_at IS NOT NULL
+ OR NEW.revoked_at IS NULL OR NEW.revoked_at>strftime(''%Y-%m-%dT%H:%M:%fZ'',''now'')
+BEGIN SELECT RAISE(ABORT,''release C completed-B grant retained''); END'),
+ ('trigger','serial_pilot_release_c_after_b_grant_no_delete','serial_pilot_release_c_after_b_grants',
+  'CREATE TRIGGER serial_pilot_release_c_after_b_grant_no_delete
+BEFORE DELETE ON serial_pilot_release_c_after_b_grants
+BEGIN SELECT RAISE(ABORT,''release C completed-B grant retained''); END'),
+ ('trigger','serial_pilot_release_c_after_b_guard','serial_pilot_release_c_after_b_reservations',
+  'CREATE TRIGGER serial_pilot_release_c_after_b_guard
+BEFORE INSERT ON serial_pilot_release_c_after_b_reservations
+WHEN NEW.reserved_at<>strftime(''%Y-%m-%dT%H:%M:%fZ'',''now'')
+ OR EXISTS(SELECT 1 FROM serial_pilot_release_c_after_b_reservations r WHERE r.rowid=NEW.rowid OR r.round_id=NEW.round_id OR r.grant_digest=NEW.grant_digest
+   OR r.b_close_token=NEW.b_close_token OR r.b_close_digest=NEW.b_close_digest OR r.c_job_id=NEW.c_job_id OR r.c_expense_id=NEW.c_expense_id
+   OR r.c_claim_token=NEW.c_claim_token OR r.c_epoch_id=NEW.c_epoch_id OR r.receipt_digest=NEW.receipt_digest)
+ OR EXISTS(SELECT 1 FROM stable_recovery_epochs e WHERE e.epoch_id=NEW.c_epoch_id)
+ OR EXISTS(SELECT 1 FROM stable_recovery_operations o WHERE o.operation_token=NEW.c_claim_token)
+ OR EXISTS(SELECT 1 FROM stable_workbook_claims c WHERE c.operation_token=NEW.c_claim_token)
+ OR NOT EXISTS(SELECT 1 FROM serial_pilot_release_c_after_b_integrity)
+ OR NOT EXISTS(SELECT 1 FROM serial_pilot_release_c_after_b_authority p WHERE p.round_id=NEW.round_id AND p.close_token=NEW.b_close_token
+   AND p.close_digest=NEW.b_close_digest AND p.c_job_id=NEW.c_job_id AND p.c_expense_id=NEW.c_expense_id
+   AND p.successor_grant_digest=NEW.grant_digest AND p.source_revision=NEW.c_source_revision AND p.c_source_digest=NEW.c_source_digest
+   AND p.provider_digest=NEW.provider_digest AND NEW.c_claim_token NOT IN (p.operation_token,p.admission_token,p.lease_token,p.close_token))
+ OR NOT EXISTS(SELECT 1 FROM serial_pilot_release_b_final_proofs p JOIN serial_pilot_release_b_final_closes c ON c.operation_token=p.operation_token
+   JOIN serial_pilot_release_b_final_proof_manifests m ON m.round_id=p.round_id AND m.operation_token=p.operation_token
+     AND m.projection_manifest=p.projection_manifest
+   WHERE c.round_id=NEW.round_id AND c.close_token=NEW.b_close_token AND c.close_digest=NEW.b_close_digest)
+BEGIN SELECT RAISE(ABORT,''release C completed-B reservation unverified''); END'),
+ ('trigger','serial_pilot_release_c_after_b_apply','serial_pilot_release_c_after_b_reservations',
+  'CREATE TRIGGER serial_pilot_release_c_after_b_apply
+AFTER INSERT ON serial_pilot_release_c_after_b_reservations
+BEGIN
+  SELECT CASE WHEN NOT EXISTS(SELECT 1 FROM serial_pilot_release_c_after_b_integrity)
+    THEN RAISE(ABORT,''release C completed-B schema unverified'') END;
+  INSERT INTO stable_workbook_claims(spreadsheet_id,operation_token,state,phase,created_at,updated_at)
+    SELECT spreadsheet_id,NEW.c_claim_token,''HELD'',''SERIAL_PILOT_ADOPTED'',NEW.reserved_at,NEW.reserved_at
+    FROM serial_pilot_release_b_reservations WHERE round_id=NEW.round_id;
+  SELECT CASE WHEN changes()<>1 THEN RAISE(ABORT,''release C completed-B claim unapplied'') END;
+  INSERT INTO stable_recovery_epochs(epoch_id,spreadsheet_id,state,target_type,target_key,target_version,created_at,updated_at)
+    SELECT NEW.c_epoch_id,spreadsheet_id,''ARMED'',''EXPENSE'',NEW.c_expense_id,1,NEW.reserved_at,NEW.reserved_at
+    FROM serial_pilot_release_b_reservations WHERE round_id=NEW.round_id;
+  SELECT CASE WHEN changes()<>1 THEN RAISE(ABORT,''release C completed-B epoch unapplied'') END;
+  INSERT INTO continuous_normal_recovery_admissions(epoch_id,spreadsheet_id,expense_id,source_version,created_at)
+    SELECT NEW.c_epoch_id,spreadsheet_id,NEW.c_expense_id,1,NEW.reserved_at
+    FROM serial_pilot_release_b_reservations WHERE round_id=NEW.round_id;
+  SELECT CASE WHEN changes()<>1 THEN RAISE(ABORT,''release C completed-B admission unapplied'') END;
+END'),
+ ('trigger','serial_pilot_release_c_after_b_no_update','serial_pilot_release_c_after_b_reservations',
+  'CREATE TRIGGER serial_pilot_release_c_after_b_no_update
+BEFORE UPDATE ON serial_pilot_release_c_after_b_reservations
+BEGIN SELECT RAISE(ABORT,''release C completed-B receipt immutable''); END'),
+ ('trigger','serial_pilot_release_c_after_b_no_delete','serial_pilot_release_c_after_b_reservations',
+  'CREATE TRIGGER serial_pilot_release_c_after_b_no_delete
+BEFORE DELETE ON serial_pilot_release_c_after_b_reservations
+BEGIN SELECT RAISE(ABORT,''release C completed-B receipt retained''); END'),
+ ('trigger','serial_pilot_release_c_after_b_job_insert','sync_jobs',
+  'CREATE TRIGGER serial_pilot_release_c_after_b_job_insert
+BEFORE INSERT ON sync_jobs
+WHEN EXISTS(SELECT 1 FROM serial_pilot_release_c_after_b_reservations p
+  WHERE p.c_job_id=NEW.job_id OR (NEW.entity_type=''EXPENSE'' AND p.c_expense_id=NEW.entity_key AND NEW.entity_version=1)
+     OR EXISTS(SELECT 1 FROM sync_jobs j WHERE j.job_id=p.c_job_id AND j.rowid=NEW.rowid))
+BEGIN SELECT RAISE(ABORT,''RELEASE_B_QUEUE_FENCED''); END'),
+ ('trigger','serial_pilot_release_c_after_b_job_update','sync_jobs',
+  'CREATE TRIGGER serial_pilot_release_c_after_b_job_update
+BEFORE UPDATE ON sync_jobs
+WHEN EXISTS(SELECT 1 FROM serial_pilot_release_c_after_b_reservations p
+  WHERE p.c_job_id IN (OLD.job_id,NEW.job_id)
+     OR (NEW.entity_type=''EXPENSE'' AND p.c_expense_id=NEW.entity_key AND NEW.entity_version=1)
+     OR EXISTS(SELECT 1 FROM sync_jobs j WHERE j.job_id=p.c_job_id AND j.rowid=NEW.rowid))
+BEGIN SELECT RAISE(ABORT,''RELEASE_B_QUEUE_FENCED''); END'),
+ ('trigger','serial_pilot_release_c_after_b_job_delete','sync_jobs',
+  'CREATE TRIGGER serial_pilot_release_c_after_b_job_delete
+BEFORE DELETE ON sync_jobs
+WHEN EXISTS(SELECT 1 FROM serial_pilot_release_c_after_b_reservations WHERE c_job_id=OLD.job_id)
+BEGIN SELECT RAISE(ABORT,''RELEASE_B_QUEUE_FENCED''); END'),
+ ('trigger','serial_pilot_release_c_after_b_claim_insert','stable_workbook_claims',
+  'CREATE TRIGGER serial_pilot_release_c_after_b_claim_insert
+BEFORE INSERT ON stable_workbook_claims
+WHEN EXISTS(SELECT 1 FROM serial_pilot_release_c_after_b_reservations p
+  JOIN serial_pilot_release_b_reservations b ON b.round_id=p.round_id
+  WHERE (NEW.operation_token=p.c_claim_token OR NEW.spreadsheet_id=b.spreadsheet_id)
+    AND NOT (NEW.operation_token=p.c_claim_token AND NEW.spreadsheet_id=b.spreadsheet_id
+      AND NEW.state=''HELD'' AND NEW.phase=''SERIAL_PILOT_ADOPTED'' AND NEW.notice_stamp IS NULL
+      AND NEW.notice_identity IS NULL AND NEW.review_reason IS NULL
+      AND NEW.created_at=p.reserved_at AND NEW.updated_at=p.reserved_at
+      AND NOT EXISTS(SELECT 1 FROM stable_workbook_claims c WHERE c.rowid=NEW.rowid OR c.spreadsheet_id=b.spreadsheet_id)))
+ OR EXISTS(SELECT 1 FROM stable_workbook_claims c JOIN serial_pilot_release_c_after_b_reservations p ON p.c_claim_token=c.operation_token
+   WHERE c.rowid=NEW.rowid)
+BEGIN SELECT RAISE(ABORT,''release C claim fenced''); END'),
+ ('trigger','serial_pilot_release_c_after_b_claim_update','stable_workbook_claims',
+  'CREATE TRIGGER serial_pilot_release_c_after_b_claim_update
+BEFORE UPDATE ON stable_workbook_claims
+WHEN EXISTS(SELECT 1 FROM stable_workbook_claims c JOIN serial_pilot_release_c_after_b_reservations p ON p.c_claim_token=c.operation_token
+  WHERE c.rowid IN (OLD.rowid,NEW.rowid) OR c.spreadsheet_id IN (OLD.spreadsheet_id,NEW.spreadsheet_id)
+      OR c.operation_token IN (OLD.operation_token,NEW.operation_token))
+BEGIN SELECT RAISE(ABORT,''release C claim fenced''); END'),
+ ('trigger','serial_pilot_release_c_after_b_claim_delete','stable_workbook_claims',
+  'CREATE TRIGGER serial_pilot_release_c_after_b_claim_delete
+BEFORE DELETE ON stable_workbook_claims
+WHEN EXISTS(SELECT 1 FROM serial_pilot_release_c_after_b_reservations WHERE c_claim_token=OLD.operation_token)
+BEGIN SELECT RAISE(ABORT,''release C claim fenced''); END'),
+ ('trigger','serial_pilot_release_c_after_b_epoch_insert','stable_recovery_epochs',
+  'CREATE TRIGGER serial_pilot_release_c_after_b_epoch_insert
+BEFORE INSERT ON stable_recovery_epochs
+WHEN EXISTS(SELECT 1 FROM serial_pilot_release_c_after_b_reservations p
+  JOIN serial_pilot_release_b_reservations b ON b.round_id=p.round_id
+  WHERE (NEW.epoch_id=p.c_epoch_id OR (NEW.spreadsheet_id=b.spreadsheet_id AND NEW.state IN (''ARMED'',''REVIEW'')))
+    AND NOT (NEW.epoch_id=p.c_epoch_id AND NEW.spreadsheet_id=b.spreadsheet_id AND NEW.state=''ARMED''
+      AND NEW.target_type=''EXPENSE'' AND NEW.target_key=p.c_expense_id AND NEW.target_version=1
+      AND NEW.created_at=p.reserved_at AND NEW.updated_at=p.reserved_at
+      AND NOT EXISTS(SELECT 1 FROM stable_recovery_epochs e WHERE e.rowid=NEW.rowid OR e.epoch_id=p.c_epoch_id)))
+ OR EXISTS(SELECT 1 FROM stable_recovery_epochs e JOIN serial_pilot_release_c_after_b_reservations p ON p.c_epoch_id=e.epoch_id
+   WHERE e.rowid=NEW.rowid)
+BEGIN SELECT RAISE(ABORT,''release C epoch fenced''); END'),
+ ('trigger','serial_pilot_release_c_after_b_epoch_update','stable_recovery_epochs',
+  'CREATE TRIGGER serial_pilot_release_c_after_b_epoch_update
+BEFORE UPDATE ON stable_recovery_epochs
+WHEN EXISTS(SELECT 1 FROM serial_pilot_release_c_after_b_reservations p JOIN stable_recovery_epochs e ON e.epoch_id=p.c_epoch_id
+  WHERE e.rowid IN (OLD.rowid,NEW.rowid) OR e.epoch_id IN (OLD.epoch_id,NEW.epoch_id)
+    OR (e.spreadsheet_id=NEW.spreadsheet_id AND e.state IN (''ARMED'',''REVIEW'') AND NEW.state IN (''ARMED'',''REVIEW'')))
+BEGIN SELECT RAISE(ABORT,''release C epoch fenced''); END'),
+ ('trigger','serial_pilot_release_c_after_b_no_operation','stable_recovery_operations',
+  'CREATE TRIGGER serial_pilot_release_c_after_b_no_operation
+BEFORE INSERT ON stable_recovery_operations
+WHEN EXISTS(SELECT 1 FROM serial_pilot_release_c_after_b_reservations WHERE c_epoch_id=NEW.epoch_id OR c_claim_token=NEW.operation_token
+    OR EXISTS(SELECT 1 FROM stable_recovery_operations o WHERE o.rowid=NEW.rowid
+      AND (o.epoch_id=c_epoch_id OR o.operation_token=c_claim_token)))
+BEGIN SELECT RAISE(ABORT,''release C provider operation fenced''); END'),
+ ('trigger','serial_pilot_release_c_after_b_no_projection','stable_projection_writes',
+  'CREATE TRIGGER serial_pilot_release_c_after_b_no_projection
+BEFORE INSERT ON stable_projection_writes
+WHEN EXISTS(SELECT 1 FROM serial_pilot_release_c_after_b_reservations p WHERE p.c_claim_token=NEW.operation_token
+  OR (NEW.entity_type=''EXPENSE'' AND (p.c_expense_id=NEW.entity_id OR substr(NEW.entity_id,1,length(p.c_expense_id)+1)=p.c_expense_id||''|'')))
+BEGIN SELECT RAISE(ABORT,''release C provider projection fenced''); END'),
+ ('trigger','serial_pilot_release_c_after_b_no_marker','atomic_daily_marker_reservations',
+  'CREATE TRIGGER serial_pilot_release_c_after_b_no_marker
+BEFORE INSERT ON atomic_daily_marker_reservations
+WHEN EXISTS(SELECT 1 FROM serial_pilot_release_c_after_b_reservations p
+  JOIN serial_pilot_release_b_reservations b ON b.round_id=p.round_id
+  WHERE NEW.operation_token=p.c_claim_token OR (NEW.spreadsheet_id=b.spreadsheet_id AND NEW.entity_id=p.c_expense_id))
+BEGIN SELECT RAISE(ABORT,''release C provider marker fenced''); END'),
+ ('trigger','serial_pilot_release_c_after_b_no_cancel','stable_expense_cancellation_writes',
+  'CREATE TRIGGER serial_pilot_release_c_after_b_no_cancel
+BEFORE INSERT ON stable_expense_cancellation_writes
+WHEN EXISTS(SELECT 1 FROM serial_pilot_release_c_after_b_reservations p
+  WHERE p.c_claim_token=NEW.operation_token OR (NEW.entity_type=''EXPENSE'' AND (p.c_expense_id=NEW.entity_id
+    OR substr(NEW.entity_id,1,length(p.c_expense_id)+1)=p.c_expense_id||''|'')))
+BEGIN SELECT RAISE(ABORT,''release C provider evidence fenced''); END'),
+ ('trigger','serial_pilot_release_c_after_b_no_daily_evidence','continuous_daily_write_evidence',
+  'CREATE TRIGGER serial_pilot_release_c_after_b_no_daily_evidence
+BEFORE INSERT ON continuous_daily_write_evidence
+WHEN EXISTS(SELECT 1 FROM serial_pilot_release_c_after_b_reservations p
+  WHERE p.c_claim_token=NEW.operation_token OR (1 AND (p.c_expense_id=NEW.entity_id
+    OR substr(NEW.entity_id,1,length(p.c_expense_id)+1)=p.c_expense_id||''|'')))
+BEGIN SELECT RAISE(ABORT,''release C provider evidence fenced''); END'),
+ ('trigger','serial_pilot_release_c_after_b_no_ledger_evidence','continuous_ledger_write_evidence',
+  'CREATE TRIGGER serial_pilot_release_c_after_b_no_ledger_evidence
+BEFORE INSERT ON continuous_ledger_write_evidence
+WHEN EXISTS(SELECT 1 FROM serial_pilot_release_c_after_b_reservations p
+  WHERE p.c_claim_token=NEW.operation_token OR (1 AND (p.c_expense_id=NEW.entity_id
+    OR substr(NEW.entity_id,1,length(p.c_expense_id)+1)=p.c_expense_id||''|'')))
+BEGIN SELECT RAISE(ABORT,''release C provider evidence fenced''); END'),
+ ('trigger','serial_pilot_release_c_after_b_no_publication','continuous_publication_intents',
+  'CREATE TRIGGER serial_pilot_release_c_after_b_no_publication
+BEFORE INSERT ON continuous_publication_intents
+WHEN EXISTS(SELECT 1 FROM serial_pilot_release_c_after_b_reservations p
+  WHERE p.c_claim_token=NEW.claim_token OR (1 AND (p.c_expense_id=NEW.entity_id
+    OR substr(NEW.entity_id,1,length(p.c_expense_id)+1)=p.c_expense_id||''|'')))
+BEGIN SELECT RAISE(ABORT,''release C provider evidence fenced''); END'),
+ ('trigger','serial_pilot_release_c_after_b_no_notice','continuous_notice_dispatches',
+  'CREATE TRIGGER serial_pilot_release_c_after_b_no_notice
+BEFORE INSERT ON continuous_notice_dispatches
+WHEN EXISTS(SELECT 1 FROM serial_pilot_release_c_after_b_reservations p
+  WHERE p.c_claim_token=NEW.operation_token OR (1 AND (p.c_expense_id=NEW.expense_id
+    OR substr(NEW.expense_id,1,length(p.c_expense_id)+1)=p.c_expense_id||''|'')))
+BEGIN SELECT RAISE(ABORT,''release C provider evidence fenced''); END'),
+ ('trigger','serial_pilot_release_c_after_b_no_handoff','continuous_normal_notice_handoffs',
+  'CREATE TRIGGER serial_pilot_release_c_after_b_no_handoff
+BEFORE INSERT ON continuous_normal_notice_handoffs
+WHEN EXISTS(SELECT 1 FROM serial_pilot_release_c_after_b_reservations p
+  WHERE p.c_claim_token=NEW.operation_token OR (1 AND (p.c_expense_id=NEW.expense_id
+    OR substr(NEW.expense_id,1,length(p.c_expense_id)+1)=p.c_expense_id||''|'')))
+BEGIN SELECT RAISE(ABORT,''release C provider evidence fenced''); END'),
+ ('trigger','serial_pilot_release_c_after_b_no_final_notice','continuous_final_notice_evidence',
+  'CREATE TRIGGER serial_pilot_release_c_after_b_no_final_notice
+BEFORE INSERT ON continuous_final_notice_evidence
+WHEN EXISTS(SELECT 1 FROM serial_pilot_release_c_after_b_reservations p
+  WHERE p.c_claim_token=NEW.operation_token OR (1 AND (p.c_expense_id=NEW.expense_id
+    OR substr(NEW.expense_id,1,length(p.c_expense_id)+1)=p.c_expense_id||''|'')))
+BEGIN SELECT RAISE(ABORT,''release C provider evidence fenced''); END'),
+ ('view','serial_pilot_release_b_protected_failures','serial_pilot_release_b_protected_failures',
+  'CREATE VIEW serial_pilot_release_b_protected_failures AS
+SELECT ''malipang-jobs'' AS queue_name, ''EXPENSE:''||b.expense_id||'':''||b.source_version AS job_key
+FROM serial_pilot_release_b_reservations b
+WHERE NOT EXISTS(SELECT 1 FROM serial_pilot_rounds r WHERE r.round_id=b.round_id AND r.state=''CLOSED'')
+UNION ALL
+SELECT ''malipang-jobs'',''EXPENSE:''||c.c_expense_id||'':1'' FROM serial_pilot_release_c_park_reservations c
+UNION ALL
+SELECT ''malipang-jobs'',''EXPENSE:''||c.c_expense_id||'':1'' FROM serial_pilot_release_c_after_b_reservations c'),
+ ('trigger','serial_pilot_release_b_raw_claim_replace','stable_workbook_claims',
+  'CREATE TRIGGER serial_pilot_release_b_raw_claim_replace
+BEFORE INSERT ON stable_workbook_claims
+WHEN EXISTS(SELECT 1 FROM serial_pilot_release_b_raw_admissions a
+  JOIN serial_pilot_release_b_reservations b ON b.round_id=a.round_id
+  WHERE b.spreadsheet_id=NEW.spreadsheet_id OR a.operation_token=NEW.operation_token
+    OR EXISTS(SELECT 1 FROM stable_workbook_claims c WHERE c.rowid=NEW.rowid AND c.operation_token=a.operation_token))
+ AND NOT EXISTS(SELECT 1 FROM serial_pilot_release_c_after_b_reservations p
+  JOIN serial_pilot_release_b_reservations b ON b.round_id=p.round_id AND b.spreadsheet_id=NEW.spreadsheet_id
+  JOIN serial_pilot_release_b_final_closes terminal ON terminal.round_id=p.round_id AND terminal.close_token=p.b_close_token
+    AND terminal.close_digest=p.b_close_digest
+  WHERE p.c_claim_token=NEW.operation_token AND NEW.state=''HELD'' AND NEW.phase=''SERIAL_PILOT_ADOPTED''
+    AND NEW.notice_stamp IS NULL AND NEW.notice_identity IS NULL AND NEW.review_reason IS NULL
+    AND NEW.created_at=p.reserved_at AND NEW.updated_at=p.reserved_at
+    AND NOT EXISTS(SELECT 1 FROM stable_workbook_claims c
+      WHERE c.rowid=NEW.rowid OR c.spreadsheet_id=NEW.spreadsheet_id OR c.operation_token=NEW.operation_token))
+BEGIN SELECT RAISE(ABORT,''release B RAW claim fenced''); END'))
+SELECT 1 AS verified
+WHERE NOT EXISTS(SELECT 1 FROM expected e WHERE NOT EXISTS(SELECT 1 FROM sqlite_schema s
+  WHERE s.type=e.kind AND s.name=e.name AND s.tbl_name=e.subject AND s.sql=e.ddl));
+
+CREATE VIEW IF NOT EXISTS serial_pilot_release_c_after_b_integrity AS
+SELECT verified FROM serial_pilot_release_b_final_close_integrity
+WHERE EXISTS(SELECT 1 FROM serial_pilot_release_c_after_b_catalogue)
+  AND EXISTS(SELECT 1 FROM serial_pilot_release_c_adoption_integrity);

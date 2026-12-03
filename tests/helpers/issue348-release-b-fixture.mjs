@@ -7,6 +7,7 @@ const round = '64444444-4444-4444-8444-444444444444';
 const worker = '65555555-5555-4555-8555-555555555555';
 const claim = '66666666-6666-4666-8666-666666666666';
 const jobId = 'sync_63333333-3333-4333-8333-333333333333';
+const successorJobId = 'sync_69999999-9999-4999-8999-999999999999';
 const epoch = 'normal_scoped348_' + round;
 const email = 'writer@synthetic-book.iam.gserviceaccount.com';
 const stamp = '2026-12-03 12:00:00';
@@ -21,7 +22,7 @@ const fence = 'e'.repeat(64);
 const source = 'f'.repeat(64);
 const job = { kind:'SHEETS_SYNC', entityType:'EXPENSE', entityKey:'exp_b', entityVersion:1, traceId:'trace-b' };
 
-export function releaseBFixture(t,{canonicalLegacy=false,reports,views,detailItems=[]}={}) {
+export function releaseBFixture(t,{canonicalLegacy=false,reports,views,detailItems=[],successor=false}={}) {
   const legacy=canonicalLegacy ? 'รายวัน' : 'old';
   const h = expenseSqlite({ draft:false });
   t.after(() => h.close());
@@ -87,8 +88,15 @@ export function releaseBFixture(t,{canonicalLegacy=false,reports,views,detailIte
   sql.prepare(`INSERT INTO stable_expense_projection_preimages
     (spreadsheet_id,entity_id,projection,sheet_id,sheet_name,source_version,source_digest,preimage_width,preimage_digest,created_at)
     VALUES('book','exp_a','DAILY',2,'draft',1,?,29,?,'now')`).run(source,preimage);
-  sql.prepare("INSERT INTO serial_pilot_rounds(round_id,selected_count,state,created_at) VALUES(?,1,'PREPARING','now')").run(round);
+  if(successor){
+    sql.exec(`INSERT INTO expense_events(expense_id,message_id,line_user_id,description,amount_satang,payment_key,source_wallet,category,transaction_date,status,created_at,version)
+      VALUES('exp_c','msg-c','synthetic','C',200,'transfer','SHOP_BANK','ingredients',date('now','+7 hours'),'CONFIRMED','now',1)`);
+    sql.prepare("INSERT INTO sync_jobs(job_id,entity_type,entity_key,entity_version,trace_id,status,updated_at) VALUES(?,'EXPENSE','exp_c',1,'trace-c','PENDING','now')")
+      .run(successorJobId);
+  }
+  sql.prepare("INSERT INTO serial_pilot_rounds(round_id,selected_count,state,created_at) VALUES(?,?,'PREPARING','now')").run(round,successor?2:1);
   sql.prepare('INSERT INTO serial_pilot_round_items VALUES(?,0,?)').run(round,jobId);
+  if(successor) sql.prepare('INSERT INTO serial_pilot_round_items VALUES(?,1,?)').run(round,successorJobId);
   sql.prepare("INSERT INTO serial_pilot_round_bindings VALUES(?,'book',?)").run(round,fingerprint);
   sql.prepare("INSERT INTO serial_pilot_release_round_scopes SELECT ?,'book',?,revision FROM stable_source_revision").run(round,fingerprint);
   sql.prepare("INSERT INTO serial_pilot_release_round_open_receipts VALUES(?,'book','a-job','origin-a',?,?)").run(round,preimage,worker);
@@ -116,7 +124,7 @@ export function releaseBFixture(t,{canonicalLegacy=false,reports,views,detailIte
   return h;
 }
 
-export { round, worker, claim, jobId, epoch, email, stamp, identity, source, job };
+export { round, worker, claim, jobId, successorJobId, epoch, email, stamp, identity, source, job };
 
 export async function workerdFixture(t,sql) {
   const { Miniflare } = await import('miniflare');

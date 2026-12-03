@@ -4,7 +4,7 @@ import {createRequire} from 'node:module';
 import {readFileSync} from 'node:fs';
 import {DatabaseSync} from 'node:sqlite';
 import test from 'node:test';
-import {releaseBFixture,claim,email,epoch,identity,job,jobId,round,stamp,worker,workerdFixture} from './helpers/issue348-release-b-fixture.mjs';
+import {releaseBFixture,claim,email,epoch,identity,job,jobId,successorJobId,round,stamp,worker,workerdFixture} from './helpers/issue348-release-b-fixture.mjs';
 import {migrationFiles} from './helpers/migration-files.mjs';
 
 const require=createRequire(import.meta.url);
@@ -25,7 +25,7 @@ const reportViews=[
 ];
 
 async function setup(t,mode='ack',workerd=false,reports,detailItems) {
-  const h=releaseBFixture(t,{canonicalLegacy:true,reports,views:reportViews,detailItems});
+  const h=releaseBFixture(t,{canonicalLegacy:true,reports,views:reportViews,detailItems,successor:true});
   const sql=h.sqlite;
   const oauth=require('../dist/sheets/google-auth.js');
   const {adoptReleaseB}=require('../dist/sheets/release-b-adoption.js');
@@ -3359,6 +3359,11 @@ async function setupFinalProof(t,{workerd=false,detail,pausedFinal}={}) {
   return {...h,manifest:manifest.projection_manifest,reads:()=>reads,posts:()=>posts,captures:()=>captures,
     driftLate:kind=>{drift=kind;driftAt=captures+2;},
     configureClose:options=>{closeTransport=options;},
+    changeNoticeStamp:stamp=>{
+      statusPair[1]=stamp;
+      for(const render of ['formula','effective']) matrix[p.notice_sheet_name][render][0]=[null,...statusPair];
+    },
+    addReportedSuccessor:()=>clean.push([serial,'exp_c','C',2,'SHOP_BANK','ingredients','V52_CONFIRMED']),
     dropFirstDetail:()=>{
       const victim=JSON.parse(manifest.projection_manifest)[2][9]-1;
       const original=[detailGrid.formula[victim],detailGrid.effective[victim]];
@@ -3573,4 +3578,138 @@ test('release B FINAL close rolls back job, operation and epoch if claim deletio
   h.sql.exec('DROP TRIGGER synthetic_scoped_final_claim_failure');
   await assertFinalClosed(h,await h.run('OBSERVE'));
   assert.equal(h.posts(),1);
+});
+
+async function setupCAfterB(t,{workerd=false,detail,closedB}={}) {
+  const h=closedB??await setupFinalClose(t,{detail,workerd});
+  if(!closedB){
+    assert.deepEqual(await h.run('DISPATCH'),{outcome:'RECONCILE'});
+    await h.switchReader();
+    await assertFinalClosed(h,await h.run('OBSERVE'));
+  }
+  assert.equal((await h.read('SELECT job_id FROM serial_pilot_round_items WHERE round_id=? AND ordinal=1',round)).job_id,successorJobId);
+  assert.ok(await h.read('SELECT verified FROM serial_pilot_release_c_after_b_integrity'));
+  const {readReleaseCAfterBCandidateSource}=require('../dist/sheets/stable-expense-source.js');
+  const {reserveReleaseCAfterB,readReleaseCAfterB,releaseCAfterBReaderDigest}=require('../dist/admin/serial-round-c-after-b.js');
+  const b=await h.read('SELECT * FROM serial_pilot_release_b_final_close_lineage');
+  const cJob={kind:'SHEETS_SYNC',entityType:'EXPENSE',entityKey:'exp_c',entityVersion:1,traceId:'trace-c'};
+  const cSource=await readReleaseCAfterBCandidateSource(h.env,cJob,b.close_token,{roundId:round,closeDigest:b.close_digest,cJobId:successorJobId});
+  assert.ok(cSource);
+  const grantDigest='c4'.repeat(32),externalFenceDigest='c5'.repeat(32),version='79998888-8888-4888-8888-888888888888';
+  const selection={roundId:round,fingerprint:b.incident_fingerprint,bJobId:jobId,bCloseToken:b.close_token,bCloseDigest:b.close_digest,
+    cJobId:successorJobId,cSourceDigest:cSource.digest,grantDigest,externalFenceDigest};
+  const reader=await releaseCAfterBReaderDigest(email);
+  h.env.CF_VERSION_METADATA={id:version};
+  h.env.ISSUE348_ROUND_C_AFTER_B_ENABLED='true';
+  await h.db.prepare(`INSERT INTO serial_pilot_release_c_after_b_grants
+    (grant_digest,round_id,b_close_token,b_close_digest,c_job_id,c_expense_id,c_trace_id,c_updated_at,c_source_revision,c_source_digest,
+     worker_version,reader_digest,external_fence_digest,approved_at,expires_at)
+    SELECT ?,p.round_id,p.close_token,p.close_digest,p.c_job_id,p.c_expense_id,p.c_trace_id,p.c_updated_at,p.source_revision,?,?,?,?,
+      strftime('%Y-%m-%dT%H:%M:%fZ','now'),strftime('%Y-%m-%dT%H:%M:%fZ','now','+2 minutes')
+    FROM serial_pilot_release_c_after_b_scope p WHERE p.round_id=?`)
+    .bind(grantDigest,cSource.digest,version,reader,externalFenceDigest,round).run();
+  const state=()=>Promise.all([
+    h.read('SELECT * FROM sync_jobs WHERE job_id=?',successorJobId),
+    h.read("SELECT * FROM stable_workbook_claims WHERE spreadsheet_id='book'"),
+    h.read("SELECT * FROM stable_recovery_epochs WHERE epoch_id=?",'normal_scoped348_c_'+round),
+    h.read("SELECT * FROM continuous_normal_recovery_admissions WHERE epoch_id=?",'normal_scoped348_c_'+round),
+  ]);
+  return {...h,b,selection,state,run:(overrides={},env=h.env)=>reserveReleaseCAfterB(env,job,{...selection,...overrides}),
+    history:()=>readReleaseCAfterB(h.env,selection,h.env.CF_VERSION_METADATA.id)};
+}
+
+async function assertSuccessorReserved(h,result,original){
+  assert.equal(result.outcome,'C_RESERVED');
+  assert.equal(result.predecessor,'COMPLETED_B');
+  assert.equal(result.predecessorJobId,jobId);
+  assert.equal(result.successorJobId,successorJobId);
+  const [current,claim,epoch,admission]=await h.state();
+  assert.deepEqual(current,original);
+  const row=await h.read('SELECT * FROM serial_pilot_release_c_after_b_reservations');
+  assert.equal(row.receipt_digest,result.receiptDigest);
+  assert.equal(row.b_close_digest,h.b.close_digest);
+  assert.equal(claim.operation_token,row.c_claim_token);
+  assert.equal(claim.state,'HELD');
+  assert.equal(claim.notice_stamp,null);
+  assert.equal(claim.notice_identity,null);
+  assert.equal(epoch.epoch_id,row.c_epoch_id);
+  assert.equal(epoch.state,'ARMED');
+  assert.equal(admission.expense_id,'exp_c');
+  assert.equal(await h.read('SELECT operation_token FROM stable_recovery_operations WHERE epoch_id=?',epoch.epoch_id),null);
+  assert.equal(await h.read('SELECT c_job_id FROM serial_pilot_release_c_park_reservations'),null);
+  assert.equal(await h.read('SELECT lease_token FROM serial_pilot_release_c_adoptions'),null);
+  assert.equal((await h.read('SELECT state FROM serial_pilot_rounds WHERE round_id=?',round)).state,'OPEN');
+  assert.equal(h.queue.length,0);
+}
+
+test('release C reserves only ordered member one after completed B',async t=>{
+  const h=await setupCAfterB(t);
+  const [original]=await h.state();
+  const posts=h.posts(),prepare=h.db.prepare;
+  h.db.prepare=function(sql){
+    const statement=prepare.call(this,sql);
+    if(sql.startsWith('INSERT INTO serial_pilot_release_c_after_b_reservations')){
+      const run=statement.run.bind(statement);
+      statement.run=async()=>{await run();throw Error('synthetic committed C reservation ACK lost');};
+    }
+    return statement;
+  };
+  assert.deepEqual(await h.run({cJobId:jobId}),{outcome:'RECONCILE'});
+  const [one,two]=await Promise.all([h.run(),h.run()]);
+  await assertSuccessorReserved(h,one,original);
+  assert.deepEqual(two,one);
+  await assert.rejects(h.db.prepare("UPDATE sync_jobs SET status='PROCESSING', attempt_count=attempt_count+1 WHERE job_id=?")
+    .bind(successorJobId).run(),/RELEASE_B_QUEUE_FENCED/);
+  h.env.CF_VERSION_METADATA={id:'79997777-7777-4777-8777-777777777777'};
+  h.env.ISSUE348_ROUND_READ_ENABLED='true';
+  const reads=h.reads();
+  assert.deepEqual(await h.history(),one);
+  assert.equal(h.reads(),reads);
+  assert.equal(h.posts(),posts);
+});
+
+test('release C holds when completed B READY, D1 source, or workbook exclusion changes',async t=>{
+  for(const kind of ['ready','source','epoch','failed']) await t.test(kind,async sub=>{
+    const h=await setupCAfterB(sub);
+    const original=await h.state(),reads=h.reads(),posts=h.posts();
+    if(kind==='ready') h.changeNoticeStamp('2026-12-03 12:00:00');
+    if(kind==='source') {
+      await h.db.prepare("UPDATE expense_events SET description='C changed after authorization' WHERE expense_id='exp_c'").run();
+    }
+    if(kind==='epoch'){
+      await h.db.prepare(`INSERT INTO stable_recovery_epochs(epoch_id,spreadsheet_id,state,target_type,target_key,target_version,created_at,updated_at)
+        VALUES('other-workbook-epoch','book','ARMED','EXPENSE','exp_other',1,'now','now')`).run();
+    }
+    if(kind==='failed'){
+      await h.db.prepare(`INSERT INTO failed_jobs (id,queue_name,job_key,trace_id,payload_json,error,status,created_at,updated_at)
+        VALUES('synthetic-c-failure','malipang-jobs','EXPENSE:exp_c:1','trace-c','{}','UNSETTLED','OPEN','now','now')`).run();
+    }
+    assert.deepEqual(await h.run(),{outcome:'RECONCILE'});
+    assert.equal(await h.read('SELECT c_job_id FROM serial_pilot_release_c_after_b_reservations'),null);
+    assert.equal(h.posts(),posts);
+    if(kind==='ready') assert.ok(h.reads()>reads);
+    else assert.equal(h.reads(),reads);
+    const after=await h.state();
+    assert.deepEqual(after[0],original[0]);
+    assert.equal(after[2],null);
+    assert.equal(after[3],null);
+    assert.equal(after[1],null);
+  });
+});
+
+test('release C cannot reserve a successor already present in the sealed B report snapshot',async t=>{
+  const proof=await setupFinalProof(t);
+  proof.addReportedSuccessor();
+  assert.equal((await proof.run()).outcome,'FINAL_PROOF_RECORDED');
+  const close=await setupFinalClose(t,{provedFinal:proof});
+  assert.deepEqual(await close.run('DISPATCH'),{outcome:'RECONCILE'});
+  await close.switchReader();
+  await assertFinalClosed(close,await close.run('OBSERVE'));
+  const h=await setupCAfterB(t,{closedB:close});
+  const original=await h.state(),reads=h.reads(),posts=h.posts();
+  assert.deepEqual(await h.run(),{outcome:'RECONCILE'});
+  assert.ok(h.reads()>reads);
+  assert.equal(h.posts(),posts);
+  assert.equal(await h.read('SELECT c_job_id FROM serial_pilot_release_c_after_b_reservations'),null);
+  assert.deepEqual(await h.state(),original);
 });

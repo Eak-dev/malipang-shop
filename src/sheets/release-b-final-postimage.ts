@@ -6,6 +6,7 @@ import { decodeLedgerCarrier, type CarrierLedgerRow } from './atomic-expense-led
 import { indexCarrierLedgerSnapshot } from './atomic-expense-ledger-writer';
 import { getSpreadsheetSheetProperties } from './client';
 import { dailyPayloadDigest } from './continuous-daily-write-evidence';
+import { stableDailyExpenseKey } from './daily-stable-row-plan';
 import { ledgerPayloadDigest } from './continuous-ledger-write-evidence';
 import { planInstalledReportFormulas, readContinuousReportHealth, type SheetProperty } from './continuous-report-health';
 import { createGoogleOAuthLease } from './google-auth';
@@ -30,7 +31,8 @@ type Authority={
   stable:()=>boolean;allow:()=>Promise<boolean>;readSource:()=>Promise<StableExpenseSource|null>;
 };
 type Notice={status:string;stamp:string};
-type Reproof={notice:Notice;budget:ReviewRequestBudget;oauth:Awaited<ReturnType<typeof createGoogleOAuthLease>>};
+type Reproof={notice:Notice;budget:ReviewRequestBudget;oauth:Awaited<ReturnType<typeof createGoogleOAuthLease>>;
+  absent?:{expenseId:string;itemIds:string[]}};
 const paused='พักแก้ไฟล์';
 const hash=(text:string)=>sha256Hex(new TextEncoder().encode(text).buffer);
 
@@ -152,6 +154,19 @@ export async function proveReleaseBFinalProvider(env:Env,job:SheetsSyncJob,scope
     amountSatang:Number(source.expense.amount_satang),wallet:plan.record.sourceWallet,category:plan.record.category,
     itemIds:[...detailIds],canonicalRawDescription:plan.record.description.trim(),requireUniqueItemIdsAcrossView:true},
     undefined,policy,captured)!=='OK') return null;
+  if(reproof?.absent){
+    const {expenseId,itemIds}=reproof.absent;
+    const expectedIds=new Set(itemIds);
+    const key=stableDailyExpenseKey(expenseId);
+    if(dailyGrid.formula.some(row=>row[23]===key||decodeAtomicDailyPayload(row[24])?.expenseId===expenseId)||
+      dailyGrid.effective.some(row=>row[23]===key||decodeAtomicDailyPayload(row[24])?.expenseId===expenseId)||
+      snapshots.EXPENSE_RAW.formula.some(row=>decodeLedgerCarrier(row[25])?.expenseId===expenseId)||
+      snapshots.DETAIL.formula.some(row=>{
+        const carrier=decodeLedgerCarrier(row[25]);
+        return !!carrier&&(carrier.expenseId===expenseId||expectedIds.has(carrier.itemId));
+      })||!await readVerifiedLegacyDailyIds(env,'',legacy.rowCount,expenseId,policy,{snapshot:captured,sheetId:legacy.sheetId})||
+      await readContinuousReportHealth(env,{expenseId,itemIds,absent:true,absentFromViews:true},undefined,policy,captured)!=='OK') return null;
+  }
   const latest=await readSource();
   if(!latest||latest.revision!==source.revision||latest.digest!==source.digest||latest.fingerprint!==source.fingerprint||!stable()) return null;
   if(await observedDigest(await capture())!==providerDigest||

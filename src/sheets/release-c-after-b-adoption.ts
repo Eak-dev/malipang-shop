@@ -5,7 +5,7 @@ import { assertContinuousDailyActivated } from './continuous-daily-route';
 import { createGoogleOAuthLease } from './google-auth';
 import { InvocationBindingBudget } from './invocation-binding-budget';
 import { captureReleaseBAdoptionProfile } from './release-b-adoption';
-import { proveReleaseBFinalProvider } from './release-b-final-postimage';
+import { proveScopedFinalProvider } from './release-final-postimage';
 import { bindReleaseBLeaseScope } from './release-b-queue';
 import { verifyReleaseCPauseEvidence, type ReleaseCPauseEvidence, type ReleaseCPauseSelection } from './release-c-pause';
 import { ReviewRequestBudget } from './review-request-budget';
@@ -135,7 +135,7 @@ export async function adoptReleaseCAfterB(env:AdoptionEnv,cJob:SheetsSyncJob,sel
     if(!Number.isSafeInteger(total)||total<1) return reconcile;
 
     const budget=new ReviewRequestBudget(32,'invocation'),oauth=await createGoogleOAuthLease(sheets,budget,60_000);
-    const verified=await proveReleaseBFinalProvider(sheets,bJob,p,source,projects,{stable,allow,readSource:readB},
+    const verified=await proveScopedFinalProvider('B',sheets,bJob,p,source,projects,{stable,allow,readSource:readB},
       {notice:{status:'พักแก้ไฟล์',stamp:p.c_pause_stamp},budget,oauth,
         absent:{expenseId:p.c_expense_id,itemIds:planStableExpenseProjections(successor).details.map(item=>item.itemId)}});
     if(!verified||verified.providerDigest!==p.provider_digest||!stable()) return reconcile;

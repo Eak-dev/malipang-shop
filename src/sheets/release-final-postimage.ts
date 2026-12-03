@@ -13,13 +13,24 @@ import { createGoogleOAuthLease } from './google-auth';
 import { readVerifiedLegacyDailyIds, verifiedInsertDailyPayment, verifyInsertedDailyFinalSnapshot, verifyInsertedNumberFormats } from './insert-daily-writer';
 import { readLegacyDailyCoverage } from './legacy-daily-coverage';
 import { capturePublicationBatchSnapshot, publicationSnapshotRange, type PublicationBatchSnapshot, type PublicationSnapshotSpec } from './publication-batch-snapshot';
-import type { ReleaseBFinalPauseEvidence } from './release-b-final-pause';
+import { pilotUuid } from '../admin/serial-pilot-identity';
 import { ReviewRequestBudget } from './review-request-budget';
 import { stableNoticeStyleFingerprint } from './stable-edit-notice';
 import { assertFinalSnapshotWithinBudget } from './stable-expense-final-check';
 import { stableExpensePreimageDigest } from './stable-expense-preimage';
 import { planStableExpenseProjections } from './stable-expense-projection-plan';
 import type { StableExpenseSource } from './stable-expense-source';
+
+type FinalProviderScope = {
+  notice_sheet_id:number;notice_sheet_name:string;daily_sheet_id:number;daily_sheet_name:string;
+  raw_sheet_id:number;raw_sheet_name:string;detail_sheet_id:number;detail_sheet_name:string;
+  raw_rows:number;detail_rows:number|null;pause_stamp:string;origin_notice_identity:string;notice_style_digest:string;
+};
+type FinalManifestScope = Pick<FinalProviderScope,'daily_sheet_id'|'daily_sheet_name'|'raw_sheet_id'|
+  'raw_sheet_name'|'detail_sheet_id'|'detail_sheet_name'>&{
+  expense_id:string;item_count:number;source_revision:number;source_digest:string;
+};
+type FinalRole = 'B'|'C';
 
 export type FinalProjection={
   ordinal:number;entity_id:string;projection:'DAILY'|'EXPENSE_RAW'|'DETAIL';sheet_id:number;sheet_name:string;
@@ -33,8 +44,34 @@ type Authority={
 type Notice={status:string;stamp:string};
 type Reproof={notice:Notice;budget:ReviewRequestBudget;oauth:Awaited<ReturnType<typeof createGoogleOAuthLease>>;
   absent?:{expenseId:string;itemIds:string[]}};
+const digest=/^[a-f0-9]{64}$/;
 const paused='พักแก้ไฟล์';
 const hash=(text:string)=>sha256Hex(new TextEncoder().encode(text).buffer);
+
+export function readProjectionManifest(text:string,scope:FinalManifestScope,ordered:readonly string[]):FinalProjection[]|null {
+  const rows:unknown=JSON.parse(text);
+  if(!Array.isArray(rows)||rows.length!==ordered.length+2||ordered.length!==scope.item_count||ordered.length>500) return null;
+  const projections:FinalProjection[]=[];
+  const operations=new Set<string>();
+  for(const [index,row] of rows.entries()) {
+    if(!Array.isArray(row)||row.length!==19) return null;
+    const [ordinal,entity_id,projection,sheet_id,sheet_name,source_version,source_revision,source_digest,operation_token,
+      target_row,before_rows,width,marker,payload_digest,prepare_token,dispatch_token,request_digest,preimage_digest,proof_digest]=row;
+    const expected=index===0?['DAILY',scope.daily_sheet_id,scope.daily_sheet_name]:index===1?
+      ['EXPENSE_RAW',scope.raw_sheet_id,scope.raw_sheet_name]:['DETAIL',scope.detail_sheet_id,scope.detail_sheet_name];
+    const entity=index<2?scope.expense_id:`${scope.expense_id}|${ordered[index-2]}`;
+    if(ordinal!==index||entity_id!==entity||projection!==expected[0]||sheet_id!==expected[1]||sheet_name!==expected[2]||
+      source_version!==1||source_revision!==scope.source_revision||source_digest!==scope.source_digest||operations.has(operation_token)||
+      ![operation_token,prepare_token,dispatch_token].every(value=>typeof value==='string'&&pilotUuid.test(value))||
+      ![payload_digest,request_digest,preimage_digest,proof_digest].every(value=>typeof value==='string'&&digest.test(value))||
+      typeof marker!=='string'||marker.length<1||marker.length>512||![target_row,before_rows,width].every(Number.isSafeInteger)||
+      before_rows<2||before_rows>5000||target_row<2||target_row>before_rows+1||(index===0?width<29||width>100:width!==26)) return null;
+    operations.add(operation_token);
+    projections.push({ordinal,entity_id,projection,sheet_id,sheet_name,source_version,source_revision,source_digest,operation_token,
+      target_row,before_rows,width,marker,payload_digest,prepare_token,dispatch_token,request_digest,preimage_digest,proof_digest});
+  }
+  return projections;
+}
 
 function sheet(all:SheetProperty[],title:string,id?:number) {
   const found=all.filter(s=>s.title===title||s.sheetId===id);
@@ -42,7 +79,7 @@ function sheet(all:SheetProperty[],title:string,id?:number) {
   return found[0]!;
 }
 
-async function planCapture(env:Env,metadata:SheetProperty[],scope:ReleaseBFinalPauseEvidence,projections:FinalProjection[]) {
+async function planCapture(env:Env,metadata:SheetProperty[],scope:FinalProviderScope,projections:FinalProjection[]) {
   const daily=sheet(metadata,scope.daily_sheet_name,scope.daily_sheet_id),legacy=sheet(metadata,scope.notice_sheet_name,scope.notice_sheet_id);
   const raw=sheet(metadata,scope.raw_sheet_name,scope.raw_sheet_id),detail=sheet(metadata,scope.detail_sheet_name,scope.detail_sheet_id);
   const rawView=sheet(metadata,'V52_EXPENSE_RAW_ALL'),detailView=sheet(metadata,'V52_PURCHASE_DETAIL_ALL'),clean=sheet(metadata,'97_EXPENSE_CLEAN');
@@ -72,7 +109,7 @@ function gridSnapshot(snapshot:PublicationBatchSnapshot,grid:SheetProperty) {
     effective:publicationSnapshotRange(snapshot,grid.sheetId,1,grid.rowCount,1,grid.columnCount,'EFFECTIVE')};
 }
 
-async function snapshotDigest(snapshot:PublicationBatchSnapshot,noticeId:number,notice:Notice,pauseStamp:string) {
+async function snapshotDigest(role:FinalRole,snapshot:PublicationBatchSnapshot,noticeId:number,notice:Notice,pauseStamp:string) {
   assertFinalSnapshotWithinBudget([snapshot.formula,snapshot.effective]);
   const pair=[notice.status,notice.stamp],original=[paused,pauseStamp];
   const normalized=(matrices:unknown[][][])=>matrices.map((rows,index)=>{
@@ -90,13 +127,13 @@ async function snapshotDigest(snapshot:PublicationBatchSnapshot,noticeId:number,
     const [first]=publicationSnapshotRange(snapshot,noticeId,1,1,2,3,render);
     if(first?.[0]!==pair[0]||first?.[1]!==pair[1]) throw Error('FINAL_SNAPSHOT_NOTICE_CHANGED');
   }
-  const json=JSON.stringify(['MP348_RELEASE_B_FINAL_PROVIDER_V1',snapshot.specs,snapshot.metadata,
+  const json=JSON.stringify([`MP348_RELEASE_${role}_FINAL_PROVIDER_V1`,snapshot.specs,snapshot.metadata,
     normalized(snapshot.formula),normalized(snapshot.effective)]);
   if(json.length>4_000_000) throw Error('FINAL_SNAPSHOT_BUDGET');
   return hash(json);
 }
 
-export async function proveReleaseBFinalProvider(env:Env,job:SheetsSyncJob,scope:ReleaseBFinalPauseEvidence,
+export async function proveScopedFinalProvider(role:FinalRole,env:Env,job:SheetsSyncJob,scope:FinalProviderScope,
   source:StableExpenseSource,journals:FinalProjection[],authority:Authority,reproof?:Reproof) {
   const {allow,stable,readSource}=authority;
   if(!await allow()) return null;
@@ -113,7 +150,7 @@ export async function proveReleaseBFinalProvider(env:Env,job:SheetsSyncJob,scope
   const capture=()=>capturePublicationBatchSnapshot(env,specs,budget,oauth,allow);
   if(!await noticeMatches()) return null;
   const captured=await capture();
-  const observedDigest=(snapshot:PublicationBatchSnapshot)=>snapshotDigest(snapshot,legacy.sheetId,notice,scope.pause_stamp);
+  const observedDigest=(snapshot:PublicationBatchSnapshot)=>snapshotDigest(role,snapshot,legacy.sheetId,notice,scope.pause_stamp);
   const providerDigest=await observedDigest(captured);
 
   const plan=planStableExpenseProjections(source),dailyWrite=journals[0]!;

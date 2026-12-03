@@ -6,7 +6,7 @@ import { InvocationBindingBudget } from './invocation-binding-budget';
 import { captureReleaseBAdoptionProfile } from './release-b-adoption';
 import { releaseBDetailPlanDigest } from './release-b-detail-admission';
 import { matchesReleaseBFinalPauseEvidence, type ReleaseBFinalPauseEvidence } from './release-b-final-pause';
-import { proveReleaseBFinalProvider, type FinalProjection } from './release-b-final-postimage';
+import { proveScopedFinalProvider, readProjectionManifest } from './release-final-postimage';
 import { bindReleaseBLeaseScope } from './release-b-queue';
 import { planStableExpenseProjections } from './stable-expense-projection-plan';
 import { readReleaseBFinalProofSource } from './stable-expense-source';
@@ -49,31 +49,6 @@ export function releaseBFinalProofReaderDigest(email:string) {
 function originalPauseMatches(book:string,request:Selection,scope:Scope) {
   return matchesReleaseBFinalPauseEvidence(book,{...request,readyDigest:scope.predecessor_ready_digest,
     grantDigest:scope.dispatch_grant_digest,externalFenceDigest:scope.dispatch_fence},scope);
-}
-
-function readProjectionManifest(text:string,scope:Scope,ordered:readonly string[]):FinalProjection[]|null {
-  const rows:unknown=JSON.parse(text);
-  if(!Array.isArray(rows)||rows.length!==ordered.length+2||ordered.length!==scope.item_count||ordered.length>500) return null;
-  const projections:FinalProjection[]=[];
-  const operations=new Set<string>();
-  for(const [index,row] of rows.entries()) {
-    if(!Array.isArray(row)||row.length!==19) return null;
-    const [ordinal,entity_id,projection,sheet_id,sheet_name,source_version,source_revision,source_digest,operation_token,
-      target_row,before_rows,width,marker,payload_digest,prepare_token,dispatch_token,request_digest,preimage_digest,proof_digest]=row;
-    const expected=index===0?['DAILY',scope.daily_sheet_id,scope.daily_sheet_name]:index===1?
-      ['EXPENSE_RAW',scope.raw_sheet_id,scope.raw_sheet_name]:['DETAIL',scope.detail_sheet_id,scope.detail_sheet_name];
-    const entity=index<2?scope.expense_id:`${scope.expense_id}|${ordered[index-2]}`;
-    if(ordinal!==index||entity_id!==entity||projection!==expected[0]||sheet_id!==expected[1]||sheet_name!==expected[2]||
-      source_version!==1||source_revision!==scope.source_revision||source_digest!==scope.source_digest||operations.has(operation_token)||
-      ![operation_token,prepare_token,dispatch_token].every(value=>typeof value==='string'&&pilotUuid.test(value))||
-      ![payload_digest,request_digest,preimage_digest,proof_digest].every(value=>typeof value==='string'&&digest.test(value))||
-      typeof marker!=='string'||marker.length<1||marker.length>512||![target_row,before_rows,width].every(Number.isSafeInteger)||
-      before_rows<2||before_rows>5000||target_row<2||target_row>before_rows+1||(index===0?width<29||width>100:width!==26)) return null;
-    operations.add(operation_token);
-    projections.push({ordinal,entity_id,projection,sheet_id,sheet_name,source_version,source_revision,source_digest,operation_token,
-      target_row,before_rows,width,marker,payload_digest,prepare_token,dispatch_token,request_digest,preimage_digest,proof_digest});
-  }
-  return projections;
 }
 
 function finalDigest(book:string,request:Selection,scope:Scope,seal:string,manifest:string,provider:string) {
@@ -149,7 +124,7 @@ export async function observeReleaseBFinalProof(env:ProofEnv,job:SheetsSyncJob,s
     if(!candidate?.projection_manifest||candidate.projection_manifest.length>524288||!stable()) return reconcile;
     const manifest=candidate.projection_manifest,projections=readProjectionManifest(manifest,scope,ordered);
     if(!projections) return reconcile;
-    const verified=await proveReleaseBFinalProvider(sheets,job,scope,source,projections,{stable,allow,readSource});
+    const verified=await proveScopedFinalProvider('B',sheets,job,scope,source,projections,{stable,allow,readSource});
     if(!verified||!stable()) return reconcile;
     const seal=crypto.randomUUID(),manifestDigest=await hash(manifest),providerDigest=verified.providerDigest;
     const proofDigest=await finalDigest(book,request,scope,seal,manifestDigest,providerDigest);

@@ -7,7 +7,7 @@ import { assertContinuousDailyActivated } from './continuous-daily-route';
 import { createGoogleOAuthLease } from './google-auth';
 import { InvocationBindingBudget } from './invocation-binding-budget';
 import { captureReleaseBAdoptionProfile } from './release-b-adoption';
-import { proveReleaseBFinalProvider } from './release-b-final-postimage';
+import { proveScopedFinalProvider } from './release-final-postimage';
 import { bindReleaseBLeaseScope } from './release-b-queue';
 import { ReviewRequestBudget } from './review-request-budget';
 import { stableNoticeCompareAndSwapRequests, stableNoticeTimestamp } from './stable-edit-notice';
@@ -169,7 +169,7 @@ export async function transitionReleaseCPause(env:PauseEnv,cJob:SheetsSyncJob,se
     const prove=async(status:string,stamp:string,predicate:string,parameters:string[])=>{
       const allow=async()=>stable()&&(await db.prepare(`SELECT 1 AS ok ${live} AND ${predicate}`)
         .bind(...args,...parameters).first<{ok:number}>())?.ok===1&&stable();
-      const verified=await proveReleaseBFinalProvider(sheets,bJob,p,source,projects,{stable,allow,readSource:readB},
+      const verified=await proveScopedFinalProvider('B',sheets,bJob,p,source,projects,{stable,allow,readSource:readB},
         {notice:{status,stamp},budget,oauth,absent});
       if(!verified||verified.providerDigest!==p.provider_digest||!stable()) return false;
       const latest=await readC();

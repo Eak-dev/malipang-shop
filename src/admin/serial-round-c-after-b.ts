@@ -5,7 +5,7 @@ import { createGoogleOAuthLease } from '../sheets/google-auth';
 import { InvocationBindingBudget } from '../sheets/invocation-binding-budget';
 import { captureReleaseBAdoptionProfile } from '../sheets/release-b-adoption';
 import { verifyReleaseBFinalCloseEvidence, type ReleaseBFinalCloseEvidence } from '../sheets/release-b-final-close';
-import { proveReleaseBFinalProvider } from '../sheets/release-b-final-postimage';
+import { proveScopedFinalProvider } from '../sheets/release-final-postimage';
 import { bindReleaseBLeaseScope, releaseMonthlyWriterIdle } from '../sheets/release-b-queue';
 import { ReviewRequestBudget } from '../sheets/review-request-budget';
 import { planStableExpenseProjections } from '../sheets/stable-expense-projection-plan';
@@ -152,7 +152,7 @@ export async function reserveReleaseCAfterB(env:SuccessorEnv,bJob:SheetsSyncJob,
     if(!projects||JSON.stringify(planStableExpenseProjections(source).details.map(item=>item.itemId))!==p.plan_json||!stable()) return reconcile;
 
     const budget=new ReviewRequestBudget(32,'invocation'),oauth=await createGoogleOAuthLease(sheets,budget,60_000);
-    const verified=await proveReleaseBFinalProvider(sheets,bJob,p,source,projects,{stable,allow,readSource:readB},
+    const verified=await proveScopedFinalProvider('B',sheets,bJob,p,source,projects,{stable,allow,readSource:readB},
       {budget,oauth,notice:{status:p.recorded_ready_status,stamp:p.recorded_ready_stamp},
         absent:{expenseId:cJob.entityKey,itemIds:planStableExpenseProjections(successor).details.map(item=>item.itemId)}});
     if(!verified||verified.providerDigest!==p.provider_digest||!stable()) return recover();

@@ -6,7 +6,7 @@ import { assertContinuousDailyActivated } from './continuous-daily-route';
 import { createGoogleOAuthLease } from './google-auth';
 import { InvocationBindingBudget } from './invocation-binding-budget';
 import { captureReleaseBAdoptionProfile } from './release-b-adoption';
-import { proveReleaseBFinalProvider } from './release-b-final-postimage';
+import { proveScopedFinalProvider } from './release-final-postimage';
 import { verifyReleaseBFinalProofEvidence, type ReleaseBFinalProofEvidence } from './release-b-final-proof';
 import { bindReleaseBLeaseScope } from './release-b-queue';
 import { ReviewRequestBudget } from './review-request-budget';
@@ -169,7 +169,7 @@ export async function transitionReleaseBFinalClose(env:CloseEnv,job:SheetsSyncJo
     const prove=async(status:string,stamp:string,predicate:string,parameters:string[])=>{
       const allow=async()=>stable()&&(await db.prepare(`SELECT 1 AS ok ${live} AND ${predicate}`)
         .bind(...args,...parameters).first<{ok:number}>())?.ok===1&&stable();
-      return (await proveReleaseBFinalProvider(sheets,job,p,source,projects,{stable,allow,readSource},
+      return (await proveScopedFinalProvider('B',sheets,job,p,source,projects,{stable,allow,readSource},
         {notice:{status,stamp},budget,oauth}))?.providerDigest===p.provider_digest;
     };
     if(mode==='OBSERVE'&&existing?.dispatch_token){

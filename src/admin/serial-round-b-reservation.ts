@@ -29,7 +29,19 @@ type LiveGrant = {
   raw_sheet_id: number; raw_sheet_name: string; detail_sheet_id: number; detail_sheet_name: string;
 };
 const hash = /^[a-f0-9]{64}$/;
-const receiptKey = 'round_id=? AND spreadsheet_id=? AND incident_fingerprint=? AND job_id=? AND owner_grant_digest=? AND provider_proof_digest=?';
+const receiptKey = 'b.round_id=? AND b.spreadsheet_id=? AND b.incident_fingerprint=? AND b.job_id=? AND b.owner_grant_digest=? AND b.provider_proof_digest=?';
+const retainedWriterGrant = `g.grant_digest=b.owner_grant_digest AND g.round_id=b.round_id AND g.spreadsheet_id=b.spreadsheet_id
+  AND g.incident_fingerprint=b.incident_fingerprint AND g.origin_job_id=b.origin_job_id AND g.origin_claim_token=b.origin_claim_token
+  AND g.preimage_digest=b.preimage_digest AND g.source_revision=b.source_revision AND g.job_id=b.job_id
+  AND g.expense_id=b.expense_id AND g.source_version=b.source_version AND g.trace_id=b.trace_id AND g.posting_month=b.posting_month
+  AND g.worker_version=b.worker_version AND g.writer_digest=b.writer_digest AND g.provider_proof_digest=b.provider_proof_digest
+  AND g.daily_sheet_id=b.daily_sheet_id AND g.raw_sheet_id=b.raw_sheet_id AND g.detail_sheet_id=b.detail_sheet_id
+  AND g.notice_sheet_id=b.notice_sheet_id AND g.notice_style_digest=b.notice_style_digest`;
+
+type ReleaseBReconciliationReason =
+  | 'PROVIDER_HISTORY_UNPROVEN' | 'SOURCE_DRIFT' | 'CLAIM_OR_EPOCH_DRIFT' | 'LEASE_OR_JOB_DRIFT'
+  | 'LEASE_EXPIRED' | 'WRITER_GRANT_REVOKED' | 'WRITER_GRANT_EXPIRED' | 'GRANT_CLOCK_UNVERIFIED'
+  | 'WORKER_REPLACED' | 'POSTING_MONTH_CHANGED' | 'LEASE_RETAINED' | 'PROVIDER_OUTCOME_UNPROVEN';
 
 export { releaseBWriterDigest };
 
@@ -52,14 +64,90 @@ function selectionArgs(book: string, input: Selection) {
   return [input.roundId, book, input.fingerprint, input.jobId, input.grantDigest, input.proofDigest];
 }
 
+type ReservationReceiptRow = { worker_version: string; reserved_at: string };
+
+function reservationReceipt(input: Selection, row: ReservationReceiptRow) {
+  return { roundId: input.roundId, jobId: input.jobId, reservedByVersion: row.worker_version, reservedAt: row.reserved_at };
+}
+
 async function readReservation(db: D1Database, book: string, input: Selection) {
-  const row = await db.prepare(`SELECT worker_version,reserved_at FROM serial_pilot_release_b_reservations b
+  const row = await db.prepare(`SELECT b.worker_version,b.reserved_at FROM serial_pilot_release_b_reservations b
+    JOIN serial_pilot_release_b_writer_grants g ON ${retainedWriterGrant}
+    WHERE ${receiptKey} AND EXISTS(SELECT 1 FROM serial_pilot_release_b_grant_integrity)`)
+    .bind(...selectionArgs(book, input)).first<ReservationReceiptRow>();
+  return row ? reservationReceipt(input, row) : null;
+}
+
+/** One D1 snapshot of the original scope. Local evidence cannot establish the
+ * provider outcome, including an empty journal or a locally VERIFIED stage. */
+async function observeReservation(db: D1Database, book: string, input: Selection, version: string) {
+  const row = await db.prepare(`WITH receipt AS (
+    SELECT b.*,g.revoked_at,g.approved_at,g.expires_at FROM serial_pilot_release_b_reservations b
+    JOIN serial_pilot_release_b_writer_grants g ON ${retainedWriterGrant}
     WHERE ${receiptKey} AND EXISTS(SELECT 1 FROM serial_pilot_release_b_grant_integrity)
-      AND EXISTS(SELECT 1 FROM serial_pilot_release_b_writer_grants g
-        WHERE g.grant_digest=b.owner_grant_digest AND g.round_id=b.round_id AND g.spreadsheet_id=b.spreadsheet_id
-          AND g.job_id=b.job_id AND g.worker_version=b.worker_version AND g.provider_proof_digest=b.provider_proof_digest)`)
-    .bind(...selectionArgs(book, input)).first<{ worker_version: string; reserved_at: string }>();
-  return row ? { roundId: input.roundId, jobId: input.jobId, reservedByVersion: row.worker_version, reservedAt: row.reserved_at } : null;
+  )
+  SELECT b.worker_version,b.reserved_at,CASE
+    WHEN EXISTS(SELECT 1 FROM stable_recovery_operations o WHERE o.epoch_id=b.epoch_id OR o.operation_token=b.claim_token)
+      OR EXISTS(SELECT 1 FROM continuous_normal_notice_handoffs n
+        WHERE n.epoch_id=b.epoch_id OR n.operation_token=b.claim_token OR n.expense_id=b.expense_id)
+      OR EXISTS(SELECT 1 FROM continuous_publication_intents p WHERE p.entity_id=b.expense_id OR p.claim_token=b.claim_token)
+      OR EXISTS(SELECT 1 FROM stable_projection_writes p WHERE p.entity_type='EXPENSE'
+        AND (p.operation_token=b.claim_token OR p.entity_id=b.expense_id OR substr(p.entity_id,1,length(b.expense_id)+1)=b.expense_id||'|'))
+      OR EXISTS(SELECT 1 FROM stable_expense_cancellation_writes p
+        WHERE p.operation_token=b.claim_token OR p.entity_id=b.expense_id OR substr(p.entity_id,1,length(b.expense_id)+1)=b.expense_id||'|')
+      OR EXISTS(SELECT 1 FROM atomic_daily_marker_reservations m WHERE m.operation_token=b.claim_token OR m.entity_id=b.expense_id)
+      OR EXISTS(SELECT 1 FROM sheet_row_index i WHERE i.entity_key=b.expense_id OR substr(i.entity_key,1,length(b.expense_id)+1)=b.expense_id||'|')
+      THEN 'PROVIDER_HISTORY_UNPROVEN'
+    WHEN NOT EXISTS(SELECT 1 FROM expense_events source
+      JOIN stable_source_revision rev ON rev.singleton=1 AND rev.revision=b.source_revision
+      WHERE source.expense_id=b.expense_id AND source.status='CONFIRMED' AND source.version=b.source_version
+        AND length(source.transaction_date)=10 AND date(source.transaction_date,'+0 days')=source.transaction_date
+        AND substr(source.transaction_date,1,7)=b.posting_month)
+      THEN 'SOURCE_DRIFT'
+    WHEN NOT EXISTS(SELECT 1 FROM serial_pilot_rounds r
+      JOIN serial_pilot_release_round_scopes s ON s.round_id=r.round_id AND s.spreadsheet_id=b.spreadsheet_id
+        AND s.source_revision=b.source_revision AND s.fingerprint=b.incident_fingerprint
+      JOIN serial_pilot_round_items i ON i.round_id=r.round_id AND i.ordinal=b.ordinal AND i.job_id=b.job_id
+      JOIN stable_workbook_claims c ON c.spreadsheet_id=b.spreadsheet_id AND c.operation_token=b.claim_token
+        AND c.state='HELD' AND c.phase='SERIAL_PILOT_ADOPTED' AND c.notice_stamp IS NULL AND c.notice_identity IS NULL
+      JOIN stable_recovery_epochs e ON e.epoch_id=b.epoch_id AND e.spreadsheet_id=b.spreadsheet_id
+        AND e.target_type='EXPENSE' AND e.target_key=b.expense_id AND e.target_version=b.source_version AND e.state='ARMED'
+      JOIN continuous_normal_recovery_admissions a ON a.epoch_id=e.epoch_id AND a.spreadsheet_id=e.spreadsheet_id
+        AND a.expense_id=e.target_key AND a.source_version=e.target_version
+      JOIN continuous_daily_cutovers cutover ON cutover.spreadsheet_id=b.spreadsheet_id AND cutover.state='ACTIVE'
+        AND cutover.legacy_sheet_id=b.notice_sheet_id AND cutover.continuous_sheet_id=b.daily_sheet_id
+        AND cutover.raw_sheet_id=b.raw_sheet_id AND cutover.detail_sheet_id=b.detail_sheet_id
+      WHERE r.round_id=b.round_id AND r.state='OPEN')
+      THEN 'CLAIM_OR_EPOCH_DRIFT'
+    WHEN j.job_id IS NULL OR j.last_error IS NOT NULL
+      OR EXISTS(SELECT 1 FROM failed_jobs f WHERE f.queue_name='malipang-jobs'
+        AND f.job_key IN ('EXPENSE:'||b.expense_id||':1','EXPENSE:'||b.expense_id||':2'))
+      OR (l.round_id IS NULL AND (j.status<>'PENDING' OR j.attempt_count<>0 OR j.next_attempt_at>b.reserved_at
+        OR j.lease_token IS NOT NULL OR j.lease_until IS NOT NULL
+        OR EXISTS(SELECT 1 FROM serial_pilot_release_b_first_leases other WHERE other.job_id=b.job_id OR other.epoch_id=b.epoch_id)))
+      OR (l.round_id IS NOT NULL AND (j.status<>'PROCESSING' OR j.attempt_count<>1 OR j.next_attempt_at IS NOT NULL
+        OR l.job_id<>b.job_id OR l.epoch_id<>b.epoch_id OR l.stage<>'DAILY' OR l.worker_version<>b.worker_version
+        OR l.writer_digest<>b.writer_digest OR l.owner_grant_digest<>b.owner_grant_digest
+        OR j.updated_at<>l.issued_at OR j.lease_token IS NOT l.lease_token OR j.lease_until IS NOT l.lease_until))
+      THEN 'LEASE_OR_JOB_DRIFT'
+    WHEN l.lease_until<=strftime('%Y-%m-%dT%H:%M:%fZ','now') THEN 'LEASE_EXPIRED'
+    WHEN b.revoked_at IS NOT NULL THEN 'WRITER_GRANT_REVOKED'
+    WHEN b.approved_at>strftime('%Y-%m-%dT%H:%M:%fZ','now') THEN 'GRANT_CLOCK_UNVERIFIED'
+    WHEN b.expires_at<=strftime('%Y-%m-%dT%H:%M:%fZ','now') THEN 'WRITER_GRANT_EXPIRED'
+    WHEN b.worker_version<>? THEN 'WORKER_REPLACED'
+    WHEN b.posting_month<>strftime('%Y-%m','now','+7 hours') THEN 'POSTING_MONTH_CHANGED'
+    WHEN l.round_id IS NOT NULL THEN 'LEASE_RETAINED'
+    ELSE 'PROVIDER_OUTCOME_UNPROVEN'
+  END AS reason FROM receipt b
+  LEFT JOIN sync_jobs j ON j.job_id=b.job_id AND j.entity_type='EXPENSE' AND j.entity_key=b.expense_id
+    AND j.entity_version=b.source_version AND j.trace_id=b.trace_id
+  LEFT JOIN serial_pilot_release_b_first_leases l ON l.round_id=b.round_id`)
+    .bind(...selectionArgs(book, input), version)
+    .first<ReservationReceiptRow & { reason: ReleaseBReconciliationReason }>();
+  return row ? {
+    receipt: reservationReceipt(input, row),
+    observation: { outcome: 'RECONCILE', reason: row.reason } as const,
+  } : null;
 }
 
 export async function handleReleaseBReservationStatus(env: Env, body: Record<string, unknown>, version: string | null) {
@@ -73,9 +161,9 @@ export async function handleReleaseBReservationStatus(env: Env, body: Record<str
   const { DB: db, GOOGLE_SPREADSHEET_ID: book } = env;
   try {
     if (book && version && env.CF_VERSION_METADATA?.id === version) {
-      const receipt = await readReservation(db, book, input);
-      if (receipt && env.DB === db && env.GOOGLE_SPREADSHEET_ID === book && env.CF_VERSION_METADATA?.id === version &&
-        env.ISSUE348_ROUND_READ_ENABLED === 'true') return reply(200, { ok: true, outcome: 'RESERVED', receipt });
+      const observed = await observeReservation(db, book, input, version);
+      if (observed && env.DB === db && env.GOOGLE_SPREADSHEET_ID === book && env.CF_VERSION_METADATA?.id === version &&
+        env.ISSUE348_ROUND_READ_ENABLED === 'true') return reply(200, { ok: true, outcome: 'RESERVED', ...observed });
     }
   } catch { /* An unavailable receipt is never evidence of an absent commit. */ }
   return reply(409, { ok: false, outcome: 'UNVERIFIED' });

@@ -4693,6 +4693,7 @@ test('release B reserves on Workerd D1 using the exact current provider postimag
  p.h.env.DB=await seededReleaseBWorkerd(t, p.sql);
  const result=await p.reserve();
  assert.equal(result.outcome,'RESERVED');
+ await assertReleaseBObservation(p, 'PROVIDER_OUTCOME_UNPROVEN', result.receipt);
  assert.equal((await p.h.env.DB.prepare('SELECT count(*) n FROM serial_pilot_release_b_reservations').first()).n,1);
  assert.equal(p.h.writes(),1);
  assert.equal(p.h.queue.length,0);
@@ -4959,4 +4960,119 @@ test('release B failure fence protects rows from legacy resolve, update and repl
  assert.equal(await failures.createFailedJob(h.env, 'malipang-jobs', unrelated.traceId, unrelated, 'ordinary error'), 'RECORDED');
  await failures.resolveFailedJobs(h.env, 'malipang-jobs', unrelated.traceId, unrelated);
  assert.equal(sql.prepare("SELECT status FROM failed_jobs WHERE job_key='EXPENSE:unrelated:1'").get().status, 'RESOLVED');
+});
+
+function releaseBReadBody({input}) {
+ return {jobId:input.jobId, grantDigest:input.grantDigest, proofDigest:input.proofDigest};
+}
+
+async function assertReleaseBObservation(p, reason, receipt, version = p.worker) {
+ const previous = [p.oauth.mock.callCount(), p.h.writes(), p.h.DB.runs?.length, p.h.DB.batches?.length];
+ const reply = await p.call('READ_B_RESERVATION', releaseBReadBody(p), undefined, version);
+ assert.equal(reply.status, 200);
+ assert.equal(reply.headers.get('cache-control'), 'no-store');
+ assert.deepEqual(await reply.json(), {
+  ok:true, outcome:'RESERVED', receipt, observation:{outcome:'RECONCILE', reason}, servedVersion:version,
+ });
+ assert.deepEqual([p.oauth.mock.callCount(), p.h.writes(), p.h.DB.runs?.length, p.h.DB.batches?.length], previous);
+}
+
+test('release B readback retains an exact receipt without promoting a pending job or a replaced Worker', async t => {
+ const p = await releaseBAuthorityFixture(t);
+ p.insert();
+ const reserved = await p.reserve();
+ assert.equal(reserved.outcome, 'RESERVED');
+ await assertReleaseBObservation(p, 'PROVIDER_OUTCOME_UNPROVEN', reserved.receipt);
+ assert.equal((await p.call('READ_B_RESERVATION', {...releaseBReadBody(p), proofDigest:'c'.repeat(64)})).status,409);
+ const replacement = 'dddddddd-dddd-4ddd-8ddd-dddddddddddd';
+ p.h.env.CF_VERSION_METADATA = {id:replacement};
+ assert.equal((await p.call('READ_B_RESERVATION',releaseBReadBody(p))).status,409);
+ await assertReleaseBObservation(p, 'WORKER_REPLACED', reserved.receipt, replacement);
+ p.sql.exec("UPDATE serial_pilot_release_b_writer_grants SET revoked_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')");
+ await assertReleaseBObservation(p, 'WRITER_GRANT_REVOKED', reserved.receipt, replacement);
+});
+
+test('release B readback keeps an expired grant and original receipt for reconciliation', async t => {
+ const p = await releaseBAuthorityFixture(t);
+ p.insert();
+ const reserved = await p.reserve();
+ assert.equal(reserved.outcome, 'RESERVED');
+ const guard = p.sql.prepare("SELECT sql FROM sqlite_schema WHERE name='serial_pilot_release_b_grant_immutable'").get().sql;
+ p.sql.exec(`DROP TRIGGER serial_pilot_release_b_grant_immutable;
+   UPDATE serial_pilot_release_b_writer_grants SET expires_at=strftime('%Y-%m-%dT%H:%M:%fZ','now','-1 second');
+   ${guard}`);
+ await assertReleaseBObservation(p, 'WRITER_GRANT_EXPIRED', reserved.receipt);
+});
+
+test('release B readback treats in-flight and apparently verified projection journals as unresolved', async t => {
+ const p = await releaseBAuthorityFixture(t);
+ p.insert();
+ const reserved = await p.reserve();
+ assert.equal(reserved.outcome, 'RESERVED');
+ const {expense_id, claim_token} = p.sql.prepare('SELECT expense_id,claim_token FROM serial_pilot_release_b_reservations').get();
+ p.sql.prepare(`INSERT INTO stable_projection_writes
+  (spreadsheet_id,entity_type,entity_id,projection,sheet_id,sheet_name,source_version,source_digest,operation_token,state,updated_at)
+  VALUES('book','EXPENSE',?,'DAILY',2,?,1,?,?,'IN_FLIGHT','now')`).run(expense_id,p.h.env.CONTINUOUS_DAILY_SHEET,'c'.repeat(64),claim_token);
+ await assertReleaseBObservation(p, 'PROVIDER_HISTORY_UNPROVEN', reserved.receipt);
+ p.sql.prepare("UPDATE stable_projection_writes SET state='VERIFIED' WHERE operation_token=?").run(claim_token);
+ await assertReleaseBObservation(p, 'PROVIDER_HISTORY_UNPROVEN', reserved.receipt);
+});
+
+for (const [kind, reason, trigger, edit] of [
+ ['source', 'SOURCE_DRIFT', null, 'UPDATE stable_source_revision SET revision=revision+1 WHERE singleton=1'],
+ ['claim', 'CLAIM_OR_EPOCH_DRIFT', 'serial_pilot_release_b_claim_delete', "DELETE FROM stable_workbook_claims WHERE phase='SERIAL_PILOT_ADOPTED'"],
+ ['lease', 'LEASE_OR_JOB_DRIFT', 'serial_pilot_release_b_job_update', "UPDATE sync_jobs SET lease_token='unrelated' WHERE entity_key='exp_pilot'"],
+]) {
+ test(`release B readback detects ${kind} drift and returns the original receipt only for the exact key`, async t => {
+  const p = await releaseBAuthorityFixture(t);
+  p.insert();
+  const reserved = await p.reserve();
+  assert.equal(reserved.outcome, 'RESERVED');
+  if (trigger) {
+   const ddl = p.sql.prepare('SELECT sql FROM sqlite_schema WHERE name=?').get(trigger).sql;
+   p.sql.exec(`DROP TRIGGER ${trigger}; ${edit}; ${ddl}`);
+  } else p.sql.exec(edit);
+  await assertReleaseBObservation(p,reason,reserved.receipt);
+  const bad = await p.call('READ_B_RESERVATION',{...releaseBReadBody(p), grantDigest:'1'.repeat(64)});
+  assert.equal(bad.status,409);
+  assert.deepEqual(await bad.json(),{ok:false,outcome:'UNVERIFIED',servedVersion:p.worker});
+ });
+}
+
+test('release B readback keeps a retained or expired lease as RECONCILE without exposing its token', async t => {
+ const p = await releaseBAuthorityFixture(t);
+ p.insert();
+ const reserved = await p.reserve();
+ assert.equal(reserved.outcome, 'RESERVED');
+ const {acquireReleaseBFirstLease} = require('../dist/sheets/release-b-queue.js');
+ const job = {kind:'SHEETS_SYNC', entityType:'EXPENSE', entityKey:'exp_pilot', entityVersion:1, traceId:'trace-b'};
+ const token = await acquireReleaseBFirstLease(p.h.env,job);
+ assert.ok(token);
+ await assertReleaseBObservation(p, 'LEASE_RETAINED', reserved.receipt);
+ const oldPrepare = p.h.DB.prepare;
+ t.mock.method(p.h.DB, 'prepare', function(query) {
+  return oldPrepare.call(this, query.replace(
+   "l.lease_until<=strftime('%Y-%m-%dT%H:%M:%fZ','now')",
+   "l.lease_until<=strftime('%Y-%m-%dT%H:%M:%fZ','now','+16 minutes')",
+  ));
+ });
+ await assertReleaseBObservation(p, 'LEASE_EXPIRED', reserved.receipt);
+ assert.equal(p.sql.prepare("SELECT lease_token FROM sync_jobs WHERE entity_key='exp_pilot'").get().lease_token,token);
+});
+
+test('release B readback fails closed when the exact D1 snapshot is unreadable', async t => {
+ const p = await releaseBAuthorityFixture(t);
+ p.insert();
+ assert.equal((await p.reserve()).outcome,'RESERVED');
+ const previous = p.oauth.mock.callCount();
+ const oldPrepare = p.h.DB.prepare;
+ t.mock.method(p.h.DB, 'prepare', function(query) {
+  if (/WITH receipt AS/.test(query)) throw Error('synthetic private D1 diagnostic');
+  return oldPrepare.call(this,query);
+ });
+ const reply = await p.call('READ_B_RESERVATION',releaseBReadBody(p));
+ assert.equal(reply.status,409);
+ assert.deepEqual(await reply.json(),{ok:false,outcome:'UNVERIFIED',servedVersion:p.worker});
+ assert.equal(p.oauth.mock.callCount(),previous);
+ assert.equal(p.h.writes(),1);
 });

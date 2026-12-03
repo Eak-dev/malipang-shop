@@ -21,7 +21,7 @@ const fence = 'e'.repeat(64);
 const source = 'f'.repeat(64);
 const job = { kind:'SHEETS_SYNC', entityType:'EXPENSE', entityKey:'exp_b', entityVersion:1, traceId:'trace-b' };
 
-export function releaseBFixture(t,{canonicalLegacy=false,reports}={}) {
+export function releaseBFixture(t,{canonicalLegacy=false,reports,detailItems=[]}={}) {
   const legacy=canonicalLegacy ? 'รายวัน' : 'old';
   const h = expenseSqlite({ draft:false });
   t.after(() => h.close());
@@ -72,6 +72,15 @@ export function releaseBFixture(t,{canonicalLegacy=false,reports}={}) {
       VALUES('a-job','EXPENSE','exp_a',1,'trace-a','REVIEW','now');
   `);
   sql.prepare("INSERT INTO sync_jobs(job_id,entity_type,entity_key,entity_version,trace_id,status,updated_at) VALUES(?,'EXPENSE','exp_b',1,?,'PENDING','now')").run(jobId,job.traceId);
+  if(detailItems.length) {
+    sql.exec(`INSERT INTO expense_documents(document_id,message_id,line_user_id,document_type,status,created_at,expense_id)
+        VALUES('doc_detail_b','detail-doc-b','synthetic','RECEIPT','CONFIRMED','now','exp_b');
+      INSERT INTO expense_document_links(link_id,expense_id,document_id,relation_type,match_method,created_at)
+        VALUES('link_detail_b','exp_b','doc_detail_b','PRIMARY_PURCHASE_DOCUMENT','MANUAL','now');`);
+    const insert=sql.prepare(`INSERT INTO expense_document_items(item_id,document_id,expense_id,description,line_total_satang,created_at,updated_at)
+      VALUES(?,'doc_detail_b','exp_b','synthetic item',10,?,?)`);
+    for(const [id,created] of detailItems) insert.run(id,created,created);
+  }
   sql.prepare(`INSERT INTO stable_workbook_claims(spreadsheet_id,operation_token,state,phase,review_reason,notice_stamp,notice_identity,created_at,updated_at)
     VALUES('book','origin-a','REVIEW','OPERATION','INSERT_DAILY_SNAPSHOT_UNVERIFIED',?,?,'now','now')`).run(stamp,identity);
   sql.prepare(`INSERT INTO stable_projection_writes VALUES('book','EXPENSE','exp_a','DAILY',2,'draft',1,?,'origin-a','VERIFIED','now')`).run(source);

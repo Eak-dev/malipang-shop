@@ -236,6 +236,31 @@ sequenceDiagram
 
 `RECONCILE` คง claim ที่ยืนยันว่าตรง epoch ของงานที่จองและเก็บ journal สำหรับกู้เฉพาะขั้น คำสั่งปิดรอบไม่มีคำขอไปยัง Sheets ผู้ตรวจเทียบผลที่เก็บกับแถวจริงในชีต UAT แยก [คู่มือปิดรอบ](../ISSUE348_ACCEPTANCE_AUDIT_TH.md#ปิดผลทั้งรอบใน-d1-uat)
 
+### อ่านและปิดผลที่ต้องกระทบยอดใน release schema
+
+```mermaid
+sequenceDiagram
+    participant O as ผู้ดูแล
+    participant W as Admin API ของ Worker
+    participant D as D1
+    O->>W: CLOSE_ROUND ตรึงรุ่น Worker, roundId, fingerprint
+    W->>D: ตรวจสมุดและ scope ของรอบที่เปิด
+    alt สมาชิกอยู่ใน REVIEW และไม่มี lease, claim หรือใบจองที่เกี่ยวข้อง
+        W->>D: บันทึก RECONCILE และปิดรอบในธุรกรรมเดียว
+        D-->>W: CLOSED และกั้นการจองที่ตรงกับรอบ
+        W-->>O: ผลที่บันทึกไว้
+    else หลักฐานยังขัดกัน
+        D-->>O: คงรอบ OPEN ให้ตรวจหลักฐานต่อ
+    end
+    opt คำตอบขาดหรือ Worker เปลี่ยนรุ่น
+        O->>W: READ_ROUND_RESULT ด้วยรุ่นปัจจุบันและรอบเดิม
+        W->>D: อ่านผลเดิมของสมุดและ fingerprint เดิม
+        D-->>O: ผลเดิม หรือ OPEN
+    end
+```
+
+`ISSUE348_ROUND_READ_ENABLED` และ `ISSUE348_ROUND_CLOSE_ENABLED` เริ่มต้นปิดและควบคุมคนละคำสั่ง ชุดแรกบันทึกเฉพาะผล `RECONCILE` หรือปิดชุดว่าง งานที่มี claim หรือใบจองต้องผ่านการตรวจหลักฐานของเส้นทางนั้นก่อนปิดรอบ การอนุมัติปล่อยจริงอ้าง SHA และหลักฐานใน Production Change
+
 ## 7. กู้ DAILY ย้อนหลังแล้วจอง B หนึ่งรายการ
 
 ### ซ้อม batch บนสำเนาแยก

@@ -216,7 +216,10 @@ function verifyHeldRawState(run,activation){
 }
 
 function verifyActivationLedger(applied,local,activation){
-  if(local.at(-1)!=='0068_issue296_historical_daily_audit.sql'||applied.length!==local.length||
+  const historicalAudit='0068_issue296_historical_daily_audit.sql';
+  const scopedRounds='0069_issue348_scoped_round_results.sql';
+  const approvedHead=local.at(-1)===historicalAudit||(local.at(-2)===historicalAudit&&local.at(-1)===scopedRounds);
+  if(!approvedHead||applied.length!==local.length||
      applied.some((name,i)=>name!==local[i]))stop(activationError(activation,'LEDGER_MISMATCH'));
 }
 

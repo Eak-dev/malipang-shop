@@ -471,6 +471,23 @@ test('historical pilot accepts only the exact settled held source and two pilot 
   evidence.receipt.incidentFingerprint,'admin-test-only',V0,V1])assert.ok(!w.text().includes(privateValue));
 });
 
+test('historical pilot accepts only the current reviewed #348 release schema when the entire ledger matches',async()=>{
+ const local=localMigrations(),tail=['0068_issue296_historical_daily_audit.sql','0069_issue348_scoped_round_results.sql'];
+ assert.deepEqual(local.slice(-2),tail);
+ const exact=pilotWorld({local,ledger:local});
+ assert.equal(await exact.go('preflight',`PREFLIGHT ${S}`,pilotOptions),0,exact.text());
+ assert.equal(await exact.go('deploy',pilotConfirmation,pilotOptions),0,exact.text());
+
+ const notApplied=pilotWorld({local,ledger:local.slice(0,-1)});
+ const unreviewed=[...local,'0070_unreviewed.sql'];
+ const unknown=pilotWorld({local:unreviewed,ledger:unreviewed});
+ for(const w of [notApplied,unknown]){
+  assert.equal(await w.go('preflight',`PREFLIGHT ${S}`,pilotOptions),1,w.text());
+  assert.match(w.text(),/HISTORICAL_PILOT_LEDGER_MISMATCH/);
+  assert.deepEqual(w.writes(),[]);
+ }
+});
+
 test('historical pilot stops before writes on drift, missing audit/hold, malformed counts or backup',async()=>{
  const invalidState=Object.entries({guards:2,held_daily:0,claims:2,epochs:1,processing:1,owner_ops:1,audits:0,handoffs:1})
   .map(([key,value])=>[{pilotState:{...eligiblePilotState,[key]:value}},pilotOptions,'STATE_UNVERIFIED']);

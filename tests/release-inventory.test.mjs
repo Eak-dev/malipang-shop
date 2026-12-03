@@ -7,21 +7,23 @@ import {migrationFiles} from './helpers/migration-files.mjs';
 // The release workflow reads localMigrations() for preflight, migrate and the
 // deploy guard. Draft files must never appear there.
 const historicalAudit='0068_issue296_historical_daily_audit.sql';
+const scopedRounds='0069_issue348_scoped_round_results.sql';
 
-test('release inventory ends at the historical audit and excludes all serial drafts',()=>{
+test('release inventory ends at the scoped round results and excludes all serial drafts',()=>{
   const local=localMigrations();
   const drafts=migrationFiles({draft:true}).filter(file=>file.url.pathname.includes('/migrations-draft/'));
-  assert.equal(local.at(-1),historicalAudit);
+  assert.deepEqual(local.slice(-2),[historicalAudit,scopedRounds]);
   assert.ok(drafts.every(file=>!local.includes(file.name)));
   assert.ok(drafts.some(file=>file.name==='0068_serial_round_evidence.sql'));
   const config=readFileSync(new URL('../wrangler.jsonc',import.meta.url),'utf8');
   assert.match(config,/"migrations_dir":\s*"migrations"/,'wrangler applies migrations/ only');
 });
 
-test('a ledger at 0067 leaves only the historical audit pending',()=>{
+test('the release ledger requires each of the last two migrations in order',()=>{
   const local=localMigrations();
   assert.deepEqual(pendingMigrations(local.slice(),local),[]);
-  assert.deepEqual(pendingMigrations(local.slice(0,-1),local),[historicalAudit]);
+  assert.deepEqual(pendingMigrations(local.slice(0,-1),local),[scopedRounds]);
+  assert.deepEqual(pendingMigrations(local.slice(0,-2),local),[historicalAudit,scopedRounds]);
 });
 
 test('the default test schema applies canonical release files before the twelve serial drafts',()=>{

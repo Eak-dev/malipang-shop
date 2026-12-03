@@ -17,6 +17,7 @@ const COMPLETED_CANARY_MIGRATION='0065_canary_completed_recovery.sql';
 const SCOPED_HOLD_MIGRATION='0066_scoped_hold_incident.sql';
 const MONTHLY_REPORT_MIGRATION='0067_monthly_report_journal.sql';
 const HISTORICAL_AUDIT_MIGRATION='0068_issue296_historical_daily_audit.sql';
+const SCOPED_ROUND_MIGRATION='0069_issue348_scoped_round_results.sql';
 const baselineNames=names.filter(n=>Number(n.slice(0,4))<=61);
 const read=n=>readFileSync(urls.get(n),'utf8');
 // Pinned from main b9c3e00 (before this change) so CI needs no git history:
@@ -79,10 +80,11 @@ test('the forward-fix keeps missing columns and refuses unsupported or incomplet
 test('issue296 incident migrations are append-only and preserve trigger names on rerun',()=>{
  const incident=[INCIDENT_MIGRATION,CANARY_INCIDENT_MIGRATION,NOTICE_PREFIX_MIGRATION,COMPLETED_CANARY_MIGRATION,SCOPED_HOLD_MIGRATION,MONTHLY_REPORT_MIGRATION,HISTORICAL_AUDIT_MIGRATION];
  assert.deepEqual(names.slice(baselineNames.length,baselineNames.length+incident.length),incident);
- assert.deepEqual(names.slice(baselineNames.length+incident.length).map(n=>Number(n.slice(0,4))),Array.from({length:12},(_,i)=>68+i));
- // The released audit and the serial draft may share a number; Wrangler sees only the release directory.
+ assert.equal(names[baselineNames.length+incident.length],SCOPED_ROUND_MIGRATION);
+ assert.deepEqual(names.slice(baselineNames.length+incident.length+1).map(n=>Number(n.slice(0,4))),Array.from({length:12},(_,i)=>68+i));
+ // Release and draft files may share a number; Wrangler sees only the release directory.
  const sql=dir=>readdirSync(dir).filter(n=>n.endsWith('.sql')).sort();
- assert.equal(sql(RELEASE_DIR).at(-1),HISTORICAL_AUDIT_MIGRATION);
+ assert.deepEqual(sql(RELEASE_DIR).slice(-2),[HISTORICAL_AUDIT_MIGRATION,SCOPED_ROUND_MIGRATION]);
  assert.deepEqual(sql(DRAFT_DIR).map(n=>Number(n.slice(0,4))),Array.from({length:12},(_,i)=>68+i));
  const db=build(read);
  assert.equal(db.prepare("SELECT count(*) n FROM sqlite_master WHERE type='trigger' AND tbl_name='continuous_cutover_operator'").get().n,4);
@@ -118,4 +120,24 @@ test('the historical audit migration adds only three guards and preserves existi
  const remove=db.prepare('DELETE FROM admin_audit WHERE id=?');
  assert.throws(()=>remove.run('issue296:historical-daily:synthetic'),/historical daily audit is immutable/);
  assert.equal(remove.run('unrelated').changes,1);
+});
+
+test('the scoped round migration is additive and retry-safe on an existing release database',()=>{
+ const db=build(read,names.indexOf(SCOPED_ROUND_MIGRATION));
+ try{
+  db.exec(`INSERT INTO admin_audit(id,action,entity_key,reason,created_at)
+    VALUES('issue296:historical-daily:synthetic','ISSUE296_HISTORICAL_DAILY_SETTLE','legacy','fixture','now')`);
+  const old=schema(db),audit=db.prepare('SELECT * FROM admin_audit');
+  const rows=audit.all();
+  db.exec(read(SCOPED_ROUND_MIGRATION));
+  const current=schema(db);
+  assert.deepEqual(current.filter(entry=>old.some(before=>before.name===entry.name)),old);
+  assert.deepEqual(audit.all(),rows);
+  assert.equal(db.prepare('SELECT verified FROM serial_pilot_release_round_integrity').get().verified,1);
+  db.exec(read(SCOPED_ROUND_MIGRATION));
+  assert.deepEqual(schema(db),current);
+  assert.deepEqual(audit.all(),rows);
+  assert.equal(db.prepare('PRAGMA integrity_check').get().integrity_check,'ok');
+  assert.deepEqual(db.prepare('PRAGMA foreign_key_check').all(),[]);
+ }finally{db.close();}
 });

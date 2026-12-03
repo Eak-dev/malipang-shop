@@ -75,6 +75,8 @@ export interface Env {
   /** Temporary, default-off one-item monthly report operator. */
   MONTHLY_REPORT_OPERATOR_ENABLED?: string;
   CONTINUOUS_NORMAL_QUEUE_PILOT_ENABLED?: string;
+  ISSUE348_ROUND_READ_ENABLED?: string;
+  ISSUE348_ROUND_CLOSE_ENABLED?: string;
   SERIAL_JOB_PROVENANCE_ENABLED?: string;
   SERIAL_SOURCE_PROVENANCE_ENABLED?: string;
   SERIAL_PILOT_HOLD_ENABLED?: string;

@@ -12,21 +12,21 @@ import { bindReleaseBLeaseScope } from './release-b-queue';
 import { planStableExpenseProjections } from './stable-expense-projection-plan';
 import { readStableExpenseSource } from './stable-expense-source';
 
-type Adopted = { outcome:'ADOPTED'; roundId:string; leaseToken:string };
-type DailyGrid = { sheetId:number; sheetName:string; rowCount:number; columnCount:number; before:DailyWriteSnapshot };
+export type ReleaseBDailyAdoption = { outcome:'ADOPTED'; roundId:string; leaseToken:string };
+export type ReleaseBDailyGrid = { sheetId:number; sheetName:string; rowCount:number; columnCount:number; before:DailyWriteSnapshot };
 type DailyScope = { claim_token:string; source_revision:number; posting_month:string };
 
-const exactScope = `FROM serial_pilot_release_b_adopted_daily_scope b
+export const releaseBAdoptedDailyScope = `FROM serial_pilot_release_b_adopted_daily_scope b
   WHERE b.spreadsheet_id=? AND b.worker_version=? AND b.writer_digest=? AND b.expense_id=? AND b.trace_id=?
     AND b.notice_sheet_name=? AND b.daily_sheet_id=? AND b.daily_sheet_name=?
     AND b.raw_sheet_id=? AND b.raw_sheet_name=? AND b.detail_sheet_id=? AND b.detail_sheet_name=?
     AND b.round_id=? AND b.lease_token=?`;
-const expectIntegrity = 'EXISTS(SELECT 1 FROM serial_pilot_release_b_daily_integrity)';
+export const releaseBDailyIntegrity = 'EXISTS(SELECT 1 FROM serial_pilot_release_b_daily_integrity)';
 const lockTime = "strftime('%Y-%m-%dT%H:%M:%fZ','now')";
 
 /** Persistence only. A future adapter must use the canonical writer's provider
  * rereads and its final authenticated dispatch hook. No Sheets client is used here. */
-export async function prepareReleaseBDailyIntent(env: Env, job: SheetsSyncJob, adopted: Adopted, input: DailyGrid) {
+export async function prepareReleaseBDailyIntent(env: Env, job: SheetsSyncJob, adopted: ReleaseBDailyAdoption, input: ReleaseBDailyGrid) {
   const unverified = {outcome:'UNVERIFIED'} as const;
   try {
     const profileUnchanged = captureReleaseBAdoptionProfile(env);
@@ -42,7 +42,7 @@ export async function prepareReleaseBDailyIntent(env: Env, job: SheetsSyncJob, a
     const target = await assertContinuousDailyActivated(env);
     if (!stable() || target?.sheetId!==sheetId || target.sheet!==sheetName) return unverified;
     const pins = [...args,roundId,leaseToken];
-    const scope = await db.prepare(`SELECT b.claim_token,b.source_revision,b.posting_month ${exactScope} AND ${expectIntegrity}
+    const scope = await db.prepare(`SELECT b.claim_token,b.source_revision,b.posting_month ${releaseBAdoptedDailyScope} AND ${releaseBDailyIntegrity}
       AND NOT EXISTS(SELECT 1 FROM serial_pilot_release_b_daily_preparations d WHERE d.round_id=b.round_id)`)
       .bind(...pins).first<DailyScope>();
     if (!scope || !stable()) return unverified;
@@ -74,7 +74,7 @@ export async function prepareReleaseBDailyIntent(env: Env, job: SheetsSyncJob, a
       (round_id,prepare_token,lease_token,source_revision,source_digest,marker,target_row,before_rows,before_columns,
        before_digest,payload_digest,request_digest,prepared_at)
       SELECT b.round_id,?,b.lease_token,b.source_revision,?,?,?,?,?,?,?,?,${lockTime}
-      ${exactScope} AND b.claim_token=? AND b.source_revision=? AND ${expectIntegrity}
+      ${releaseBAdoptedDailyScope} AND b.claim_token=? AND b.source_revision=? AND ${releaseBDailyIntegrity}
       RETURNING prepare_token`)
       .bind(prepareToken,source.digest,marker,row,rowCount,columnCount,beforeDigest,payloadDigest,requestDigest,
         ...pins,scope.claim_token,source.revision);
@@ -83,7 +83,7 @@ export async function prepareReleaseBDailyIntent(env: Env, job: SheetsSyncJob, a
     if (saved?.prepare_token!==prepareToken || !stable()) return unverified;
 
     let attempted = false;
-    const authorizeDispatch = async (body: string, current: DailyGrid): Promise<boolean> => {
+    const authorizeDispatch = async (body: string, current: ReleaseBDailyGrid): Promise<boolean> => {
       if (attempted) return false;
       attempted = true;
       try {
@@ -97,7 +97,7 @@ export async function prepareReleaseBDailyIntent(env: Env, job: SheetsSyncJob, a
         const spend = db.prepare(`INSERT INTO serial_pilot_release_b_daily_dispatches
           (round_id,prepare_token,dispatch_token,lease_token,request_digest,started_at)
           SELECT b.round_id,?,?,b.lease_token,?,${lockTime}
-          ${exactScope} AND b.claim_token=? AND b.source_revision=? AND ${expectIntegrity}
+          ${releaseBAdoptedDailyScope} AND b.claim_token=? AND b.source_revision=? AND ${releaseBDailyIntegrity}
           RETURNING dispatch_token`)
           .bind(prepareToken,dispatchToken,requestDigest,...pins,scope.claim_token,source.revision);
         if (!stable()) return false;

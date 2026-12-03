@@ -13,16 +13,20 @@ import { readReleaseCAfterBSource } from '../sheets/stable-expense-source';
 import { isPilotJobId, pilotUuid } from './serial-pilot-identity';
 
 type SuccessorEnv=Env&{ ISSUE348_ROUND_C_AFTER_B_ENABLED?:string };
-type Selection={
+export type ReleaseCAfterBSelection={
   roundId:string;fingerprint:string;bJobId:string;bCloseToken:string;bCloseDigest:string;
   cJobId:string;cSourceDigest:string;grantDigest:string;externalFenceDigest:string;
 };
+type Selection=ReleaseCAfterBSelection;
 type Scope=ReleaseBFinalCloseEvidence&{
   operation_token:string;lease_token:string;admission_token:string;plan_digest:string;c_job_id:string;c_expense_id:string;
   c_trace_id:string;c_updated_at:string;c_source_digest:string;
 };
-type History=Scope&{job_id:string;c_claim_token:string;c_epoch_id:string;c_source_revision:number;receipt_digest:string;reserved_at:string;
-  successor_worker:string};
+export type ReleaseCAfterBReservationEvidence=Scope&{
+  job_id:string;c_claim_token:string;c_epoch_id:string;c_source_revision:number;receipt_digest:string;reserved_at:string;
+  successor_worker:string;successor_grant_digest:string;successor_fence:string;
+};
+type History=ReleaseCAfterBReservationEvidence;
 
 const reconcile={outcome:'RECONCILE'} as const;
 const hash=(values:readonly unknown[])=>sha256Hex(new TextEncoder().encode(JSON.stringify(values)).buffer);
@@ -78,10 +82,14 @@ function receipt(p:History) {
   return {outcome:'C_RESERVED',predecessor:'COMPLETED_B',predecessorJobId:p.job_id,successorJobId:p.c_job_id,
     receiptDigest:p.receipt_digest,reservedAt:p.reserved_at} as const;
 }
+export async function verifyReleaseCAfterBReservationEvidence(book:string,request:Selection,p:ReleaseCAfterBReservationEvidence) {
+  if(await reservationDigest(book,p,request,p.c_claim_token,p.c_epoch_id,p.successor_worker)!==p.receipt_digest) return null;
+  return verifyPredecessor(book,request,p);
+}
+
 async function originalReceipt(db:D1Database,book:string,key:NonNullable<ReturnType<typeof selectionKey>>,request:Selection,live=false) {
   const p=await db.prepare(`SELECT p.* ${history} ${live?current:''}`).bind(book,...key).first<History>();
-  return p&&await verifyPredecessor(book,request,p)&&
-    await reservationDigest(book,p,request,p.c_claim_token,p.c_epoch_id,p.successor_worker)===p.receipt_digest?p:null;
+  return p&&await verifyReleaseCAfterBReservationEvidence(book,request,p)?p:null;
 }
 
 /** Reads the immutable completed-B successor edge for the exact original grant. */

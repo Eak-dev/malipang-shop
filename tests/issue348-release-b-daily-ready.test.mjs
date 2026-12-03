@@ -4473,3 +4473,172 @@ test('release C DAILY READY retains the original spend when late authorization i
   assert.equal(h.posts(),posts);
   assert.deepEqual(await h.state(),h.before);
 });
+
+test('release C RAW admission installs an independently checked release schema',t=>{
+  const h=releaseBFixture(t);
+  assert.equal(h.sqlite.prepare('SELECT verified FROM serial_pilot_release_c_raw_integrity').get()?.verified,1);
+  assert.equal(h.sqlite.prepare('SELECT count(*) AS count FROM serial_pilot_release_c_raw_admissions').get().count,0);
+});
+
+async function setupCRawAdmission(t,{detail,workerd=false,pace=true}={}){
+  const h=await setupCDailyReady(t,{detail,workerd});
+  assert.deepEqual(await h.run('DISPATCH'),{outcome:'RECONCILE'});
+  await h.chooseObserver();
+  await assertCDailyReady(h,await h.run('OBSERVE'));
+  await h.revoke(h.readerGrant);
+  const ready=await h.read('SELECT * FROM serial_pilot_release_c_daily_ready_cursor');
+  const {admitReleaseCRaw,readReleaseCRawAdmission,releaseCRawAdmissionReaderDigest}=require('../dist/sheets/release-c-raw-admission.js');
+  const {InvocationBindingBudget}=require('../dist/sheets/invocation-binding-budget.js');
+  const writer='76664422-2222-4222-8222-222222222222',grant='ab'.repeat(32),fence='cb'.repeat(32);
+  const sqlNow="strftime('%Y-%m-%dT%H:%M:%fZ','now')";
+  const pacing=await h.pacing();
+  const age=async()=>{
+    if(workerd){
+      const current=await h.read(`SELECT ${sqlNow} AS now`);
+      const wait=pacing.last_admission_ms+75050-Date.parse(current.now);
+      if(wait>0)await new Promise(resolve=>setTimeout(resolve,wait));
+    } else {
+      const current=await h.read(`SELECT ${sqlNow} AS now`);
+      const clock=new DatabaseSync(':memory:');
+      t.after(()=>clock.close());
+      const at=new Date(Math.max(Date.parse(current.now),pacing.last_admission_ms+75050)).toISOString();
+      h.sql.function('strftime',{varargs:true},(...args)=>clock.prepare(
+        `SELECT strftime(${args.map(()=>'?').join(',')}) AS value`).get(...args.map(value=>value==='now'?at:value)).value);
+    }
+  };
+  if(pace)await age();
+  h.env.CF_VERSION_METADATA={id:writer};
+  h.env.ISSUE348_ROUND_C_RAW_ADMISSION_ENABLED='true';
+  const issue=async(grantDigest=grant,version=writer)=>h.db.prepare(`INSERT INTO serial_pilot_release_c_raw_grants
+    (grant_digest,round_id,c_job_id,ready_digest,worker_version,reader_digest,external_fence_digest,approved_at,expires_at)
+    VALUES(?,?,?,?,?,?,?,${sqlNow},strftime('%Y-%m-%dT%H:%M:%fZ','now','+3 minutes'))`)
+    .bind(grantDigest,round,successorJobId,ready.c_ready_digest,version,await releaseCRawAdmissionReaderDigest(email),fence).run();
+  await issue();
+  const cJob={kind:'SHEETS_SYNC',entityType:'EXPENSE',entityKey:'exp_c',entityVersion:1,traceId:'trace-c'};
+  const selection={roundId:round,cJobId:successorJobId,readyDigest:ready.c_ready_digest,grantDigest:grant,externalFenceDigest:fence};
+  const run=(overrides={},env=h.env)=>admitReleaseCRaw(env,cJob,{...selection,...overrides});
+  const metered=async()=>{
+    const budget=new InvocationBindingBudget({d1:50,queue:1});
+    const result=await run({}, {...h.env,DB:budget.wrapD1(h.env.DB)});
+    return {result,budget:budget.snapshot()};
+  };
+  const revoke=(grantDigest=grant)=>h.db.prepare(`UPDATE serial_pilot_release_c_raw_grants SET revoked_at=${sqlNow} WHERE grant_digest=?`).bind(grantDigest).run();
+  return {...h,ready,readDailyReady:h.history,pacingWitness:pacing,original:await h.state(),run,metered,issue,revoke,age,
+    history:()=>readReleaseCRawAdmission(h.env,selection,h.env.CF_VERSION_METADATA.id)};
+}
+
+function interceptCRawAdmission(db,hook){
+  return {
+    prepare(sql){
+      const statement=db.prepare(sql);
+      if(!sql.startsWith('INSERT INTO serial_pilot_release_c_raw_admissions'))return statement;
+      return {bind(...args){
+        const target=statement.bind(...args);
+        return {first:(...fields)=>hook(()=>target.first(...fields))};
+      }};
+    },
+    batch:statements=>db.batch(statements),
+  };
+}
+
+async function assertCRawAdmitted(h,result){
+  assert.equal(result.outcome,'C_RAW_ADMITTED');
+  assert.equal(result.stage,'EXPENSE_RAW');
+  assert.notEqual(result.operationToken,h.ready.c_claim_token);
+  assert.notEqual(result.leaseToken,h.ready.lease_token);
+  const p=await h.read('SELECT * FROM serial_pilot_release_c_raw_initial');
+  assert.equal(p.raw_receipt_digest,result.receiptDigest);
+  assert.equal(p.c_ready_digest,h.ready.c_ready_digest);
+  assert.equal(p.raw_operation_token,result.operationToken);
+  assert.equal(p.raw_lease_token,result.leaseToken);
+  const [jobState,claimState,epochState,admission]=await h.state();
+  assert.deepEqual({...jobState},{...h.original[0],status:'PROCESSING',attempt_count:2,last_error:null,
+    lease_token:p.raw_lease_token,lease_until:p.raw_lease_until,updated_at:p.raw_admitted_at});
+  assert.deepEqual({...claimState},{...h.original[1],operation_token:p.raw_operation_token,notice_stamp:null,notice_identity:null,updated_at:p.raw_admitted_at});
+  assert.deepEqual([epochState,admission],h.original.slice(2));
+  const old=await h.read('SELECT * FROM stable_recovery_operations WHERE operation_token=?',p.c_claim_token);
+  const raw=await h.read('SELECT * FROM stable_recovery_operations WHERE operation_token=?',p.raw_operation_token);
+  assert.equal(old.state,'VERIFIED');
+  assert.equal(old.verified_at,p.c_ready_verified_at);
+  assert.deepEqual({...raw},{operation_token:p.raw_operation_token,epoch_id:p.c_epoch_id,state:'ADMITTED',
+    admitted_at:p.raw_admitted_at,verified_at:null});
+  assert.deepEqual({...await h.pacing()},{...h.pacingWitness,last_admission_ms:p.raw_pacing_admitted_ms,
+    window_minute:Math.floor(p.raw_pacing_admitted_ms/60000),reserved_units:52,total_admissions:h.pacingWitness.total_admissions+1});
+  assert.equal(await h.read('SELECT 1 FROM serial_pilot_release_c_daily_ready_cursor'),null);
+  assert.equal(await h.read("SELECT entity_id FROM stable_projection_writes WHERE entity_id='exp_c' AND projection<>'DAILY'"),null);
+  assert.equal(h.queue.length,0);
+}
+
+test('release C RAW admission atomically wins one claim and recovers its lost exact ACK',async t=>{
+  const h=await setupCRawAdmission(t),posts=h.posts();
+  const beforeRead=h.reads();
+  await assert.rejects(h.issue('23'.repeat(32),h.writer),/RAW grant unverified/);
+  assert.deepEqual(await h.run({readyDigest:'24'.repeat(32)}),{outcome:'RECONCILE'});
+  assert.equal(h.reads(),beforeRead);
+  let lost=0;
+  h.env.DB=interceptCRawAdmission(h.db,async apply=>{
+    const row=await apply();
+    if(row){lost++;throw Error('synthetic RAW admission committed and its reply was lost');}
+    return row;
+  });
+  const runs=await Promise.all([h.metered(),h.metered()]);
+  const [winner]=runs.filter(({result})=>result.outcome==='C_RAW_ADMITTED');
+  assert.equal(runs.filter(({result})=>result.outcome==='C_RAW_ADMITTED').length,1);
+  assert.equal(lost,1);
+  await assertCRawAdmitted(h,winner.result);
+  t.diagnostic('release C RAW admission race D1 '+runs.map(entry=>entry.budget.used.d1).join('/'));
+  assert.equal(h.posts(),posts);
+  await h.revoke();
+  h.env.CF_VERSION_METADATA={id:h.replacement};
+  h.env.ISSUE348_ROUND_READ_ENABLED='true';
+  const reads=h.reads();
+  assert.deepEqual(await h.history(),{outcome:'C_RAW_ADMISSION_RECORDED',successorJobId,
+    receiptDigest:winner.result.receiptDigest,admittedAt:winner.result.admittedAt});
+  assert.equal((await h.readDailyProof()).outcome,'C_DAILY_VERIFIED');
+  assert.equal((await h.readDailyReady()).outcome,'C_DAILY_READY_HISTORY');
+  assert.equal(h.reads(),reads);
+  await assert.rejects(h.db.prepare("UPDATE stable_workbook_claims SET notice_stamp='stale' WHERE spreadsheet_id='book'").run(),/RAW claim fenced/);
+  await assert.rejects(h.db.prepare("UPDATE sync_jobs SET lease_token='stale' WHERE job_id=?").bind(successorJobId).run(),/RELEASE_B_QUEUE_FENCED/);
+});
+
+test('release C RAW admission keeps the old sentinel on wrong READY, invalid pacing, concurrent drift or failed apply',async t=>{
+  const h=await setupCRawAdmission(t,{pace:false}),posts=h.posts();
+  assert.deepEqual(await h.run(),{outcome:'RECONCILE'});
+  assert.deepEqual(await h.state(),h.original);
+  await h.age();
+  h.changeNoticeStamp(h.ready.c_pause_stamp);
+  assert.deepEqual(await h.run(),{outcome:'RECONCILE'});
+  h.changeNoticeStamp(h.ready.c_ready_stamp);
+  const carrier=h.daily.formula[h.ready.target_row-1],value=carrier[24];
+  carrier[24]=null;
+  assert.deepEqual(await h.run(),{outcome:'RECONCILE'});
+  carrier[24]=value;
+  h.sql.exec(`CREATE TRIGGER synthetic_c_raw_operation_failure BEFORE INSERT ON stable_recovery_operations
+    WHEN NEW.epoch_id='${h.ready.c_epoch_id}'
+    BEGIN SELECT RAISE(ABORT,'synthetic RAW operation refused'); END;`);
+  let reached=false;
+  h.env.DB=interceptCRawAdmission(h.db,async apply=>{reached=true;return apply();});
+  assert.deepEqual(await h.run(),{outcome:'RECONCILE'});
+  assert.equal(reached,true);
+  assert.deepEqual(await h.state(),h.original);
+  assert.deepEqual(await h.pacing(),h.pacingWitness);
+  h.sql.exec('DROP TRIGGER synthetic_c_raw_operation_failure');
+  h.env.DB=interceptCRawAdmission(h.db,async apply=>{
+    await h.revoke();
+    return apply();
+  });
+  assert.deepEqual(await h.run(),{outcome:'RECONCILE'});
+  assert.deepEqual(await h.state(),h.original);
+  assert.deepEqual(await h.pacing(),h.pacingWitness);
+  const replacement='89'.repeat(32);
+  await h.issue(replacement);
+  h.env.DB=interceptCRawAdmission(h.db,async apply=>{
+    await h.db.prepare("UPDATE stable_source_revision SET revision=revision+1 WHERE singleton=1").run();
+    return apply();
+  });
+  assert.deepEqual(await h.run({grantDigest:replacement}),{outcome:'RECONCILE'});
+  assert.deepEqual(await h.state(),h.original);
+  assert.deepEqual(await h.pacing(),h.pacingWitness);
+  assert.equal(await h.read('SELECT receipt_digest FROM serial_pilot_release_c_raw_admissions'),null);
+  assert.equal(h.posts(),posts);
+});

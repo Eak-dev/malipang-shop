@@ -583,3 +583,32 @@ test('release B DAILY rejects disappearance of canonical retention guards in eit
     });
   }
 });
+
+test('release B DAILY pins the original paced admission at both D1 writes', async t => {
+  for (const [stage,edit] of [
+    ['preparations','last_admission_ms=last_admission_ms+1'],
+    ['dispatches','reserved_units=reserved_units+1'],
+  ]) await t.test(stage,async t => {
+    const h=fixture(t);
+    mockPause(t);
+    const {adoptReleaseB}=require('../dist/sheets/release-b-adoption.js');
+    const {prepareReleaseBDailyIntent}=require('../dist/sheets/release-b-daily-intent.js');
+    h.env.DB=interceptDailyInsert(h.DB,async (current,run) => {
+      if (current===stage) h.sqlite.exec(`UPDATE stable_sheet_pacing SET ${edit} WHERE spreadsheet_id='book'`);
+      return run();
+    });
+    const adopted=await adoptReleaseB(h.env,job);
+    assert.equal(adopted.outcome,'ADOPTED');
+    const input=dailyInput();
+    const intent=await prepareReleaseBDailyIntent(h.env,job,adopted,input);
+    if (stage==='preparations') assert.deepEqual(intent,{outcome:'UNVERIFIED'});
+    else {
+      assert.equal(intent.outcome,'PREPARED');
+      assert.equal(await intent.authorizeDispatch(intent.requestBody,input),false);
+    }
+    assert.equal(h.sqlite.prepare("SELECT count(*) AS n FROM stable_sheet_pacing WHERE spreadsheet_id='book' AND total_admissions=1").get().n,1);
+    assert.equal(h.sqlite.prepare('SELECT count(*) AS n FROM serial_pilot_release_b_daily_dispatches').get().n,0);
+    assert.equal(h.sqlite.prepare("SELECT count(*) AS n FROM stable_projection_writes WHERE entity_id='exp_b'").get().n,Number(stage==='dispatches'));
+    assert.equal(h.sqlite.prepare('SELECT notice_stamp FROM stable_workbook_claims WHERE operation_token=?').get(claim).notice_stamp,stamp);
+  });
+});

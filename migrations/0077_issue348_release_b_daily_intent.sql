@@ -41,6 +41,11 @@ JOIN serial_pilot_release_b_writer_grants g ON g.grant_digest=b.owner_grant_dige
   AND g.notice_style_digest=b.notice_style_digest AND g.daily_sheet_id=b.daily_sheet_id AND g.raw_sheet_id=b.raw_sheet_id
   AND g.detail_sheet_id=b.detail_sheet_id AND g.notice_sheet_id=b.notice_sheet_id AND g.posting_month=b.posting_month
 JOIN serial_pilot_release_b_adoptions a ON a.round_id=b.round_id AND a.pause_style_digest=b.notice_style_digest
+-- Canonical reads do not advance per-workbook admission pacing. Only the
+-- original adoption reserved this stage's 52 units, with at least 75s between
+-- admissions, so its original window never contains a second allowance.
+JOIN stable_sheet_pacing pace ON pace.spreadsheet_id=b.spreadsheet_id AND pace.last_admission_ms=a.pacing_admitted_ms
+  AND pace.window_minute=a.pacing_admitted_ms/60000 AND pace.reserved_units=52 AND pace.total_admissions>0
 JOIN serial_pilot_release_b_first_leases l ON l.round_id=b.round_id AND l.lease_token=a.lease_token AND l.job_id=b.job_id
   AND l.stage='DAILY' AND l.issued_at=a.adopted_at AND l.epoch_id=b.epoch_id AND l.worker_version=b.worker_version
   AND l.writer_digest=b.writer_digest AND l.owner_grant_digest=b.owner_grant_digest

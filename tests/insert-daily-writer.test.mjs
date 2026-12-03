@@ -5008,7 +5008,12 @@ test('release B readback treats in-flight and apparently verified projection jou
  p.sql.exec(`DROP TRIGGER ${fenceName}`);
  try { insertJournal(); } finally { p.sql.exec(fence); }
  await assertReleaseBObservation(p, 'PROVIDER_HISTORY_UNPROVEN', reserved.receipt);
- p.sql.prepare("UPDATE stable_projection_writes SET state='VERIFIED' WHERE operation_token=?").run(claim_token);
+ const markVerified = () => p.sql.prepare("UPDATE stable_projection_writes SET state='VERIFIED' WHERE operation_token=?").run(claim_token);
+ const updateFenceName = 'serial_pilot_release_b_daily_no_projection_update';
+ const updateFence = p.sql.prepare('SELECT sql FROM sqlite_schema WHERE name=?').get(updateFenceName).sql;
+ assert.throws(markVerified, /release B provider journal fenced/);
+ p.sql.exec(`DROP TRIGGER ${updateFenceName}`);
+ try { markVerified(); } finally { p.sql.exec(updateFence); }
  await assertReleaseBObservation(p, 'PROVIDER_HISTORY_UNPROVEN', reserved.receipt);
 });
 

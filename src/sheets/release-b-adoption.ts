@@ -44,19 +44,25 @@ const adoptionProfile = [
   'CONTINUOUS_NOTICE_DEPLOYMENT_ID',...competingFlags,
 ] as const satisfies readonly (keyof AdoptionEnv)[];
 
+export function captureReleaseBAdoptionProfile(env: AdoptionEnv): (() => boolean) | null {
+  if (env.ISSUE348_ROUND_B_RESERVATION_ENABLED!=='true' || env.STABLE_CANCELLATION_PREIMAGE_ENABLED!=='true' ||
+      !env.GOOGLE_PRIVATE_KEY_BASE64 || !stablePacingValid(env) ||
+      !competingFlags.every(key => env[key]===undefined || env[key]==='false')) return null;
+  const values = adoptionProfile.map(key => env[key]);
+  return () => adoptionProfile.every((key,index) => env[key]===values[index]);
+}
+
 /** Internal, read-only Sheets adoption. No route or queue caller enables it.
  * An old reply can be observed only with the token minted by this invocation. */
 export async function adoptReleaseB(env: AdoptionEnv, job: SheetsSyncJob) {
   const unverified = { outcome:'UNVERIFIED' } as const;
   try {
-    if (env.ISSUE348_ROUND_B_RESERVATION_ENABLED!=='true' || env.STABLE_CANCELLATION_PREIMAGE_ENABLED!=='true' ||
-        !env.GOOGLE_PRIVATE_KEY_BASE64 || !stablePacingValid(env) ||
-        !competingFlags.every(key => env[key]===undefined || env[key]==='false')) return unverified;
-    const profile = adoptionProfile.map(key => env[key]);
+    const profileUnchanged = captureReleaseBAdoptionProfile(env);
+    if (!profileUnchanged) return unverified;
     const bound = await bindReleaseBLeaseScope(env,job);
     if (!bound) return unverified;
     const { db, args } = bound;
-    const stable = () => bound.stable() && adoptionProfile.every((key,index) => env[key]===profile[index]);
+    const stable = () => bound.stable() && profileUnchanged();
     if (!stable()) return unverified;
     const target = await assertContinuousDailyActivated(env);
     if (!target || !stable()) return unverified;

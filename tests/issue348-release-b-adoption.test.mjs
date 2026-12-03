@@ -384,3 +384,163 @@ test('Workerd commits adoption once after lost ACK and rejects old worker lease 
   assert.deepEqual(await adoptReleaseB(h.env,job),{outcome:'UNVERIFIED'});
   assert.equal(lost,1);
 });
+
+function dailyInput() {
+  const transfer = Array(8).fill(null);
+  transfer[7]='เงินโอน';
+  return {sheetId:2,sheetName:'draft',rowCount:9,columnCount:29,
+    before:{formula:[[],[],transfer],effective:[[],[],[...transfer]]}};
+}
+
+test('release B DAILY atomically prepares canonical intent and lets one final boundary spend it', async t => {
+  const h = fixture(t);
+  const provider = mockPause(t);
+  const { adoptReleaseB } = require('../dist/sheets/release-b-adoption.js');
+  const { prepareReleaseBDailyIntent } = require('../dist/sheets/release-b-daily-intent.js');
+  const adopted = await adoptReleaseB(h.env,job);
+  assert.equal(adopted.outcome,'ADOPTED');
+  const googleReads = provider.fetch.mock.callCount();
+  const input = dailyInput();
+  const results = await Promise.all([prepareReleaseBDailyIntent(h.env,job,adopted,input),prepareReleaseBDailyIntent(h.env,job,adopted,input)]);
+  const prepared = results.find(r => r.outcome==='PREPARED');
+  assert.ok(prepared);
+  assert.deepEqual(results.find(r => r!==prepared),{outcome:'UNVERIFIED'});
+  const { marker, source_digest } = h.sqlite.prepare('SELECT * FROM serial_pilot_release_b_daily_preparations').get();
+  assert.match(marker,/^INSERT_[0-9a-f]{32}$/);
+  assert.deepEqual({...h.sqlite.prepare("SELECT operation_token,marker FROM atomic_daily_marker_reservations WHERE entity_id='exp_b'").get()},
+    {operation_token:claim,marker});
+  assert.deepEqual({...h.sqlite.prepare("SELECT operation_token,state,source_digest FROM stable_projection_writes WHERE entity_id='exp_b'").get()},
+    {operation_token:claim,state:'IN_FLIGHT',source_digest});
+  assert.deepEqual({...h.sqlite.prepare("SELECT operation_token,marker,source_digest FROM continuous_daily_write_evidence WHERE entity_id='exp_b'").get()},
+    {operation_token:claim,marker,source_digest});
+  const { authorizeDispatch, requestBody } = prepared;
+  assert.match(requestBody,new RegExp(marker));
+  const permits = await Promise.all([authorizeDispatch(requestBody,input),authorizeDispatch(requestBody,input)]);
+  assert.deepEqual(permits.sort(),[false,true]);
+  assert.equal(h.sqlite.prepare('SELECT count(*) AS n FROM serial_pilot_release_b_daily_dispatches').get().n,1);
+  assert.deepEqual(await prepareReleaseBDailyIntent(h.env,job,adopted,input),{outcome:'UNVERIFIED'});
+  assert.equal(provider.fetch.mock.callCount(),googleReads);
+  assert.equal(h.queue.length,0);
+});
+
+function interceptDailyInsert(db, intercept) {
+  return new Proxy(db,{get(target,key) {
+    if (key==='prepare') return sql => {
+      const prepared = target.prepare(sql);
+      const stage = /^INSERT INTO serial_pilot_release_b_daily_(preparations|dispatches)/.exec(sql)?.[1];
+      if (!stage) return prepared;
+      return {bind(...args) {
+        const bound = prepared.bind(...args);
+        return {first:() => intercept(stage,() => bound.first())};
+      }};
+    };
+    const value = target[key];
+    return typeof value==='function' ? value.bind(target) : value;
+  }});
+}
+
+test('release B DAILY preparation failure rolls back marker, journal and evidence together', async t => {
+  const h=fixture(t);
+  mockPause(t);
+  const {adoptReleaseB}=require('../dist/sheets/release-b-adoption.js');
+  const {prepareReleaseBDailyIntent}=require('../dist/sheets/release-b-daily-intent.js');
+  const adopted=await adoptReleaseB(h.env,job);
+  assert.equal(adopted.outcome,'ADOPTED');
+  h.sqlite.exec(`CREATE TRIGGER synthetic_evidence_failure BEFORE INSERT ON continuous_daily_write_evidence
+    BEGIN SELECT RAISE(ABORT,'synthetic evidence failure'); END`);
+  assert.deepEqual(await prepareReleaseBDailyIntent(h.env,job,adopted,dailyInput()),{outcome:'UNVERIFIED'});
+  for (const table of ['serial_pilot_release_b_daily_preparations','serial_pilot_release_b_daily_dispatches',
+    'atomic_daily_marker_reservations','continuous_daily_write_evidence','stable_projection_writes']) {
+    const where=table==='stable_projection_writes' ? " WHERE entity_id='exp_b'" : '';
+    assert.equal(h.sqlite.prepare(`SELECT count(*) AS n FROM ${table}${where}`).get().n,0,table);
+  }
+  assert.equal(h.sqlite.prepare("SELECT notice_stamp FROM stable_workbook_claims WHERE operation_token=?").get(claim).notice_stamp,stamp);
+});
+
+test('release B DAILY Workerd retains the canonical intent after a lost D1 or provider ACK', async t => {
+  for (const lostStage of ['preparations','dispatches','provider']) await t.test(lostStage,async t => {
+    const h=fixture(t);
+    const provider=mockPause(t);
+    const db=await workerdFixture(t,h.sqlite);
+    let lost=0;
+    h.env.DB=interceptDailyInsert(db,async (stage,run) => {
+      const answer=await run();
+      if (stage!==lostStage || !answer) return answer;
+      lost++;
+      throw Error('synthetic D1 committed reply lost');
+    });
+    const {adoptReleaseB}=require('../dist/sheets/release-b-adoption.js');
+    const {prepareReleaseBDailyIntent}=require('../dist/sheets/release-b-daily-intent.js');
+    const adopted=await adoptReleaseB(h.env,job);
+    assert.equal(adopted.outcome,'ADOPTED');
+    const input=dailyInput();
+    const reads=provider.fetch.mock.callCount();
+    const prepared=await prepareReleaseBDailyIntent(h.env,job,adopted,input);
+    if (lostStage==='preparations') assert.deepEqual(prepared,{outcome:'UNVERIFIED'});
+    else {
+      assert.equal(prepared.outcome,'PREPARED');
+      let mockDispatches = 0;
+      const atProvider = async () => {
+        if (!await prepared.authorizeDispatch(prepared.requestBody,input)) return;
+        mockDispatches++;
+        throw Error('synthetic provider reply lost');
+      };
+      if (lostStage==='provider') await assert.rejects(atProvider(),/synthetic provider reply lost/);
+      else await atProvider();
+      await atProvider();
+      assert.equal(mockDispatches,Number(lostStage==='provider'));
+    }
+    assert.equal(lost,Number(lostStage!=='provider'));
+    assert.deepEqual(await prepareReleaseBDailyIntent(h.env,job,adopted,input),{outcome:'UNVERIFIED'});
+    const stored=await db.prepare("SELECT marker FROM serial_pilot_release_b_daily_preparations WHERE round_id=?").bind(round).first();
+    assert.equal((await db.prepare("SELECT marker FROM continuous_daily_write_evidence WHERE entity_id='exp_b'").first()).marker,stored.marker);
+    assert.equal((await db.prepare("SELECT state FROM stable_projection_writes WHERE entity_id='exp_b'").first()).state,'IN_FLIGHT');
+    assert.equal((await db.prepare("SELECT notice_stamp FROM stable_workbook_claims WHERE operation_token=?").bind(claim).first()).notice_stamp,stamp);
+    assert.equal((await db.prepare('SELECT count(*) AS n FROM serial_pilot_release_b_daily_dispatches').first()).n,Number(lostStage!=='preparations'));
+    await assert.rejects(db.prepare("UPDATE stable_projection_writes SET state='VERIFIED' WHERE entity_id='exp_b'").run(),/release B provider journal fenced/);
+    await assert.rejects(db.prepare(`INSERT OR REPLACE INTO atomic_daily_marker_reservations(rowid,spreadsheet_id,sheet_id,marker,
+      entity_id,source_version,operation_token,created_at)
+      VALUES((SELECT rowid FROM atomic_daily_marker_reservations WHERE operation_token=?),
+        'legacy-book',4,'synthetic-other-marker','exp_legacy',1,'legacy-op','now')`).bind(claim).run(),/release B DAILY marker fenced/);
+    await db.prepare("INSERT INTO atomic_daily_marker_reservations VALUES('legacy-book',4,'synthetic-other-marker','exp_legacy',1,'legacy-op','now')").run();
+    assert.equal(provider.fetch.mock.callCount(),reads);
+    assert.equal(h.queue.length,0);
+  });
+});
+
+test('release B DAILY dispatch rejects provider body, snapshot, profile, authority and D1 read drift', async t => {
+  for (const mode of ['body','snapshot','physical-tab','profile','revoked','source','legacy-index','read','broken-schema','dispatch-guard-missing','positive-ack-profile']) await t.test(mode,async t => {
+    const h=fixture(t);
+    const provider=mockPause(t);
+    const {adoptReleaseB}=require('../dist/sheets/release-b-adoption.js');
+    const {prepareReleaseBDailyIntent}=require('../dist/sheets/release-b-daily-intent.js');
+    h.env.DB=interceptDailyInsert(h.DB,async (stage,run) => {
+      if (stage==='dispatches' && mode==='revoked') {
+        h.sqlite.exec("UPDATE serial_pilot_release_b_writer_grants SET revoked_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')");
+      }
+      if (stage==='dispatches' && mode==='source') h.sqlite.exec("UPDATE expense_events SET description='changed' WHERE expense_id='exp_b'");
+      if (stage==='dispatches' && mode==='legacy-index') h.sqlite.exec("INSERT INTO sheet_row_index VALUES('legacy','exp_b',5)");
+      if (stage==='dispatches' && mode==='broken-schema') h.sqlite.exec('DROP TRIGGER stable_source_revision_expense_events_update');
+      if (stage==='dispatches' && mode==='dispatch-guard-missing') h.sqlite.exec('DROP TRIGGER serial_pilot_release_b_daily_dispatch_guard');
+      const result=await run();
+      if (stage==='dispatches' && mode==='positive-ack-profile') h.env.CONTINUOUS_NORMAL_QUEUE_PILOT_ENABLED='true';
+      return result;
+    });
+    const adopted=await adoptReleaseB(h.env,job);
+    assert.equal(adopted.outcome,'ADOPTED');
+    const reads=provider.fetch.mock.callCount();
+    const input=dailyInput();
+    const prepared=await prepareReleaseBDailyIntent(h.env,job,adopted,input);
+    assert.equal(prepared.outcome,'PREPARED');
+    if (mode==='profile') h.env.STABLE_CANCELLATION_PREIMAGE_ENABLED='false';
+    if (mode==='snapshot') input.before.effective[0]=['changed'];
+    if (mode==='physical-tab') input.sheetId=99;
+    if (mode==='read') h.DB.batch=async () => { throw Error('synthetic source read unavailable'); };
+    const body=mode==='body' ? prepared.requestBody+' ' : prepared.requestBody;
+    assert.equal(await prepared.authorizeDispatch(body,input),false);
+    assert.equal(await prepared.authorizeDispatch(prepared.requestBody,dailyInput()),false);
+    assert.equal(h.sqlite.prepare('SELECT count(*) AS n FROM serial_pilot_release_b_daily_dispatches').get().n,Number(mode==='positive-ack-profile'));
+    assert.equal(h.sqlite.prepare("SELECT state FROM stable_projection_writes WHERE entity_id='exp_b'").get().state,'IN_FLIGHT');
+    assert.equal(provider.fetch.mock.callCount(),reads);
+  });
+});

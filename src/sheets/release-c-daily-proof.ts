@@ -175,7 +175,7 @@ type PhysicalAuthority={
 export async function proveReleaseCDailyPhysical(sheets:Env,job:SheetsSyncJob,p:ProofScope,source:StableExpenseSource,
   target:{sheet:string;sheetId:number},authority:PhysicalAuthority,
   notice:{status:string;stamp:string;verifyNoticeBeforeFinalPostimage?:true;verifyRawAbsence?:true;
-    retainRawSnapshot?:(snapshot:PublicationBatchSnapshot)=>void;
+    retainRawSnapshot?:(snapshot:PublicationBatchSnapshot)=>void;verifyGroupedReports?:true;
     verifyRawPostimage?:{report:ReportExpectation;verifySnapshot:(snapshot:PublicationBatchSnapshot)=>boolean;captureDetailLedger?:true}}) {
   const {budget,oauth,authorize,stable,readSource}=authority,book=sheets.GOOGLE_SPREADSHEET_ID;
   const policy={kind:'continuous-expense',budget,oauthLease:oauth,authorizeRead:authorize,authorizeOnceWithOAuthLease:true,exactRanges:true} as const;
@@ -211,6 +211,7 @@ export async function proveReleaseCDailyPhysical(sheets:Env,job:SheetsSyncJob,p:
     if(!rawReport)return hits.length===0;
     const detailIds=displayed(detailView),clean=displayed(cleanView);
     return hits.length===1&&hits[0]?.[0]===job.entityKey&&!!clean&&detailIds?.[0]?.[0]==='Purchase_Item_ID'&&
+      (!notice.verifyGroupedReports||detailIds[0]?.[1]==='Expense_ID')&&
       verifyContinuousReportRows({rawIds,detailIds,clean},rawReport.report)==='OK'&&rawReport.verifySnapshot(snapshot);
   };
   const captureCombinedRaw=!!(notice.retainRawSnapshot||rawReport);
@@ -236,7 +237,7 @@ export async function proveReleaseCDailyPhysical(sheets:Env,job:SheetsSyncJob,p:
     operation_token:p.c_claim_token,notice_stamp:p.c_pause_stamp,notice_identity:p.origin_notice_identity,projection_state:p.journal_state};
   const proof=await proveDailyProviderPostimage(sheets,job,p.c_claim_token,evidence,source,target,policy,stable,readSource,
     verifyNotice,'either',()=>{},false,undefined,{legacySheetId:p.notice_sheet_id,verifyRequest,verifyMetadata,verifySnapshot,
-      recheckPostimageAfterReports:true,...(notice.verifyNoticeBeforeFinalPostimage?{verifyNoticeBeforeFinalPostimage:true}:{}),
+      ...(notice.verifyGroupedReports?{verifyGroupedReports:true}:{}),recheckPostimageAfterReports:true,...(notice.verifyNoticeBeforeFinalPostimage?{verifyNoticeBeforeFinalPostimage:true}:{}),
       ...(rawAbsence||rawReport?{
         extraSnapshotSpecs:tabs=>tabs.filter(tab=>tab.sheetId===p.raw_sheet_id||
           rawReport?.captureDetailLedger&&tab.sheetId===p.detail_sheet_id||captureCombinedRaw&&reportColumns.has(tab.title))

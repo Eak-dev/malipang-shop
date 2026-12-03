@@ -5,10 +5,10 @@ import type { CarrierLedgerRow } from './atomic-expense-ledger-template';
 import { resolveCarrierLedgerTarget } from './atomic-expense-ledger-writer';
 import { batchUpdateSpreadsheetWithReply } from './client';
 import { assertContinuousDailyActivated } from './continuous-daily-route';
-import { planInstalledReportFormulas, verifyInstalledReportFormulaSnapshot, type FormulaGroup } from './continuous-report-health';
+import { planInstalledReportFormulas, publicationReportSnapshotSpecs, verifyInstalledReportFormulaSnapshot } from './continuous-report-health';
 import { createGoogleOAuthLease } from './google-auth';
 import { InvocationBindingBudget } from './invocation-binding-budget';
-import { capturePublicationBatchSnapshot, type PublicationBatchSnapshot, type PublicationSnapshotSpec } from './publication-batch-snapshot';
+import { capturePublicationBatchSnapshot, type PublicationBatchSnapshot } from './publication-batch-snapshot';
 import { captureReleaseBAdoptionProfile } from './release-b-adoption';
 import { bindReleaseBLeaseScope } from './release-b-queue';
 import { loadReleaseCDetailReady } from './release-c-detail-admission';
@@ -105,14 +105,6 @@ function detailGrid(snapshot:PublicationBatchSnapshot,sheetId:number,legacyTitle
     canAppend:combined.rows>=legacy[0]!.rowCount+grid.rows} satisfies ScopedLedgerGrid;
 }
 
-function reportSpecs(existing:readonly PublicationSnapshotSpec[],groups:readonly FormulaGroup[]) {
-  const missing=groups.filter(g=>!existing.some(spec=>spec.sheetId===g.sheet.sheetId&&
-    (spec.startRow??1)<=g.minRow&&(spec.endRow??spec.rows)>=g.maxRow&&
-    (spec.startColumn??1)<=g.minColumn&&(spec.endColumn??spec.columns)>=g.maxColumn));
-  return missing.map(g=>({sheetId:g.sheet.sheetId,sheetName:g.sheet.title,rows:g.sheet.rowCount,columns:g.sheet.columnCount,
-    startRow:g.minRow,endRow:g.maxRow,startColumn:g.minColumn,endColumn:g.maxColumn}));
-}
-
 /** Only the invocation with a privately acknowledged spend may send the original request. */
 export async function dispatchReleaseCDetailLedger(env:DetailEnv,job:SheetsSyncJob,selection:Selection) {
   try {
@@ -168,7 +160,7 @@ export async function dispatchReleaseCDetailLedger(env:DetailEnv,job:SheetsSyncJ
       cancelVersion:null,cancelledAt:'',values:item.values};
     const nonce=crypto.randomUUID().replaceAll('-',''),plan=await planScopedLedgerConfirmation(grid,detail.sheetId,base,nonce);
     const reportGroups=await planInstalledReportFormulas(sheets,before.metadata);
-    const specs=[...before.specs,...reportSpecs(before.specs,reportGroups)];
+    const specs=[...before.specs,...publicationReportSnapshotSpecs(before.specs,reportGroups)];
     const count=before.specs.length,beforeDigest=await hash([before.metadata,before.formula,before.effective]);
     if(!stable()||!budget.reserveMutation())return reconcile;
     try {

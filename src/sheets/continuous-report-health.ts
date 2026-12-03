@@ -4,7 +4,7 @@ import type {Env} from '../types';
 import {batchGetSheetEffectiveSerialValues,batchGetSheetFormulaValues,getSpreadsheetSheetProperties} from './client';
 import {columnName} from './daily-expense';
 import {combinedLedgerSpillFormulas} from '../../scripts/combined-ledger-report-formulas.mjs';
-import {publicationSnapshotRange,type PublicationBatchSnapshot} from './publication-batch-snapshot';
+import {publicationSnapshotRange,type PublicationBatchSnapshot,type PublicationSnapshotSpec} from './publication-batch-snapshot';
 import {knownProviderFormulaEquivalent,knownProviderFormulaVariants} from './provider-formula-variants';
 import {batchGetExactSheetValues} from './exact-range-read';
 
@@ -52,6 +52,15 @@ export async function verifyInstalledReportFormulas(env:Env,allSheets:SheetPrope
  else await verifyInstalledReportFormulaValues(grouped,await readReportValues(env,grouped.map(g=>
   `${quote(g.sheet.title)}!${columnName(g.minColumn)}${g.minRow}:${columnName(g.maxColumn)}${g.maxRow}`),'FORMULA',policy));
  if(env.DB!==db||env.GOOGLE_SPREADSHEET_ID!==book)throw Error('REPORT_HEALTH_READ');return grouped.map(g=>g.sheet);
+}
+
+/** Add any manifest rectangles that the existing grouped capture does not already cover. */
+export function publicationReportSnapshotSpecs(existing:readonly PublicationSnapshotSpec[],groups:readonly FormulaGroup[]) {
+ const missing=groups.filter(g=>!existing.some(spec=>spec.sheetId===g.sheet.sheetId&&
+    (spec.startRow??1)<=g.minRow&&(spec.endRow??spec.rows)>=g.maxRow&&
+    (spec.startColumn??1)<=g.minColumn&&(spec.endColumn??spec.columns)>=g.maxColumn));
+ return missing.map(g=>({sheetId:g.sheet.sheetId,sheetName:g.sheet.title,rows:g.sheet.rowCount,columns:g.sheet.columnCount,
+    startRow:g.minRow,endRow:g.maxRow,startColumn:g.minColumn,endColumn:g.maxColumn}));
 }
 
 /** Recheck the previously authenticated manifest against the final grouped reads. */

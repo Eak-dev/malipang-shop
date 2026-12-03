@@ -12,7 +12,7 @@ import {readVerifiedLegacyDailyIds,verifiedInsertDailyPayment} from './insert-da
 import {readLegacyDailyCoverage} from './legacy-daily-coverage';
 import {verifyMixedDailyAccounting} from './mixed-daily-accounting';
 import {verifyDailyCarrierEvidence} from './daily-carrier-auth';
-import {readContinuousReportHealth,type ReportExpectation} from './continuous-report-health';
+import {planInstalledReportFormulas,publicationReportSnapshotSpecs,readContinuousReportHealth,type ReportExpectation} from './continuous-report-health';
 import {paymentOptionForPair} from '../expense/document';
 import {capturePublicationBatchSnapshot,type PublicationBatchSnapshot,type PublicationSnapshotSpec} from './publication-batch-snapshot';
 
@@ -27,6 +27,7 @@ type ScopedDailyReadback={
  verifySnapshot?:(snapshot:PublicationBatchSnapshot)=>boolean;
  extraSnapshotSpecs?:(metadata:PublicationBatchSnapshot['metadata'])=>readonly PublicationSnapshotSpec[];
  reportExpectation?:ReportExpectation;
+ verifyGroupedReports?:true;
  retainFinalSnapshot?:(snapshot:PublicationBatchSnapshot)=>void;
 };
 /** Read-only formula/effective and scoped target-format proof, not full CellData.
@@ -55,12 +56,14 @@ export async function proveDailyProviderPostimage(env:Env,job:SheetsSyncJob,oper
  const validGrowth=allowExtraBlankTail==='either'?(growth===1||growth===2):growth===(allowExtraBlankTail?2:1);
  if(grid.sheetId!==row.sheet_id||grid.columnCount!==row.before_columns||!validGrowth||!sameScope())return null;
  const range=`'${target.sheet.replace(/'/g,"''")}'!A1:${columnName(grid.columnCount)}${grid.rowCount}`;
- const batch=scoped&&metadata&&current&&legacyGrid?async()=>capturePublicationBatchSnapshot(env,[
+ const specs:PublicationSnapshotSpec[]=scoped&&metadata&&current&&legacyGrid?[
   {sheetId:current.sheetId,sheetName:current.title,rows:current.rowCount,columns:current.columnCount},
   {sheetId:legacyGrid.sheetId,sheetName:legacyGrid.title,rows:legacyGrid.rowCount,columns:legacyGrid.columnCount,endColumn:21},
   {sheetId:legacyGrid.sheetId,sheetName:legacyGrid.title,rows:legacyGrid.rowCount,columns:legacyGrid.columnCount,startColumn:24,endColumn:24},
   ...(scoped.extraSnapshotSpecs?.(metadata)??[]),
- ],policy.budget!,policy.oauthLease,policy.authorizeRead):undefined;
+ ]:[];
+ if(scoped?.verifyGroupedReports&&metadata)specs.push(...publicationReportSnapshotSpecs(specs,await planInstalledReportFormulas(env,metadata)));
+ const batch=specs.length?()=>capturePublicationBatchSnapshot(env,specs,policy.budget!,policy.oauthLease,policy.authorizeRead):undefined;
  const take=async(captured?:PublicationBatchSnapshot)=>{
   if(captured){
    if(!sameScope())throw Error('DAILY_POSITIVE_READ_UNVERIFIED');
@@ -121,6 +124,7 @@ export async function proveDailyProviderPostimage(env:Env,job:SheetsSyncJob,oper
  if(historical)mark('FINAL_DAILY_GRID');
  const finalCapture=await batch?.();
  if(finalCapture&&scoped?.verifySnapshot&&!scoped.verifySnapshot(finalCapture))return null;
+ if(scoped?.verifyGroupedReports&&(!finalCapture||await readContinuousReportHealth(env,scoped.reportExpectation,undefined,policy,finalCapture)!=='OK'))return null;
  if(JSON.stringify(await take(finalCapture))!==JSON.stringify(snapshot))return null;
  if(historical)mark('FINAL_LEGACY_COVERAGE');
  if(JSON.stringify(await readLegacyDailyCoverage(env,payment.postingYear,payment.postingMonth,target.sheet,policy,finalCapture))!==JSON.stringify(legacy))return null;

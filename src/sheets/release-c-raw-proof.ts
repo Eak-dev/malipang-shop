@@ -103,7 +103,7 @@ export async function loadReleaseCRawProofPause(db:D1Database,book:string,p:Scop
 export async function proveReleaseCRawPhysical(sheets:Env,job:SheetsSyncJob,p:Scope,parent:ReleaseCRawPauseEvidence,
   source:Parameters<typeof proveReleaseCDailyPhysical>[3],target:Parameters<typeof proveReleaseCDailyPhysical>[4],
   provider:Parameters<typeof proveReleaseCDailyPhysical>[5],notice:{status:string;stamp:string},detailItemIds?:readonly string[],
-  retainVerifiedSnapshot?:(snapshot:PublicationBatchSnapshot)=>void) {
+  retainVerifiedSnapshot?:(snapshot:PublicationBatchSnapshot)=>void,positiveDetailItemId?:string) {
   const {GOOGLE_SPREADSHEET_ID:book}=sheets,{stable}=provider;
   const scope={...p,expense_id:p.c_expense_id,source_revision:p.c_source_revision,source_digest:p.c_source_digest,pause_stamp:p.raw_pause_stamp};
   const plan=releaseRawLedgerPostimagePlan(scope,source);
@@ -112,13 +112,16 @@ export async function proveReleaseCRawPhysical(sheets:Env,job:SheetsSyncJob,p:Sc
   let observedRaw:string|undefined;
   const record=planStableExpenseProjections(source).record;
   const candidateItems=detailItemIds&&new Set(detailItemIds);
+  if(positiveDetailItemId&&detailItemIds?.[0]!==positiveDetailItemId)return null;
   const image=await proveReleaseCDailyPhysical(sheets,job,parent,source,target,provider,
-    {...notice,verifyNoticeBeforeFinalPostimage:true,retainRawSnapshot:snapshot=>{captured.snapshot=snapshot;},
+    {...notice,verifyNoticeBeforeFinalPostimage:true,...(positiveDetailItemId?{verifyGroupedReports:true}:{}),retainRawSnapshot:snapshot=>{captured.snapshot=snapshot;},
       verifyRawPostimage:{
         ...(candidateItems?{captureDetailLedger:true as const}:{}),
         report:{expenseId:job.entityKey,transactionDate:record.transactionDate,amountSatang:Number(source.expense.amount_satang),
-          wallet:record.sourceWallet,category:record.category,canonicalRawDescription:record.description.trim(),itemIds:[],
-          ...(detailItemIds?{absentItemIds:[...detailItemIds]}:{})},
+          wallet:record.sourceWallet,category:record.category,canonicalRawDescription:record.description.trim(),
+          itemIds:positiveDetailItemId?[positiveDetailItemId]:[],
+          ...(positiveDetailItemId?{requireUniqueItemIdsAcrossView:true as const}:{}),
+          ...(detailItemIds?{absentItemIds:detailItemIds.filter(item=>item!==positiveDetailItemId)}:{})},
         verifySnapshot:snapshot=>{
           const index=snapshot.specs.findIndex(spec=>spec.sheetId===p.raw_sheet_id),spec=snapshot.specs[index];
           const view=snapshot.specs.findIndex(spec=>spec.sheetName==='V52_EXPENSE_RAW_ALL');
@@ -133,7 +136,8 @@ export async function proveReleaseCRawPhysical(sheets:Env,job:SheetsSyncJob,p:Sc
             indexCarrierLedgerSnapshot({formula,effective},grid.rows,grid.columns,'DETAIL');
             if(formula.slice(1).some(row=>{
               const carrier=decodeLedgerCarrier(row[25]);
-              return !!carrier&&(carrier.expenseId===job.entityKey||candidateItems.has(carrier.itemId));
+              return !!carrier&&(carrier.expenseId===job.entityKey||candidateItems.has(carrier.itemId))&&
+                !(carrier.expenseId===job.entityKey&&carrier.itemId===positiveDetailItemId);
             }))return false;
             readings.push(formula,effective);
           }
@@ -148,7 +152,7 @@ export async function proveReleaseCRawPhysical(sheets:Env,job:SheetsSyncJob,p:Sc
   const preimage=await verifyRawLedgerPostimage(sheets,scope,p.raw_operation_token,
     {formula:snapshot.formula[index]!,effective:snapshot.effective[index]!},plan);
   if(!preimage||!stable())return null;
-  if(candidateItems){
+  if(candidateItems&&!positiveDetailItemId){
     const index=snapshot.specs.findIndex(tab=>tab.sheetId===p.detail_sheet_id);
     await authenticateCarrierLedgerSnapshot(sheets,{formula:snapshot.formula[index]!,effective:snapshot.effective[index]!},
       snapshot.specs[index]!.rows,'DETAIL',p.detail_sheet_name,p.detail_sheet_id);

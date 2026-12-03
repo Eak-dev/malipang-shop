@@ -1,29 +1,16 @@
 import { paymentOptionForPair } from '../expense/document';
 import type { Env, SheetsSyncJob } from '../types';
-import { withProviderReadAuthority } from './approved-sheet-read';
-import { batchUpdateSpreadsheetWithReply, getSpreadsheetSheetProperties } from './client';
+import { batchUpdateSpreadsheetWithReply } from './client';
 import { continuousDailyTarget } from './continuous-daily-route';
-import { readContinuousReportHealth } from './continuous-report-health';
-import { verifyDailyCarrierEvidence } from './daily-carrier-auth';
-import { columnName } from './daily-expense';
-import { batchGetExactSheetValues } from './exact-range-read';
 import { createGoogleOAuthLease } from './google-auth';
-import { assertDailyInsertOpening, inspectLegacyDailyIds, verifiedInsertDailyPayment } from './insert-daily-writer';
-import { verifyLegacyMonthCoverage } from './legacy-month-coverage';
-import { verifyMixedDailyAccounting } from './mixed-daily-accounting';
+import { scopedDailyPreimageReader, type ScopedDailyPreimageScope } from './scoped-daily-provider';
 import { captureReleaseBAdoptionProfile } from './release-b-adoption';
 import { prepareReleaseBDailyIntent, releaseBAdoptedDailyScope, releaseBDailyIntegrity, type ReleaseBDailyAdoption } from './release-b-daily-intent';
 import { bindReleaseBLeaseScope } from './release-b-queue';
 import { ReviewRequestBudget } from './review-request-budget';
-import { stableNoticeStyleFingerprint } from './stable-edit-notice';
 import { readHistoricalExpenseItemIds, readStableExpenseSource } from './stable-expense-source';
 
-type AdoptionScope = {
-  claim_token:string; source_revision:number; posting_month:string;
-  origin_notice_identity:string; origin_notice_stamp:string; notice_style_digest:string;
-  notice_sheet_id:number; notice_sheet_name:string; daily_sheet_id:number; daily_sheet_name:string;
-  raw_sheet_id:number; raw_sheet_name:string; detail_sheet_id:number; detail_sheet_name:string;
-};
+type AdoptionScope = ScopedDailyPreimageScope & {source_revision:number};
 
 const reconcile = {outcome:'RECONCILE'} as const;
 const unverified = {outcome:'UNVERIFIED'} as const;
@@ -85,66 +72,11 @@ export async function dispatchReleaseBDaily(env: Env, job: SheetsSyncJob, adopte
     // one pinned OAuth lease, two bounded proofs and the single mutation here.
     const budget = new ReviewRequestBudget(32,'invocation');
     const oauth = await createGoogleOAuthLease(env,budget,60000);
-    const policy = {kind:'continuous-expense',budget,oauthLease:oauth,authorizeOnceWithOAuthLease:true,
-      authorizeRead,exactRanges:true} as const;
-    const metadata = async () => {
-      const tabs = [
-        [scope.notice_sheet_id,scope.notice_sheet_name],[scope.daily_sheet_id,scope.daily_sheet_name],
-        [scope.raw_sheet_id,scope.raw_sheet_name],[scope.detail_sheet_id,scope.detail_sheet_name],
-      ] as const;
-      const actual = await withProviderReadAuthority(env,policy,checked => getSpreadsheetSheetProperties(env,checked));
-      const selected = tabs.map(([id,title]) => actual.find(tab => tab.sheetId===id && tab.title===title));
-      if (selected.some(tab => !tab)) throw Error('RELEASE_B_DAILY_TAB_UNVERIFIED');
-      return {tabs:selected,legacy:selected[0]!,daily:selected[1]!};
-    };
-    const capture = async () => {
-      const {tabs,legacy,daily} = await metadata();
-      const {sheetId,title:sheetName,rowCount,columnCount} = daily;
-      if (rowCount<5 || rowCount>=5000 || columnCount<29 || columnCount>100 ||
-          legacy.rowCount<6 || legacy.rowCount>5000 || legacy.columnCount<24 || legacy.columnCount>100) {
-        throw Error('RELEASE_B_DAILY_GRID');
-      }
-      const ranges = [
-        `'${sheetName.replaceAll("'","''")}'!A1:${columnName(columnCount)}${rowCount}`,
-        `'รายวัน'!A1:X${legacy.rowCount}`,
-      ];
-      const [formula,legacyFormula] = await withProviderReadAuthority(env,policy,p => batchGetExactSheetValues(env,ranges,'FORMULA',p));
-      const [effective,legacyEffective] = await withProviderReadAuthority(env,policy,p => batchGetExactSheetValues(env,ranges,'EFFECTIVE',p));
-      if (!formula || !effective || !legacyFormula || !legacyEffective ||
-          [legacyFormula,legacyEffective].some(values => values.length>legacy.rowCount || values.some(row => row.length>24))) {
-        throw Error('RELEASE_B_DAILY_GRID_UNVERIFIED');
-      }
-      const before = {formula,effective};
-      const payment = verifiedInsertDailyPayment(formula,paymentKey,Number(date[1]),Number(date[2]),Number(date[3]));
-      const {postingYear:year,postingMonth:month} = payment;
-      if (String(year)+'-'+String(month).padStart(2,'0')!==scope.posting_month) throw Error('RELEASE_B_DAILY_MONTH_DRIFT');
-      const coverage = verifyLegacyMonthCoverage({
-        formula:legacyFormula.map(row => row.slice(0,21)),effective:legacyEffective.map(row => row.slice(0,21)),
-        rowCount:legacy.rowCount,columnCount:21,year,month,complete:true,
-      });
-      if (coverage.status!=='VERIFIED' ||
-          !inspectLegacyDailyIds([legacyFormula.map(row => row.slice(23,24))],
-            [legacyEffective.map(row => row.slice(23,24))],legacy.rowCount,expense)) {
-        throw Error('RELEASE_B_DAILY_LEGACY_UNVERIFIED');
-      }
-      assertDailyInsertOpening(formula,year,month,{...coverage,year,month});
-      const absent = preparedHere ? {entityId:expense,operationToken:scope.claim_token,absent:true as const} : undefined;
-      if (!verifyMixedDailyAccounting(before,rowCount,columnCount,year,month,{...coverage,year,month}) ||
-          !await verifyDailyCarrierEvidence(env,sheetName,sheetId,columnCount,formula,absent) ||
-          await readContinuousReportHealth(env,{expenseId:expense,absent:true,absentFromViews:true,itemIds},undefined,policy)!=='OK' ||
-          JSON.stringify((await metadata()).tabs)!==JSON.stringify(tabs)) {
-        throw Error('RELEASE_B_DAILY_EVIDENCE_UNVERIFIED');
-      }
-      const freshSource = await readStableExpenseSource(env,job,leaseToken,scope.claim_token);
-      if (freshSource?.digest!==source.digest || freshSource.revision!==source.revision ||
-          freshSource.fingerprint!==source.fingerprint || !stable()) throw Error('RELEASE_B_DAILY_SOURCE_DRIFT');
-      const style = await stableNoticeStyleFingerprint(env,scope.origin_notice_identity,'พักแก้ไฟล์',scope.origin_notice_stamp,
-        budget,true,scope.notice_sheet_id,authorizeRead,oauth);
-      if (style!==scope.notice_style_digest || !stable()) throw Error('RELEASE_B_DAILY_PAUSE_UNVERIFIED');
-      return {grid:{sheetId,sheetName,rowCount,columnCount,before},legacy:{formula:legacyFormula,effective:legacyEffective},tabs};
-    };
+    const capture=scopedDailyPreimageReader(env,scope,source,expense,itemIds,{
+      budget,oauth,authorizeRead,stable,readSource:()=>readStableExpenseSource(env,job,leaseToken,scope.claim_token),
+    });
 
-    const baseline = await capture();
+    const baseline = await capture(preparedHere);
     if (!budget.reserveMutation()) return unverified;
     try {
       const intent = await prepareReleaseBDailyIntent(env,job,{outcome:'ADOPTED',roundId,leaseToken},baseline.grid);
@@ -154,7 +86,7 @@ export async function dispatchReleaseBDaily(env: Env, job: SheetsSyncJob, adopte
       const {requests} = JSON.parse(requestBody) as {requests?:unknown[]};
       if (!Array.isArray(requests) || JSON.stringify({requests})!==requestBody || !stable()) return reconcile;
       await batchUpdateSpreadsheetWithReply(env,requests,async () => {
-        const final = await capture();
+        const final = await capture(preparedHere);
         if (JSON.stringify(final.legacy)!==JSON.stringify(baseline.legacy) ||
             JSON.stringify(final.tabs)!==JSON.stringify(baseline.tabs)) throw Error('RELEASE_B_DAILY_PROVIDER_DRIFT');
         oauth.tokenFor(env);

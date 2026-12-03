@@ -3320,6 +3320,25 @@ async function setupFinalProof(t,{workerd=false,detail,pausedFinal}={}) {
       posts++;
       if(!closeTransport) throw Error('FINAL proof is read-only');
       assert.equal(url.pathname,'/v4/spreadsheets/book:batchUpdate');
+      if(closeTransport.stage==='C_DAILY'){
+        const d=await h.read('SELECT * FROM serial_pilot_release_c_daily_spent');
+        assert.equal(init.body,d.request_body);
+        const {requests}=JSON.parse(init.body);
+        const insert=requests.find(request=>request.insertRange)?.insertRange;
+        const update=requests.find(request=>request.updateCells)?.updateCells;
+        assert.deepEqual(insert?.range,{sheetId:2,startRowIndex:d.target_row-1,endRowIndex:d.target_row,startColumnIndex:0,endColumnIndex:25});
+        assert.deepEqual(update?.start,{sheetId:2,rowIndex:d.target_row-1,columnIndex:0});
+        const cells=update.rows[0].values.map(({userEnteredValue})=>userEnteredValue?.stringValue??userEnteredValue?.formulaValue??null);
+        const {decodeAtomicDailyPayload}=require('../dist/sheets/atomic-daily-template.js');
+        const written=decodeAtomicDailyPayload(cells[24]);
+        assert.equal(written.expenseId,'exp_c');
+        assert.equal(written.operationMarker,d.marker);
+        assert.deepEqual(requests.map(request=>Object.keys(request)[0]),[
+          ...d.blank_tail?['appendDimension']:[], 'insertRange','updateCells',
+        ]);
+        for(const mode of ['formula','effective']) matrix[p.daily_sheet_name][mode].splice(d.target_row-1,0,[...cells]);
+        throw new TypeError('synthetic committed C DAILY reply lost');
+      }
       const tables=closeTransport.stage==='C'?'serial_pilot_release_c_pause':'serial_pilot_release_b_final_close';
       const a=await h.read(`SELECT request_body FROM ${tables}_attempts`);
       assert.equal(init.body,a.request_body);
@@ -3341,9 +3360,9 @@ async function setupFinalProof(t,{workerd=false,detail,pausedFinal}={}) {
         await h.db.prepare('UPDATE stable_source_revision SET revision=revision+1 WHERE singleton=1').run();
       }
       const valueRanges=ranges.map(range=>{
-        const match=/^'([^']+)'!([A-Z]+)([0-9]+):([A-Z]+)([0-9]+)$/.exec(range);
+        const match=/^'([^']+)'!([A-Z]+)([0-9]+)(?::([A-Z]+)([0-9]+))?$/.exec(range);
         assert.ok(match,range);
-        const [,name,from,first,to,last]=match;
+        const [,name,from,first,to=from,last=first]=match;
         const values=matrix[name][render==='FORMULA'?'formula':'effective'].slice(Number(first)-1,Number(last))
           .map(row=>row.slice(column(from)-1,column(to)));
         return {range,majorDimension:'ROWS',values};
@@ -4029,4 +4048,129 @@ test('release C completed-B adoption retains a revoked committed lease for histo
   assert.equal((await h.history()).outcome,'C_ADOPTION_RECORDED');
   assert.equal((await h.state())[0].status,'PROCESSING');
   assert.deepEqual(await h.run(),{outcome:'RECONCILE'});
+});
+
+async function setupCDaily(t,{detail,workerd=false}={}){
+  const h=await setupCCompletedAdoption(t,{detail,workerd});
+  const adopted=await h.run();
+  assert.equal(adopted.outcome,'C_ADOPTED');
+  assert.ok(await h.read('SELECT verified FROM serial_pilot_release_c_daily_integrity'));
+  const {dispatchReleaseCDaily}=require('../dist/sheets/release-c-daily-provider.js');
+  const {releaseBWriterDigest}=require('../dist/sheets/release-b-queue.js');
+  const {InvocationBindingBudget}=require('../dist/sheets/invocation-binding-budget.js');
+  const worker='74441111-1111-4111-8111-111111111111',grant='fd'.repeat(32),fence='fe'.repeat(32);
+  const now="strftime('%Y-%m-%dT%H:%M:%fZ','now')";
+  h.env.CF_VERSION_METADATA={id:worker};
+  h.env.ISSUE348_ROUND_C_DAILY_ENABLED='true';
+  const issue=async(grantDigest=grant,version=worker)=>{
+    return h.db.prepare(`INSERT INTO serial_pilot_release_c_daily_grants
+      (grant_digest,round_id,adoption_digest,lease_token,c_claim_token,c_source_revision,c_source_digest,
+       worker_version,writer_digest,external_fence_digest,approved_at,expires_at)
+      SELECT ?,p.round_id,p.adoption_digest,p.lease_token,p.c_claim_token,p.c_source_revision,p.c_source_digest,
+        ?,?,?,${now},strftime('%Y-%m-%dT%H:%M:%fZ','now','+3 minutes')
+      FROM serial_pilot_release_c_after_b_adoption_lineage p WHERE p.round_id=?`)
+      .bind(grantDigest,version,await releaseBWriterDigest(email),fence,round).run();
+  };
+  await issue();
+  const before=await h.state();
+  const pacing=await h.pacing();
+  const revoke=()=>h.db.prepare(`UPDATE serial_pilot_release_c_daily_grants SET revoked_at=${now} WHERE grant_digest=?`).bind(grant).run();
+  const selection={roundId:round,cJobId:successorJobId,adoptionDigest:adopted.receiptDigest,leaseToken:adopted.leaseToken,
+    grantDigest:grant,externalFenceDigest:fence};
+  const cJob={kind:'SHEETS_SYNC',entityType:'EXPENSE',entityKey:'exp_c',entityVersion:1,traceId:'trace-c'};
+  h.configureClose({stage:'C_DAILY'});
+  const run=(overrides={},env=h.env)=>dispatchReleaseCDaily(env,cJob,{...selection,...overrides});
+  const metered=async()=>{
+    const budget=new InvocationBindingBudget({d1:50,queue:1});
+    const result=await run({}, {...h.env,DB:budget.wrapD1(h.env.DB)});
+    return {result,budget:budget.snapshot()};
+  };
+  return {...h,adopted,before,pacingBefore:pacing,issue,revoke,selection,run,metered};
+}
+
+function interceptCDailyAcknowledgement(db,kind,hook){
+  return {
+    prepare(sql){
+      const statement=db.prepare(sql);
+      if(!sql.startsWith(`INSERT INTO serial_pilot_release_c_daily_${kind}`))return statement;
+      return {bind(...args){
+        const target=statement.bind(...args);
+        return {first:(...fields)=>hook(()=>target.first(...fields))};
+      }};
+    },
+    batch:statements=>db.batch(statements),
+  };
+}
+
+async function assertCDailyRetained(h,spent){
+  const d=await h.read('SELECT * FROM serial_pilot_release_c_daily_retained');
+  assert.ok(d);
+  assert.equal(d.journal_state,'IN_FLIGHT');
+  assert.equal(d.c_job_id,successorJobId);
+  assert.equal(d.lease_token,h.adopted.leaseToken);
+  assert.equal(d.c_claim_token,h.adopted.operationToken);
+  assert.ok(d.marker_rowid&&d.journal_rowid&&d.evidence_rowid);
+  assert.equal(!!await h.read('SELECT dispatch_token FROM serial_pilot_release_c_daily_spent'),spent);
+  assert.deepEqual(await h.state(),h.before);
+  assert.deepEqual(await h.pacing(),h.pacingBefore);
+  assert.equal(await h.read("SELECT entity_id FROM stable_projection_writes WHERE entity_id='exp_c' AND projection<>'DAILY'"),null);
+  assert.equal(h.queue.length,0);
+  return d;
+}
+
+test('release C DAILY requires one immutable scoped preparation and spend',async t=>{
+  const h=await setupCDaily(t),posts=h.posts();
+  await assert.rejects(h.issue('ff'.repeat(32),h.observer),/DAILY grant unverified/);
+  const reads=h.reads();
+  assert.deepEqual(await h.run({leaseToken:h.observer}),{outcome:'RECONCILE'});
+  assert.equal(h.reads(),reads);
+  const both=await Promise.all([h.metered(),h.metered()]);
+  assert.deepEqual(both.map(entry=>entry.result),[{outcome:'RECONCILE'},{outcome:'RECONCILE'}]);
+  t.diagnostic('C DAILY race D1 calls '+both.map(entry=>entry.budget.used.d1).join('/'));
+  assert.equal(h.posts(),posts+1);
+  const d=await assertCDailyRetained(h,true);
+  const {decodeAtomicDailyPayload}=require('../dist/sheets/atomic-daily-template.js');
+  assert.equal(h.daily.formula.filter(row=>decodeAtomicDailyPayload(row[24])?.expenseId==='exp_b').length,1);
+  assert.equal(h.daily.formula.filter(row=>decodeAtomicDailyPayload(row[24])?.operationMarker===d.marker).length,1);
+  assert.deepEqual(await h.run(),{outcome:'RECONCILE'});
+  assert.equal(h.posts(),posts+1);
+  await h.revoke();
+  await assertCDailyRetained(h,true);
+  await assert.rejects(h.db.prepare("UPDATE stable_projection_writes SET state='VERIFIED' WHERE rowid=?").bind(d.journal_rowid).run(),/release C projection journal fenced/);
+});
+
+test('release C DAILY never sends after its exact prepare or spend acknowledgement is lost',async t=>{
+  for(const kind of ['preparations','dispatches']) await t.test(kind,async sub=>{
+    const h=await setupCDaily(sub),posts=h.posts();
+    let ackLost=false;
+    h.env.DB=interceptCDailyAcknowledgement(h.db,kind,async applied=>{
+      assert.ok(await applied());
+      ackLost=true;
+      throw Error('synthetic D1 acknowledgement lost');
+    });
+    assert.deepEqual(await h.run(),{outcome:'RECONCILE'});
+    assert.equal(ackLost,true);
+    await assertCDailyRetained(h,kind==='dispatches');
+    assert.deepEqual(await h.run(),{outcome:'RECONCILE'});
+    assert.equal(h.posts(),posts);
+  });
+});
+
+test('release C DAILY rechecks the current grant after a spend and retains the original hold',async t=>{
+  const h=await setupCDaily(t),posts=h.posts();
+  h.changeNoticeStamp(h.pause.recorded_ready_stamp);
+  assert.deepEqual(await h.run(),{outcome:'RECONCILE'});
+  assert.equal(await h.read('SELECT prepare_token FROM serial_pilot_release_c_daily_preparations'),null);
+  h.changeNoticeStamp(h.pause.c_pause_stamp);
+  let won=false;
+  h.env.DB=interceptCDailyAcknowledgement(h.db,'dispatches',async apply=>{
+    const row=await apply();
+    await h.revoke();
+    won=!!row;
+    return row;
+  });
+  assert.deepEqual(await h.run(),{outcome:'RECONCILE'});
+  assert.equal(won,true);
+  await assertCDailyRetained(h,true);
+  assert.equal(h.posts(),posts);
 });

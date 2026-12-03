@@ -1,15 +1,10 @@
-import { paymentOptionForPair } from '../expense/document';
 import { sha256Hex } from '../shared/ids';
 import type { Env, SheetsSyncJob } from '../types';
-import { insertContinuousDailyRowRequests } from './append-daily-template';
-import { encodeAtomicDailyPayload } from './atomic-daily-template';
 import { assertContinuousDailyActivated } from './continuous-daily-route';
 import { dailyPayloadDigest, dailySnapshotDigest, type DailyWriteSnapshot } from './continuous-daily-write-evidence';
-import { legacySourceWallet } from './daily-expense';
-import { planDailyInsertPlacement, verifiedInsertDailyPayment } from './insert-daily-writer';
 import { captureReleaseBAdoptionProfile } from './release-b-adoption';
 import { bindReleaseBLeaseScope } from './release-b-queue';
-import { planStableExpenseProjections } from './stable-expense-projection-plan';
+import { planScopedDailyInsert } from './scoped-daily-provider';
 import { readStableExpenseSource } from './stable-expense-source';
 
 export type ReleaseBDailyAdoption = { outcome:'ADOPTED'; roundId:string; leaseToken:string };
@@ -49,20 +44,11 @@ export async function prepareReleaseBDailyIntent(env: Env, job: SheetsSyncJob, a
     const source = await readStableExpenseSource(env,job,leaseToken,scope.claim_token);
     if (!source || source.revision!==scope.source_revision || !stable()) return unverified;
 
-    const {record} = planStableExpenseProjections(source);
-    const date = /^(\d{4})-(\d{2})-(\d{2})$/.exec(record.transactionDate);
-    if (!date || !paymentOptionForPair(record.paymentKey,record.sourceWallet)) return unverified;
-    const payment = verifiedInsertDailyPayment(before.formula,record.paymentKey,Number(date[1]),Number(date[2]),Number(date[3]));
-    if (String(payment.postingYear)+'-'+String(payment.postingMonth).padStart(2,'0')!==scope.posting_month) return unverified;
-    const {row,blankTail} = planDailyInsertPlacement(before,{sheetId,rowCount,columnCount},job.entityKey);
     const marker = 'INSERT_'+crypto.randomUUID().replaceAll('-','');
-    const payload = encodeAtomicDailyPayload({
-      expenseId:job.entityKey,postingYear:payment.postingYear,postingMonth:payment.postingMonth,postingDay:payment.postingDay,
-      description:record.description.trim(),amountColumn:payment.amountColumn,amountSatang:Number(source.expense.amount_satang),
-      category:record.category.trim(),wallet:legacySourceWallet(record.paymentKey,record.sourceWallet),operationMarker:marker,
-    });
-    const coordinates = {sheetId,row,rowCount,columnCount};
-    const requestBody = JSON.stringify({requests:insertContinuousDailyRowRequests(sheetId,row,rowCount,payload,undefined,blankTail)});
+    const plan=planScopedDailyInsert(source,scope,{sheetId,sheetName,rowCount,columnCount,before},marker);
+    if(!plan) return unverified;
+    const {coordinates,payload,requestBody}=plan;
+    const {row}=coordinates;
     const [book] = args;
     const [beforeDigest,payloadDigest,requestDigest] = await Promise.all([
       dailySnapshotDigest(before,coordinates),dailyPayloadDigest(payload),

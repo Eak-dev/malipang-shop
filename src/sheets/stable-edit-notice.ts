@@ -30,7 +30,7 @@ async function get(env:Env,path:string,budget?:ReviewRequestBudget,oauthLease?:G
  try{return JSON.parse(new TextDecoder().decode(await readSheetsBody(res,deadline-Date.now(),'Stable notice read'))) as unknown;}catch(error){if(error instanceof TypeError)throw new SheetsReadNetworkError();throw error;}
 }
 type Structure={spreadsheetId?:unknown;namedRanges?:Array<{namedRangeId?:unknown;name?:unknown;range?:Record<string,unknown>}>;sheets?:Array<{properties?:{sheetId?:unknown;title?:unknown;gridProperties?:{rowCount?:unknown;columnCount?:unknown;frozenRowCount?:unknown}};merges?:Array<Record<string,unknown>>;protectedRanges?:Array<{range?:Record<string,unknown>;unprotectedRanges?:unknown}>;data?:Array<{startRow?:unknown;startColumn?:unknown;rowData?:Array<{values?:Array<Record<string,unknown>>}>}>}>};
-type NoticeSheetTarget={sheetId:number;title:string;ledger?:boolean};
+type NoticeSheetTarget={sheetId:number;title:string;ledger?:boolean;rows?:number};
 const structureFields='spreadsheetId,namedRanges(namedRangeId,name,range),sheets(properties(sheetId,title,gridProperties(rowCount,columnCount,frozenRowCount)),merges,protectedRanges)';
 function parseStructure(env:Env,x:Structure):[Range,Range]{
  if(x.spreadsheetId!==env.GOOGLE_SPREADSHEET_ID||!Array.isArray(x.sheets)||!Array.isArray(x.namedRanges))throw Error('STABLE_NOTICE_STRUCTURE');
@@ -50,6 +50,7 @@ async function structure(env:Env,budget?:ReviewRequestBudget,oauthLease?:GoogleO
   const matching=snapshot.sheets!.filter(({properties})=>properties?.sheetId===target.sheetId||properties?.title===target.title);
   const properties=matching[0]?.properties,grid=properties?.gridProperties;
   if(matching.length!==1||properties?.sheetId!==target.sheetId||properties.title!==target.title||
+    (target.rows!==undefined&&grid?.rowCount!==target.rows)||
     target.ledger&&(!integer(grid?.rowCount)||grid.rowCount<2||grid.rowCount>5000||grid.columnCount!==26))
    throw Error('STABLE_NOTICE_TARGET_CHANGED');
  }

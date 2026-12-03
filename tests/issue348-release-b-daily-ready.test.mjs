@@ -973,3 +973,196 @@ test('release B RAW PAUSE consumes a lost D1 spend once and recovers its exact r
     assert.deepEqual(h.sql.prepare('PRAGMA foreign_key_check').all(),[]);
   });
 });
+
+async function setupRawLedger(t,{workerd=false,mode='ACK'}={}) {
+  const {dispatchReleaseBRawLedger,releaseBRawLedgerWriterDigest,readReleaseBRawLedger}=require('../dist/sheets/release-b-raw-ledger.js');
+  const h=await setupRawPause(t);
+  assert.equal((await h.run('DISPATCH')).outcome,'RECONCILE');
+  await h.observeGrant();
+  assert.equal((await h.run('OBSERVE')).outcome,'PAUSE_RECORDED');
+  const pause=await h.read(`SELECT p.observation_digest,a.pause_stamp FROM serial_pilot_release_b_raw_pause_results p
+    JOIN serial_pilot_release_b_raw_pause_attempts a USING(round_id)`);
+  const grantDigest='c'.repeat(64),externalFenceDigest='d'.repeat(64);
+  await h.db.prepare(`INSERT INTO serial_pilot_release_b_raw_ledger_grants
+    (grant_digest,round_id,operation_token,lease_token,pause_digest,worker_version,writer_digest,external_fence_digest,approved_at,expires_at)
+    VALUES(?,?,?,?,?,?,?,?,strftime('%Y-%m-%dT%H:%M:%fZ','now'),strftime('%Y-%m-%dT%H:%M:%fZ','now','+2 minutes'))`)
+    .bind(grantDigest,round,h.admitted.operationToken,h.admitted.leaseToken,pause.observation_digest,rawWorker,
+      await releaseBRawLedgerWriterDigest(email),externalFenceDigest).run();
+  const db=workerd?await workerdFixture(t,h.sql):h.db;
+  h.env.DB=db;
+  h.env.ISSUE348_ROUND_B_RAW_LEDGER_ENABLED='true';
+  const selection={roundId:round,jobId,fingerprint:'a'.repeat(64),operationToken:h.admitted.operationToken,
+    leaseToken:h.admitted.leaseToken,pauseDigest:pause.observation_digest,grantDigest,externalFenceDigest};
+  const {rawCarrierHeaders,ledgerCarrierFormulas}=require('../dist/sheets/atomic-expense-ledger-template.js');
+  const header=[...rawCarrierHeaders];
+  header[17]='Sales_Addback_Basis';
+  const formula=[header],effective=[header];
+  const rowCount=8;
+  for(let i=2;i<=rowCount;i++){
+    const row=Array(26).fill(''),values=Array(26).fill('');
+    for(const [column,f] of Object.entries(ledgerCarrierFormulas('EXPENSE_RAW',i)))row[Number(column)]=f;
+    row[25]=values[25]=`MPL1_EMPTY_${i}_${String(i).padStart(32,'0')}`;
+    formula.push(row);effective.push(values);
+  }
+  let posts=0,reads=0,rawFormulas=0,noticeStructures=0;
+  const read=(sql,...args)=>db.prepare(sql).bind(...args).first();
+  globalThis.fetch.mock.mockImplementation(async(input,init)=>{
+    const url=new URL(input);
+    assert.equal(url.origin,'https://sheets.googleapis.com');
+    assert.equal(new Headers(init.headers).get('authorization'),'Bearer synthetic-token');
+    if(init.method==='POST'){
+      posts++;
+      assert.equal(url.pathname,'/v4/spreadsheets/book:batchUpdate');
+      const saved=await read('SELECT request_body FROM serial_pilot_release_b_raw_ledger_preparations');
+      assert.equal(init.body,saved.request_body);
+      assert.equal((await read('SELECT count(*) AS n FROM serial_pilot_release_b_raw_ledger_spends')).n,1);
+      if(mode==='LOST'){
+        const [{findReplace}]=JSON.parse(init.body).requests;
+        formula[findReplace.range.startRowIndex][25]=findReplace.replacement;
+        effective[findReplace.range.startRowIndex][25]=findReplace.replacement;
+        throw new TypeError('synthetic accepted RAW and lost response');
+      }
+      return Response.json({replies:[{findReplace:{valuesChanged:1,occurrencesChanged:1}}]});
+    }
+    reads++;
+    const ranges=url.searchParams.getAll('ranges');
+    if(url.pathname==='/v4/spreadsheets/book/values:batchGet'){
+      const report=ranges[0].includes("'report'!");
+      const formulaRead=url.searchParams.get('valueRenderOption')==='FORMULA';
+      if(!report&&formulaRead&&++rawFormulas===2&&mode==='ROW_DRIFT'){
+        formula[1][25]=effective[1][25]=`MPL1_EMPTY_2_${'9'.repeat(32)}`;
+      }
+      if(!report&&formulaRead&&rawFormulas===2&&mode==='SOURCE_DRIFT'){
+        await db.prepare('UPDATE stable_source_revision SET revision=revision+1 WHERE singleton=1').run();
+      }
+      const actual=report?[['=SUM(1,2)']]:formulaRead?formula:effective;
+      return Response.json({spreadsheetId:'book',valueRanges:ranges.map(range=>({range,majorDimension:'ROWS',values:actual}))});
+    }
+    const tabs=[h.env.SHEET_EXPENSE_DAILY,h.env.CONTINUOUS_DAILY_SHEET,h.env.CONTINUOUS_RAW_SHEET,
+      h.env.CONTINUOUS_DETAIL_SHEET,'report'].map((title,index)=>({properties:{title,sheetId:index+1,
+      gridProperties:{rowCount:index===2?rowCount:20,columnCount:index>=2?26:29,frozenRowCount:2}}}));
+    if(!ranges.length&&url.searchParams.get('fields')?.includes('namedRanges')&&++noticeStructures===2&&mode==='LATE_TAB_DRIFT'){
+      tabs[2].properties.title='late renamed RAW';
+    }
+    if(noticeStructures===2&&ranges.length&&mode==='REVOKED'){
+      await db.prepare("UPDATE serial_pilot_release_b_raw_ledger_grants SET revoked_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')").run();
+    }
+    const sheet={...tabs[0],data:[paused,pause.pause_stamp].map((value,index)=>({startColumn:index+1,
+      rowData:[{values:[{userEnteredValue:{stringValue:value}}]}]}))};
+    return Response.json({spreadsheetId:'book',sheets:ranges.length?[sheet]:tabs,namedRanges:['MLP_DAILY_STATUS','MLP_DAILY_STATUS_TIME']
+      .map((name,index)=>({name,namedRangeId:['pause-status','pause-time'][index],
+        range:{sheetId:1,startRowIndex:0,endRowIndex:1,startColumnIndex:index+1,endColumnIndex:index+2}}))});
+  });
+  return {...h,db,read,selection,formula,effective,readReleaseBRawLedger,posts:()=>posts,reads:()=>reads,
+    dispatch:(env=h.env,key=selection)=>dispatchReleaseBRawLedger(env,job,key)};
+}
+
+test('release B RAW ledger dispatches one retained canonical row and never marks it verified',async t=>{
+  const h=await setupRawLedger(t);
+  assert.deepEqual(await h.dispatch(),{outcome:'RECONCILE'});
+  const saved=await h.read('SELECT * FROM serial_pilot_release_b_raw_ledger_preparations');
+  assert.equal(saved.target_row,2);
+  const {requests}=JSON.parse(saved.request_body);
+  assert.deepEqual(requests[0].findReplace.range,{sheetId:3,startRowIndex:1,endRowIndex:2,startColumnIndex:25,endColumnIndex:26});
+  assert.equal((await h.read("SELECT state FROM stable_projection_writes WHERE projection='EXPENSE_RAW'")).state,'IN_FLIGHT');
+  assert.equal((await h.read("SELECT state FROM stable_recovery_operations WHERE operation_token=?",h.admitted.operationToken)).state,'ADMITTED');
+  assert.equal(h.posts(),1);
+  assert.deepEqual(await h.dispatch(),{outcome:'RECONCILE'});
+  assert.equal(h.posts(),1);
+});
+
+test('release B RAW ledger retains accepted lost-ACK bytes in Workerd with no replay',async t=>{
+  const h=await setupRawLedger(t,{workerd:true,mode:'LOST'});
+  const {InvocationBindingBudget}=require('../dist/sheets/invocation-binding-budget.js');
+  const budget=new InvocationBindingBudget({d1:50,queue:1});
+  const env={...h.env,DB:budget.wrapD1(h.db),JOB_QUEUE:budget.wrapQueue(h.env.JOB_QUEUE)};
+  assert.deepEqual(await h.dispatch(env),{outcome:'RECONCILE'});
+  const first=budget.snapshot().used;
+  t.diagnostic('RAW ledger binding calls: '+first.d1+' D1, '+h.reads()+' synthetic GETs');
+  assert.ok(first.d1>0&&first.d1<=50);
+  assert.equal(first.queue,0);
+  const d=await h.read('SELECT * FROM serial_pilot_release_b_raw_ledger_preparations');
+  const evidence=await h.read("SELECT * FROM continuous_ledger_write_evidence WHERE projection='EXPENSE_RAW'");
+  assert.equal(d.target_row,2);
+  assert.equal(evidence.before_digest,d.before_digest);
+  assert.equal(evidence.payload_digest,d.payload_digest);
+  assert.equal(evidence.marker,d.marker);
+  assert.equal((await h.read('SELECT marker FROM atomic_daily_marker_reservations WHERE operation_token=?',h.admitted.operationToken)).marker,d.reservation_marker);
+  assert.equal((await h.read("SELECT state FROM stable_projection_writes WHERE projection='EXPENSE_RAW'")).state,'IN_FLIGHT');
+  assert.equal((await h.read('SELECT count(*) AS n FROM serial_pilot_release_b_raw_ledger_spends')).n,1);
+  assert.equal(h.formula[1][25],JSON.parse(d.request_body).requests[0].findReplace.replacement);
+  const reads=h.reads();
+  assert.deepEqual(await h.dispatch(),{outcome:'RECONCILE'});
+  const replacement={...h.env,CF_VERSION_METADATA:{id:worker},ISSUE348_ROUND_B_RAW_LEDGER_ENABLED:'false'};
+  assert.deepEqual(await h.readReleaseBRawLedger(replacement,h.selection),{outcome:'RECONCILE',requestDigest:d.request_digest,evidence:'DISPATCH_RECORDED'});
+  assert.deepEqual(await h.readReleaseBRawLedger(replacement,{...h.selection,externalFenceDigest:'e'.repeat(64)}),{outcome:'UNVERIFIED'});
+  assert.equal(h.reads(),reads);
+  assert.equal(h.posts(),1);
+});
+
+test('release B RAW ledger reconciles an unacknowledged D1 preparation without sending',async t=>{
+  const h=await setupRawLedger(t);
+  const batch=h.db.batch.bind(h.db);
+  h.db.batch=async statements=>{
+    const result=await batch(statements);
+    if(statements.some(statement=>statement.sql.includes('INSERT INTO serial_pilot_release_b_raw_ledger_preparations')))
+      throw Error('synthetic lost preparation response');
+    return result;
+  };
+  assert.deepEqual(await h.dispatch(),{outcome:'RECONCILE'});
+  const saved=await h.read('SELECT request_digest FROM serial_pilot_release_b_raw_ledger_preparations');
+  assert.deepEqual(await h.readReleaseBRawLedger(h.env,h.selection),{
+    outcome:'RECONCILE',requestDigest:saved.request_digest,evidence:'PREPARED',
+  });
+  assert.deepEqual(await h.dispatch(),{outcome:'RECONCILE'});
+  assert.equal(h.posts(),0);
+  assert.equal((await h.read('SELECT count(*) AS n FROM serial_pilot_release_b_raw_ledger_spends')).n,0);
+});
+
+test('release B RAW ledger keeps the original preparation on exact pre-spend drift',async t=>{
+  for(const mode of ['ROW_DRIFT','SOURCE_DRIFT','LATE_TAB_DRIFT','REVOKED'])await t.test(mode,async sub=>{
+    const h=await setupRawLedger(sub,{mode});
+    assert.deepEqual(await h.dispatch(),{outcome:'RECONCILE'});
+    assert.equal(h.posts(),0);
+    const d=await h.read('SELECT * FROM serial_pilot_release_b_raw_ledger_preparations');
+    assert.equal(d.target_row,2);
+    assert.equal((await h.read('SELECT count(*) AS n FROM serial_pilot_release_b_raw_ledger_spends')).n,0);
+    assert.deepEqual(await h.state(),h.before);
+    assert.deepEqual(await h.dispatch(),{outcome:'RECONCILE'});
+    assert.equal(h.posts(),0);
+  });
+});
+
+test('release B RAW ledger rejects stale scope and a low D1 allowance',async t=>{
+  const h=await setupRawLedger(t);
+  const {InvocationBindingBudget}=require('../dist/sheets/invocation-binding-budget.js');
+  const stale={...h.env,CF_VERSION_METADATA:{id:worker}};
+  assert.deepEqual(await h.dispatch(stale),{outcome:'UNVERIFIED'});
+  assert.equal(h.reads(),0);
+  const low=new InvocationBindingBudget({d1:5,queue:1});
+  assert.deepEqual(await h.dispatch({...h.env,DB:low.wrapD1(h.db)}),{outcome:'UNVERIFIED'});
+  assert.equal(low.snapshot().used.d1,5);
+  assert.equal(h.posts(),0);
+  assert.equal((await h.read('SELECT count(*) AS n FROM serial_pilot_release_b_raw_ledger_preparations')).n,0);
+  assert.throws(()=>h.sql.exec(`INSERT INTO serial_pilot_release_b_raw_ledger_grants
+    (grant_digest,round_id,operation_token,lease_token,pause_digest,worker_version,writer_digest,external_fence_digest,approved_at,expires_at)
+    SELECT '${'e'.repeat(64)}',round_id,operation_token,lease_token,pause_digest,worker_version,writer_digest,external_fence_digest,approved_at,expires_at
+    FROM serial_pilot_release_b_raw_ledger_grants`),/RAW ledger grant unverified/);
+});
+
+test('release B RAW ledger migration reruns without changing the original prepared evidence',async t=>{
+  const h=await setupRawLedger(t);
+  assert.deepEqual(await h.dispatch(),{outcome:'RECONCILE'});
+  const saved=await h.read('SELECT * FROM serial_pilot_release_b_raw_ledger_preparations');
+  assert.ok(saved.prepare_token);
+  h.sql.exec(readFileSync(new URL('../migrations/0084_issue348_release_b_raw_ledger.sql',import.meta.url),'utf8'));
+  assert.deepEqual(await h.read('SELECT * FROM serial_pilot_release_b_raw_ledger_preparations'),saved);
+  assert.equal((await h.read('SELECT verified FROM serial_pilot_release_b_raw_ledger_integrity')).verified,1);
+  assert.deepEqual(h.sql.prepare('PRAGMA foreign_key_check').all(),[]);
+  h.sql.exec(`DROP TRIGGER serial_pilot_release_b_raw_ledger_prepare_apply;
+    CREATE TRIGGER serial_pilot_release_b_raw_ledger_prepare_apply AFTER INSERT ON serial_pilot_release_b_raw_ledger_preparations
+    BEGIN SELECT 1; END;`);
+  assert.equal(await h.read('SELECT verified FROM serial_pilot_release_b_raw_ledger_integrity'),null);
+  assert.deepEqual(await h.readReleaseBRawLedger(h.env,h.selection),{outcome:'UNVERIFIED'});
+
+});

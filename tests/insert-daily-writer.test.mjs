@@ -2034,6 +2034,16 @@ test('release B reservation defeats the old lease CAS and keeps unrelated #296 w
   preimage,revision:a.source_revision,
   bJob,trace:'trace-b',month:sql.prepare("SELECT substr(transaction_date,1,7) AS month FROM expense_events WHERE expense_id='exp_pilot'").get().month,
   worker,writer,grant,provider,style,claim,epoch,audit:'issue348:release-b:'+round,timestamp:now};
+ assert.throws(()=>reserve(values),/release B reservation unverified/);
+ sql.prepare(`INSERT INTO serial_pilot_release_b_writer_grants
+  (grant_digest,round_id,spreadsheet_id,incident_fingerprint,origin_job_id,origin_claim_token,preimage_digest,source_revision,
+   job_id,expense_id,source_version,trace_id,posting_month,worker_version,notice_sheet_id,notice_sheet_name,daily_sheet_id,daily_sheet_name,
+   raw_sheet_id,raw_sheet_name,detail_sheet_id,detail_sheet_name,writer_digest,external_fence_digest,provider_proof_digest,
+   notice_style_digest,approved_at,expires_at)
+  VALUES(:grant,:round,'book',:fingerprint,:origin,:oldClaim,:preimage,:revision,:bJob,'exp_pilot',1,:trace,:month,:worker,
+    1,'รายวัน',2,'รายวันต่อเนื่อง_แบบร่าง',3,'raw_new',4,'detail_new',:writer,:style,:provider,:style,
+    :timestamp,strftime('%Y-%m-%dT%H:%M:%fZ','now','+1 minute'))`)
+  .run(Object.fromEntries(Object.entries(values).filter(([key])=>!['oldStamp','oldIdentity','claim','epoch','audit'].includes(key))));
  assert.throws(()=>reserve({...values,revision:values.revision+1}),/release B reservation unverified/);
  sql.exec('BEGIN');
  try{
@@ -2105,8 +2115,8 @@ test('release B reservation defeats the old lease CAS and keeps unrelated #296 w
  const lease='77777777-7777-4777-8777-777777777777';
  const leaseNow=Date.now(),issued=new Date(leaseNow).toISOString(),until=new Date(leaseNow+15*60000).toISOString();
  const authorize=(version=worker,pin=grant)=>auth.run(round,bJob,epoch,version,writer,pin,lease,issued,until);
- assert.throws(()=>authorize('88888888-8888-4888-8888-888888888888'),/release B first lease unverified/);
- assert.throws(()=>authorize(worker,writer),/release B first lease unverified/);
+ assert.throws(()=>authorize('88888888-8888-4888-8888-888888888888'),/release B first lease (?:writer grant )?unverified/);
+ assert.throws(()=>authorize(worker,writer),/release B first lease (?:writer grant )?unverified/);
  sql.exec('BEGIN');
  try{
   sql.exec("UPDATE stable_source_revision SET revision=revision+1 WHERE singleton=1");
@@ -4494,4 +4504,251 @@ test('round opening pins settled A and rejects candidate drift before the atomic
   assert.equal((await call()).status,200);assert.equal(h.sqlite.prepare('SELECT count(*) n FROM serial_pilot_round_items').get().n,1);
   assert.equal(h.sqlite.prepare("SELECT state FROM stable_workbook_claims WHERE operation_token='claim-token-round'").get().state,'REVIEW');
  }finally{notice.stableNoticeStyleFingerprint=oldStyle;h.close();}
+});
+
+async function releaseBAuthorityFixture(t) {
+ const jobId='sync_63333333-3333-4333-8333-333333333333';
+ const roundId='64444444-4444-4444-8444-444444444444';
+ const worker='65555555-5555-4555-8555-555555555555';
+ const adminToken='synthetic-admin-token'.repeat(2);
+ const email='writer@synthetic-book.iam.gserviceaccount.com';
+ const grantDigest='b'.repeat(64),fenceDigest='c'.repeat(64),style='d'.repeat(64);
+ const h=await failedDailyProbeFixture('รายวันต่อเนื่อง_แบบร่าง',jobId,false);
+ t.after(()=>h.close());
+ Object.assign(h.env,{ADMIN_TOKEN:adminToken,CF_VERSION_METADATA:{id:worker},
+  GOOGLE_SERVICE_ACCOUNT_EMAIL:email,GOOGLE_PRIVATE_KEY_BASE64:'synthetic-key',
+  STABLE_SHEETS_PACING_ENABLED:'true',STABLE_RECOVERY_GATE_ENABLED:'true',
+  ISSUE348_ROUND_OPEN_ENABLED:'true',ISSUE348_ROUND_READ_ENABLED:'true',ISSUE348_ROUND_B_RESERVATION_ENABLED:'true'});
+ const sql=h.sqlite;
+ const {handleAdmin}=require('../dist/admin/handler.js');
+ const {stableExpensePreimageDigest}=require('../dist/sheets/stable-expense-preimage.js');
+ const incident=sql.prepare(DAILY_FAILED_INCIDENT_EVIDENCE_SQL).get('book');
+ const preimage=await stableExpensePreimageDigest(h.formula()[incident.target_row-1],incident.before_columns);
+ sql.prepare("UPDATE stable_projection_writes SET state='VERIFIED' WHERE operation_token=?").run(h.claim);
+ sql.prepare(`INSERT INTO stable_expense_projection_preimages
+  (spreadsheet_id,entity_id,projection,sheet_id,sheet_name,source_version,source_digest,preimage_width,preimage_digest,created_at)
+  VALUES('book',?,'DAILY',?,?,?,?,?,?, 'now')`)
+  .run(incident.entity_id,incident.sheet_id,incident.sheet_name,incident.source_version,incident.source_digest,incident.before_columns,preimage);
+ const fingerprint=await failedDailyIncidentFingerprint(incident);
+ const call=(action,body={},auth=adminToken,version=worker)=>handleAdmin(new Request('https://example.invalid/admin/stable-sync/serial-round-recovery',{
+  method:'POST',headers:{authorization:'Bearer '+auth,'x-malipang-expected-worker-version':version},
+  body:JSON.stringify({action,roundId,fingerprint,...body}),
+ }),h.env,{});
+ assert.equal((await call('OPEN_SCOPED_ROUND',{preimageDigest:preimage,jobs:[jobId]})).status,200);
+ const authority=require('../dist/admin/serial-round-b-reservation.js');
+ const tabs=[[1,'รายวัน'],[2,h.env.CONTINUOUS_DAILY_SHEET],[3,'raw_new'],[4,'detail_new']];
+ const writer=await authority.releaseBWriterDigest(email);
+ const month=sql.prepare("SELECT substr(transaction_date,1,7) AS month FROM expense_events WHERE expense_id='exp_pilot'").get().month;
+ const proofDigest=await authority.releaseBProviderProofDigest({
+  roundId,book:'book',fingerprint,originClaim:incident.claim_token,preimage,revision:incident.source_revision,
+  jobId,expenseId:'exp_pilot',sourceVersion:1,traceId:'trace-b',postingMonth:month,worker,writer,fenceDigest,tabs,style,
+ });
+ const insert=values=>sql.prepare(`INSERT INTO serial_pilot_release_b_writer_grants
+  (grant_digest,round_id,spreadsheet_id,incident_fingerprint,origin_job_id,origin_claim_token,preimage_digest,source_revision,
+   job_id,expense_id,source_version,trace_id,posting_month,worker_version,notice_sheet_id,notice_sheet_name,daily_sheet_id,daily_sheet_name,
+   raw_sheet_id,raw_sheet_name,detail_sheet_id,detail_sheet_name,writer_digest,external_fence_digest,provider_proof_digest,
+   notice_style_digest,approved_at,expires_at)
+  VALUES(:grant,:round,'book',:fingerprint,:originJob,:claim,:preimage,:revision,:job,'exp_pilot',1,'trace-b',:month,:worker,
+    1,'รายวัน',2,:daily,3,:raw,4,'detail_new',:writer,:fence,:proof,:style,
+    strftime('%Y-%m-%dT%H:%M:%fZ','now',:start),strftime('%Y-%m-%dT%H:%M:%fZ','now',:end))`).run({
+   grant:grantDigest,round:roundId,fingerprint,originJob:incident.job_id,claim:incident.claim_token,preimage,revision:incident.source_revision,
+   job:jobId,month,worker,daily:h.env.CONTINUOUS_DAILY_SHEET,raw:'raw_new',writer,fence:fenceDigest,proof:proofDigest,style,
+   start:'-1 minute',end:'+5 minutes',...values,
+  });
+ const input={roundId,fingerprint,jobId,grantDigest,proofDigest};
+ const evidence=require('../dist/sheets/exact-daily-provider-proof.js');
+ const oauth=t.mock.method(googleAuth,'createGoogleOAuthLease',async()=>({tokenFor:()=> 'synthetic-sheets-token'}));
+ let noticeReads=0;
+ t.mock.method(notice,'stableNoticeStyleFingerprint',async(_env,_id,_status,_stamp,_budget,_strict,_sheetId,authorize)=>{
+  if(!await authorize())return null;
+  noticeReads++;
+  return style;
+ });
+ const realProperties=client.getSpreadsheetSheetProperties;
+ const correctProperties=async(...args)=>[
+  ...(await realProperties(...args)).filter(sheet=>sheet.sheetId!==1&&sheet.sheetId!==2),
+  {sheetId:1,title:'รายวัน',rowCount:60,columnCount:29},
+  {sheetId:2,title:h.env.CONTINUOUS_DAILY_SHEET,rowCount:h.formula().length,columnCount:29},
+ ];
+ const properties=t.mock.method(client,'getSpreadsheetSheetProperties',correctProperties);
+ const realProof=evidence.proveDailyProviderPostimage;
+ const prove=t.mock.method(evidence,'proveDailyProviderPostimage',async(_env,_job,_claim,_row,_source,_target,policy,valid,_readSource,verifyNotice)=>{
+  assert.equal(await policy.authorizeRead(),true);
+  assert.equal(valid(),true);
+  assert.equal(await verifyNotice(),true);
+  return {snapshot:{formula:h.formula(),effective:h.effective()}};
+ });
+ const assertOriginal=()=>{
+  assert.equal(sql.prepare("SELECT operation_token FROM stable_workbook_claims WHERE spreadsheet_id='book'").get().operation_token,h.claim);
+  assert.equal(sql.prepare('SELECT count(*) AS n FROM serial_pilot_release_b_reservations').get().n,0);
+  assert.equal(h.writes(),1);
+  assert.equal(h.queue.length,0);
+ };
+ return {h,sql,worker,input,call,insert,oauth,properties,correctProperties,prove,realProof,assertOriginal,noticeReads:()=>noticeReads,reserve:(over={},pin=worker)=>
+  authority.reserveReleaseRoundB(h.env,{...input,...over},pin)};
+}
+
+test('release B public action is unavailable after authentication and Worker pinning, even with a live grant',async t=>{
+ const p=await releaseBAuthorityFixture(t);
+ p.insert();
+ const {jobId,grantDigest,proofDigest}=p.input;
+ const body={jobId,grantDigest,proofDigest};
+ assert.equal((await p.call('RESERVE_SCOPED_B',body,'wrong')).status,401);
+ assert.equal((await p.call('RESERVE_SCOPED_B',body,undefined,'55555555-5555-4555-8555-555555555555')).status,409);
+ assert.equal((await p.call('RESERVE_SCOPED_B',body)).status,404);
+ assert.equal((await p.call('READ_B_RESERVATION',body)).status,409);
+ assert.equal(p.oauth.mock.callCount(),0);
+ p.assertOriginal();
+});
+
+test('release B does not reach OAuth for a wrong grant, fingerprint, tab binding, Worker, expiry or source revision',async t=>{
+ const p=await releaseBAuthorityFixture(t);
+ p.insert();
+ const {h,worker}=p;
+ assert.equal((await p.reserve({grantDigest:'0'.repeat(64)})).outcome,'HELD');
+ assert.equal((await p.reserve({proofDigest:'0'.repeat(64)})).outcome,'HELD');
+ assert.equal((await p.reserve({fingerprint:'0'.repeat(64)})).outcome,'HELD');
+ const replacement='55555555-5555-4555-8555-555555555555';
+ assert.equal((await p.reserve({},replacement)).outcome,'HELD');
+ h.env.CF_VERSION_METADATA={id:replacement};
+ assert.equal((await p.reserve({},replacement)).outcome,'HELD');
+ h.env.CF_VERSION_METADATA={id:worker};
+ h.env.CONTINUOUS_RAW_SHEET='different-raw';
+ assert.equal((await p.reserve()).outcome,'HELD');
+ h.env.CONTINUOUS_RAW_SHEET='raw_new';
+ h.env.GOOGLE_SERVICE_ACCOUNT_EMAIL='other@synthetic-book.iam.gserviceaccount.com';
+ assert.equal((await p.reserve()).outcome,'HELD');
+ h.env.GOOGLE_SERVICE_ACCOUNT_EMAIL='writer@synthetic-book.iam.gserviceaccount.com';
+ p.sql.exec('BEGIN');
+ try{
+  p.sql.exec('UPDATE stable_source_revision SET revision=revision+1 WHERE singleton=1');
+  assert.equal((await p.reserve()).outcome,'HELD');
+ }finally{p.sql.exec('ROLLBACK');}
+ p.insert({grant:'e'.repeat(64),start:'-5 minutes',end:'-1 minute'});
+ assert.equal((await p.reserve({grantDigest:'e'.repeat(64)})).outcome,'HELD');
+ assert.throws(()=>p.sql.exec("UPDATE serial_pilot_release_b_writer_grants SET expires_at=approved_at"),/retained/);
+ assert.throws(()=>p.sql.exec('DELETE FROM serial_pilot_release_b_writer_grants'),/retained/);
+ assert.equal(p.oauth.mock.callCount(),0);
+ p.assertOriginal();
+});
+
+test('release B rejects live physical-tab and provider proof drift before any claim swap',async t=>{
+ const p=await releaseBAuthorityFixture(t);
+ p.insert();
+ const good=p.correctProperties;
+ p.properties.mock.mockImplementation(async(...args)=>(await good(...args)).map(sheet=>
+  sheet.title==='raw_new'?{...sheet,sheetId:999}:sheet));
+ assert.equal((await p.reserve()).outcome,'HELD');
+ assert.equal(p.prove.mock.callCount(),0);
+ p.properties.mock.mockImplementation(good);
+ p.prove.mock.mockImplementation(async()=>({snapshot:{formula:[],effective:[]}}));
+ assert.equal((await p.reserve()).outcome,'HELD');
+ p.assertOriginal();
+});
+
+test('release B stops subsequent provider reads when A evidence or B eligibility changes during the first read',async t=>{
+ for(const drift of ['A failure audit','B failed history']){
+  await t.test(drift,async t=>{
+   const p=await releaseBAuthorityFixture(t);
+   p.insert();
+   p.properties.mock.mockImplementation(async(...args)=>{
+    if(drift==='A failure audit')p.sql.exec("UPDATE failed_jobs SET payload_json=json_set(payload_json,'$.drift',1) WHERE id='failed'");
+    else p.sql.exec(`INSERT INTO failed_jobs(id,queue_name,trace_id,job_key,payload_json,error,status,attempt_count,created_at,updated_at)
+      VALUES('b-history','malipang-jobs','trace-b','EXPENSE:exp_pilot:1','{}','synthetic','RESOLVED',1,'now','now')`);
+    return p.correctProperties(...args);
+   });
+   assert.equal((await p.reserve()).outcome,'HELD');
+   assert.equal(p.properties.mock.callCount(),1);
+   assert.equal(p.noticeReads(),0);
+   assert.equal(p.prove.mock.callCount(),0);
+   p.assertOriginal();
+  });
+ }
+});
+
+test('release B reserves on Workerd D1 using the exact current provider postimage proof with mocked Sheets',async t=>{
+ const p=await releaseBAuthorityFixture(t);
+ p.insert();
+ p.prove.mock.mockImplementation(p.realProof);
+ const {Miniflare}=await import('miniflare');
+ const {mkdtempSync,readdirSync,copyFileSync,rmSync}=await import('node:fs');
+ const {tmpdir}=await import('node:os');
+ const {join}=await import('node:path');
+ const dir=mkdtempSync(join(tmpdir(),'release-b-d1-')),source=join(dir,'fixture.sqlite');
+ p.sql.exec(`VACUUM INTO '${source.replaceAll("'","''")}'`);
+ const options={modules:true,compatibilityDate:'2026-07-20',d1Databases:{DB:'release-b'},d1Persist:dir,
+  script:'export default {async fetch(_r,e){await e.DB.prepare("SELECT 1").first();return new Response("ok")}}'};
+ let mf=new Miniflare(options);
+ t.after(async()=>{await mf.dispose();rmSync(dir,{recursive:true,force:true});});
+ await mf.dispatchFetch('http://local/');
+ await mf.dispose();
+ const folder=join(dir,'miniflare-D1DatabaseObject'),file=readdirSync(folder).find(name=>name.endsWith('.sqlite'));
+ for(const ext of ['-wal','-shm'])rmSync(join(folder,file+ext),{force:true});
+ copyFileSync(source,join(folder,file));
+ mf=new Miniflare(options);
+ p.h.env.DB=await mf.getD1Database('DB');
+ const result=await p.reserve();
+ assert.equal(result.outcome,'RESERVED');
+ assert.equal((await p.h.env.DB.prepare('SELECT count(*) n FROM serial_pilot_release_b_reservations').first()).n,1);
+ assert.equal(p.h.writes(),1);
+ assert.equal(p.h.queue.length,0);
+});
+
+test('release B commit rechecks revocation inside D1 and exact readback recovers lost replies',async t=>{
+ const p=await releaseBAuthorityFixture(t);
+ p.insert();
+ const {h,sql,input,worker}=p,batch=h.DB.batch;
+ let mode='revoked',submissions=0;
+ h.DB.batch=async function(statements){
+  if(!statements.some(statement=>/INSERT\s+INTO\s+serial_pilot_release_b_reservations/i.test(statement.sql)))return batch.call(this,statements);
+  submissions++;
+  if(mode==='revoked')sql.prepare("UPDATE serial_pilot_release_b_writer_grants SET revoked_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE grant_digest=?").run(input.grantDigest);
+  if(mode==='fail')throw Error('synthetic commit failure');
+  if(mode==='lost')this.failAfterCommit=true;
+  try{return await batch.call(this,statements);}finally{this.failAfterCommit=false;}
+ };
+ assert.equal((await p.reserve()).outcome,'UNVERIFIED');
+ p.assertOriginal();
+ assert.throws(()=>sql.exec("UPDATE serial_pilot_release_b_writer_grants SET revoked_at=NULL"),/retained/);
+ const another='e'.repeat(64);
+ p.insert({grant:another});
+ mode='fail';
+ assert.equal((await p.reserve({grantDigest:another})).outcome,'UNVERIFIED');
+ p.assertOriginal();
+ mode='lost';
+ const reads=p.prove.mock.callCount();
+ const result=await p.reserve({grantDigest:another});
+ assert.equal(result.outcome,'RESERVED');
+ assert.equal(result.receipt.jobId,input.jobId);
+ assert.equal(p.prove.mock.callCount(),reads+1);
+ assert.deepEqual(await p.reserve({grantDigest:another}),result);
+ assert.equal(p.prove.mock.callCount(),reads+1);
+ assert.equal(submissions,3);
+ assert.equal(h.writes(),1);
+ assert.equal(h.queue.length,0);
+ const b=sql.prepare('SELECT * FROM serial_pilot_release_b_reservations').get();
+ assert.equal(b.owner_grant_digest,another);
+ assert.equal(b.worker_version,worker);
+ assert.equal(sql.prepare("SELECT operation_token FROM stable_workbook_claims WHERE spreadsheet_id='book'").get().operation_token,b.claim_token);
+ assert.throws(()=>sql.prepare("INSERT INTO stable_recovery_operations VALUES(?,?,'ADMITTED',?,NULL)").run(b.claim_token,b.epoch_id,b.reserved_at),/provider operation fenced/);
+ assert.equal((await p.call('READ_B_RESERVATION',{jobId:input.jobId,grantDigest:input.grantDigest,proofDigest:input.proofDigest})).status,409);
+ sql.prepare("UPDATE serial_pilot_release_b_writer_grants SET revoked_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE grant_digest=?").run(another);
+ assert.throws(()=>sql.prepare(`INSERT INTO serial_pilot_release_b_first_leases
+   (round_id,job_id,epoch_id,stage,worker_version,writer_digest,owner_grant_digest,lease_token,issued_at,lease_until)
+   VALUES(?,?,?,'DAILY',?,?,?,? ,strftime('%Y-%m-%dT%H:%M:%fZ','now'),strftime('%Y-%m-%dT%H:%M:%fZ','now','+15 minutes'))`)
+  .run(b.round_id,b.job_id,b.epoch_id,b.worker_version,b.writer_digest,b.owner_grant_digest,'77777777-7777-4777-8777-777777777777'),
+  /release B first lease writer grant unverified/);
+ assert.equal(sql.prepare('SELECT attempt_count FROM sync_jobs WHERE job_id=?').get(b.job_id).attempt_count,0);
+ const replaced='55555555-5555-4555-8555-555555555555';
+ h.env.CF_VERSION_METADATA={id:replaced};
+ const reply=await p.call('READ_B_RESERVATION',{jobId:input.jobId,grantDigest:another,proofDigest:input.proofDigest},undefined,replaced);
+ assert.equal(reply.status,200);
+ assert.deepEqual((await reply.json()).receipt,result.receipt);
+ const body={jobId:input.jobId,grantDigest:another,proofDigest:input.proofDigest};
+ h.env.ISSUE348_ROUND_READ_ENABLED='false';
+ assert.equal((await p.call('READ_B_RESERVATION',body,undefined,replaced)).status,404);
+ h.env.ISSUE348_ROUND_READ_ENABLED='true';
+ h.env.GOOGLE_SPREADSHEET_ID='different-book';
+ assert.equal((await p.call('READ_B_RESERVATION',body,undefined,replaced)).status,409);
+ assert.deepEqual(sql.prepare('PRAGMA foreign_key_check').all(),[]);
 });

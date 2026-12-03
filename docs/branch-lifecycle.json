@@ -8605,6 +8605,21 @@
       "status": "ACTIVE",
       "observed_at": "2026-12-01T13:13:53Z",
       "reason": "Observed on origin after the probe compatibility follow-up for draft PR #411. This is the code tip before this registry update."
+    },
+    {
+      "scope": "remote",
+      "source": "canonical-github",
+      "branch": "codex/test-issue296-handover-observation",
+      "source_sha": "d512ccfe318bbea3a77830f8695af51722d7a717",
+      "issues": [
+        296
+      ],
+      "pull_requests": [
+        384
+      ],
+      "status": "INTEGRATED",
+      "observed_at": "2026-12-03T01:08:42.696Z",
+      "reason": "Release-schema HANDOVER_ONE regression integrated with PR #384. The snapshot records the observed remote head before synchronizing with main. Keep the branch and its separate lifecycle history."
     }
   ],
   "canonical_main_observed_at": "2026-12-01T09:31:30Z",

@@ -23,6 +23,8 @@ type ReleaseBRawReadyVerification={kind:'release-b-raw-ready';roundId:string;gra
  worker:string;reader:string;externalFenceDigest:string};
 type ReleaseBDetailAdmission={kind:'release-b-detail-admission';roundId:string;grantDigest:string;readyDigest:string;
  worker:string;reader:string;externalFenceDigest:string};
+type ReleaseBFinalAdmission={kind:'release-b-final-admission';roundId:string;grantDigest:string;planDigest:string;
+ sourceStage:'EXPENSE_RAW'|'DETAIL';readyDigest:string;worker:string;reader:string;externalFenceDigest:string};
 type ReleaseBDetailContinuation={kind:'release-b-detail-continuation';roundId:string;grantDigest:string;planDigest:string;
  readyDigest:string;worker:string;reader:string;externalFenceDigest:string};
 type ReleaseBDetailReady={kind:'release-b-detail-ready';roundId:string;grantDigest:string;planDigest:string;proofDigest:string;
@@ -61,6 +63,12 @@ export function readReleaseBRawReadySource(env:Env,job:SheetsSyncJob,claim:strin
 /** Read the canonical ordered DETAIL source under the matching Ready cursor grant. */
 export function readReleaseBDetailAdmissionSource(env:Env,job:SheetsSyncJob,claim:string,scope:Omit<ReleaseBDetailAdmission,'kind'>):Promise<StableExpenseSource|null>{
  return readSource(env,job,claim,{...scope,kind:'release-b-detail-admission'});
+}
+
+/** Read the complete confirmed source for the exact live FINAL admission grant. */
+export function readReleaseBFinalAdmissionSource(env:Env,job:SheetsSyncJob,claim:string,
+ scope:Omit<ReleaseBFinalAdmission,'kind'>):Promise<StableExpenseSource|null>{
+ return readSource(env,job,claim,{...scope,kind:'release-b-final-admission'});
 }
 
 /** Read the held predecessor source for an exact next DETAIL handoff. */
@@ -156,7 +164,7 @@ export async function readHistoricalExpenseItemIds(env:Env,source:StableExpenseS
  });
 }
 
-async function readSource(env:Env,job:SheetsSyncJob,claim:string|null,mode:ReleaseBDailyVerification|ReleaseBDailyReadyVerification|ReleaseBRawVerification|ReleaseBRawReadyVerification|ReleaseBDetailAdmission|ReleaseBDetailPause|ReleaseBDetailProof|ReleaseBDetailReady|ReleaseBDetailContinuation|{kind:'leased';lease:string}|{kind:'review';authority:NormalNoticeAuthority}|{kind:'ledger-review';projection:'EXPENSE_RAW'|'DETAIL';entity:string;authority:NormalNoticeAuthority}|{kind:'final-handoff'}|{kind:'publication-handoff';transitionId:string}|{kind:'observed-incident';sourceDigest:string;marker:string;state:'IN_FLIGHT'|'VERIFIED';reason:ObservedDailyReason}|{kind:'completed-pilot';jobId:string;epochId:string}|{kind:'completed-canary';jobId:string;epochId:string}|{kind:'held-pre-cutover';jobId:string;afterAdmission:boolean}|{kind:'verified-neighbor';sourceDigest:string}):Promise<StableExpenseSource|null>{
+async function readSource(env:Env,job:SheetsSyncJob,claim:string|null,mode:ReleaseBDailyVerification|ReleaseBDailyReadyVerification|ReleaseBRawVerification|ReleaseBRawReadyVerification|ReleaseBDetailAdmission|ReleaseBDetailPause|ReleaseBDetailProof|ReleaseBDetailReady|ReleaseBDetailContinuation|ReleaseBFinalAdmission|{kind:'leased';lease:string}|{kind:'review';authority:NormalNoticeAuthority}|{kind:'ledger-review';projection:'EXPENSE_RAW'|'DETAIL';entity:string;authority:NormalNoticeAuthority}|{kind:'final-handoff'}|{kind:'publication-handoff';transitionId:string}|{kind:'observed-incident';sourceDigest:string;marker:string;state:'IN_FLIGHT'|'VERIFIED';reason:ObservedDailyReason}|{kind:'completed-pilot';jobId:string;epochId:string}|{kind:'completed-canary';jobId:string;epochId:string}|{kind:'held-pre-cutover';jobId:string;afterAdmission:boolean}|{kind:'verified-neighbor';sourceDigest:string}):Promise<StableExpenseSource|null>{
  const db=env.DB,book=env.GOOGLE_SPREADSHEET_ID;
  if(job.kind!=='SHEETS_SYNC'||job.entityType!=='EXPENSE'||!/^exp_[A-Za-z0-9_-]{1,128}$/.test(job.entityKey)||!Number.isSafeInteger(job.entityVersion)||job.entityVersion<1||!book||
    (mode.kind!=='completed-pilot'&&mode.kind!=='held-pre-cutover'&&mode.kind!=='verified-neighbor'&&!claim)||(mode.kind==='leased'&&!mode.lease))return null;
@@ -185,6 +193,12 @@ async function readSource(env:Env,job:SheetsSyncJob,claim:string|null,mode:Relea
       AND p.source_version=e.version AND p.trace_id=? AND p.raw_operation_token=? AND p.round_id=? AND p.detail_grant_digest=?
       AND p.detail_ready_digest=? AND p.detail_worker=? AND p.detail_reader=? AND p.detail_fence=?)
       AND EXISTS(SELECT 1 FROM serial_pilot_release_b_detail_admission_integrity)`
+  :mode.kind==='release-b-final-admission'
+  ?`EXISTS(SELECT 1 FROM serial_pilot_release_b_final_admission_authority p WHERE p.spreadsheet_id=? AND p.expense_id=e.expense_id
+      AND p.source_version=e.version AND p.trace_id=? AND p.operation_token=? AND p.round_id=? AND p.final_admission_grant_digest=?
+      AND p.plan_digest=? AND p.ready_digest=? AND p.source_stage=? AND p.final_admission_worker=? AND p.final_admission_reader=?
+      AND p.final_admission_fence=?)
+      AND EXISTS(SELECT 1 FROM serial_pilot_release_b_final_admission_integrity)`
   :mode.kind==='release-b-detail-continuation'
   ?`EXISTS(SELECT 1 FROM serial_pilot_release_b_detail_continuation_authority p WHERE p.spreadsheet_id=? AND p.expense_id=e.expense_id
       AND p.source_version=e.version AND p.trace_id=? AND p.operation_token=? AND p.round_id=? AND p.continuation_grant_digest=?
@@ -253,6 +267,9 @@ async function readSource(env:Env,job:SheetsSyncJob,claim:string|null,mode:Relea
   :mode.kind==='release-b-detail-admission'
   ? [job.entityKey,job.entityVersion,job.entityKey,book,job.traceId,claim,mode.roundId,mode.grantDigest,mode.readyDigest,
      mode.worker,mode.reader,mode.externalFenceDigest]
+  :mode.kind==='release-b-final-admission'
+  ? [job.entityKey,job.entityVersion,job.entityKey,book,job.traceId,claim,mode.roundId,mode.grantDigest,mode.planDigest,
+     mode.readyDigest,mode.sourceStage,mode.worker,mode.reader,mode.externalFenceDigest]
   :mode.kind==='release-b-detail-continuation'
   ? [job.entityKey,job.entityVersion,job.entityKey,book,job.traceId,claim,mode.roundId,mode.grantDigest,mode.planDigest,
      mode.readyDigest,mode.worker,mode.reader,mode.externalFenceDigest]

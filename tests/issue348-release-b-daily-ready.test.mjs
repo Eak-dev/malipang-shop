@@ -2649,7 +2649,6 @@ test('release B DETAIL continuation admits only the next immutable item and has 
   const cursor=await h.read('SELECT * FROM serial_pilot_release_b_detail_ready_cursors');
   const first=await h.read('SELECT * FROM serial_pilot_release_b_detail_admissions');
   const priorProof=await h.read('SELECT * FROM serial_pilot_release_b_detail_proofs');
-  h.sql.exec(readFileSync(new URL('../migrations/0092_issue348_release_b_detail_continuation.sql',import.meta.url),'utf8'));
   const {continueReleaseBDetail,readReleaseBDetailContinuation,releaseBDetailContinuationReaderDigest}=
     require('../dist/sheets/release-b-detail-continuation.js');
   const grantDigest='a9'.repeat(32),externalFenceDigest='b9'.repeat(32),worker='79999999-9999-4999-8999-999999999999';
@@ -2740,6 +2739,32 @@ test('release B DETAIL continuation admits only the next immutable item and has 
   assert.deepEqual(await readReleaseBDetailContinuation(h.env,selection,worker),{outcome:'CONTINUATION_RECORDED',
     stage:'DETAIL',stageIndex:2,itemId:'item_a',planDigest:cursor.plan_digest});
   assert.equal(h.queue.length,0);
+  await t.test('FINAL admission consumes all three immutable DETAIL receipts only after the last READY',async sub=>{
+    assert.equal(await h.read("SELECT operation_token FROM serial_pilot_release_b_final_admission_predecessor_keys WHERE source_stage='DETAIL'"),null);
+    assert.deepEqual(await proveContinuedDetail(h,third,second),{outcome:'READY_RECORDED',stageIndex:3,itemId:'item_b',
+      nextStage:'FINAL',nextStageIndex:null,nextItemId:null});
+    const before=await h.db.prepare('SELECT * FROM serial_pilot_release_b_detail_ready_results ORDER BY stage_index').all();
+    const final=await mockFinalAdmission(sub,h,'DETAIL');
+    const {InvocationBindingBudget}=require('../dist/sheets/invocation-binding-budget.js');
+    const budget=new InvocationBindingBudget({d1:50,queue:1});
+    h.env.DB=budget.wrapD1(h.db);
+    const finalLease=await final.admit();
+    h.env.DB=h.db;
+    assert.equal(finalLease.outcome,'ADMITTED');
+    assert.equal(finalLease.stage,'FINAL');
+    assert.equal(finalLease.itemCount,3);
+    assert.equal(final.p.operation_token,third.operationToken);
+    const current=await h.read('SELECT * FROM sync_jobs WHERE job_id=?',jobId);
+    assert.equal(current.status,'PROCESSING');
+    assert.equal(current.attempt_count,6);
+    assert.equal(current.lease_token,finalLease.leaseToken);
+    assert.equal((await h.read('SELECT state FROM stable_recovery_operations WHERE operation_token=?',third.operationToken)).state,'VERIFIED');
+    assert.equal((await h.read('SELECT state FROM stable_recovery_operations WHERE operation_token=?',finalLease.operationToken)).state,'ADMITTED');
+    assert.deepEqual((await h.db.prepare('SELECT * FROM serial_pilot_release_b_detail_ready_results ORDER BY stage_index').all()).results,before.results);
+    assert.equal(final.providerPosts(),0);
+    assert.equal(h.queue.length,0);
+    sub.diagnostic('FINAL admission D1 calls from last DETAIL: '+budget.snapshot().used.d1);
+  });
 });
 
 async function proveContinuedDetail(h,admitted,oldCursor) {
@@ -2751,12 +2776,13 @@ async function proveContinuedDetail(h,admitted,oldCursor) {
   const db=h.db,query=(sql,...values)=>db.prepare(sql).bind(...values);
   const operation=admitted.operationToken,lease=admitted.leaseToken;
   const writer='71111111-1111-4111-8111-111111111111',observer='72222222-2222-4222-8222-222222222222';
-  const fence='f8'.repeat(32),pauseWriter='01'.repeat(32),pauseObserver='02'.repeat(32);
-  const ledgerWriter='03'.repeat(32),proofReader='04'.repeat(32),readyWriter='05'.repeat(32),readyObserver='06'.repeat(32);
+  const grantFor=role=>(String(admitted.stageIndex).padStart(3,'0')+role).repeat(16);
+  const fence='f8'.repeat(32),pauseWriter=grantFor(1),pauseObserver=grantFor(2);
+  const ledgerWriter=grantFor(3),proofReader=grantFor(4),readyWriter=grantFor(5),readyObserver=grantFor(6);
   const baseSelection={roundId:round,fingerprint:h.selection.fingerprint,jobId,operationToken:operation,leaseToken:lease,
     planDigest:oldCursor.plan_digest,externalFenceDigest:fence};
   const postKinds=[];
-  let currentPair=[...h.pair];
+  let currentPair=[oldCursor.recorded_ready_status,oldCursor.recorded_ready_stamp];
   globalThis.fetch.mock.mockImplementation(async(input,init)=>{
     const url=new URL(input),ranges=url.searchParams.getAll('ranges');
     assert.equal(url.origin,'https://sheets.googleapis.com');
@@ -2866,3 +2892,136 @@ async function proveContinuedDetail(h,admitted,oldCursor) {
   assert.deepEqual(postKinds,['PAUSE','DETAIL','READY']);
   return result;
 }
+
+async function mockFinalAdmission(t,h,stage,{workerd=false,drift}={}) {
+  h.sql.exec(readFileSync(new URL('../migrations/0093_issue348_release_b_final_admission.sql',import.meta.url),'utf8'));
+  const {admitReleaseBFinal,readReleaseBFinalAdmission,releaseBFinalAdmissionReaderDigest}=
+    require('../dist/sheets/release-b-final-admission.js');
+  const p=await h.read('SELECT * FROM serial_pilot_release_b_final_admission_predecessors WHERE source_stage=?',stage);
+  assert.ok(p);
+  if(workerd){
+    const due=Date.parse(p.admitted_at)+75100;
+    await new Promise(resolve=>setTimeout(resolve,Math.max(1,due-Date.now())));
+  } else if(stage==='EXPENSE_RAW'){
+    const clock=new DatabaseSync(':memory:'),after=new Date(Date.now()+90000).toISOString();
+    t.after(()=>clock.close());
+    h.sql.function('strftime',{varargs:true},(...values)=>clock.prepare(
+      `SELECT strftime(${values.map(()=>'?').join(',')}) AS value`).get(...values.map(value=>value==='now'?after:value)).value);
+  } else await h.advanceClock(90_000);
+  const version='79797979-7979-4979-8979-797979797979',grantDigest='a7'.repeat(32),externalFenceDigest='b7'.repeat(32);
+  h.env.CF_VERSION_METADATA={id:version};
+  h.env.ISSUE348_ROUND_B_FINAL_ADMISSION_ENABLED='true';
+  const reader=await releaseBFinalAdmissionReaderDigest(email);
+  await h.db.prepare(`INSERT INTO serial_pilot_release_b_final_admission_grants
+    (grant_digest,round_id,owner_grant_digest,prior_operation_token,source_stage,ready_digest,plan_digest,item_count,
+     worker_version,reader_digest,external_fence_digest,approved_at,expires_at)
+    SELECT ?,p.round_id,p.owner_grant_digest,p.operation_token,p.source_stage,p.ready_digest,p.plan_digest,p.item_count,?,?,?,
+      strftime('%Y-%m-%dT%H:%M:%fZ','now'),strftime('%Y-%m-%dT%H:%M:%fZ','now','+2 minutes')
+    FROM serial_pilot_release_b_final_admission_predecessor_keys p WHERE p.operation_token=?`)
+    .bind(grantDigest,version,reader,externalFenceDigest,p.operation_token).run();
+  let providerReads=0,providerPosts=0,reportRead=false;
+  globalThis.fetch.mock.mockImplementation(async(input,init)=>{
+    const url=new URL(input),ranges=url.searchParams.getAll('ranges');
+    assert.equal(url.origin,'https://sheets.googleapis.com');
+    assert.equal(new Headers(init.headers).get('authorization'),'Bearer synthetic-token');
+    if(init.method==='POST'){providerPosts++;throw Error('FINAL admission cannot POST');}
+    providerReads++;
+    if(url.pathname==='/v4/spreadsheets/book/values:batchGet'){
+      const report=ranges[0]==="'report'!A1:A1";
+      if(report){
+        reportRead=true;
+        if(drift==='source') await h.db.prepare('UPDATE stable_source_revision SET revision=revision+1 WHERE singleton=1').run();
+      }
+      if(!report) {
+        const sheet=stage==='EXPENSE_RAW'?h.env.CONTINUOUS_RAW_SHEET:h.env.CONTINUOUS_DETAIL_SHEET;
+        assert.equal(ranges[0],`'${sheet}'!A1:Z${h.formula.length}`);
+      }
+      const values=report?[['=SUM(1,2)']]:url.searchParams.get('valueRenderOption')==='FORMULA'?h.formula:h.effective;
+      return Response.json({spreadsheetId:'book',valueRanges:ranges.map(range=>({range,majorDimension:'ROWS',values}))});
+    }
+    const tabs=[h.env.SHEET_EXPENSE_DAILY,h.env.CONTINUOUS_DAILY_SHEET,h.env.CONTINUOUS_RAW_SHEET,
+      h.env.CONTINUOUS_DETAIL_SHEET,'report'].map((title,i)=>({properties:{title,sheetId:i+1,
+      gridProperties:{rowCount:i===2?p.raw_rows:i===3&&stage==='DETAIL'?h.formula.length:20,columnCount:i>=2?26:29,frozenRowCount:2}}}));
+    const stamp=reportRead&&drift==='pair'?p.pause_stamp:p.recorded_ready_stamp;
+    const notice={...tabs[0],data:[p.recorded_ready_status,stamp].map((value,i)=>({startColumn:i+1,
+      rowData:[{values:[{userEnteredValue:{stringValue:value}}]}]}))};
+    return Response.json({spreadsheetId:'book',sheets:ranges.length?[notice]:tabs,namedRanges:['MLP_DAILY_STATUS','MLP_DAILY_STATUS_TIME']
+      .map((name,i)=>({name,namedRangeId:['pause-status','pause-time'][i],
+        range:{sheetId:1,startRowIndex:0,endRowIndex:1,startColumnIndex:i+1,endColumnIndex:i+2}}))});
+  });
+  const selection={roundId:round,fingerprint:h.selection.fingerprint,jobId,priorOperationToken:p.operation_token,
+    sourceStage:stage,readyDigest:p.ready_digest,planDigest:p.plan_digest,grantDigest,externalFenceDigest};
+  return {p,selection,providerReads:()=>providerReads,providerPosts:()=>providerPosts,reportsRead:()=>reportRead,
+    admit:()=>admitReleaseBFinal(h.env,job,selection),history:()=>readReleaseBFinalAdmission(h.env,selection,h.env.CF_VERSION_METADATA.id)};
+}
+
+test('release B FINAL admission consumes the explicit empty cursor without writing Sheets or completing the job',async t=>{
+  const h=await setupDetailAdmission(t);
+  assert.equal((await h.admit()).outcome,'FINAL_RECORDED');
+  const rawProof=await h.read('SELECT * FROM serial_pilot_release_b_raw_proofs');
+  const empty=await h.read('SELECT * FROM serial_pilot_release_b_empty_detail_final_cursors');
+  const final=await mockFinalAdmission(t,h,'EXPENSE_RAW');
+  const prev=h.db.prepare;
+  h.db.prepare=function(sql){
+    const statement=prev.call(this,sql);
+    if(sql.startsWith('INSERT INTO serial_pilot_release_b_final_admissions')){
+      const run=statement.run.bind(statement);
+      statement.run=async()=>{await run();throw Error('synthetic lost FINAL admission reply')};
+    }
+    return statement;
+  };
+  const {InvocationBindingBudget}=require('../dist/sheets/invocation-binding-budget.js');
+  const budget=new InvocationBindingBudget({d1:50,queue:1});
+  h.env.DB=budget.wrapD1(h.db);
+  const admitted=await final.admit();
+  h.env.DB=h.db;
+  assert.equal(admitted.outcome,'ADMITTED');
+  assert.equal(admitted.stage,'FINAL');
+  assert.equal(admitted.itemCount,0);
+  const current=await h.read('SELECT * FROM sync_jobs WHERE job_id=?',jobId);
+  assert.equal(current.status,'PROCESSING');
+  assert.equal(current.attempt_count,3);
+  assert.equal(current.lease_token,admitted.leaseToken);
+  assert.equal((await h.read("SELECT operation_token FROM stable_workbook_claims WHERE spreadsheet_id='book'")).operation_token,admitted.operationToken);
+  assert.equal((await h.read('SELECT state FROM stable_recovery_operations WHERE operation_token=?',final.p.operation_token)).state,'VERIFIED');
+  assert.equal((await h.read('SELECT state FROM stable_recovery_operations WHERE operation_token=?',admitted.operationToken)).state,'ADMITTED');
+  assert.deepEqual(await h.read('SELECT * FROM serial_pilot_release_b_empty_detail_final_cursors'),empty);
+  assert.deepEqual(await h.read('SELECT * FROM serial_pilot_release_b_raw_proofs'),rawProof);
+  const reads=final.providerReads();
+  assert.deepEqual(await final.admit(),{outcome:'RECONCILE'});
+  h.env.ISSUE348_ROUND_READ_ENABLED='true';
+  h.env.CF_VERSION_METADATA={id:'76767676-7676-4676-8676-767676767676'};
+  assert.deepEqual(await final.history(),{outcome:'FINAL_ADMISSION_RECORDED',stage:'FINAL',itemCount:0,planDigest:empty.plan_digest});
+  assert.equal(final.providerReads(),reads);
+  assert.equal(final.providerPosts(),0);
+  assert.equal(h.queue.length,0);
+  t.diagnostic('FINAL admission D1 calls from RAW: '+budget.snapshot().used.d1);
+});
+
+test('release B FINAL admission keeps the original hold on late source or paired READY drift',async t=>{
+  for(const drift of ['source','pair']) await t.test(drift,async sub=>{
+    const h=await setupDetailAdmission(sub);
+    assert.equal((await h.admit()).outcome,'FINAL_RECORDED');
+    const original=await h.state();
+    const final=await mockFinalAdmission(sub,h,'EXPENSE_RAW',{drift});
+    assert.deepEqual(await final.admit(),{outcome:'RECONCILE'});
+    assert.equal(final.reportsRead(),true);
+    assert.equal(await h.read('SELECT * FROM serial_pilot_release_b_final_admissions'),null);
+    assert.deepEqual(await h.state(),original);
+    assert.equal(final.providerPosts(),0);
+  });
+});
+
+test('release B FINAL admission fails closed if the scoped D1 apply is inert',async t=>{
+  const h=await setupDetailAdmission(t);
+  assert.equal((await h.admit()).outcome,'FINAL_RECORDED');
+  const original=await h.state();
+  const final=await mockFinalAdmission(t,h,'EXPENSE_RAW');
+  h.sql.exec(`DROP TRIGGER serial_pilot_release_b_final_admission_apply;
+    CREATE TRIGGER serial_pilot_release_b_final_admission_apply AFTER INSERT ON serial_pilot_release_b_final_admissions
+    BEGIN SELECT 1; END;`);
+  assert.deepEqual(await final.admit(),{outcome:'RECONCILE'});
+  assert.equal(final.providerReads(),0);
+  assert.equal(await h.read('SELECT * FROM serial_pilot_release_b_final_admissions'),null);
+  assert.deepEqual(await h.state(),original);
+});

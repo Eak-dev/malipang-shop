@@ -69,7 +69,7 @@ function leaseBinding(env: Env) {
     env.STABLE_RECOVERY_GATE_ENABLED, env.CONTINUOUS_DAILY_ENABLED, env.ISSUE348_ROUND_B_RESERVATION_ENABLED] as const;
 }
 
-const leaseAuthority = `FROM serial_pilot_release_b_reservations b
+export const releaseBLeaseAuthority = `FROM serial_pilot_release_b_reservations b
   JOIN serial_pilot_release_b_writer_grants g ON g.grant_digest=b.owner_grant_digest
     AND g.round_id=b.round_id AND g.spreadsheet_id=b.spreadsheet_id AND g.job_id=b.job_id
     AND g.worker_version=b.worker_version AND g.writer_digest=b.writer_digest AND g.provider_proof_digest=b.provider_proof_digest
@@ -92,7 +92,7 @@ const leaseAuthority = `FROM serial_pilot_release_b_reservations b
   JOIN sync_jobs j ON j.job_id=b.job_id AND j.entity_type='EXPENSE' AND j.entity_key=b.expense_id
     AND j.entity_version=b.source_version AND j.trace_id=b.trace_id`;
 
-const exactLeaseScope = `b.spreadsheet_id=? AND b.worker_version=? AND b.writer_digest=?
+export const exactReleaseBLeaseScope = `b.spreadsheet_id=? AND b.worker_version=? AND b.writer_digest=?
   AND b.expense_id=? AND b.source_version=1 AND b.trace_id=?
   AND g.notice_sheet_name=? AND b.daily_sheet_id=? AND g.daily_sheet_name=?
   AND b.raw_sheet_id=? AND g.raw_sheet_name=? AND b.detail_sheet_id=? AND g.detail_sheet_name=?
@@ -102,40 +102,48 @@ const exactLeaseScope = `b.spreadsheet_id=? AND b.worker_version=? AND b.writer_
     AND f.job_key IN ('EXPENSE:'||b.expense_id||':1','EXPENSE:'||b.expense_id||':2'))
   AND ${releaseBQueueIntegrity}`;
 
-/** Local integration only until the typed abort/hold and provider-stage
- * authorization are ready. This token is private to one invocation. A lost
- * insert reply can recover that token; another invocation cannot adopt it. */
-export async function acquireReleaseBFirstLease(env: Env, job: SheetsSyncJob): Promise<string | null> {
-  if (!isReleaseBSource(job) || !job.entityKey || !job.traceId) return null;
+export async function bindReleaseBLeaseScope(env: Env, job: SheetsSyncJob) {
+  const { entityKey, traceId } = job;
+  if (!isReleaseBSource(job) || !entityKey || !traceId) return null;
   const binding = leaseBinding(env);
   const [db, book, worker, email, notice, dailyId, daily, rawId, raw, detailId, detail, ...flags] = binding;
   if (!book || !worker || !email || !notice || !daily || !raw || !detail || flags.some(flag => flag !== 'true') ||
     ![dailyId, rawId, detailId].every(id => id && /^(0|[1-9]\d*)$/.test(id) && Number(id) <= 2147483647)) return null;
-  const stable = () => leaseBinding(env).every((value, index) => value === binding[index]);
-  const token = crypto.randomUUID();
+  const stable = () => isReleaseBSource(job) && job.entityKey===entityKey && job.traceId===traceId &&
+    leaseBinding(env).every((value, index) => value === binding[index]);
   const writer = await releaseBWriterDigest(email);
   if (!stable()) return null;
-  const scope = [book, worker, writer, job.entityKey, job.traceId, notice, Number(dailyId), daily, Number(rawId), raw, Number(detailId), detail];
+  const args = [book, worker, writer, entityKey, traceId, notice, Number(dailyId), daily, Number(rawId), raw, Number(detailId), detail];
+  return { db, stable, args };
+}
+
+/** Retained for the existing bare-lease protocol tests. A bare lease cannot
+ * acquire an adoption receipt and has no provider authority. */
+export async function acquireReleaseBFirstLease(env: Env, job: SheetsSyncJob): Promise<string | null> {
+  const bound = await bindReleaseBLeaseScope(env, job);
+  if (!bound) return null;
+  const { db, stable, args } = bound;
+  const token = crypto.randomUUID();
   try {
     await db.prepare(`INSERT INTO serial_pilot_release_b_first_leases
       (round_id,job_id,epoch_id,stage,worker_version,writer_digest,owner_grant_digest,lease_token,issued_at,lease_until)
       SELECT b.round_id,b.job_id,b.epoch_id,'DAILY',b.worker_version,b.writer_digest,b.owner_grant_digest,?,
         strftime('%Y-%m-%dT%H:%M:%fZ','now'),strftime('%Y-%m-%dT%H:%M:%fZ','now','+15 minutes')
-      ${leaseAuthority}
-      WHERE ${exactLeaseScope} AND NOT EXISTS(SELECT 1 FROM serial_pilot_release_b_first_leases l WHERE l.round_id=b.round_id)
+      ${releaseBLeaseAuthority}
+      WHERE ${exactReleaseBLeaseScope} AND NOT EXISTS(SELECT 1 FROM serial_pilot_release_b_first_leases l WHERE l.round_id=b.round_id)
       AND j.status='PENDING' AND j.attempt_count=0 AND j.lease_token IS NULL AND j.lease_until IS NULL`)
-      .bind(token, ...scope).run();
+      .bind(token, ...args).run();
   } catch { /* An unacknowledged CAS is resolved only by the read below. */ }
   if (!stable()) return null;
   try {
-    const owned = await db.prepare(`SELECT 1 AS owned ${leaseAuthority}
+    const owned = await db.prepare(`SELECT 1 AS owned ${releaseBLeaseAuthority}
       JOIN serial_pilot_release_b_first_leases l ON l.round_id=b.round_id AND l.job_id=b.job_id AND l.epoch_id=b.epoch_id
         AND l.stage='DAILY' AND l.worker_version=b.worker_version AND l.writer_digest=b.writer_digest
         AND l.owner_grant_digest=b.owner_grant_digest
-      WHERE ${exactLeaseScope} AND l.lease_token=? AND j.status='PROCESSING' AND j.attempt_count=1
+      WHERE ${exactReleaseBLeaseScope} AND l.lease_token=? AND j.status='PROCESSING' AND j.attempt_count=1
         AND j.lease_token=l.lease_token AND j.updated_at=l.issued_at AND j.lease_until=l.lease_until
         AND l.lease_until>strftime('%Y-%m-%dT%H:%M:%fZ','now')`)
-      .bind(...scope, token).first<{owned: number}>();
+      .bind(...args, token).first<{owned: number}>();
     return stable() && owned?.owned === 1 ? token : null;
   } catch {
     return null;

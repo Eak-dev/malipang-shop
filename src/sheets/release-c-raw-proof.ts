@@ -79,6 +79,58 @@ export async function verifyReleaseCRawProofEvidence(book:string,request:Selecti
     await positiveDigest(book,request,p,p.raw_preimage_digest)===p.raw_proof_digest;
 }
 
+export function verifyStoredReleaseCRawProof(book:string,p:ReleaseCRawProofEvidence) {
+  return verifyReleaseCRawProofEvidence(book,{roundId:p.round_id,cJobId:p.c_job_id,operationToken:p.raw_operation_token,leaseToken:p.raw_lease_token,
+    pauseDigest:p.raw_pause_digest,prepareToken:p.ledger_prepare_token,dispatchToken:p.ledger_dispatch_token,
+    requestDigest:p.ledger_request_digest,grantDigest:p.raw_proof_grant_digest,externalFenceDigest:p.raw_proof_fence},p);
+}
+
+export async function loadReleaseCRawProofPause(db:D1Database,book:string,p:Scope) {
+  const parent=await db.prepare(`SELECT a.* FROM serial_pilot_release_c_raw_pause_attached a WHERE a.spreadsheet_id=? AND a.round_id=?
+    AND a.c_job_id=? AND a.raw_pause_digest=? AND a.raw_operation_token=? AND a.raw_lease_token=?
+    AND a.raw_receipt_digest=? AND a.c_source_revision=? AND a.c_source_digest=? AND a.raw_pause_stamp=? AND a.preimage_digest=?
+    AND ${integrity}`).bind(book,p.round_id,p.c_job_id,p.raw_pause_digest,p.raw_operation_token,p.raw_lease_token,
+      p.raw_receipt_digest,p.c_source_revision,p.c_source_digest,p.raw_pause_stamp,p.preimage_digest).first<ReleaseCRawPauseEvidence>();
+  return parent&&await verifyReleaseCRawPauseEvidence(book,{roundId:p.round_id,cJobId:p.c_job_id,rawReceiptDigest:p.raw_receipt_digest,
+    operationToken:p.raw_operation_token,leaseToken:p.raw_lease_token,grantDigest:parent.raw_pause_observer_grant_digest,
+    externalFenceDigest:parent.raw_pause_observer_fence},parent)?parent:null;
+}
+
+/** Prove the same C DAILY and RAW request against one late grouped read under the caller's physical notice authority. */
+export async function proveReleaseCRawPhysical(sheets:Env,job:SheetsSyncJob,p:Scope,parent:ReleaseCRawPauseEvidence,
+  source:Parameters<typeof proveReleaseCDailyPhysical>[3],target:Parameters<typeof proveReleaseCDailyPhysical>[4],
+  provider:Parameters<typeof proveReleaseCDailyPhysical>[5],notice:{status:string;stamp:string}) {
+  const {GOOGLE_SPREADSHEET_ID:book}=sheets,{stable}=provider;
+  const scope={...p,expense_id:p.c_expense_id,source_revision:p.c_source_revision,source_digest:p.c_source_digest,pause_stamp:p.raw_pause_stamp};
+  const plan=releaseRawLedgerPostimagePlan(scope,source);
+  if(plan.body!==p.request_body||await releaseCRawLedgerRequestDigest(book,p,plan.body)!==p.ledger_request_digest)return null;
+  const captured:{snapshot?:PublicationBatchSnapshot}={};
+  let observedRaw:string|undefined;
+  const record=planStableExpenseProjections(source).record;
+  const image=await proveReleaseCDailyPhysical(sheets,job,parent,source,target,provider,
+    {...notice,verifyNoticeBeforeFinalPostimage:true,retainRawSnapshot:snapshot=>{captured.snapshot=snapshot;},
+      verifyRawPostimage:{
+        report:{expenseId:job.entityKey,transactionDate:record.transactionDate,amountSatang:Number(source.expense.amount_satang),
+          wallet:record.sourceWallet,category:record.category,canonicalRawDescription:record.description.trim(),itemIds:[]},
+        verifySnapshot:snapshot=>{
+          const index=snapshot.specs.findIndex(spec=>spec.sheetId===p.raw_sheet_id),spec=snapshot.specs[index];
+          const view=snapshot.specs.findIndex(spec=>spec.sheetName==='V52_EXPENSE_RAW_ALL');
+          if(spec?.rows!==plan.rowCount||spec.columns!==26||view<0||
+            snapshot.formula[index]?.[plan.coordinates.row-1]?.[25]!==plan.payload||
+            snapshot.effective[index]?.[plan.coordinates.row-1]?.[25]!==plan.payload)return false;
+          const observed=JSON.stringify([snapshot.formula[index],snapshot.effective[index],snapshot.formula[view],snapshot.effective[view]]);
+          if(observedRaw===undefined)observedRaw=observed;
+          return observed===observedRaw;
+        },
+      }});
+  const snapshot=captured.snapshot;
+  if(!snapshot||image!==p.preimage_digest||!stable())return null;
+  const index=snapshot.specs.findIndex(spec=>spec.sheetId===p.raw_sheet_id);
+  const preimage=await verifyRawLedgerPostimage(sheets,scope,p.raw_operation_token,
+    {formula:snapshot.formula[index]!,effective:snapshot.effective[index]!},plan);
+  return preimage&&stable()?preimage:null;
+}
+
 function receipt(p:ReleaseCRawProofEvidence) {
   return {successorJobId:p.c_job_id,proofDigest:p.raw_proof_digest,verifiedAt:p.raw_proof_verified_at};
 }
@@ -119,13 +171,8 @@ export async function observeReleaseCRawProof(env:ProofEnv,job:SheetsSyncJob,sel
     const pins=[book,version,reader,...physical,...key];
     const p=await db.prepare(`SELECT a.* ${authority}`).bind(...pins).first<Scope>();
     if(!p||!stable())return reconcile;
-    const parent=await db.prepare(`SELECT a.* FROM serial_pilot_release_c_raw_pause_attached a WHERE a.spreadsheet_id=? AND a.round_id=?
-      AND a.c_job_id=? AND a.raw_pause_digest=? AND a.raw_operation_token=? AND a.raw_lease_token=?
-      AND a.raw_receipt_digest=? AND a.c_source_revision=? AND a.c_source_digest=? AND a.raw_pause_stamp=? AND a.preimage_digest=?
-      AND ${integrity}`).bind(book,...key.slice(0,5),p.raw_receipt_digest,p.c_source_revision,p.c_source_digest,
-        p.raw_pause_stamp,p.preimage_digest).first<ReleaseCRawPauseEvidence>();
-    if(!parent||!await verifyReleaseCRawPauseEvidence(book,{...request,rawReceiptDigest:parent.raw_receipt_digest,
-      grantDigest:parent.raw_pause_observer_grant_digest,externalFenceDigest:parent.raw_pause_observer_fence},parent)||!stable())return reconcile;
+    const parent=await loadReleaseCRawProofPause(db,book,p);
+    if(!parent||!stable())return reconcile;
     const target=await assertContinuousDailyActivated(sheets),raw=resolveCarrierLedgerTarget(sheets,'EXPENSE_RAW');
     if(target?.sheetId!==p.daily_sheet_id||target.sheet!==p.daily_sheet_name||p.notice_sheet_name!=='รายวัน'||
       raw.sheetId!==p.raw_sheet_id||raw.sheet!==p.raw_sheet_name||!stable())return reconcile;
@@ -136,35 +183,10 @@ export async function observeReleaseCRawProof(env:ProofEnv,job:SheetsSyncJob,sel
     const readSource=()=>readReleaseCRawProofSource(sheets,job,p.raw_operation_token,{...request,worker:version,reader});
     const source=await readSource();
     if(!source||source.revision!==p.c_source_revision||source.digest!==p.c_source_digest||!stable())return reconcile;
-    const scope={...p,expense_id:p.c_expense_id,source_revision:p.c_source_revision,source_digest:p.c_source_digest,pause_stamp:p.raw_pause_stamp};
-    const plan=releaseRawLedgerPostimagePlan(scope,source);
-    if(plan.body!==p.request_body||await releaseCRawLedgerRequestDigest(book,p,plan.body)!==request.requestDigest)return reconcile;
     const budget=new ReviewRequestBudget(34,'invocation'),oauth=await createGoogleOAuthLease(sheets,budget,60_000);
-    const captured:{snapshot?:PublicationBatchSnapshot}={};
-    let observedRaw:string|undefined;
-    const record=planStableExpenseProjections(source).record;
-    const image=await proveReleaseCDailyPhysical(sheets,job,parent,source,target,{budget,oauth,stable,readSource,authorize},
-      {status:paused,stamp:p.raw_pause_stamp,verifyNoticeBeforeFinalPostimage:true,retainRawSnapshot:snapshot=>{captured.snapshot=snapshot;},
-        verifyRawPostimage:{
-          report:{expenseId:job.entityKey,transactionDate:record.transactionDate,amountSatang:Number(source.expense.amount_satang),
-            wallet:record.sourceWallet,category:record.category,canonicalRawDescription:record.description.trim(),itemIds:[]},
-          verifySnapshot:snapshot=>{
-            const index=snapshot.specs.findIndex(spec=>spec.sheetId===p.raw_sheet_id),spec=snapshot.specs[index];
-            const view=snapshot.specs.findIndex(spec=>spec.sheetName==='V52_EXPENSE_RAW_ALL');
-            if(spec?.rows!==plan.rowCount||spec.columns!==26||view<0||
-              snapshot.formula[index]?.[plan.coordinates.row-1]?.[25]!==plan.payload||
-              snapshot.effective[index]?.[plan.coordinates.row-1]?.[25]!==plan.payload)return false;
-            const observed=JSON.stringify([snapshot.formula[index],snapshot.effective[index],snapshot.formula[view],snapshot.effective[view]]);
-            if(observedRaw===undefined)observedRaw=observed;
-            return observed===observedRaw;
-          },
-        }});
-    const snapshot=captured.snapshot;
-    if(!snapshot||image!==p.preimage_digest||!stable())return reconcile;
-    const index=snapshot.specs.findIndex(spec=>spec.sheetId===p.raw_sheet_id);
-    const preimage=await verifyRawLedgerPostimage(sheets,scope,p.raw_operation_token,
-      {formula:snapshot.formula[index]!,effective:snapshot.effective[index]!},plan);
-    if(!preimage||!stable())return reconcile;
+    const preimage=await proveReleaseCRawPhysical(sheets,job,p,parent,source,target,{budget,oauth,stable,readSource,authorize},
+      {status:paused,stamp:p.raw_pause_stamp});
+    if(!preimage)return reconcile;
     const expected=await positiveDigest(book,request,p,preimage);
     oauth.tokenFor(sheets);
     if(!stable())return reconcile;

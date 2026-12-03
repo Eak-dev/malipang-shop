@@ -3387,7 +3387,8 @@ async function setupFinalProof(t,{workerd=false,detail,pausedFinal}={}) {
         if(!clean.some(entry=>entry[1]==='exp_c'))clean.push([serial,'exp_c','C',2,'SHOP_BANK','ingredients','V52_CONFIRMED']);
         throw new TypeError('synthetic committed C RAW ledger reply lost');
       }
-      const tables=closeTransport.stage==='C_RAW_PAUSE'?'serial_pilot_release_c_raw_pause':
+      const tables=closeTransport.stage==='C_RAW_READY'?'serial_pilot_release_c_raw_ready':
+        closeTransport.stage==='C_RAW_PAUSE'?'serial_pilot_release_c_raw_pause':
         closeTransport.stage==='C_READY'?'serial_pilot_release_c_daily_ready':
         closeTransport.stage==='C'?'serial_pilot_release_c_pause':'serial_pilot_release_b_final_close';
       const a=await h.read(`SELECT request_body FROM ${tables}_attempts`);
@@ -5157,5 +5158,164 @@ test('release C RAW proof holds on late carrier or DAILY drift and a revoked set
   assert.equal(reached,true);
   assert.equal(await h.read('SELECT proof_digest FROM serial_pilot_release_c_raw_proofs'),null);
   await assertCRawLedgerRetained(h,true);
+  assert.equal(h.posts(),posts);
+});
+
+test('release C RAW READY installs an independently checked release schema',t=>{
+  const h=releaseBFixture(t);
+  assert.equal(h.sqlite.prepare('SELECT verified FROM serial_pilot_release_c_raw_ready_integrity').get()?.verified,1);
+  assert.equal(h.sqlite.prepare('SELECT count(*) AS count FROM serial_pilot_release_c_raw_ready_cursor').get().count,0);
+  h.sqlite.exec(`DROP TRIGGER serial_pilot_release_c_raw_ready_result_guard;
+    CREATE TRIGGER serial_pilot_release_c_raw_ready_result_guard BEFORE INSERT ON serial_pilot_release_c_raw_ready_results
+    BEGIN SELECT 1; END;`);
+  assert.equal(h.sqlite.prepare('SELECT verified FROM serial_pilot_release_c_raw_ready_integrity').get(),undefined);
+});
+
+async function setupCRawReady(t,{detail,workerd=false,append=false,partial=false}={}){
+  const {transitionReleaseCRawReady,readReleaseCRawReady,releaseCRawReadyReaderDigest}=require('../dist/sheets/release-c-raw-ready.js');
+  const {InvocationBindingBudget}=require('../dist/sheets/invocation-binding-budget.js');
+  const h=await setupCRawProof(t,{detail,workerd,append});
+  await assertCRawVerified(h,await h.run());
+  await h.revokeProof();
+  const p=await h.read('SELECT * FROM serial_pilot_release_c_raw_proof_positive');
+  const writer='9ac44c22-2222-4222-8222-222222222222',observer='9ac44c33-2222-4222-8222-222222222222';
+  const writerGrant='bd'.repeat(32),readerGrant='be'.repeat(32),fence='db'.repeat(32);
+  const sqlNow="strftime('%Y-%m-%dT%H:%M:%fZ','now')";
+  const {stableNoticeTimestamp}=require('../dist/sheets/stable-edit-notice.js');
+  if(workerd){
+    if(stableNoticeTimestamp()===p.raw_pause_stamp)await new Promise(resolve=>setTimeout(resolve,1050-Date.now()%1000));
+  }else{
+    const at=await h.read(`SELECT ${sqlNow} AS now`),clock=new DatabaseSync(':memory:');
+    const following=new Date(Date.parse(at.now)+1000).toISOString();
+    t.after(()=>clock.close());
+    h.sql.function('strftime',{varargs:true},(...args)=>clock.prepare(
+      `SELECT strftime(${args.map(()=>'?').join(',')}) AS value`).get(...args.map(value=>value==='now'?following:value)).value);
+    const stamp=await h.read("SELECT strftime('%Y-%m-%d %H:%M:%S','now','+7 hours') AS stamp");
+    h.setFinalNoticeClock(stamp.stamp);
+  }
+  h.env.CF_VERSION_METADATA={id:writer};
+  h.env.ISSUE348_ROUND_C_RAW_READY_ENABLED='true';
+  const issue=async(mode,grant,version,attempt=null)=>h.db.prepare(`INSERT INTO serial_pilot_release_c_raw_ready_grants
+    (grant_digest,round_id,proof_digest,operation_token,lease_token,worker_version,reader_digest,external_fence_digest,
+     mode,observer_attempt_token,approved_at,expires_at)
+    VALUES(?,?,?,?,?,?,?,?,?,?,${sqlNow},strftime('%Y-%m-%dT%H:%M:%fZ','now','+3 minutes'))`)
+    .bind(grant,round,p.raw_proof_digest,p.raw_operation_token,p.raw_lease_token,version,await releaseCRawReadyReaderDigest(email,mode),
+      fence,mode,attempt).run();
+  const revokeReady=(grant=writerGrant)=>h.db.prepare(`UPDATE serial_pilot_release_c_raw_ready_grants SET revoked_at=${sqlNow} WHERE grant_digest=?`).bind(grant).run();
+  await issue('DISPATCH',writerGrant,writer);
+  h.configureClose({stage:'C_RAW_READY',partial});
+  const chooseObserver=async()=>{
+    const original=await h.read('SELECT attempt_token FROM serial_pilot_release_c_raw_ready_spent');
+    assert.ok(original);
+    await revokeReady();
+    h.env.CF_VERSION_METADATA={id:observer};
+    await issue('OBSERVE',readerGrant,observer,original.attempt_token);
+  };
+  const cJob={kind:'SHEETS_SYNC',entityType:'EXPENSE',entityKey:'exp_c',entityVersion:1,traceId:'trace-c'};
+  const selection={roundId:round,cJobId:successorJobId,rawProofDigest:p.raw_proof_digest,
+    operationToken:p.raw_operation_token,leaseToken:p.raw_lease_token,externalFenceDigest:fence};
+  const run=(mode,env=h.env)=>transitionReleaseCRawReady(env,cJob,
+    {...selection,grantDigest:mode==='DISPATCH'?writerGrant:readerGrant},mode);
+  const metered=async mode=>{
+    const budget=new InvocationBindingBudget({d1:50,queue:1});
+    const result=await run(mode,{...h.env,DB:budget.wrapD1(h.env.DB)});
+    return {result,budget:budget.snapshot()};
+  };
+  return {...h,positiveRaw:p,issue,revokeReady,chooseObserver,run,metered,writer,observer,writerGrant,readerGrant,readRawProof:h.history,
+    beforeReady:await h.state(),paceBeforeReady:await h.pacing(),
+    history:(grantDigest=writerGrant)=>readReleaseCRawReady(h.env,{...selection,grantDigest},h.env.CF_VERSION_METADATA.id)};
+}
+
+function interceptCRawReady(db,suffix,hook){
+  return {
+    prepare(sql){
+      const statement=db.prepare(sql);
+      if(!sql.startsWith(`INSERT INTO serial_pilot_release_c_raw_ready_${suffix}`))return statement;
+      return {bind(...args){
+        const target=statement.bind(...args);
+        return {first:(...fields)=>hook(()=>target.first(...fields))};
+      }};
+    },
+    batch:statements=>db.batch(statements),
+  };
+}
+
+async function assertCRawReady(h,outcome){
+  const cursor=await h.read('SELECT * FROM serial_pilot_release_c_raw_ready_cursor');
+  assert.equal(outcome.outcome,'C_RAW_READY_RECORDED');
+  assert.equal(outcome.nextStage,'DETAIL');
+  assert.equal(cursor.raw_ready_digest,outcome.readyDigest);
+  assert.equal(cursor.raw_ready_next_stage,'DETAIL');
+  assert.equal(cursor.raw_preimage_digest,h.positiveRaw.raw_preimage_digest);
+  assert.equal(cursor.raw_operation_token,h.positiveRaw.raw_operation_token);
+  assert.equal(cursor.raw_lease_token,h.positiveRaw.raw_lease_token);
+  assert.deepEqual(await h.state(),h.beforeReady);
+  assert.deepEqual(await h.pacing(),h.paceBeforeReady);
+  assert.equal((await h.read('SELECT state FROM stable_recovery_operations WHERE operation_token=?',cursor.raw_operation_token)).state,'ADMITTED');
+  assert.equal(await h.read("SELECT entity_id FROM stable_projection_writes WHERE entity_id='exp_c' AND projection='DETAIL'"),null);
+  assert.equal(h.queue.length,0);
+}
+
+test('release C RAW READY sends once and records only its exact DETAIL planning cursor',async t=>{
+  const h=await setupCRawReady(t),posts=h.posts();
+  await assert.rejects(h.issue('DISPATCH','c1'.repeat(32),h.replacement),/RAW READY grant unverified/);
+  assert.deepEqual(await h.run('DISPATCH'),{outcome:'RECONCILE'});
+  assert.equal(h.posts(),posts+1);
+  assert.deepEqual(await h.run('DISPATCH'),{outcome:'RECONCILE'});
+  assert.equal(h.posts(),posts+1);
+  await h.chooseObserver();
+  const carrier=h.raw.formula[h.positiveRaw.ledger_target_row-1],marker=carrier[25];
+  h.atFinalCNotice(()=>{carrier[25]=null;});
+  assert.deepEqual(await h.run('OBSERVE'),{outcome:'RECONCILE'});
+  carrier[25]=marker;
+  assert.equal(await h.read('SELECT round_id FROM serial_pilot_release_c_raw_ready_results'),null);
+  let lost=false;
+  h.env.DB=interceptCRawReady(h.db,'results',async apply=>{
+    assert.ok(await apply());
+    lost=true;
+    throw Error('synthetic committed RAW READY receipt lost');
+  });
+  const {result,budget}=await h.metered('OBSERVE');
+  await assertCRawReady(h,result);
+  assert.equal(lost,true);
+  await h.revokeReady(h.readerGrant);
+  h.env.CF_VERSION_METADATA={id:h.replacement};
+  h.env.ISSUE348_ROUND_READ_ENABLED='true';
+  const reads=h.reads();
+  assert.deepEqual(await h.history(),{outcome:'C_RAW_READY_HISTORY',successorJobId,readyDigest:result.readyDigest,verifiedAt:result.verifiedAt});
+  assert.deepEqual(await h.history(h.readerGrant),await h.history());
+  assert.equal((await h.readRawProof()).proofDigest,h.positiveRaw.raw_proof_digest);
+  assert.equal(h.reads(),reads);
+  assert.equal(h.posts(),posts+1);
+  t.diagnostic('C RAW READY OBSERVE D1='+budget.used.d1);
+});
+
+test('release C RAW READY holds on a partially applied physical pair',async t=>{
+  const h=await setupCRawReady(t,{partial:true}),posts=h.posts();
+  assert.deepEqual(await h.run('DISPATCH'),{outcome:'RECONCILE'});
+  assert.equal(h.posts(),posts+1);
+  await h.chooseObserver();
+  assert.deepEqual(await h.run('OBSERVE'),{outcome:'RECONCILE'});
+  assert.equal(await h.read('SELECT round_id FROM serial_pilot_release_c_raw_ready_cursor'),null);
+  assert.deepEqual(await h.state(),h.beforeReady);
+  assert.equal(h.posts(),posts+1);
+});
+
+test('release C RAW READY consumes the original spend without posting after late withdrawal',async t=>{
+  const h=await setupCRawReady(t),posts=h.posts();
+  let spent=false;
+  h.env.DB=interceptCRawReady(h.db,'spends',async apply=>{
+    const original=await apply();
+    spent=!!original;
+    await h.revokeReady();
+    return original;
+  });
+  assert.deepEqual(await h.run('DISPATCH'),{outcome:'RECONCILE'});
+  assert.equal(spent,true);
+  assert.equal(h.posts(),posts);
+  assert.ok(await h.read('SELECT round_id FROM serial_pilot_release_c_raw_ready_spends'));
+  assert.equal(await h.read('SELECT round_id FROM serial_pilot_release_c_raw_ready_results'),null);
+  assert.deepEqual(await h.state(),h.beforeReady);
+  assert.deepEqual(await h.run('DISPATCH'),{outcome:'RECONCILE'});
   assert.equal(h.posts(),posts);
 });

@@ -26,7 +26,8 @@ const ROUND_B_GRANTS_MIGRATION='0074_issue348_release_b_writer_grants.sql';
 const ROUND_B_FAILURE_FENCE_MIGRATION='0075_issue348_release_b_failure_fence.sql';
 const ROUND_B_ADOPTION_MIGRATION='0076_issue348_release_b_adoption.sql';
 const ROUND_B_DAILY_INTENT_MIGRATION='0077_issue348_release_b_daily_intent.sql';
-const RELEASE_ROUND_MIGRATIONS=[SCOPED_ROUND_MIGRATION,ROUND_OPEN_MIGRATION,ROUND_LEGACY_FENCE_MIGRATION,ROUND_RETIREMENT_MIGRATION,ROUND_B_RESERVATION_MIGRATION,ROUND_B_GRANTS_MIGRATION,ROUND_B_FAILURE_FENCE_MIGRATION,ROUND_B_ADOPTION_MIGRATION,ROUND_B_DAILY_INTENT_MIGRATION];
+const ROUND_C_PARK_MIGRATION='0078_issue348_release_c_park.sql';
+const RELEASE_ROUND_MIGRATIONS=[SCOPED_ROUND_MIGRATION,ROUND_OPEN_MIGRATION,ROUND_LEGACY_FENCE_MIGRATION,ROUND_RETIREMENT_MIGRATION,ROUND_B_RESERVATION_MIGRATION,ROUND_B_GRANTS_MIGRATION,ROUND_B_FAILURE_FENCE_MIGRATION,ROUND_B_ADOPTION_MIGRATION,ROUND_B_DAILY_INTENT_MIGRATION,ROUND_C_PARK_MIGRATION];
 const baselineNames=names.filter(n=>Number(n.slice(0,4))<=61);
 const read=n=>readFileSync(urls.get(n),'utf8');
 // Pinned from main b9c3e00 (before this change) so CI needs no git history:
@@ -184,6 +185,13 @@ test('the scoped round migrations are additive and retry-safe on existing releas
   const unchangedAdoption=adoption.filter(entry=>entry.name!==strengthenedProjection);
   assert.deepEqual(final.filter(entry=>unchangedAdoption.some(before=>before.name===entry.name)),unchangedAdoption);
   assert.equal(db.prepare('SELECT verified FROM serial_pilot_release_b_daily_integrity').get().verified,1);
+  db.exec(read(ROUND_C_PARK_MIGRATION));
+  const park=schema(db);
+  const parkExtensions=new Set(['serial_pilot_release_b_job_update','serial_pilot_release_b_epoch_update',
+    'serial_pilot_release_b_claim_delete','serial_pilot_release_b_protected_failures']);
+  const unchangedDaily=final.filter(entry=>!parkExtensions.has(entry.name));
+  assert.deepEqual(park.filter(entry=>unchangedDaily.some(before=>before.name===entry.name)),unchangedDaily);
+  assert.equal(db.prepare('SELECT verified FROM serial_pilot_release_c_park_integrity').get().verified,1);
 
   db.exec(read(SCOPED_ROUND_MIGRATION));
   db.exec(read(ROUND_OPEN_MIGRATION));
@@ -194,7 +202,8 @@ test('the scoped round migrations are additive and retry-safe on existing releas
   db.exec(read(ROUND_B_FAILURE_FENCE_MIGRATION));
   db.exec(read(ROUND_B_ADOPTION_MIGRATION));
   db.exec(read(ROUND_B_DAILY_INTENT_MIGRATION));
-  assert.deepEqual(schema(db),final);
+  db.exec(read(ROUND_C_PARK_MIGRATION));
+  assert.deepEqual(schema(db),park);
   assert.deepEqual(audit.all(),rows);
   assert.equal(db.prepare('PRAGMA integrity_check').get().integrity_check,'ok');
   assert.deepEqual(db.prepare('PRAGMA foreign_key_check').all(),[]);

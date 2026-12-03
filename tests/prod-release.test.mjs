@@ -881,7 +881,10 @@ test('release workflow is manual-only, main-only, gated, pinned and scopes the t
   for(const step of steps){
     const usesToken=/CLOUDFLARE_API_TOKEN/.test(step),runsScript=/node scripts\/prod-release\.mjs/.test(step);
     assert.equal(usesToken,runsScript,step.split('\n')[0]);
-    if(/MALIPANG_ADMIN_TOKEN/.test(step))assert.ok(runsScript);
+    if(/MALIPANG_ADMIN_TOKEN/.test(step)&&!runsScript){
+      assert.match(step,/^name: Verify live Payroll attendance report\n\s+if: inputs\.operation == 'deploy' && inputs\.verify_payroll_attendance_report\n/);
+      assert.match(step,/node scripts\/verify-prod-payroll-attendance-report\.mjs "\$RUNNER_TEMP\/production-release-proof\.txt"/);
+    }
     if(/run: .*\|/.test(step))assert.match(step,/shell: bash/);
   }
   // No wrangler call outside the script, so every write goes through its checks.
@@ -893,7 +896,7 @@ test('release workflow is manual-only, main-only, gated, pinned and scopes the t
    'historical_bridge_owner_and_fence','serial_held_raw_recovery_sha256','serial_held_raw_owner_and_fence',
    'pre_cutover_undo_recovery_sha256','pre_cutover_undo_owner_and_fence',
    'historical_expense_recovery_sha256','historical_expense_owner_and_fence',
-   'expected_worker_version_sha256','backup_run_id']);
+   'expected_worker_version_sha256','backup_run_id','verify_payroll_attendance_report']);
   assert.match(wf,/permissions:\n {2}contents: read\n {2}actions: read/);
   assert.match(wf,/name: Verify current main for historical activation\n\s+if: inputs\.historical_daily_settlement \|\| inputs\.historical_daily_pilot \|\| inputs\.historical_daily_serial_bridge \|\| inputs\.serial_held_raw_recovery_sha256 != ''[\s\S]+git ls-remote origin refs\/heads\/main/);
   assert.match(wf,/MALIPANG_HISTORICAL_DAILY_PROBE: \$\{\{ \(inputs\.historical_daily_probe \|\| inputs\.historical_daily_settlement \|\| inputs\.historical_daily_pilot \|\| inputs\.historical_daily_serial_bridge\) && secrets\.MALIPANG_HISTORICAL_DAILY_PROBE \|\| '' \}\}/);

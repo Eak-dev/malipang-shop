@@ -4955,8 +4955,12 @@ test('release C RAW ledger persists one exact business send across a lost provid
   assert.deepEqual(await h.history(),{outcome:'C_RAW_LEDGER_HISTORY',requestDigest:d.ledger_request_digest,evidence:'DISPATCH_RECORDED'});
   assert.equal((await h.readRawPause()).outcome,'C_RAW_PAUSE_HISTORY');
   assert.equal(h.posts(),posts+1);
+  // Independent guards can reject the same unauthorized transition in either order.
   await assert.rejects(h.db.prepare("UPDATE stable_projection_writes SET state='VERIFIED' WHERE rowid=?")
-    .bind(d.ledger_journal_rowid).run(),/RAW journal retained/);
+    .bind(d.ledger_journal_rowid).run(),/release C (RAW journal retained|projection journal fenced)/);
+  const retained=await h.db.prepare('SELECT state FROM stable_projection_writes WHERE rowid=?')
+    .bind(d.ledger_journal_rowid).first();
+  assert.equal(retained?.state,'IN_FLIGHT');
   t.diagnostic('release C RAW ledger race D1 '+pair.map(entry=>entry.budget.used.d1).join('/'));
 });
 

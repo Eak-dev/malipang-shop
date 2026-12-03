@@ -1,0 +1,1364 @@
+-- Verify the original ordered successor C DETAIL row without acquiring send authority.
+CREATE TABLE IF NOT EXISTS serial_pilot_release_c_detail_proof_grants (
+  grant_digest TEXT PRIMARY KEY CHECK(length(grant_digest)=64 AND grant_digest NOT GLOB '*[^a-f0-9]*'),
+  round_id TEXT NOT NULL REFERENCES serial_pilot_release_c_detail_plans(round_id),
+  operation_token TEXT NOT NULL REFERENCES serial_pilot_release_c_detail_ledger_spends(operation_token),
+  lease_token TEXT NOT NULL REFERENCES serial_pilot_release_c_detail_plans(lease_token),
+  stage_index INTEGER NOT NULL CHECK(stage_index=1),
+  item_id TEXT NOT NULL CHECK(length(item_id) BETWEEN 6 AND 133 AND substr(item_id,1,5)='item_' AND substr(item_id,6) NOT GLOB '*[^A-Za-z0-9_-]*'),
+  receipt_digest TEXT NOT NULL REFERENCES serial_pilot_release_c_detail_plans(receipt_digest),
+  plan_digest TEXT NOT NULL REFERENCES serial_pilot_release_c_detail_plans(plan_digest),
+  pause_digest TEXT NOT NULL REFERENCES serial_pilot_release_c_detail_pause_results(pause_digest),
+  prepare_token TEXT NOT NULL REFERENCES serial_pilot_release_c_detail_ledger_preparations(prepare_token),
+  dispatch_token TEXT NOT NULL REFERENCES serial_pilot_release_c_detail_ledger_spends(dispatch_token),
+  request_digest TEXT NOT NULL CHECK(length(request_digest)=64 AND request_digest NOT GLOB '*[^a-f0-9]*'),
+  worker_version TEXT NOT NULL CHECK(length(worker_version)=36),
+  reader_digest TEXT NOT NULL CHECK(length(reader_digest)=64 AND reader_digest NOT GLOB '*[^a-f0-9]*'),
+  external_fence_digest TEXT NOT NULL CHECK(length(external_fence_digest)=64 AND external_fence_digest NOT GLOB '*[^a-f0-9]*'),
+  approved_at TEXT NOT NULL CHECK(strftime('%Y-%m-%dT%H:%M:%fZ',approved_at) IS approved_at),
+  expires_at TEXT NOT NULL CHECK(strftime('%Y-%m-%dT%H:%M:%fZ',expires_at) IS expires_at AND expires_at>approved_at
+    AND unixepoch(expires_at)-unixepoch(approved_at)<=900),
+  revoked_at TEXT CHECK(revoked_at IS NULL OR (strftime('%Y-%m-%dT%H:%M:%fZ',revoked_at) IS revoked_at AND revoked_at>=approved_at))
+) STRICT;
+
+CREATE TABLE IF NOT EXISTS serial_pilot_release_c_detail_proofs (
+  operation_token TEXT PRIMARY KEY REFERENCES serial_pilot_release_c_detail_ledger_spends(operation_token),
+  grant_digest TEXT NOT NULL UNIQUE REFERENCES serial_pilot_release_c_detail_proof_grants(grant_digest),
+  prepare_token TEXT NOT NULL UNIQUE REFERENCES serial_pilot_release_c_detail_ledger_preparations(prepare_token),
+  dispatch_token TEXT NOT NULL UNIQUE REFERENCES serial_pilot_release_c_detail_ledger_spends(dispatch_token),
+  request_digest TEXT NOT NULL CHECK(length(request_digest)=64 AND request_digest NOT GLOB '*[^a-f0-9]*'),
+  journal_rowid INTEGER NOT NULL UNIQUE CHECK(journal_rowid>0),
+  preimage_digest TEXT NOT NULL CHECK(length(preimage_digest)=64 AND preimage_digest NOT GLOB '*[^a-f0-9]*'),
+  proof_digest TEXT NOT NULL UNIQUE CHECK(length(proof_digest)=64 AND proof_digest NOT GLOB '*[^a-f0-9]*'),
+  verified_at TEXT NOT NULL CHECK(strftime('%Y-%m-%dT%H:%M:%fZ',verified_at) IS verified_at)
+) STRICT;
+
+CREATE VIEW IF NOT EXISTS serial_pilot_release_c_detail_proof_scope AS
+SELECT p.*,d.entity_id AS ledger_entity_id,d.reservation_marker AS ledger_reservation_marker,d.marker AS ledger_marker,
+  d.target_row AS ledger_target_row,d.before_rows AS ledger_before_rows,d.write_mode AS ledger_write_mode,d.before_digest AS ledger_before_digest,
+  d.grid_digest,d.payload_digest AS ledger_payload_digest,d.request_body,d.request_digest AS ledger_request_digest,
+  d.ledger_journal_rowid,d.ledger_marker_rowid,d.ledger_evidence_rowid,d.ledger_state,d.prepared_at AS ledger_prepared_at,
+  s.dispatch_token AS ledger_dispatch_token,s.started_at AS ledger_started_at,
+  CASE WHEN w.revoked_at IS NOT NULL AND w.revoked_at<w.expires_at THEN w.revoked_at ELSE w.expires_at END AS ledger_writer_closed_at
+FROM serial_pilot_release_c_detail_ledger_scope p
+JOIN serial_pilot_release_c_detail_ledger_prepared_rows d ON d.operation_token=p.operation_token AND d.prepare_token=p.ledger_prepare_token
+  AND d.grant_digest=p.prepared_grant_digest AND d.ledger_state='IN_FLIGHT'
+JOIN serial_pilot_release_c_detail_ledger_spends s ON s.operation_token=d.operation_token AND s.prepare_token=d.prepare_token
+  AND s.request_digest=d.request_digest AND s.started_at>=d.prepared_at
+JOIN serial_pilot_release_c_detail_ledger_grants w ON w.grant_digest=d.grant_digest AND w.operation_token=d.operation_token
+  AND w.round_id=p.round_id AND w.receipt_digest=p.receipt_digest AND w.plan_digest=p.plan_digest AND w.pause_digest=p.detail_pause_digest
+  AND w.lease_token=p.lease_token AND w.stage_index=p.stage_index AND w.item_id=p.first_item_id
+  AND p.detail_pause_verified_at<=w.approved_at AND w.approved_at<=d.prepared_at AND s.started_at<w.expires_at AND w.expires_at<=p.lease_until
+  AND (w.revoked_at IS NULL OR s.started_at<=w.revoked_at)
+WHERE NOT EXISTS(SELECT 1 FROM serial_pilot_release_c_detail_proofs x WHERE x.operation_token=p.operation_token)
+  AND NOT EXISTS(SELECT 1 FROM stable_expense_projection_preimages f WHERE f.spreadsheet_id=p.spreadsheet_id
+    AND f.entity_type='EXPENSE' AND f.entity_id=d.entity_id AND f.projection='DETAIL');
+
+CREATE VIEW IF NOT EXISTS serial_pilot_release_c_detail_proof_authority AS
+SELECT p.*,g.grant_digest AS detail_proof_grant_digest,g.worker_version AS detail_proof_worker,
+  g.reader_digest AS detail_proof_reader,g.external_fence_digest AS detail_proof_fence
+FROM serial_pilot_release_c_detail_proof_scope p
+JOIN serial_pilot_release_c_detail_proof_grants g ON g.operation_token=p.operation_token AND g.round_id=p.round_id
+  AND g.lease_token=p.lease_token AND g.stage_index=p.stage_index AND g.item_id=p.first_item_id
+  AND g.receipt_digest=p.receipt_digest AND g.plan_digest=p.plan_digest AND g.pause_digest=p.detail_pause_digest
+  AND g.prepare_token=p.ledger_prepare_token AND g.dispatch_token=p.ledger_dispatch_token AND g.request_digest=p.ledger_request_digest
+  AND g.approved_at>=p.ledger_started_at AND g.approved_at>=p.ledger_writer_closed_at
+WHERE g.revoked_at IS NULL AND g.approved_at<=strftime('%Y-%m-%dT%H:%M:%fZ','now') AND g.expires_at>strftime('%Y-%m-%dT%H:%M:%fZ','now');
+
+CREATE VIEW IF NOT EXISTS serial_pilot_release_c_detail_proof_positive AS
+SELECT p.*,r.preimage_digest AS detail_preimage_digest,r.proof_digest AS detail_proof_digest,r.verified_at AS detail_proof_verified_at,
+  g.grant_digest AS detail_proof_grant_digest,g.worker_version AS detail_proof_worker,
+  g.reader_digest AS detail_proof_reader,g.external_fence_digest AS detail_proof_fence
+FROM serial_pilot_release_c_detail_ledger_spent p
+JOIN serial_pilot_release_c_detail_proofs r ON r.operation_token=p.operation_token AND r.prepare_token=p.ledger_prepare_token
+  AND r.dispatch_token=p.ledger_dispatch_token AND r.request_digest=p.ledger_request_digest
+  AND r.journal_rowid=p.ledger_journal_rowid AND r.verified_at=p.ledger_journal_updated_at AND p.ledger_state='VERIFIED'
+JOIN serial_pilot_release_c_detail_proof_grants g ON g.grant_digest=r.grant_digest AND g.operation_token=p.operation_token AND g.round_id=p.round_id
+  AND g.lease_token=p.lease_token AND g.stage_index=p.stage_index AND g.item_id=p.first_item_id
+  AND g.receipt_digest=p.receipt_digest AND g.plan_digest=p.plan_digest AND g.pause_digest=p.detail_pause_digest
+  AND g.prepare_token=p.ledger_prepare_token AND g.dispatch_token=p.ledger_dispatch_token AND g.request_digest=p.ledger_request_digest
+  AND g.approved_at>=p.ledger_started_at
+  AND g.approved_at>=CASE WHEN p.ledger_grant_revoked_at IS NOT NULL AND p.ledger_grant_revoked_at<p.ledger_grant_expires_at
+    THEN p.ledger_grant_revoked_at ELSE p.ledger_grant_expires_at END
+  AND g.approved_at<=r.verified_at AND r.verified_at<g.expires_at AND (g.revoked_at IS NULL OR r.verified_at<=g.revoked_at)
+JOIN stable_expense_projection_preimages i ON i.spreadsheet_id=p.spreadsheet_id AND i.entity_type='EXPENSE'
+  AND i.entity_id=p.ledger_entity_id AND i.projection='DETAIL' AND i.sheet_id=p.detail_sheet_id AND i.sheet_name=p.detail_sheet_name
+  AND i.source_version=1 AND i.source_digest=p.c_source_digest AND i.preimage_width=26 AND i.preimage_digest=r.preimage_digest AND i.created_at=r.verified_at;
+
+CREATE TRIGGER IF NOT EXISTS serial_pilot_release_c_detail_proof_grant_guard
+BEFORE INSERT ON serial_pilot_release_c_detail_proof_grants
+WHEN NEW.revoked_at IS NOT NULL OR NEW.approved_at>strftime('%Y-%m-%dT%H:%M:%fZ','now')
+ OR NEW.expires_at<=strftime('%Y-%m-%dT%H:%M:%fZ','now')
+ OR EXISTS(SELECT 1 FROM serial_pilot_release_c_detail_proof_grants g WHERE g.rowid=NEW.rowid OR g.grant_digest=NEW.grant_digest
+   OR (g.operation_token=NEW.operation_token AND g.revoked_at IS NULL AND g.expires_at>strftime('%Y-%m-%dT%H:%M:%fZ','now')))
+ OR NOT EXISTS(SELECT 1 FROM serial_pilot_release_c_detail_proof_integrity)
+ OR NOT EXISTS(
+   WITH live AS MATERIALIZED (SELECT * FROM serial_pilot_release_c_detail_proof_scope WHERE operation_token=NEW.operation_token)
+   SELECT 1 FROM live p WHERE p.round_id=NEW.round_id AND p.lease_token=NEW.lease_token AND p.stage_index=NEW.stage_index
+     AND p.first_item_id=NEW.item_id AND p.receipt_digest=NEW.receipt_digest AND p.plan_digest=NEW.plan_digest
+     AND p.detail_pause_digest=NEW.pause_digest AND p.ledger_prepare_token=NEW.prepare_token AND p.ledger_dispatch_token=NEW.dispatch_token
+     AND p.ledger_request_digest=NEW.request_digest AND p.ledger_started_at<=NEW.approved_at AND p.ledger_writer_closed_at<=NEW.approved_at)
+BEGIN SELECT RAISE(ABORT,'release C DETAIL proof grant unverified'); END;
+
+CREATE TRIGGER IF NOT EXISTS serial_pilot_release_c_detail_proof_grant_update
+BEFORE UPDATE ON serial_pilot_release_c_detail_proof_grants
+WHEN OLD.rowid<>NEW.rowid OR OLD.grant_digest<>NEW.grant_digest OR OLD.round_id<>NEW.round_id OR OLD.operation_token<>NEW.operation_token
+ OR OLD.lease_token<>NEW.lease_token OR OLD.stage_index<>NEW.stage_index OR OLD.item_id<>NEW.item_id
+ OR OLD.receipt_digest<>NEW.receipt_digest OR OLD.plan_digest<>NEW.plan_digest OR OLD.pause_digest<>NEW.pause_digest
+ OR OLD.prepare_token<>NEW.prepare_token OR OLD.dispatch_token<>NEW.dispatch_token OR OLD.request_digest<>NEW.request_digest
+ OR OLD.worker_version<>NEW.worker_version OR OLD.reader_digest<>NEW.reader_digest OR OLD.external_fence_digest<>NEW.external_fence_digest
+ OR OLD.approved_at<>NEW.approved_at OR OLD.expires_at<>NEW.expires_at OR OLD.revoked_at IS NOT NULL
+ OR NEW.revoked_at IS NULL OR NEW.revoked_at<>strftime('%Y-%m-%dT%H:%M:%fZ','now')
+BEGIN SELECT RAISE(ABORT,'release C DETAIL proof grant retained'); END;
+
+CREATE TRIGGER IF NOT EXISTS serial_pilot_release_c_detail_proof_grant_no_delete
+BEFORE DELETE ON serial_pilot_release_c_detail_proof_grants
+BEGIN SELECT RAISE(ABORT,'release C DETAIL proof grant retained'); END;
+
+CREATE TRIGGER IF NOT EXISTS serial_pilot_release_c_detail_proof_guard
+BEFORE INSERT ON serial_pilot_release_c_detail_proofs
+WHEN NEW.verified_at<>strftime('%Y-%m-%dT%H:%M:%fZ','now')
+ OR EXISTS(SELECT 1 FROM serial_pilot_release_c_detail_proofs r WHERE r.rowid=NEW.rowid OR r.operation_token=NEW.operation_token
+   OR r.grant_digest=NEW.grant_digest OR r.prepare_token=NEW.prepare_token OR r.dispatch_token=NEW.dispatch_token
+   OR r.journal_rowid=NEW.journal_rowid OR r.proof_digest=NEW.proof_digest)
+ OR NOT EXISTS(SELECT 1 FROM serial_pilot_release_c_detail_proof_integrity)
+ OR NOT EXISTS(
+   WITH live AS MATERIALIZED (SELECT operation_token,detail_proof_grant_digest,ledger_prepare_token,ledger_dispatch_token,
+     ledger_request_digest,ledger_journal_rowid FROM serial_pilot_release_c_detail_proof_authority WHERE operation_token=NEW.operation_token)
+   SELECT 1 FROM live p WHERE p.detail_proof_grant_digest=NEW.grant_digest AND p.ledger_prepare_token=NEW.prepare_token
+     AND p.ledger_dispatch_token=NEW.dispatch_token AND p.ledger_request_digest=NEW.request_digest AND p.ledger_journal_rowid=NEW.journal_rowid)
+BEGIN SELECT RAISE(ABORT,'release C DETAIL proof unverified'); END;
+
+CREATE TRIGGER IF NOT EXISTS serial_pilot_release_c_detail_proof_apply
+AFTER INSERT ON serial_pilot_release_c_detail_proofs
+BEGIN
+  UPDATE stable_projection_writes SET state='VERIFIED',updated_at=NEW.verified_at
+    FROM serial_pilot_release_c_detail_ledger_preparations d WHERE d.operation_token=NEW.operation_token AND d.prepare_token=NEW.prepare_token
+      AND stable_projection_writes.rowid=NEW.journal_rowid AND stable_projection_writes.spreadsheet_id=d.spreadsheet_id
+      AND stable_projection_writes.entity_type='EXPENSE' AND stable_projection_writes.entity_id=d.entity_id
+      AND stable_projection_writes.projection='DETAIL' AND stable_projection_writes.sheet_id=d.detail_sheet_id
+      AND stable_projection_writes.sheet_name=d.detail_sheet_name AND stable_projection_writes.source_version=1
+      AND stable_projection_writes.source_digest=d.c_source_digest AND stable_projection_writes.operation_token=d.operation_token
+      AND stable_projection_writes.state='IN_FLIGHT' AND stable_projection_writes.updated_at=d.prepared_at;
+  SELECT CASE WHEN changes()<>1 THEN RAISE(ABORT,'release C DETAIL journal proof unapplied') END;
+  INSERT INTO stable_expense_projection_preimages(spreadsheet_id,entity_type,entity_id,projection,sheet_id,sheet_name,source_version,
+    source_digest,preimage_width,preimage_digest,created_at)
+    SELECT d.spreadsheet_id,'EXPENSE',d.entity_id,'DETAIL',d.detail_sheet_id,d.detail_sheet_name,1,d.c_source_digest,26,
+      NEW.preimage_digest,NEW.verified_at FROM serial_pilot_release_c_detail_ledger_preparations d
+      WHERE d.operation_token=NEW.operation_token AND d.prepare_token=NEW.prepare_token;
+  SELECT CASE WHEN changes()<>1 THEN RAISE(ABORT,'release C DETAIL preimage proof unapplied') END;
+END;
+
+CREATE TRIGGER IF NOT EXISTS serial_pilot_release_c_detail_proof_no_update
+BEFORE UPDATE ON serial_pilot_release_c_detail_proofs
+BEGIN SELECT RAISE(ABORT,'release C DETAIL proof immutable'); END;
+
+CREATE TRIGGER IF NOT EXISTS serial_pilot_release_c_detail_proof_no_delete
+BEFORE DELETE ON serial_pilot_release_c_detail_proofs
+BEGIN SELECT RAISE(ABORT,'release C DETAIL proof immutable'); END;
+
+CREATE TRIGGER IF NOT EXISTS serial_pilot_release_c_detail_proof_preimage_fence
+BEFORE INSERT ON stable_expense_projection_preimages
+WHEN EXISTS(SELECT 1 FROM serial_pilot_release_c_detail_ledger_preparations d
+  WHERE (NEW.spreadsheet_id=d.spreadsheet_id AND NEW.entity_type='EXPENSE' AND NEW.entity_id=d.entity_id AND NEW.projection='DETAIL')
+    OR EXISTS(SELECT 1 FROM stable_expense_projection_preimages i WHERE i.rowid=NEW.rowid AND i.spreadsheet_id=d.spreadsheet_id
+      AND i.entity_type='EXPENSE' AND i.entity_id=d.entity_id AND i.projection='DETAIL'))
+ AND NOT EXISTS(SELECT 1 FROM serial_pilot_release_c_detail_proofs r
+   JOIN serial_pilot_release_c_detail_ledger_preparations d ON d.operation_token=r.operation_token AND d.prepare_token=r.prepare_token
+   JOIN stable_projection_writes j ON j.rowid=r.journal_rowid AND j.state='VERIFIED' AND j.updated_at=r.verified_at
+   WHERE NEW.spreadsheet_id=d.spreadsheet_id AND NEW.entity_type='EXPENSE' AND NEW.entity_id=d.entity_id AND NEW.projection='DETAIL'
+     AND NEW.sheet_id=d.detail_sheet_id AND NEW.sheet_name=d.detail_sheet_name AND NEW.source_version=1 AND NEW.source_digest=d.c_source_digest
+     AND NEW.preimage_width=26 AND NEW.preimage_digest=r.preimage_digest AND NEW.created_at=r.verified_at)
+BEGIN SELECT RAISE(ABORT,'release C DETAIL preimage fenced'); END;
+
+DROP TRIGGER IF EXISTS serial_pilot_release_c_daily_projection_update;
+CREATE TRIGGER serial_pilot_release_c_daily_projection_update
+BEFORE UPDATE ON stable_projection_writes
+WHEN EXISTS(SELECT 1 FROM serial_pilot_release_c_after_b_reservations a
+  WHERE a.c_claim_token IN (OLD.operation_token,NEW.operation_token)
+    OR (OLD.entity_type='EXPENSE' AND (OLD.entity_id=a.c_expense_id OR substr(OLD.entity_id,1,length(a.c_expense_id)+1)=a.c_expense_id||'|'))
+    OR (NEW.entity_type='EXPENSE' AND (NEW.entity_id=a.c_expense_id OR substr(NEW.entity_id,1,length(a.c_expense_id)+1)=a.c_expense_id||'|')))
+ AND NOT (NEW.rowid=OLD.rowid AND OLD.entity_type='EXPENSE' AND OLD.projection='DAILY' AND OLD.source_version=1
+   AND OLD.state='IN_FLIGHT' AND NEW.state='VERIFIED'
+   AND EXISTS(SELECT 1 FROM serial_pilot_release_c_daily_proofs q
+     JOIN serial_pilot_release_c_daily_dispatches s ON s.round_id=q.round_id AND s.dispatch_token=q.dispatch_token AND s.request_digest=q.request_digest
+     JOIN serial_pilot_release_c_daily_preparations d ON d.round_id=s.round_id AND d.prepare_token=s.prepare_token
+       AND d.request_digest=s.request_digest AND d.prepared_at=OLD.updated_at AND d.c_source_digest=OLD.source_digest
+     JOIN serial_pilot_release_c_after_b_reservations a ON a.round_id=d.round_id AND a.c_claim_token=d.c_claim_token
+     JOIN serial_pilot_release_b_reservations b ON b.round_id=a.round_id AND b.spreadsheet_id=OLD.spreadsheet_id
+       AND b.daily_sheet_id=OLD.sheet_id
+     WHERE q.journal_rowid=OLD.rowid AND q.verified_at=NEW.updated_at
+       AND a.c_expense_id=OLD.entity_id AND a.c_claim_token=OLD.operation_token
+       AND NOT EXISTS(SELECT 1 FROM stable_expense_projection_preimages i WHERE i.spreadsheet_id=OLD.spreadsheet_id
+         AND i.entity_type=OLD.entity_type AND i.entity_id=OLD.entity_id AND i.projection=OLD.projection)))
+ AND NOT (NEW.rowid=OLD.rowid AND NEW.spreadsheet_id=OLD.spreadsheet_id AND NEW.entity_type=OLD.entity_type
+   AND NEW.entity_id=OLD.entity_id AND NEW.projection=OLD.projection AND NEW.sheet_id=OLD.sheet_id AND NEW.sheet_name=OLD.sheet_name
+   AND NEW.source_version=OLD.source_version AND NEW.source_digest=OLD.source_digest AND NEW.operation_token=OLD.operation_token
+   AND OLD.state='IN_FLIGHT' AND NEW.state='VERIFIED'
+   AND EXISTS(SELECT 1 FROM serial_pilot_release_c_raw_proofs r
+     JOIN serial_pilot_release_c_raw_ledger_preparations d ON d.round_id=r.round_id AND d.prepare_token=r.prepare_token
+     JOIN serial_pilot_release_c_raw_ledger_spends s ON s.round_id=r.round_id AND s.prepare_token=r.prepare_token
+       AND s.dispatch_token=r.dispatch_token AND s.request_digest=r.request_digest
+     WHERE r.journal_rowid=OLD.rowid AND d.spreadsheet_id=OLD.spreadsheet_id AND OLD.entity_type='EXPENSE'
+       AND OLD.entity_id=d.c_expense_id AND OLD.projection='EXPENSE_RAW' AND OLD.sheet_id=d.raw_sheet_id AND OLD.sheet_name=d.raw_sheet_name
+       AND OLD.source_version=1 AND OLD.source_digest=d.c_source_digest AND OLD.operation_token=d.raw_operation_token
+       AND OLD.updated_at=d.prepared_at AND NEW.updated_at=r.verified_at))
+ AND NOT (NEW.rowid=OLD.rowid AND NEW.spreadsheet_id=OLD.spreadsheet_id AND NEW.entity_type=OLD.entity_type
+   AND NEW.entity_id=OLD.entity_id AND NEW.projection=OLD.projection AND NEW.sheet_id=OLD.sheet_id AND NEW.sheet_name=OLD.sheet_name
+   AND NEW.source_version=OLD.source_version AND NEW.source_digest=OLD.source_digest AND NEW.operation_token=OLD.operation_token
+   AND OLD.state='IN_FLIGHT' AND NEW.state='VERIFIED'
+   AND EXISTS(SELECT 1 FROM serial_pilot_release_c_detail_proofs r
+     JOIN serial_pilot_release_c_detail_ledger_preparations d ON d.operation_token=r.operation_token AND d.prepare_token=r.prepare_token
+     JOIN serial_pilot_release_c_detail_ledger_spends s ON s.operation_token=d.operation_token AND s.prepare_token=d.prepare_token
+       AND s.dispatch_token=r.dispatch_token AND s.request_digest=r.request_digest
+     WHERE r.journal_rowid=OLD.rowid AND d.spreadsheet_id=OLD.spreadsheet_id AND OLD.entity_type='EXPENSE'
+       AND OLD.entity_id=d.entity_id AND OLD.projection='DETAIL' AND OLD.sheet_id=d.detail_sheet_id AND OLD.sheet_name=d.detail_sheet_name
+       AND OLD.source_version=1 AND OLD.source_digest=d.c_source_digest AND OLD.operation_token=d.operation_token
+       AND OLD.updated_at=d.prepared_at AND NEW.updated_at=r.verified_at))
+BEGIN SELECT RAISE(ABORT,'release C projection journal fenced'); END;
+
+DROP VIEW IF EXISTS serial_pilot_release_c_daily_catalogue;
+CREATE VIEW serial_pilot_release_c_daily_catalogue AS
+WITH expected(kind,name,subject,ddl) AS (VALUES
+ ('table','serial_pilot_release_c_daily_grants','serial_pilot_release_c_daily_grants',
+  'CREATE TABLE serial_pilot_release_c_daily_grants (
+  grant_digest TEXT PRIMARY KEY CHECK(length(grant_digest)=64 AND grant_digest NOT GLOB ''*[^a-f0-9]*''),
+  round_id TEXT NOT NULL REFERENCES serial_pilot_release_c_after_b_adoptions(round_id),
+  adoption_digest TEXT NOT NULL REFERENCES serial_pilot_release_c_after_b_adoptions(adoption_digest),
+  lease_token TEXT NOT NULL REFERENCES serial_pilot_release_c_after_b_adoptions(lease_token),
+  c_claim_token TEXT NOT NULL REFERENCES serial_pilot_release_c_after_b_adoptions(c_claim_token),
+  c_source_revision INTEGER NOT NULL,
+  c_source_digest TEXT NOT NULL CHECK(length(c_source_digest)=64 AND c_source_digest NOT GLOB ''*[^a-f0-9]*''),
+  worker_version TEXT NOT NULL CHECK(length(worker_version)=36),
+  writer_digest TEXT NOT NULL CHECK(length(writer_digest)=64 AND writer_digest NOT GLOB ''*[^a-f0-9]*''),
+  external_fence_digest TEXT NOT NULL CHECK(length(external_fence_digest)=64 AND external_fence_digest NOT GLOB ''*[^a-f0-9]*''),
+  approved_at TEXT NOT NULL CHECK(strftime(''%Y-%m-%dT%H:%M:%fZ'',approved_at) IS approved_at),
+  expires_at TEXT NOT NULL CHECK(strftime(''%Y-%m-%dT%H:%M:%fZ'',expires_at) IS expires_at AND expires_at>approved_at
+    AND unixepoch(expires_at)-unixepoch(approved_at)<=900),
+  revoked_at TEXT CHECK(revoked_at IS NULL OR (strftime(''%Y-%m-%dT%H:%M:%fZ'',revoked_at) IS revoked_at AND revoked_at>=approved_at))
+) STRICT'),
+ ('table','serial_pilot_release_c_daily_preparations','serial_pilot_release_c_daily_preparations',
+  'CREATE TABLE serial_pilot_release_c_daily_preparations (
+  round_id TEXT PRIMARY KEY REFERENCES serial_pilot_release_c_after_b_adoptions(round_id),
+  grant_digest TEXT NOT NULL UNIQUE REFERENCES serial_pilot_release_c_daily_grants(grant_digest),
+  prepare_token TEXT NOT NULL UNIQUE CHECK(length(prepare_token)=36),
+  adoption_digest TEXT NOT NULL UNIQUE REFERENCES serial_pilot_release_c_after_b_adoptions(adoption_digest),
+  lease_token TEXT NOT NULL UNIQUE REFERENCES serial_pilot_release_c_after_b_adoptions(lease_token),
+  c_claim_token TEXT NOT NULL UNIQUE REFERENCES serial_pilot_release_c_after_b_adoptions(c_claim_token),
+  c_source_revision INTEGER NOT NULL,
+  c_source_digest TEXT NOT NULL CHECK(length(c_source_digest)=64 AND c_source_digest NOT GLOB ''*[^a-f0-9]*''),
+  marker TEXT NOT NULL UNIQUE CHECK(length(marker)=39 AND substr(marker,1,7)=''INSERT_'' AND substr(marker,8) NOT GLOB ''*[^a-f0-9]*''),
+  target_row INTEGER NOT NULL CHECK(target_row>=5 AND target_row<=before_rows),
+  before_rows INTEGER NOT NULL CHECK(before_rows>=5 AND before_rows<5000),
+  before_columns INTEGER NOT NULL CHECK(before_columns BETWEEN 29 AND 100),
+  blank_tail INTEGER NOT NULL CHECK(blank_tail IN (0,1)),
+  before_digest TEXT NOT NULL CHECK(length(before_digest)=64 AND before_digest NOT GLOB ''*[^a-f0-9]*''),
+  payload_digest TEXT NOT NULL CHECK(length(payload_digest)=64 AND payload_digest NOT GLOB ''*[^a-f0-9]*''),
+  request_body TEXT NOT NULL CHECK(length(request_body)<=25000 AND json_valid(request_body)
+    AND json_type(request_body,''$.requests'') IS ''array'' AND json_array_length(request_body,''$.requests'')=2+blank_tail),
+  request_digest TEXT NOT NULL CHECK(length(request_digest)=64 AND request_digest NOT GLOB ''*[^a-f0-9]*''),
+  prepared_at TEXT NOT NULL CHECK(strftime(''%Y-%m-%dT%H:%M:%fZ'',prepared_at) IS prepared_at)
+) STRICT'),
+ ('table','serial_pilot_release_c_daily_dispatches','serial_pilot_release_c_daily_dispatches',
+  'CREATE TABLE serial_pilot_release_c_daily_dispatches (
+  round_id TEXT PRIMARY KEY REFERENCES serial_pilot_release_c_daily_preparations(round_id),
+  prepare_token TEXT NOT NULL UNIQUE REFERENCES serial_pilot_release_c_daily_preparations(prepare_token),
+  dispatch_token TEXT NOT NULL UNIQUE CHECK(length(dispatch_token)=36 AND dispatch_token<>prepare_token),
+  request_digest TEXT NOT NULL CHECK(length(request_digest)=64 AND request_digest NOT GLOB ''*[^a-f0-9]*''),
+  started_at TEXT NOT NULL CHECK(strftime(''%Y-%m-%dT%H:%M:%fZ'',started_at) IS started_at)
+) STRICT'),
+ ('view','serial_pilot_release_c_daily_scope','serial_pilot_release_c_daily_scope',
+  'CREATE VIEW serial_pilot_release_c_daily_scope AS
+SELECT a.* FROM serial_pilot_release_c_after_b_adoption_initial a
+WHERE NOT EXISTS(SELECT 1 FROM serial_pilot_release_round_closes c WHERE c.round_id=a.round_id)
+  AND NOT EXISTS(SELECT 1 FROM serial_pilot_release_round_retirements c WHERE c.round_id=a.round_id)
+  AND NOT EXISTS(SELECT 1 FROM serial_pilot_round_results c WHERE c.round_id=a.round_id)
+  AND NOT EXISTS(SELECT 1 FROM sync_jobs q WHERE q.status=''PROCESSING'' AND q.job_id<>a.c_job_id)
+  AND NOT EXISTS(SELECT 1 FROM staff_config_sync_outbox q WHERE q.status=''PROCESSING'')
+  AND NOT EXISTS(SELECT 1 FROM stable_pre_cutover_sources q WHERE q.entity_type=''EXPENSE'' AND q.entity_id=a.c_expense_id)
+  AND NOT EXISTS(SELECT 1 FROM sync_jobs q WHERE q.entity_type=''EXPENSE'' AND q.entity_key=a.c_expense_id AND q.entity_version<>1)
+  AND EXISTS(SELECT 1 FROM continuous_daily_post_cutover_expenses q WHERE q.expense_id=a.c_expense_id AND q.spreadsheet_id=a.spreadsheet_id)
+  AND NOT EXISTS(SELECT 1 FROM stable_expense_cancellation_writes q WHERE q.entity_type=''EXPENSE'' AND
+    (q.operation_token=a.c_claim_token OR q.entity_id=a.c_expense_id OR substr(q.entity_id,1,length(a.c_expense_id)+1)=a.c_expense_id||''|''))
+  AND NOT EXISTS(SELECT 1 FROM stable_expense_projection_preimages q WHERE q.entity_type=''EXPENSE'' AND
+    (q.entity_id=a.c_expense_id OR substr(q.entity_id,1,length(a.c_expense_id)+1)=a.c_expense_id||''|''))
+  AND NOT EXISTS(SELECT 1 FROM sheet_row_index q WHERE q.entity_key=a.c_expense_id OR substr(q.entity_key,1,length(a.c_expense_id)+1)=a.c_expense_id||''|'')
+  AND NOT EXISTS(SELECT 1 FROM continuous_ledger_write_evidence q WHERE q.operation_token=a.c_claim_token OR
+    q.entity_id=a.c_expense_id OR substr(q.entity_id,1,length(a.c_expense_id)+1)=a.c_expense_id||''|'')
+  AND NOT EXISTS(SELECT 1 FROM continuous_normal_notice_handoffs q WHERE q.expense_id=a.c_expense_id)
+  AND NOT EXISTS(SELECT 1 FROM continuous_final_notice_evidence q WHERE q.expense_id=a.c_expense_id)
+  AND NOT EXISTS(SELECT 1 FROM continuous_notice_dispatches q WHERE q.expense_id=a.c_expense_id)
+  AND NOT EXISTS(SELECT 1 FROM continuous_publication_intents q WHERE q.entity_id=a.c_expense_id
+    OR (q.spreadsheet_id=a.spreadsheet_id AND q.state IN (''IN_FLIGHT'',''REVIEW'')))
+  AND (SELECT count(*) FROM continuous_report_cutover_attempts q WHERE q.spreadsheet_id=a.spreadsheet_id
+    AND q.stage IN (''VIEWS'',''DAILY_J'',''REPORTS'') AND q.state=''VERIFIED'')=3'),
+ ('view','serial_pilot_release_c_daily_authority','serial_pilot_release_c_daily_authority',
+  'CREATE VIEW serial_pilot_release_c_daily_authority AS
+SELECT a.*,g.grant_digest AS daily_grant_digest,g.worker_version AS daily_worker,
+  g.writer_digest AS daily_writer,g.external_fence_digest AS daily_fence
+FROM serial_pilot_release_c_daily_scope a
+JOIN serial_pilot_release_c_daily_grants g ON g.round_id=a.round_id AND g.adoption_digest=a.adoption_digest
+  AND g.lease_token=a.lease_token AND g.c_claim_token=a.c_claim_token AND g.c_source_revision=a.c_source_revision
+  AND g.c_source_digest=a.c_source_digest AND a.adopted_at<=g.approved_at
+WHERE g.revoked_at IS NULL AND g.approved_at<=strftime(''%Y-%m-%dT%H:%M:%fZ'',''now'') AND g.expires_at>strftime(''%Y-%m-%dT%H:%M:%fZ'',''now'')
+  AND NOT EXISTS(SELECT 1 FROM serial_pilot_release_c_daily_grants other WHERE (other.round_id=g.round_id OR other.c_claim_token=g.c_claim_token)
+    AND other.grant_digest<>g.grant_digest AND other.revoked_at IS NULL AND other.expires_at>strftime(''%Y-%m-%dT%H:%M:%fZ'',''now''))'),
+ ('view','serial_pilot_release_c_daily_retained','serial_pilot_release_c_daily_retained',
+  'CREATE VIEW serial_pilot_release_c_daily_retained AS
+SELECT a.*,d.prepare_token,d.marker,d.target_row,d.before_rows,d.before_columns,d.blank_tail,d.before_digest,d.payload_digest,
+  d.request_body,d.request_digest,d.prepared_at,g.grant_digest AS daily_grant_digest,g.worker_version AS daily_worker,
+  g.writer_digest AS daily_writer,g.external_fence_digest AS daily_fence,g.expires_at AS daily_expires_at,g.revoked_at AS daily_revoked_at,
+  m.rowid AS marker_rowid,w.rowid AS evidence_rowid,j.rowid AS journal_rowid,j.state AS journal_state,j.updated_at AS journal_updated_at
+FROM serial_pilot_release_c_after_b_adoption_lineage a
+JOIN serial_pilot_release_c_daily_preparations d ON d.round_id=a.round_id AND d.adoption_digest=a.adoption_digest AND d.lease_token=a.lease_token
+  AND d.c_claim_token=a.c_claim_token AND d.c_source_revision=a.c_source_revision AND d.c_source_digest=a.c_source_digest
+JOIN serial_pilot_release_c_daily_grants g ON g.grant_digest=d.grant_digest AND g.round_id=a.round_id AND g.adoption_digest=a.adoption_digest
+  AND g.lease_token=a.lease_token AND g.c_claim_token=a.c_claim_token AND g.c_source_revision=a.c_source_revision AND g.c_source_digest=a.c_source_digest
+  AND a.adopted_at<=g.approved_at AND g.approved_at<=d.prepared_at AND d.prepared_at<g.expires_at
+  AND (g.revoked_at IS NULL OR d.prepared_at<=g.revoked_at)
+JOIN atomic_daily_marker_reservations m ON m.spreadsheet_id=a.spreadsheet_id AND m.sheet_id=a.daily_sheet_id AND m.marker=d.marker
+  AND m.entity_id=a.c_expense_id AND m.source_version=1 AND m.operation_token=a.c_claim_token AND m.created_at=d.prepared_at
+JOIN stable_projection_writes j ON j.spreadsheet_id=a.spreadsheet_id AND j.entity_type=''EXPENSE'' AND j.entity_id=a.c_expense_id
+  AND j.projection=''DAILY'' AND j.sheet_id=a.daily_sheet_id AND j.sheet_name=a.daily_sheet_name AND j.source_version=1
+  AND j.source_digest=a.c_source_digest AND j.operation_token=a.c_claim_token
+JOIN continuous_daily_write_evidence w ON w.spreadsheet_id=a.spreadsheet_id AND w.entity_id=a.c_expense_id
+  AND w.sheet_id=a.daily_sheet_id AND w.sheet_name=a.daily_sheet_name AND w.source_version=1
+  AND w.source_digest=a.c_source_digest AND w.operation_token=a.c_claim_token AND w.marker=d.marker
+  AND w.target_row=d.target_row AND w.before_rows=d.before_rows AND w.before_columns=d.before_columns
+  AND w.before_digest=d.before_digest AND w.payload_digest=d.payload_digest AND w.created_at=d.prepared_at'),
+ ('view','serial_pilot_release_c_daily_spent','serial_pilot_release_c_daily_spent',
+  'CREATE VIEW serial_pilot_release_c_daily_spent AS
+SELECT d.*,s.dispatch_token,s.started_at FROM serial_pilot_release_c_daily_retained d
+JOIN serial_pilot_release_c_daily_dispatches s ON s.round_id=d.round_id AND s.prepare_token=d.prepare_token AND s.request_digest=d.request_digest
+  AND d.prepared_at<=s.started_at AND s.started_at<d.daily_expires_at AND s.started_at<d.lease_until
+  AND (d.daily_revoked_at IS NULL OR s.started_at<=d.daily_revoked_at)'),
+ ('trigger','serial_pilot_release_c_daily_grant_guard','serial_pilot_release_c_daily_grants',
+  'CREATE TRIGGER serial_pilot_release_c_daily_grant_guard
+BEFORE INSERT ON serial_pilot_release_c_daily_grants
+WHEN NEW.revoked_at IS NOT NULL OR NEW.approved_at>strftime(''%Y-%m-%dT%H:%M:%fZ'',''now'')
+ OR NEW.expires_at<=strftime(''%Y-%m-%dT%H:%M:%fZ'',''now'')
+ OR EXISTS(SELECT 1 FROM serial_pilot_release_c_daily_grants g WHERE g.rowid=NEW.rowid OR g.grant_digest=NEW.grant_digest
+   OR ((g.round_id=NEW.round_id OR g.c_claim_token=NEW.c_claim_token) AND g.revoked_at IS NULL AND g.expires_at>strftime(''%Y-%m-%dT%H:%M:%fZ'',''now'')))
+ OR NOT EXISTS(SELECT 1 FROM serial_pilot_release_c_daily_integrity)
+ OR NOT EXISTS(SELECT 1 FROM serial_pilot_release_c_daily_scope a WHERE a.round_id=NEW.round_id AND a.adoption_digest=NEW.adoption_digest
+   AND a.lease_token=NEW.lease_token AND a.c_claim_token=NEW.c_claim_token AND a.c_source_revision=NEW.c_source_revision
+   AND a.c_source_digest=NEW.c_source_digest AND a.adopted_at<=NEW.approved_at
+   AND NOT EXISTS(SELECT 1 FROM serial_pilot_release_c_daily_preparations d WHERE d.round_id=a.round_id))
+BEGIN SELECT RAISE(ABORT,''release C DAILY grant unverified''); END'),
+ ('trigger','serial_pilot_release_c_daily_grant_update','serial_pilot_release_c_daily_grants',
+  'CREATE TRIGGER serial_pilot_release_c_daily_grant_update
+BEFORE UPDATE ON serial_pilot_release_c_daily_grants
+WHEN OLD.rowid<>NEW.rowid OR OLD.grant_digest<>NEW.grant_digest OR OLD.round_id<>NEW.round_id OR OLD.adoption_digest<>NEW.adoption_digest
+ OR OLD.lease_token<>NEW.lease_token OR OLD.c_claim_token<>NEW.c_claim_token OR OLD.c_source_revision<>NEW.c_source_revision
+ OR OLD.c_source_digest<>NEW.c_source_digest OR OLD.worker_version<>NEW.worker_version OR OLD.writer_digest<>NEW.writer_digest
+ OR OLD.external_fence_digest<>NEW.external_fence_digest OR OLD.approved_at<>NEW.approved_at OR OLD.expires_at<>NEW.expires_at
+ OR OLD.revoked_at IS NOT NULL OR NEW.revoked_at IS NULL OR NEW.revoked_at<>strftime(''%Y-%m-%dT%H:%M:%fZ'',''now'')
+BEGIN SELECT RAISE(ABORT,''release C DAILY grant retained''); END'),
+ ('trigger','serial_pilot_release_c_daily_grant_no_delete','serial_pilot_release_c_daily_grants',
+  'CREATE TRIGGER serial_pilot_release_c_daily_grant_no_delete
+BEFORE DELETE ON serial_pilot_release_c_daily_grants
+BEGIN SELECT RAISE(ABORT,''release C DAILY grant retained''); END'),
+ ('trigger','serial_pilot_release_c_daily_prepare_guard','serial_pilot_release_c_daily_preparations',
+  'CREATE TRIGGER serial_pilot_release_c_daily_prepare_guard
+BEFORE INSERT ON serial_pilot_release_c_daily_preparations
+WHEN NEW.prepared_at<>strftime(''%Y-%m-%dT%H:%M:%fZ'',''now'')
+ OR EXISTS(SELECT 1 FROM serial_pilot_release_c_daily_preparations d WHERE d.rowid=NEW.rowid OR d.round_id=NEW.round_id
+   OR d.grant_digest=NEW.grant_digest OR d.prepare_token=NEW.prepare_token OR d.adoption_digest=NEW.adoption_digest
+   OR d.lease_token=NEW.lease_token OR d.c_claim_token=NEW.c_claim_token OR d.marker=NEW.marker)
+ OR NOT EXISTS(SELECT 1 FROM serial_pilot_release_c_daily_integrity)
+ OR NOT EXISTS(SELECT 1 FROM serial_pilot_release_c_daily_authority a WHERE a.round_id=NEW.round_id AND a.daily_grant_digest=NEW.grant_digest
+   AND a.adoption_digest=NEW.adoption_digest AND a.lease_token=NEW.lease_token AND a.c_claim_token=NEW.c_claim_token
+   AND a.c_source_revision=NEW.c_source_revision AND a.c_source_digest=NEW.c_source_digest
+   AND (NEW.blank_tail=0 OR json_extract(NEW.request_body,''$.requests[0].appendDimension'')=
+     json_object(''sheetId'',a.daily_sheet_id,''dimension'',''ROWS'',''length'',1))
+   AND json_extract(NEW.request_body,''$.requests[''||NEW.blank_tail||''].insertRange.range'')=
+     json_object(''sheetId'',a.daily_sheet_id,''startRowIndex'',NEW.target_row-1,''endRowIndex'',NEW.target_row,''startColumnIndex'',0,''endColumnIndex'',25)
+   AND json_extract(NEW.request_body,''$.requests[''||NEW.blank_tail||''].insertRange.shiftDimension'')=''ROWS''
+   AND json_extract(NEW.request_body,''$.requests[''||(NEW.blank_tail+1)||''].updateCells.start'')=
+     json_object(''sheetId'',a.daily_sheet_id,''rowIndex'',NEW.target_row-1,''columnIndex'',0)
+   AND json_extract(NEW.request_body,''$.requests[''||(NEW.blank_tail+1)||''].updateCells.fields'')=''userEnteredValue,userEnteredFormat.numberFormat''
+   AND json_array_length(NEW.request_body,''$.requests[''||(NEW.blank_tail+1)||''].updateCells.rows'')=1
+   AND json_array_length(NEW.request_body,''$.requests[''||(NEW.blank_tail+1)||''].updateCells.rows[0].values'')=25
+   AND NOT EXISTS(SELECT 1 FROM stable_projection_writes q WHERE q.operation_token=a.c_claim_token OR
+     (q.entity_type=''EXPENSE'' AND (q.entity_id=a.c_expense_id OR substr(q.entity_id,1,length(a.c_expense_id)+1)=a.c_expense_id||''|'')))
+   AND NOT EXISTS(SELECT 1 FROM atomic_daily_marker_reservations q WHERE q.operation_token=a.c_claim_token OR q.entity_id=a.c_expense_id)
+   AND NOT EXISTS(SELECT 1 FROM continuous_daily_write_evidence q WHERE q.operation_token=a.c_claim_token OR q.entity_id=a.c_expense_id))
+BEGIN SELECT RAISE(ABORT,''release C DAILY preparation fenced''); END'),
+ ('trigger','serial_pilot_release_c_daily_prepare_apply','serial_pilot_release_c_daily_preparations',
+  'CREATE TRIGGER serial_pilot_release_c_daily_prepare_apply
+AFTER INSERT ON serial_pilot_release_c_daily_preparations
+BEGIN
+  INSERT INTO atomic_daily_marker_reservations(spreadsheet_id,sheet_id,marker,entity_id,source_version,operation_token,created_at)
+    SELECT a.spreadsheet_id,a.daily_sheet_id,NEW.marker,a.c_expense_id,1,a.c_claim_token,NEW.prepared_at
+    FROM serial_pilot_release_c_after_b_adoption_lineage a WHERE a.round_id=NEW.round_id AND a.adoption_digest=NEW.adoption_digest;
+  SELECT CASE WHEN changes()<>1 THEN RAISE(ABORT,''release C DAILY marker unapplied'') END;
+  INSERT INTO stable_projection_writes(spreadsheet_id,entity_type,entity_id,projection,sheet_id,sheet_name,source_version,
+    source_digest,operation_token,state,updated_at)
+    SELECT a.spreadsheet_id,''EXPENSE'',a.c_expense_id,''DAILY'',a.daily_sheet_id,a.daily_sheet_name,1,
+      a.c_source_digest,a.c_claim_token,''IN_FLIGHT'',NEW.prepared_at
+    FROM serial_pilot_release_c_after_b_adoption_lineage a WHERE a.round_id=NEW.round_id AND a.adoption_digest=NEW.adoption_digest;
+  SELECT CASE WHEN changes()<>1 THEN RAISE(ABORT,''release C DAILY journal unapplied'') END;
+  INSERT INTO continuous_daily_write_evidence(spreadsheet_id,entity_id,sheet_id,sheet_name,source_version,source_digest,
+    operation_token,marker,target_row,before_rows,before_columns,before_digest,payload_digest,created_at)
+    SELECT a.spreadsheet_id,a.c_expense_id,a.daily_sheet_id,a.daily_sheet_name,1,a.c_source_digest,a.c_claim_token,
+      NEW.marker,NEW.target_row,NEW.before_rows,NEW.before_columns,NEW.before_digest,NEW.payload_digest,NEW.prepared_at
+    FROM serial_pilot_release_c_after_b_adoption_lineage a WHERE a.round_id=NEW.round_id AND a.adoption_digest=NEW.adoption_digest;
+  SELECT CASE WHEN changes()<>1 THEN RAISE(ABORT,''release C DAILY evidence unapplied'') END;
+END'),
+ ('trigger','serial_pilot_release_c_daily_dispatch_guard','serial_pilot_release_c_daily_dispatches',
+  'CREATE TRIGGER serial_pilot_release_c_daily_dispatch_guard
+BEFORE INSERT ON serial_pilot_release_c_daily_dispatches
+WHEN NEW.started_at<>strftime(''%Y-%m-%dT%H:%M:%fZ'',''now'')
+ OR EXISTS(SELECT 1 FROM serial_pilot_release_c_daily_dispatches s WHERE s.rowid=NEW.rowid OR s.round_id=NEW.round_id
+   OR s.prepare_token IN (NEW.prepare_token,NEW.dispatch_token) OR s.dispatch_token IN (NEW.prepare_token,NEW.dispatch_token))
+ OR NOT EXISTS(SELECT 1 FROM serial_pilot_release_c_daily_integrity)
+ OR NOT EXISTS(SELECT 1 FROM serial_pilot_release_c_daily_authority a
+   JOIN serial_pilot_release_c_daily_preparations d ON d.round_id=a.round_id AND d.grant_digest=a.daily_grant_digest
+     AND d.adoption_digest=a.adoption_digest AND d.lease_token=a.lease_token AND d.c_claim_token=a.c_claim_token
+     AND d.c_source_revision=a.c_source_revision AND d.c_source_digest=a.c_source_digest
+   JOIN atomic_daily_marker_reservations m ON m.spreadsheet_id=a.spreadsheet_id AND m.sheet_id=a.daily_sheet_id
+     AND m.entity_id=a.c_expense_id AND m.source_version=1 AND m.operation_token=a.c_claim_token
+     AND m.marker=d.marker AND m.created_at=d.prepared_at
+   JOIN stable_projection_writes j ON j.spreadsheet_id=a.spreadsheet_id AND j.entity_type=''EXPENSE'' AND j.entity_id=a.c_expense_id
+     AND j.projection=''DAILY'' AND j.sheet_id=a.daily_sheet_id AND j.sheet_name=a.daily_sheet_name AND j.source_version=1
+     AND j.source_digest=d.c_source_digest AND j.operation_token=a.c_claim_token AND j.state=''IN_FLIGHT'' AND j.updated_at=d.prepared_at
+   JOIN continuous_daily_write_evidence w ON w.spreadsheet_id=a.spreadsheet_id AND w.entity_id=a.c_expense_id
+     AND w.sheet_id=a.daily_sheet_id AND w.sheet_name=a.daily_sheet_name AND w.source_version=1 AND w.source_digest=d.c_source_digest
+     AND w.operation_token=a.c_claim_token AND w.marker=d.marker AND w.target_row=d.target_row AND w.before_rows=d.before_rows
+     AND w.before_columns=d.before_columns AND w.before_digest=d.before_digest AND w.payload_digest=d.payload_digest AND w.created_at=d.prepared_at
+   WHERE a.round_id=NEW.round_id AND d.prepare_token=NEW.prepare_token AND d.request_digest=NEW.request_digest
+     AND d.prepared_at<=NEW.started_at
+     AND NOT EXISTS(SELECT 1 FROM stable_projection_writes q WHERE q.rowid<>j.rowid AND (q.operation_token=a.c_claim_token OR
+       (q.entity_type=''EXPENSE'' AND (q.entity_id=a.c_expense_id OR substr(q.entity_id,1,length(a.c_expense_id)+1)=a.c_expense_id||''|''))))
+     AND NOT EXISTS(SELECT 1 FROM atomic_daily_marker_reservations q WHERE q.rowid<>m.rowid AND
+       (q.operation_token=a.c_claim_token OR q.entity_id=a.c_expense_id))
+     AND NOT EXISTS(SELECT 1 FROM continuous_daily_write_evidence q WHERE q.rowid<>w.rowid AND
+       (q.operation_token=a.c_claim_token OR q.entity_id=a.c_expense_id)))
+BEGIN SELECT RAISE(ABORT,''release C DAILY dispatch fenced''); END'),
+ ('trigger','serial_pilot_release_c_daily_projection_update','stable_projection_writes',
+  'CREATE TRIGGER serial_pilot_release_c_daily_projection_update
+BEFORE UPDATE ON stable_projection_writes
+WHEN EXISTS(SELECT 1 FROM serial_pilot_release_c_after_b_reservations a
+  WHERE a.c_claim_token IN (OLD.operation_token,NEW.operation_token)
+    OR (OLD.entity_type=''EXPENSE'' AND (OLD.entity_id=a.c_expense_id OR substr(OLD.entity_id,1,length(a.c_expense_id)+1)=a.c_expense_id||''|''))
+    OR (NEW.entity_type=''EXPENSE'' AND (NEW.entity_id=a.c_expense_id OR substr(NEW.entity_id,1,length(a.c_expense_id)+1)=a.c_expense_id||''|'')))
+ AND NOT (NEW.rowid=OLD.rowid AND OLD.entity_type=''EXPENSE'' AND OLD.projection=''DAILY'' AND OLD.source_version=1
+   AND OLD.state=''IN_FLIGHT'' AND NEW.state=''VERIFIED''
+   AND EXISTS(SELECT 1 FROM serial_pilot_release_c_daily_proofs q
+     JOIN serial_pilot_release_c_daily_dispatches s ON s.round_id=q.round_id AND s.dispatch_token=q.dispatch_token AND s.request_digest=q.request_digest
+     JOIN serial_pilot_release_c_daily_preparations d ON d.round_id=s.round_id AND d.prepare_token=s.prepare_token
+       AND d.request_digest=s.request_digest AND d.prepared_at=OLD.updated_at AND d.c_source_digest=OLD.source_digest
+     JOIN serial_pilot_release_c_after_b_reservations a ON a.round_id=d.round_id AND a.c_claim_token=d.c_claim_token
+     JOIN serial_pilot_release_b_reservations b ON b.round_id=a.round_id AND b.spreadsheet_id=OLD.spreadsheet_id
+       AND b.daily_sheet_id=OLD.sheet_id
+     WHERE q.journal_rowid=OLD.rowid AND q.verified_at=NEW.updated_at
+       AND a.c_expense_id=OLD.entity_id AND a.c_claim_token=OLD.operation_token
+       AND NOT EXISTS(SELECT 1 FROM stable_expense_projection_preimages i WHERE i.spreadsheet_id=OLD.spreadsheet_id
+         AND i.entity_type=OLD.entity_type AND i.entity_id=OLD.entity_id AND i.projection=OLD.projection)))
+ AND NOT (NEW.rowid=OLD.rowid AND NEW.spreadsheet_id=OLD.spreadsheet_id AND NEW.entity_type=OLD.entity_type
+   AND NEW.entity_id=OLD.entity_id AND NEW.projection=OLD.projection AND NEW.sheet_id=OLD.sheet_id AND NEW.sheet_name=OLD.sheet_name
+   AND NEW.source_version=OLD.source_version AND NEW.source_digest=OLD.source_digest AND NEW.operation_token=OLD.operation_token
+   AND OLD.state=''IN_FLIGHT'' AND NEW.state=''VERIFIED''
+   AND EXISTS(SELECT 1 FROM serial_pilot_release_c_raw_proofs r
+     JOIN serial_pilot_release_c_raw_ledger_preparations d ON d.round_id=r.round_id AND d.prepare_token=r.prepare_token
+     JOIN serial_pilot_release_c_raw_ledger_spends s ON s.round_id=r.round_id AND s.prepare_token=r.prepare_token
+       AND s.dispatch_token=r.dispatch_token AND s.request_digest=r.request_digest
+     WHERE r.journal_rowid=OLD.rowid AND d.spreadsheet_id=OLD.spreadsheet_id AND OLD.entity_type=''EXPENSE''
+       AND OLD.entity_id=d.c_expense_id AND OLD.projection=''EXPENSE_RAW'' AND OLD.sheet_id=d.raw_sheet_id AND OLD.sheet_name=d.raw_sheet_name
+       AND OLD.source_version=1 AND OLD.source_digest=d.c_source_digest AND OLD.operation_token=d.raw_operation_token
+       AND OLD.updated_at=d.prepared_at AND NEW.updated_at=r.verified_at))
+ AND NOT (NEW.rowid=OLD.rowid AND NEW.spreadsheet_id=OLD.spreadsheet_id AND NEW.entity_type=OLD.entity_type
+   AND NEW.entity_id=OLD.entity_id AND NEW.projection=OLD.projection AND NEW.sheet_id=OLD.sheet_id AND NEW.sheet_name=OLD.sheet_name
+   AND NEW.source_version=OLD.source_version AND NEW.source_digest=OLD.source_digest AND NEW.operation_token=OLD.operation_token
+   AND OLD.state=''IN_FLIGHT'' AND NEW.state=''VERIFIED''
+   AND EXISTS(SELECT 1 FROM serial_pilot_release_c_detail_proofs r
+     JOIN serial_pilot_release_c_detail_ledger_preparations d ON d.operation_token=r.operation_token AND d.prepare_token=r.prepare_token
+     JOIN serial_pilot_release_c_detail_ledger_spends s ON s.operation_token=d.operation_token AND s.prepare_token=d.prepare_token
+       AND s.dispatch_token=r.dispatch_token AND s.request_digest=r.request_digest
+     WHERE r.journal_rowid=OLD.rowid AND d.spreadsheet_id=OLD.spreadsheet_id AND OLD.entity_type=''EXPENSE''
+       AND OLD.entity_id=d.entity_id AND OLD.projection=''DETAIL'' AND OLD.sheet_id=d.detail_sheet_id AND OLD.sheet_name=d.detail_sheet_name
+       AND OLD.source_version=1 AND OLD.source_digest=d.c_source_digest AND OLD.operation_token=d.operation_token
+       AND OLD.updated_at=d.prepared_at AND NEW.updated_at=r.verified_at))
+BEGIN SELECT RAISE(ABORT,''release C projection journal fenced''); END'),
+ ('trigger','serial_pilot_release_c_daily_prepare_no_update','serial_pilot_release_c_daily_preparations',
+  'CREATE TRIGGER serial_pilot_release_c_daily_prepare_no_update
+BEFORE UPDATE ON serial_pilot_release_c_daily_preparations
+BEGIN SELECT RAISE(ABORT,''release C DAILY evidence immutable''); END'),
+ ('trigger','serial_pilot_release_c_daily_prepare_no_delete','serial_pilot_release_c_daily_preparations',
+  'CREATE TRIGGER serial_pilot_release_c_daily_prepare_no_delete
+BEFORE DELETE ON serial_pilot_release_c_daily_preparations
+BEGIN SELECT RAISE(ABORT,''release C DAILY evidence immutable''); END'),
+ ('trigger','serial_pilot_release_c_daily_dispatch_no_update','serial_pilot_release_c_daily_dispatches',
+  'CREATE TRIGGER serial_pilot_release_c_daily_dispatch_no_update
+BEFORE UPDATE ON serial_pilot_release_c_daily_dispatches
+BEGIN SELECT RAISE(ABORT,''release C DAILY evidence immutable''); END'),
+ ('trigger','serial_pilot_release_c_daily_dispatch_no_delete','serial_pilot_release_c_daily_dispatches',
+  'CREATE TRIGGER serial_pilot_release_c_daily_dispatch_no_delete
+BEFORE DELETE ON serial_pilot_release_c_daily_dispatches
+BEGIN SELECT RAISE(ABORT,''release C DAILY evidence immutable''); END'),
+ ('trigger','serial_pilot_release_c_after_b_no_marker','atomic_daily_marker_reservations',
+  'CREATE TRIGGER serial_pilot_release_c_after_b_no_marker
+BEFORE INSERT ON atomic_daily_marker_reservations
+WHEN EXISTS(SELECT 1 FROM serial_pilot_release_c_after_b_reservations p
+  JOIN serial_pilot_release_b_reservations b ON b.round_id=p.round_id
+  WHERE NEW.operation_token=p.c_claim_token OR (NEW.spreadsheet_id=b.spreadsheet_id AND NEW.entity_id=p.c_expense_id)
+    OR EXISTS(SELECT 1 FROM atomic_daily_marker_reservations m WHERE m.rowid=NEW.rowid AND m.operation_token=p.c_claim_token))
+ AND NOT (NOT EXISTS(SELECT 1 FROM atomic_daily_marker_reservations m WHERE m.rowid=NEW.rowid OR m.operation_token=NEW.operation_token
+     OR (m.spreadsheet_id=NEW.spreadsheet_id AND m.sheet_id=NEW.sheet_id AND m.marker=NEW.marker))
+   AND EXISTS(SELECT 1 FROM serial_pilot_release_c_daily_preparations d
+     JOIN serial_pilot_release_c_after_b_adoption_lineage a ON a.round_id=d.round_id AND a.adoption_digest=d.adoption_digest
+     WHERE NEW.spreadsheet_id=a.spreadsheet_id AND NEW.sheet_id=a.daily_sheet_id AND NEW.entity_id=a.c_expense_id
+       AND NEW.source_version=1 AND NEW.operation_token=d.c_claim_token AND NEW.marker=d.marker AND NEW.created_at=d.prepared_at))
+ AND NOT EXISTS(SELECT 1 FROM serial_pilot_release_c_raw_ledger_preparations d
+     WHERE NEW.spreadsheet_id=d.spreadsheet_id AND NEW.sheet_id=d.raw_sheet_id AND NEW.marker=d.reservation_marker
+       AND NEW.entity_id=d.c_expense_id AND NEW.source_version=1 AND NEW.operation_token=d.raw_operation_token
+       AND NEW.created_at=d.prepared_at)
+BEGIN SELECT RAISE(ABORT,''release C provider marker fenced''); END'),
+ ('trigger','serial_pilot_release_c_after_b_no_projection','stable_projection_writes',
+  'CREATE TRIGGER serial_pilot_release_c_after_b_no_projection
+BEFORE INSERT ON stable_projection_writes
+WHEN EXISTS(SELECT 1 FROM serial_pilot_release_c_after_b_reservations p WHERE p.c_claim_token=NEW.operation_token
+  OR (NEW.entity_type=''EXPENSE'' AND (p.c_expense_id=NEW.entity_id OR substr(NEW.entity_id,1,length(p.c_expense_id)+1)=p.c_expense_id||''|''))
+  OR EXISTS(SELECT 1 FROM stable_projection_writes j WHERE j.rowid=NEW.rowid AND j.operation_token=p.c_claim_token))
+ AND NOT (NEW.entity_type=''EXPENSE'' AND NEW.projection=''DAILY'' AND NEW.source_version=1 AND NEW.state=''IN_FLIGHT''
+   AND NOT EXISTS(SELECT 1 FROM stable_projection_writes j WHERE j.rowid=NEW.rowid OR j.operation_token=NEW.operation_token)
+   AND EXISTS(SELECT 1 FROM serial_pilot_release_c_daily_preparations d
+     JOIN serial_pilot_release_c_after_b_adoption_lineage a ON a.round_id=d.round_id AND a.adoption_digest=d.adoption_digest
+     JOIN atomic_daily_marker_reservations m ON m.spreadsheet_id=a.spreadsheet_id AND m.sheet_id=a.daily_sheet_id
+       AND m.marker=d.marker AND m.entity_id=a.c_expense_id AND m.operation_token=d.c_claim_token AND m.created_at=d.prepared_at
+     WHERE NEW.spreadsheet_id=a.spreadsheet_id AND NEW.sheet_id=a.daily_sheet_id AND NEW.sheet_name=a.daily_sheet_name
+       AND NEW.entity_id=a.c_expense_id AND NEW.source_digest=d.c_source_digest AND NEW.operation_token=d.c_claim_token
+       AND NEW.updated_at=d.prepared_at))
+ AND NOT EXISTS(SELECT 1 FROM serial_pilot_release_c_raw_ledger_preparations d
+     JOIN atomic_daily_marker_reservations m ON m.spreadsheet_id=d.spreadsheet_id AND m.sheet_id=d.raw_sheet_id
+       AND m.marker=d.reservation_marker AND m.entity_id=d.c_expense_id AND m.source_version=1
+       AND m.operation_token=d.raw_operation_token AND m.created_at=d.prepared_at
+     WHERE NEW.spreadsheet_id=d.spreadsheet_id AND NEW.entity_type=''EXPENSE'' AND NEW.entity_id=d.c_expense_id
+       AND NEW.projection=''EXPENSE_RAW'' AND NEW.sheet_id=d.raw_sheet_id AND NEW.sheet_name=d.raw_sheet_name
+       AND NEW.source_version=1 AND NEW.source_digest=d.c_source_digest AND NEW.operation_token=d.raw_operation_token
+       AND NEW.state=''IN_FLIGHT'' AND NEW.updated_at=d.prepared_at)
+ AND NOT EXISTS(SELECT 1 FROM serial_pilot_release_c_detail_ledger_preparations d
+   JOIN atomic_daily_marker_reservations m ON m.spreadsheet_id=d.spreadsheet_id AND m.sheet_id=d.detail_sheet_id
+     AND m.marker=d.reservation_marker AND m.entity_id=d.entity_id AND m.source_version=1
+     AND m.operation_token=d.operation_token AND m.created_at=d.prepared_at
+   WHERE NEW.spreadsheet_id=d.spreadsheet_id AND NEW.entity_type=''EXPENSE'' AND NEW.entity_id=d.entity_id
+     AND NEW.projection=''DETAIL'' AND NEW.sheet_id=d.detail_sheet_id AND NEW.sheet_name=d.detail_sheet_name
+     AND NEW.source_version=1 AND NEW.source_digest=d.c_source_digest AND NEW.operation_token=d.operation_token
+     AND NEW.state=''IN_FLIGHT'' AND NEW.updated_at=d.prepared_at)
+BEGIN SELECT RAISE(ABORT,''release C provider projection fenced''); END'),
+ ('trigger','serial_pilot_release_c_after_b_no_daily_evidence','continuous_daily_write_evidence',
+  'CREATE TRIGGER serial_pilot_release_c_after_b_no_daily_evidence
+BEFORE INSERT ON continuous_daily_write_evidence
+WHEN EXISTS(SELECT 1 FROM serial_pilot_release_c_after_b_reservations p
+  WHERE p.c_claim_token=NEW.operation_token OR p.c_expense_id=NEW.entity_id
+    OR substr(NEW.entity_id,1,length(p.c_expense_id)+1)=p.c_expense_id||''|''
+    OR EXISTS(SELECT 1 FROM continuous_daily_write_evidence w WHERE w.rowid=NEW.rowid AND w.operation_token=p.c_claim_token))
+ AND NOT (NOT EXISTS(SELECT 1 FROM continuous_daily_write_evidence w WHERE w.rowid=NEW.rowid OR w.operation_token=NEW.operation_token
+     OR (w.spreadsheet_id=NEW.spreadsheet_id AND w.entity_id=NEW.entity_id))
+   AND EXISTS(SELECT 1 FROM serial_pilot_release_c_daily_preparations d
+     JOIN serial_pilot_release_c_after_b_adoption_lineage a ON a.round_id=d.round_id AND a.adoption_digest=d.adoption_digest
+     JOIN stable_projection_writes j ON j.spreadsheet_id=a.spreadsheet_id AND j.entity_type=''EXPENSE'' AND j.entity_id=a.c_expense_id
+       AND j.projection=''DAILY'' AND j.operation_token=d.c_claim_token AND j.state=''IN_FLIGHT'' AND j.updated_at=d.prepared_at
+     WHERE NEW.spreadsheet_id=a.spreadsheet_id AND NEW.entity_id=a.c_expense_id AND NEW.sheet_id=a.daily_sheet_id
+       AND NEW.sheet_name=a.daily_sheet_name AND NEW.source_version=1 AND NEW.source_digest=d.c_source_digest
+       AND NEW.operation_token=d.c_claim_token AND NEW.marker=d.marker AND NEW.target_row=d.target_row
+       AND NEW.before_rows=d.before_rows AND NEW.before_columns=d.before_columns AND NEW.before_digest=d.before_digest
+       AND NEW.payload_digest=d.payload_digest AND NEW.created_at=d.prepared_at))
+BEGIN SELECT RAISE(ABORT,''release C provider evidence fenced''); END')
+)
+SELECT 1 AS verified
+WHERE NOT EXISTS(SELECT 1 FROM expected e WHERE NOT EXISTS(SELECT 1 FROM sqlite_schema seen
+  WHERE seen.type=e.kind AND seen.name=e.name AND seen.tbl_name=e.subject AND seen.sql=e.ddl));
+
+DROP VIEW IF EXISTS serial_pilot_release_c_daily_proof_catalogue;
+CREATE VIEW serial_pilot_release_c_daily_proof_catalogue AS
+WITH expected(kind,name,subject,ddl) AS (VALUES
+ ('table','serial_pilot_release_c_daily_proof_grants','serial_pilot_release_c_daily_proof_grants',
+  'CREATE TABLE serial_pilot_release_c_daily_proof_grants (
+  grant_digest TEXT PRIMARY KEY CHECK(length(grant_digest)=64 AND grant_digest NOT GLOB ''*[^a-f0-9]*''),
+  round_id TEXT NOT NULL REFERENCES serial_pilot_release_c_daily_dispatches(round_id),
+  adoption_digest TEXT NOT NULL REFERENCES serial_pilot_release_c_after_b_adoptions(adoption_digest),
+  lease_token TEXT NOT NULL REFERENCES serial_pilot_release_c_after_b_adoptions(lease_token),
+  c_claim_token TEXT NOT NULL REFERENCES serial_pilot_release_c_after_b_adoptions(c_claim_token),
+  c_source_revision INTEGER NOT NULL CHECK(c_source_revision>=0),
+  c_source_digest TEXT NOT NULL CHECK(length(c_source_digest)=64 AND c_source_digest NOT GLOB ''*[^a-f0-9]*''),
+  dispatch_token TEXT NOT NULL REFERENCES serial_pilot_release_c_daily_dispatches(dispatch_token),
+  request_digest TEXT NOT NULL CHECK(length(request_digest)=64 AND request_digest NOT GLOB ''*[^a-f0-9]*''),
+  worker_version TEXT NOT NULL CHECK(length(worker_version)=36),
+  reader_digest TEXT NOT NULL CHECK(length(reader_digest)=64 AND reader_digest NOT GLOB ''*[^a-f0-9]*''),
+  external_fence_digest TEXT NOT NULL CHECK(length(external_fence_digest)=64 AND external_fence_digest NOT GLOB ''*[^a-f0-9]*''),
+  approved_at TEXT NOT NULL CHECK(strftime(''%Y-%m-%dT%H:%M:%fZ'',approved_at) IS approved_at),
+  expires_at TEXT NOT NULL CHECK(strftime(''%Y-%m-%dT%H:%M:%fZ'',expires_at) IS expires_at AND expires_at>approved_at
+    AND unixepoch(expires_at)-unixepoch(approved_at)<=900),
+  revoked_at TEXT CHECK(revoked_at IS NULL OR (strftime(''%Y-%m-%dT%H:%M:%fZ'',revoked_at) IS revoked_at AND revoked_at>=approved_at))
+) STRICT'),
+ ('table','serial_pilot_release_c_daily_proofs','serial_pilot_release_c_daily_proofs',
+  'CREATE TABLE serial_pilot_release_c_daily_proofs (
+  round_id TEXT PRIMARY KEY REFERENCES serial_pilot_release_c_daily_dispatches(round_id),
+  grant_digest TEXT NOT NULL UNIQUE REFERENCES serial_pilot_release_c_daily_proof_grants(grant_digest),
+  dispatch_token TEXT NOT NULL UNIQUE REFERENCES serial_pilot_release_c_daily_dispatches(dispatch_token),
+  request_digest TEXT NOT NULL CHECK(length(request_digest)=64 AND request_digest NOT GLOB ''*[^a-f0-9]*''),
+  journal_rowid INTEGER NOT NULL CHECK(journal_rowid>0),
+  preimage_digest TEXT NOT NULL CHECK(length(preimage_digest)=64 AND preimage_digest NOT GLOB ''*[^a-f0-9]*''),
+  proof_digest TEXT NOT NULL UNIQUE CHECK(length(proof_digest)=64 AND proof_digest NOT GLOB ''*[^a-f0-9]*''),
+  verified_at TEXT NOT NULL CHECK(strftime(''%Y-%m-%dT%H:%M:%fZ'',verified_at) IS verified_at)
+) STRICT'),
+ ('view','serial_pilot_release_c_daily_proof_scope','serial_pilot_release_c_daily_proof_scope',
+  'CREATE VIEW serial_pilot_release_c_daily_proof_scope AS
+SELECT a.* FROM serial_pilot_release_c_daily_spent a
+JOIN serial_pilot_rounds r ON r.round_id=a.round_id AND r.state=''OPEN''
+JOIN serial_pilot_release_round_scopes sc ON sc.round_id=a.round_id AND sc.spreadsheet_id=a.spreadsheet_id
+  AND sc.fingerprint=a.incident_fingerprint AND sc.source_revision=a.c_source_revision
+JOIN stable_source_revision v ON v.singleton=1 AND v.revision=a.c_source_revision
+JOIN stable_sync_cutover cut ON cut.singleton=1 AND cut.state=''ACTIVE''
+JOIN continuous_daily_cutovers w ON w.spreadsheet_id=a.spreadsheet_id AND w.state=''ACTIVE''
+  AND w.legacy_sheet_id=a.notice_sheet_id AND w.legacy_sheet_name=a.notice_sheet_name
+  AND w.continuous_sheet_id=a.daily_sheet_id AND w.continuous_sheet_name=a.daily_sheet_name
+  AND w.raw_sheet_id=a.raw_sheet_id AND w.raw_sheet_name=a.raw_sheet_name
+  AND w.detail_sheet_id=a.detail_sheet_id AND w.detail_sheet_name=a.detail_sheet_name
+JOIN expense_events source ON source.expense_id=a.c_expense_id AND source.version=1 AND source.status=''CONFIRMED''
+  AND date(source.transaction_date,''+0 days'')=source.transaction_date AND substr(source.transaction_date,1,7)=a.posting_month
+JOIN stable_recovery_epochs e ON e.epoch_id=a.c_epoch_id AND e.spreadsheet_id=a.spreadsheet_id AND e.target_type=''EXPENSE''
+  AND e.target_key=a.c_expense_id AND e.target_version=1 AND e.state=''ARMED''
+JOIN sync_jobs j ON j.job_id=a.c_job_id AND j.entity_type=''EXPENSE'' AND j.entity_key=a.c_expense_id AND j.entity_version=1
+  AND j.trace_id=a.c_trace_id AND j.status=''PROCESSING'' AND j.attempt_count=1 AND j.updated_at=a.adopted_at
+  AND j.last_error IS NULL AND j.next_attempt_at IS NULL AND j.lease_token=a.lease_token AND j.lease_until=a.lease_until
+JOIN stable_workbook_claims c ON c.spreadsheet_id=a.spreadsheet_id AND c.operation_token=a.c_claim_token AND c.state=''HELD''
+  AND c.phase=''SERIAL_PILOT_ADOPTED'' AND c.review_reason IS NULL AND c.updated_at=a.adopted_at
+  AND c.notice_stamp=a.c_pause_stamp AND c.notice_identity=a.origin_notice_identity
+JOIN stable_recovery_operations o ON o.operation_token=a.c_claim_token AND o.epoch_id=a.c_epoch_id AND o.state=''ADMITTED''
+  AND o.verified_at IS NULL AND o.admitted_at=a.adopted_at
+JOIN stable_sheet_pacing p ON p.spreadsheet_id=a.spreadsheet_id AND p.last_admission_ms=a.pacing_admitted_ms
+  AND p.window_minute=a.pacing_admitted_ms/60000 AND p.reserved_units=52 AND p.total_admissions=a.pacing_total_admissions
+WHERE a.journal_state=''IN_FLIGHT'' AND a.journal_updated_at=a.prepared_at
+  AND a.posting_month=strftime(''%Y-%m'',''now'',''+7 hours'')
+  AND NOT EXISTS(SELECT 1 FROM serial_pilot_release_round_closes q WHERE q.round_id=a.round_id)
+  AND NOT EXISTS(SELECT 1 FROM serial_pilot_release_round_retirements q WHERE q.round_id=a.round_id)
+  AND NOT EXISTS(SELECT 1 FROM serial_pilot_round_results q WHERE q.round_id=a.round_id)
+  AND NOT EXISTS(SELECT 1 FROM sync_jobs q WHERE q.status=''PROCESSING'' AND q.job_id<>a.c_job_id)
+  AND NOT EXISTS(SELECT 1 FROM staff_config_sync_outbox q WHERE q.status=''PROCESSING'')
+  AND NOT EXISTS(SELECT 1 FROM sync_jobs q WHERE q.entity_type=''EXPENSE'' AND q.entity_key=a.c_expense_id AND q.entity_version<>1)
+  AND NOT EXISTS(SELECT 1 FROM failed_jobs f WHERE f.queue_name=''malipang-jobs''
+    AND f.job_key IN (''EXPENSE:''||a.c_expense_id||'':1'',''EXPENSE:''||a.c_expense_id||'':2''))
+  AND EXISTS(SELECT 1 FROM continuous_daily_post_cutover_expenses q WHERE q.expense_id=a.c_expense_id AND q.spreadsheet_id=a.spreadsheet_id)
+  AND NOT EXISTS(SELECT 1 FROM stable_pre_cutover_sources q WHERE q.entity_type=''EXPENSE'' AND q.entity_id=a.c_expense_id)
+  AND NOT EXISTS(SELECT 1 FROM stable_projection_writes q WHERE q.rowid<>a.journal_rowid AND (q.operation_token=a.c_claim_token OR
+    (q.entity_type=''EXPENSE'' AND (q.entity_id=a.c_expense_id OR substr(q.entity_id,1,length(a.c_expense_id)+1)=a.c_expense_id||''|''))))
+  AND NOT EXISTS(SELECT 1 FROM atomic_daily_marker_reservations q WHERE q.rowid<>a.marker_rowid AND
+    (q.operation_token=a.c_claim_token OR q.entity_id=a.c_expense_id))
+  AND NOT EXISTS(SELECT 1 FROM continuous_daily_write_evidence q WHERE q.rowid<>a.evidence_rowid AND
+    (q.operation_token=a.c_claim_token OR q.entity_id=a.c_expense_id))
+  AND NOT EXISTS(SELECT 1 FROM stable_expense_projection_preimages q WHERE
+    q.entity_id=a.c_expense_id OR substr(q.entity_id,1,length(a.c_expense_id)+1)=a.c_expense_id||''|'')
+  AND NOT EXISTS(SELECT 1 FROM stable_expense_cancellation_writes q WHERE q.entity_type=''EXPENSE'' AND
+    (q.operation_token=a.c_claim_token OR q.entity_id=a.c_expense_id OR substr(q.entity_id,1,length(a.c_expense_id)+1)=a.c_expense_id||''|''))
+  AND NOT EXISTS(SELECT 1 FROM sheet_row_index q WHERE q.entity_key=a.c_expense_id OR substr(q.entity_key,1,length(a.c_expense_id)+1)=a.c_expense_id||''|'')
+  AND NOT EXISTS(SELECT 1 FROM continuous_ledger_write_evidence q WHERE q.operation_token=a.c_claim_token OR
+    q.entity_id=a.c_expense_id OR substr(q.entity_id,1,length(a.c_expense_id)+1)=a.c_expense_id||''|'')
+  AND NOT EXISTS(SELECT 1 FROM continuous_normal_notice_handoffs q WHERE q.expense_id=a.c_expense_id)
+  AND NOT EXISTS(SELECT 1 FROM continuous_final_notice_evidence q WHERE q.expense_id=a.c_expense_id)
+  AND NOT EXISTS(SELECT 1 FROM continuous_notice_dispatches q WHERE q.expense_id=a.c_expense_id)
+  AND NOT EXISTS(SELECT 1 FROM continuous_publication_intents q WHERE q.entity_id=a.c_expense_id
+    OR (q.spreadsheet_id=a.spreadsheet_id AND q.state IN (''IN_FLIGHT'',''REVIEW'')))
+  AND (SELECT count(*) FROM continuous_report_cutover_attempts report WHERE report.spreadsheet_id=a.spreadsheet_id
+    AND report.stage IN (''VIEWS'',''DAILY_J'',''REPORTS'') AND report.state=''VERIFIED'')=3'),
+ ('view','serial_pilot_release_c_daily_proof_authority','serial_pilot_release_c_daily_proof_authority',
+  'CREATE VIEW serial_pilot_release_c_daily_proof_authority AS
+SELECT a.*,g.grant_digest AS proof_grant_digest,g.worker_version AS proof_worker,g.reader_digest AS proof_reader,
+  g.external_fence_digest AS proof_fence
+FROM serial_pilot_release_c_daily_proof_scope a
+JOIN serial_pilot_release_c_daily_proof_grants g ON g.round_id=a.round_id AND g.adoption_digest=a.adoption_digest
+  AND g.lease_token=a.lease_token AND g.c_claim_token=a.c_claim_token AND g.c_source_revision=a.c_source_revision
+  AND g.c_source_digest=a.c_source_digest AND g.dispatch_token=a.dispatch_token AND g.request_digest=a.request_digest
+  AND a.started_at<=g.approved_at
+WHERE g.revoked_at IS NULL AND g.approved_at<=strftime(''%Y-%m-%dT%H:%M:%fZ'',''now'')
+  AND g.expires_at>strftime(''%Y-%m-%dT%H:%M:%fZ'',''now'')
+  AND NOT EXISTS(SELECT 1 FROM serial_pilot_release_c_daily_proof_grants other
+    WHERE other.round_id=g.round_id AND other.grant_digest<>g.grant_digest
+      AND other.revoked_at IS NULL AND other.expires_at>strftime(''%Y-%m-%dT%H:%M:%fZ'',''now''))'),
+ ('view','serial_pilot_release_c_daily_proof_positive','serial_pilot_release_c_daily_proof_positive',
+  'CREATE VIEW serial_pilot_release_c_daily_proof_positive AS
+SELECT a.*,g.grant_digest AS proof_grant_digest,g.worker_version AS proof_worker,g.reader_digest AS proof_reader,
+  g.external_fence_digest AS proof_fence,q.preimage_digest,q.proof_digest,q.verified_at
+FROM serial_pilot_release_c_daily_spent a
+JOIN serial_pilot_release_c_daily_proofs q ON q.round_id=a.round_id AND q.dispatch_token=a.dispatch_token
+  AND q.request_digest=a.request_digest AND q.journal_rowid=a.journal_rowid
+JOIN serial_pilot_release_c_daily_proof_grants g ON g.grant_digest=q.grant_digest AND g.round_id=a.round_id
+  AND g.adoption_digest=a.adoption_digest AND g.lease_token=a.lease_token AND g.c_claim_token=a.c_claim_token
+  AND g.c_source_revision=a.c_source_revision AND g.c_source_digest=a.c_source_digest AND g.dispatch_token=a.dispatch_token
+  AND g.request_digest=a.request_digest AND a.started_at<=g.approved_at AND g.approved_at<=q.verified_at AND q.verified_at<g.expires_at
+  AND (g.revoked_at IS NULL OR q.verified_at<=g.revoked_at)
+JOIN stable_expense_projection_preimages i ON i.spreadsheet_id=a.spreadsheet_id AND i.entity_type=''EXPENSE''
+  AND i.entity_id=a.c_expense_id AND i.projection=''DAILY'' AND i.sheet_id=a.daily_sheet_id AND i.sheet_name=a.daily_sheet_name
+  AND i.source_version=1 AND i.source_digest=a.c_source_digest AND i.preimage_width=a.before_columns
+  AND i.preimage_digest=q.preimage_digest AND i.created_at=q.verified_at
+WHERE a.journal_state=''VERIFIED'' AND a.journal_updated_at=q.verified_at'),
+ ('trigger','serial_pilot_release_c_daily_proof_grant_guard','serial_pilot_release_c_daily_proof_grants',
+  'CREATE TRIGGER serial_pilot_release_c_daily_proof_grant_guard
+BEFORE INSERT ON serial_pilot_release_c_daily_proof_grants
+WHEN NEW.revoked_at IS NOT NULL OR NEW.approved_at>strftime(''%Y-%m-%dT%H:%M:%fZ'',''now'')
+ OR NEW.expires_at<=strftime(''%Y-%m-%dT%H:%M:%fZ'',''now'')
+ OR EXISTS(SELECT 1 FROM serial_pilot_release_c_daily_proof_grants g WHERE g.rowid=NEW.rowid OR g.grant_digest=NEW.grant_digest
+   OR (g.round_id=NEW.round_id AND g.revoked_at IS NULL AND g.expires_at>strftime(''%Y-%m-%dT%H:%M:%fZ'',''now'')))
+ OR NOT EXISTS(SELECT 1 FROM serial_pilot_release_c_daily_proof_integrity)
+ OR NOT EXISTS(SELECT 1 FROM serial_pilot_release_c_daily_proof_scope a WHERE a.round_id=NEW.round_id AND a.adoption_digest=NEW.adoption_digest
+   AND a.lease_token=NEW.lease_token AND a.c_claim_token=NEW.c_claim_token AND a.c_source_revision=NEW.c_source_revision
+   AND a.c_source_digest=NEW.c_source_digest AND a.dispatch_token=NEW.dispatch_token AND a.request_digest=NEW.request_digest
+   AND a.started_at<=NEW.approved_at)
+BEGIN SELECT RAISE(ABORT,''release C DAILY proof grant unverified''); END'),
+ ('trigger','serial_pilot_release_c_daily_proof_grant_update','serial_pilot_release_c_daily_proof_grants',
+  'CREATE TRIGGER serial_pilot_release_c_daily_proof_grant_update
+BEFORE UPDATE ON serial_pilot_release_c_daily_proof_grants
+WHEN OLD.rowid<>NEW.rowid OR OLD.grant_digest<>NEW.grant_digest OR OLD.round_id<>NEW.round_id OR OLD.adoption_digest<>NEW.adoption_digest
+ OR OLD.lease_token<>NEW.lease_token OR OLD.c_claim_token<>NEW.c_claim_token OR OLD.c_source_revision<>NEW.c_source_revision
+ OR OLD.c_source_digest<>NEW.c_source_digest OR OLD.dispatch_token<>NEW.dispatch_token OR OLD.request_digest<>NEW.request_digest
+ OR OLD.worker_version<>NEW.worker_version OR OLD.reader_digest<>NEW.reader_digest OR OLD.external_fence_digest<>NEW.external_fence_digest
+ OR OLD.approved_at<>NEW.approved_at OR OLD.expires_at<>NEW.expires_at OR OLD.revoked_at IS NOT NULL
+ OR NEW.revoked_at IS NULL OR NEW.revoked_at<>strftime(''%Y-%m-%dT%H:%M:%fZ'',''now'')
+BEGIN SELECT RAISE(ABORT,''release C DAILY proof grant retained''); END'),
+ ('trigger','serial_pilot_release_c_daily_proof_grant_no_delete','serial_pilot_release_c_daily_proof_grants',
+  'CREATE TRIGGER serial_pilot_release_c_daily_proof_grant_no_delete
+BEFORE DELETE ON serial_pilot_release_c_daily_proof_grants
+BEGIN SELECT RAISE(ABORT,''release C DAILY proof grant retained''); END'),
+ ('trigger','serial_pilot_release_c_daily_proof_guard','serial_pilot_release_c_daily_proofs',
+  'CREATE TRIGGER serial_pilot_release_c_daily_proof_guard
+BEFORE INSERT ON serial_pilot_release_c_daily_proofs
+WHEN NEW.verified_at<>strftime(''%Y-%m-%dT%H:%M:%fZ'',''now'')
+ OR EXISTS(SELECT 1 FROM serial_pilot_release_c_daily_proofs q WHERE q.rowid=NEW.rowid OR q.round_id=NEW.round_id
+   OR q.grant_digest=NEW.grant_digest OR q.dispatch_token=NEW.dispatch_token OR q.proof_digest=NEW.proof_digest)
+ OR NOT EXISTS(SELECT 1 FROM serial_pilot_release_c_daily_proof_integrity)
+ OR NOT EXISTS(SELECT 1 FROM serial_pilot_release_c_daily_proof_authority a WHERE a.round_id=NEW.round_id
+   AND a.proof_grant_digest=NEW.grant_digest AND a.dispatch_token=NEW.dispatch_token AND a.request_digest=NEW.request_digest
+   AND a.journal_rowid=NEW.journal_rowid)
+BEGIN SELECT RAISE(ABORT,''release C DAILY proof unverified''); END'),
+ ('trigger','serial_pilot_release_c_daily_proof_apply','serial_pilot_release_c_daily_proofs',
+  'CREATE TRIGGER serial_pilot_release_c_daily_proof_apply
+AFTER INSERT ON serial_pilot_release_c_daily_proofs
+BEGIN
+  UPDATE stable_projection_writes SET state=''VERIFIED'',updated_at=NEW.verified_at
+    WHERE rowid=NEW.journal_rowid AND state=''IN_FLIGHT'';
+  SELECT CASE WHEN changes()<>1 THEN RAISE(ABORT,''release C DAILY proof journal unapplied'') END;
+  INSERT INTO stable_expense_projection_preimages(spreadsheet_id,entity_type,entity_id,projection,sheet_id,sheet_name,
+    source_version,source_digest,preimage_width,preimage_digest,created_at)
+    SELECT j.spreadsheet_id,j.entity_type,j.entity_id,j.projection,j.sheet_id,j.sheet_name,j.source_version,j.source_digest,
+      d.before_columns,NEW.preimage_digest,NEW.verified_at
+    FROM stable_projection_writes j JOIN serial_pilot_release_c_daily_preparations d ON d.round_id=NEW.round_id
+      AND d.c_claim_token=j.operation_token AND d.c_source_digest=j.source_digest
+    WHERE j.rowid=NEW.journal_rowid AND j.state=''VERIFIED'' AND j.updated_at=NEW.verified_at;
+  SELECT CASE WHEN changes()<>1 THEN RAISE(ABORT,''release C DAILY proof preimage unapplied'') END;
+END'),
+ ('trigger','serial_pilot_release_c_daily_proof_no_update','serial_pilot_release_c_daily_proofs',
+  'CREATE TRIGGER serial_pilot_release_c_daily_proof_no_update
+BEFORE UPDATE ON serial_pilot_release_c_daily_proofs
+BEGIN SELECT RAISE(ABORT,''release C DAILY proof immutable''); END'),
+ ('trigger','serial_pilot_release_c_daily_proof_no_delete','serial_pilot_release_c_daily_proofs',
+  'CREATE TRIGGER serial_pilot_release_c_daily_proof_no_delete
+BEFORE DELETE ON serial_pilot_release_c_daily_proofs
+BEGIN SELECT RAISE(ABORT,''release C DAILY proof retained''); END'),
+ ('trigger','serial_pilot_release_c_daily_projection_update','stable_projection_writes',
+  'CREATE TRIGGER serial_pilot_release_c_daily_projection_update
+BEFORE UPDATE ON stable_projection_writes
+WHEN EXISTS(SELECT 1 FROM serial_pilot_release_c_after_b_reservations a
+  WHERE a.c_claim_token IN (OLD.operation_token,NEW.operation_token)
+    OR (OLD.entity_type=''EXPENSE'' AND (OLD.entity_id=a.c_expense_id OR substr(OLD.entity_id,1,length(a.c_expense_id)+1)=a.c_expense_id||''|''))
+    OR (NEW.entity_type=''EXPENSE'' AND (NEW.entity_id=a.c_expense_id OR substr(NEW.entity_id,1,length(a.c_expense_id)+1)=a.c_expense_id||''|'')))
+ AND NOT (NEW.rowid=OLD.rowid AND OLD.entity_type=''EXPENSE'' AND OLD.projection=''DAILY'' AND OLD.source_version=1
+   AND OLD.state=''IN_FLIGHT'' AND NEW.state=''VERIFIED''
+   AND EXISTS(SELECT 1 FROM serial_pilot_release_c_daily_proofs q
+     JOIN serial_pilot_release_c_daily_dispatches s ON s.round_id=q.round_id AND s.dispatch_token=q.dispatch_token AND s.request_digest=q.request_digest
+     JOIN serial_pilot_release_c_daily_preparations d ON d.round_id=s.round_id AND d.prepare_token=s.prepare_token
+       AND d.request_digest=s.request_digest AND d.prepared_at=OLD.updated_at AND d.c_source_digest=OLD.source_digest
+     JOIN serial_pilot_release_c_after_b_reservations a ON a.round_id=d.round_id AND a.c_claim_token=d.c_claim_token
+     JOIN serial_pilot_release_b_reservations b ON b.round_id=a.round_id AND b.spreadsheet_id=OLD.spreadsheet_id
+       AND b.daily_sheet_id=OLD.sheet_id
+     WHERE q.journal_rowid=OLD.rowid AND q.verified_at=NEW.updated_at
+       AND a.c_expense_id=OLD.entity_id AND a.c_claim_token=OLD.operation_token
+       AND NOT EXISTS(SELECT 1 FROM stable_expense_projection_preimages i WHERE i.spreadsheet_id=OLD.spreadsheet_id
+         AND i.entity_type=OLD.entity_type AND i.entity_id=OLD.entity_id AND i.projection=OLD.projection)))
+ AND NOT (NEW.rowid=OLD.rowid AND NEW.spreadsheet_id=OLD.spreadsheet_id AND NEW.entity_type=OLD.entity_type
+   AND NEW.entity_id=OLD.entity_id AND NEW.projection=OLD.projection AND NEW.sheet_id=OLD.sheet_id AND NEW.sheet_name=OLD.sheet_name
+   AND NEW.source_version=OLD.source_version AND NEW.source_digest=OLD.source_digest AND NEW.operation_token=OLD.operation_token
+   AND OLD.state=''IN_FLIGHT'' AND NEW.state=''VERIFIED''
+   AND EXISTS(SELECT 1 FROM serial_pilot_release_c_raw_proofs r
+     JOIN serial_pilot_release_c_raw_ledger_preparations d ON d.round_id=r.round_id AND d.prepare_token=r.prepare_token
+     JOIN serial_pilot_release_c_raw_ledger_spends s ON s.round_id=r.round_id AND s.prepare_token=r.prepare_token
+       AND s.dispatch_token=r.dispatch_token AND s.request_digest=r.request_digest
+     WHERE r.journal_rowid=OLD.rowid AND d.spreadsheet_id=OLD.spreadsheet_id AND OLD.entity_type=''EXPENSE''
+       AND OLD.entity_id=d.c_expense_id AND OLD.projection=''EXPENSE_RAW'' AND OLD.sheet_id=d.raw_sheet_id AND OLD.sheet_name=d.raw_sheet_name
+       AND OLD.source_version=1 AND OLD.source_digest=d.c_source_digest AND OLD.operation_token=d.raw_operation_token
+       AND OLD.updated_at=d.prepared_at AND NEW.updated_at=r.verified_at))
+ AND NOT (NEW.rowid=OLD.rowid AND NEW.spreadsheet_id=OLD.spreadsheet_id AND NEW.entity_type=OLD.entity_type
+   AND NEW.entity_id=OLD.entity_id AND NEW.projection=OLD.projection AND NEW.sheet_id=OLD.sheet_id AND NEW.sheet_name=OLD.sheet_name
+   AND NEW.source_version=OLD.source_version AND NEW.source_digest=OLD.source_digest AND NEW.operation_token=OLD.operation_token
+   AND OLD.state=''IN_FLIGHT'' AND NEW.state=''VERIFIED''
+   AND EXISTS(SELECT 1 FROM serial_pilot_release_c_detail_proofs r
+     JOIN serial_pilot_release_c_detail_ledger_preparations d ON d.operation_token=r.operation_token AND d.prepare_token=r.prepare_token
+     JOIN serial_pilot_release_c_detail_ledger_spends s ON s.operation_token=d.operation_token AND s.prepare_token=d.prepare_token
+       AND s.dispatch_token=r.dispatch_token AND s.request_digest=r.request_digest
+     WHERE r.journal_rowid=OLD.rowid AND d.spreadsheet_id=OLD.spreadsheet_id AND OLD.entity_type=''EXPENSE''
+       AND OLD.entity_id=d.entity_id AND OLD.projection=''DETAIL'' AND OLD.sheet_id=d.detail_sheet_id AND OLD.sheet_name=d.detail_sheet_name
+       AND OLD.source_version=1 AND OLD.source_digest=d.c_source_digest AND OLD.operation_token=d.operation_token
+       AND OLD.updated_at=d.prepared_at AND NEW.updated_at=r.verified_at))
+BEGIN SELECT RAISE(ABORT,''release C projection journal fenced''); END')
+)
+SELECT 1 AS verified WHERE NOT EXISTS(SELECT 1 FROM expected e WHERE NOT EXISTS(SELECT 1 FROM sqlite_schema actual
+  WHERE actual.type=e.kind AND actual.name=e.name AND actual.tbl_name=e.subject AND actual.sql=e.ddl));
+
+DROP VIEW IF EXISTS serial_pilot_release_c_raw_proof_catalogue;
+CREATE VIEW serial_pilot_release_c_raw_proof_catalogue AS
+WITH expected(kind,name,subject,ddl) AS (VALUES
+ ('table','serial_pilot_release_c_raw_proof_grants','serial_pilot_release_c_raw_proof_grants',
+  'CREATE TABLE serial_pilot_release_c_raw_proof_grants (
+  grant_digest TEXT PRIMARY KEY CHECK(length(grant_digest)=64 AND grant_digest NOT GLOB ''*[^a-f0-9]*''),
+  round_id TEXT NOT NULL REFERENCES serial_pilot_release_c_raw_ledger_spends(round_id),
+  raw_pause_digest TEXT NOT NULL REFERENCES serial_pilot_release_c_raw_pause_results(pause_digest),
+  raw_operation_token TEXT NOT NULL REFERENCES serial_pilot_release_c_raw_admissions(operation_token),
+  raw_lease_token TEXT NOT NULL REFERENCES serial_pilot_release_c_raw_admissions(lease_token),
+  prepare_token TEXT NOT NULL REFERENCES serial_pilot_release_c_raw_ledger_preparations(prepare_token),
+  dispatch_token TEXT NOT NULL REFERENCES serial_pilot_release_c_raw_ledger_spends(dispatch_token),
+  request_digest TEXT NOT NULL CHECK(length(request_digest)=64 AND request_digest NOT GLOB ''*[^a-f0-9]*''),
+  worker_version TEXT NOT NULL CHECK(length(worker_version)=36),
+  reader_digest TEXT NOT NULL CHECK(length(reader_digest)=64 AND reader_digest NOT GLOB ''*[^a-f0-9]*''),
+  external_fence_digest TEXT NOT NULL CHECK(length(external_fence_digest)=64 AND external_fence_digest NOT GLOB ''*[^a-f0-9]*''),
+  approved_at TEXT NOT NULL CHECK(strftime(''%Y-%m-%dT%H:%M:%fZ'',approved_at) IS approved_at),
+  expires_at TEXT NOT NULL CHECK(strftime(''%Y-%m-%dT%H:%M:%fZ'',expires_at) IS expires_at AND expires_at>approved_at
+    AND unixepoch(expires_at)-unixepoch(approved_at)<=900),
+  revoked_at TEXT CHECK(revoked_at IS NULL OR (strftime(''%Y-%m-%dT%H:%M:%fZ'',revoked_at) IS revoked_at AND revoked_at>=approved_at))
+) STRICT'),
+ ('table','serial_pilot_release_c_raw_proofs','serial_pilot_release_c_raw_proofs',
+  'CREATE TABLE serial_pilot_release_c_raw_proofs (
+  round_id TEXT PRIMARY KEY REFERENCES serial_pilot_release_c_raw_ledger_spends(round_id),
+  grant_digest TEXT NOT NULL UNIQUE REFERENCES serial_pilot_release_c_raw_proof_grants(grant_digest),
+  prepare_token TEXT NOT NULL UNIQUE REFERENCES serial_pilot_release_c_raw_ledger_preparations(prepare_token),
+  dispatch_token TEXT NOT NULL UNIQUE REFERENCES serial_pilot_release_c_raw_ledger_spends(dispatch_token),
+  request_digest TEXT NOT NULL CHECK(length(request_digest)=64 AND request_digest NOT GLOB ''*[^a-f0-9]*''),
+  journal_rowid INTEGER NOT NULL CHECK(journal_rowid>0),
+  preimage_digest TEXT NOT NULL CHECK(length(preimage_digest)=64 AND preimage_digest NOT GLOB ''*[^a-f0-9]*''),
+  proof_digest TEXT NOT NULL UNIQUE CHECK(length(proof_digest)=64 AND proof_digest NOT GLOB ''*[^a-f0-9]*''),
+  verified_at TEXT NOT NULL CHECK(strftime(''%Y-%m-%dT%H:%M:%fZ'',verified_at) IS verified_at)
+) STRICT'),
+ ('view','serial_pilot_release_c_raw_proof_scope','serial_pilot_release_c_raw_proof_scope',
+  'CREATE VIEW serial_pilot_release_c_raw_proof_scope AS
+SELECT p.round_id,p.spreadsheet_id,p.c_job_id,p.c_expense_id,p.c_trace_id,p.c_source_revision,p.c_source_digest,p.c_epoch_id,
+  p.posting_month,p.origin_notice_identity,p.notice_style_digest,p.notice_sheet_id,p.notice_sheet_name,p.daily_sheet_id,p.daily_sheet_name,
+  p.raw_sheet_id,p.raw_sheet_name,p.detail_sheet_id,p.detail_sheet_name,p.proof_digest,p.preimage_digest,p.c_ready_digest,p.raw_receipt_digest,
+  p.raw_pause_digest,p.raw_pause_stamp,p.raw_pause_verified_at,p.raw_operation_token,p.raw_lease_token,p.raw_lease_until,
+  p.raw_pacing_admitted_ms,p.raw_pacing_total_admissions,d.prepare_token AS ledger_prepare_token,d.nonce AS ledger_nonce,
+  d.reservation_marker AS ledger_reservation_marker,d.marker AS ledger_marker,d.target_row AS ledger_target_row,
+  d.before_rows AS ledger_before_rows,d.write_mode AS ledger_write_mode,d.before_digest AS ledger_before_digest,d.grid_digest,
+  d.payload_digest AS ledger_payload_digest,d.request_body,d.request_digest AS ledger_request_digest,d.prepared_at AS ledger_prepared_at,
+  s.dispatch_token AS ledger_dispatch_token,s.started_at AS ledger_started_at,j.rowid AS ledger_journal_rowid
+FROM serial_pilot_release_c_raw_ledger_hold p
+JOIN serial_pilot_release_c_raw_ledger_preparations d ON d.round_id=p.round_id
+  AND d.spreadsheet_id=p.spreadsheet_id AND d.c_expense_id=p.c_expense_id AND d.c_source_digest=p.c_source_digest
+  AND d.raw_sheet_id=p.raw_sheet_id AND d.raw_sheet_name=p.raw_sheet_name
+  AND d.raw_operation_token=p.raw_operation_token AND d.raw_lease_token=p.raw_lease_token
+JOIN serial_pilot_release_c_raw_ledger_spends s ON s.round_id=d.round_id AND s.prepare_token=d.prepare_token
+  AND s.request_digest=d.request_digest AND s.started_at>=d.prepared_at AND s.started_at<p.raw_lease_until
+JOIN serial_pilot_release_c_raw_ledger_grants writer ON writer.grant_digest=d.grant_digest AND writer.round_id=p.round_id
+  AND writer.raw_receipt_digest=p.raw_receipt_digest AND writer.pause_digest=p.raw_pause_digest
+  AND writer.operation_token=p.raw_operation_token AND writer.lease_token=p.raw_lease_token
+  AND writer.approved_at>=p.raw_pause_verified_at AND writer.approved_at<=d.prepared_at
+  AND s.started_at<writer.expires_at AND writer.expires_at<=p.raw_lease_until
+  AND (writer.revoked_at IS NULL OR s.started_at<=writer.revoked_at)
+JOIN stable_projection_writes j ON j.spreadsheet_id=d.spreadsheet_id AND j.entity_type=''EXPENSE'' AND j.entity_id=d.c_expense_id
+  AND j.projection=''EXPENSE_RAW'' AND j.sheet_id=d.raw_sheet_id AND j.sheet_name=d.raw_sheet_name AND j.source_version=1
+  AND j.source_digest=d.c_source_digest AND j.operation_token=d.raw_operation_token AND j.state=''IN_FLIGHT'' AND j.updated_at=d.prepared_at
+WHERE (writer.revoked_at IS NOT NULL OR writer.expires_at<=strftime(''%Y-%m-%dT%H:%M:%fZ'',''now''))
+  AND NOT EXISTS(SELECT 1 FROM serial_pilot_release_c_raw_proofs r WHERE r.round_id=p.round_id)
+  AND EXISTS(SELECT 1 FROM serial_pilot_release_c_raw_ledger_prepared_rows d2 WHERE d2.round_id=p.round_id
+    AND d2.grant_digest=d.grant_digest AND d2.prepare_token=d.prepare_token AND d2.request_digest=d.request_digest)
+  AND EXISTS(SELECT 1 FROM serial_pilot_round_items m WHERE m.round_id=p.round_id AND m.ordinal=1 AND m.job_id=p.c_job_id)
+  AND EXISTS(SELECT 1 FROM serial_pilot_release_round_scopes q WHERE q.round_id=p.round_id AND q.spreadsheet_id=p.spreadsheet_id
+    AND q.fingerprint=p.incident_fingerprint AND q.source_revision=p.c_source_revision)
+  AND EXISTS(SELECT 1 FROM expense_events x WHERE x.expense_id=p.c_expense_id AND x.version=1 AND x.status=''CONFIRMED''
+    AND date(x.transaction_date,''+0 days'')=x.transaction_date AND substr(x.transaction_date,1,7)=p.posting_month)
+  AND EXISTS(SELECT 1 FROM stable_sync_cutover cut WHERE cut.singleton=1 AND cut.state=''ACTIVE'')
+  AND EXISTS(SELECT 1 FROM continuous_daily_cutovers w WHERE w.spreadsheet_id=p.spreadsheet_id AND w.state=''ACTIVE''
+    AND w.legacy_sheet_id=p.notice_sheet_id AND w.legacy_sheet_name=p.notice_sheet_name
+    AND w.continuous_sheet_id=p.daily_sheet_id AND w.continuous_sheet_name=p.daily_sheet_name
+    AND w.raw_sheet_id=p.raw_sheet_id AND w.raw_sheet_name=p.raw_sheet_name
+    AND w.detail_sheet_id=p.detail_sheet_id AND w.detail_sheet_name=p.detail_sheet_name)
+  AND EXISTS(SELECT 1 FROM continuous_daily_post_cutover_expenses q WHERE q.expense_id=p.c_expense_id AND q.spreadsheet_id=p.spreadsheet_id)
+  AND NOT EXISTS(SELECT 1 FROM stable_recovery_operations o WHERE o.epoch_id=p.c_epoch_id
+    AND o.operation_token NOT IN(p.c_claim_token,p.raw_operation_token))
+  AND NOT EXISTS(SELECT 1 FROM serial_pilot_release_round_closes q WHERE q.round_id=p.round_id)
+  AND NOT EXISTS(SELECT 1 FROM serial_pilot_release_round_retirements q WHERE q.round_id=p.round_id)
+  AND NOT EXISTS(SELECT 1 FROM serial_pilot_round_results q WHERE q.round_id=p.round_id)
+  AND NOT EXISTS(SELECT 1 FROM serial_pilot_release_c_park_reservations q WHERE q.round_id=p.round_id)
+  AND NOT EXISTS(SELECT 1 FROM sync_jobs q WHERE q.status=''PROCESSING'' AND q.job_id<>p.c_job_id)
+  AND NOT EXISTS(SELECT 1 FROM staff_config_sync_outbox q WHERE q.status=''PROCESSING'')
+  AND NOT EXISTS(SELECT 1 FROM sync_jobs q WHERE q.entity_type=''EXPENSE'' AND q.entity_key=p.c_expense_id AND q.entity_version<>1)
+  AND NOT EXISTS(SELECT 1 FROM failed_jobs f WHERE f.queue_name=''malipang-jobs''
+    AND f.job_key IN (''EXPENSE:''||p.c_expense_id||'':1'',''EXPENSE:''||p.c_expense_id||'':2''))
+  AND NOT EXISTS(SELECT 1 FROM stable_pre_cutover_sources q WHERE q.entity_type=''EXPENSE'' AND q.entity_id=p.c_expense_id)
+  AND NOT EXISTS(SELECT 1 FROM stable_projection_writes q WHERE q.rowid NOT IN(p.journal_rowid,j.rowid)
+    AND (q.operation_token IN(p.c_claim_token,p.raw_operation_token) OR (q.entity_type=''EXPENSE'' AND
+      (q.entity_id=p.c_expense_id OR substr(q.entity_id,1,length(p.c_expense_id)+1)=p.c_expense_id||''|''))))
+  AND NOT EXISTS(SELECT 1 FROM atomic_daily_marker_reservations q
+    WHERE (q.operation_token IN(p.c_claim_token,p.raw_operation_token) OR q.entity_id=p.c_expense_id)
+    AND NOT (q.spreadsheet_id=p.spreadsheet_id AND q.sheet_id=p.daily_sheet_id AND q.marker=p.marker
+      AND q.entity_id=p.c_expense_id AND q.source_version=1 AND q.operation_token=p.c_claim_token)
+    AND NOT (q.spreadsheet_id=d.spreadsheet_id AND q.sheet_id=d.raw_sheet_id AND q.marker=d.reservation_marker
+      AND q.entity_id=d.c_expense_id AND q.source_version=1 AND q.operation_token=d.raw_operation_token AND q.created_at=d.prepared_at))
+  AND NOT EXISTS(SELECT 1 FROM continuous_daily_write_evidence q
+    WHERE (q.operation_token IN(p.c_claim_token,p.raw_operation_token) OR q.entity_id=p.c_expense_id)
+    AND NOT (q.spreadsheet_id=p.spreadsheet_id AND q.sheet_id=p.daily_sheet_id AND q.sheet_name=p.daily_sheet_name
+      AND q.entity_id=p.c_expense_id AND q.source_version=1 AND q.operation_token=p.c_claim_token AND q.marker=p.marker
+      AND q.target_row=p.target_row AND q.before_rows=p.before_rows AND q.before_digest=p.before_digest AND q.payload_digest=p.payload_digest))
+  AND NOT EXISTS(SELECT 1 FROM stable_expense_cancellation_writes q WHERE q.entity_type=''EXPENSE''
+    AND (q.operation_token IN(p.c_claim_token,p.raw_operation_token) OR q.entity_id=p.c_expense_id
+      OR substr(q.entity_id,1,length(p.c_expense_id)+1)=p.c_expense_id||''|''))
+  AND NOT EXISTS(SELECT 1 FROM stable_expense_projection_preimages q WHERE q.spreadsheet_id=p.spreadsheet_id AND q.entity_type=''EXPENSE''
+    AND (q.entity_id=p.c_expense_id OR substr(q.entity_id,1,length(p.c_expense_id)+1)=p.c_expense_id||''|'') AND q.projection<>''DAILY'')
+  AND NOT EXISTS(SELECT 1 FROM sheet_row_index q WHERE q.entity_key=p.c_expense_id OR substr(q.entity_key,1,length(p.c_expense_id)+1)=p.c_expense_id||''|'')
+  AND NOT EXISTS(SELECT 1 FROM continuous_ledger_write_evidence q
+    WHERE (q.operation_token IN(p.c_claim_token,p.raw_operation_token) OR q.entity_id=p.c_expense_id
+      OR substr(q.entity_id,1,length(p.c_expense_id)+1)=p.c_expense_id||''|'')
+    AND NOT (q.spreadsheet_id=d.spreadsheet_id AND q.entity_id=d.c_expense_id AND q.sheet_id=d.raw_sheet_id
+      AND q.sheet_name=d.raw_sheet_name AND q.projection=''EXPENSE_RAW'' AND q.operation_kind=''CONFIRM'' AND q.source_version=1
+      AND q.operation_token=d.raw_operation_token AND q.marker=d.marker AND q.target_row=d.target_row AND q.before_rows=d.before_rows
+      AND q.write_mode=d.write_mode AND q.before_digest=d.before_digest AND q.payload_digest=d.payload_digest AND q.created_at=d.prepared_at))
+  AND NOT EXISTS(SELECT 1 FROM continuous_normal_notice_handoffs q WHERE q.expense_id=p.c_expense_id OR q.epoch_id=p.c_epoch_id)
+  AND NOT EXISTS(SELECT 1 FROM continuous_final_notice_evidence q WHERE q.expense_id=p.c_expense_id)
+  AND NOT EXISTS(SELECT 1 FROM continuous_notice_dispatches q WHERE q.expense_id=p.c_expense_id)
+  AND NOT EXISTS(SELECT 1 FROM continuous_publication_intents q WHERE q.entity_id=p.c_expense_id
+    OR (q.spreadsheet_id=p.spreadsheet_id AND q.state IN (''IN_FLIGHT'',''REVIEW'')))
+  AND (SELECT count(*) FROM continuous_report_cutover_attempts report WHERE report.spreadsheet_id=p.spreadsheet_id
+    AND report.stage IN (''VIEWS'',''DAILY_J'',''REPORTS'') AND report.state=''VERIFIED'')=3'),
+ ('view','serial_pilot_release_c_raw_proof_authority','serial_pilot_release_c_raw_proof_authority',
+  'CREATE VIEW serial_pilot_release_c_raw_proof_authority AS
+SELECT p.*,g.grant_digest AS raw_proof_grant_digest,g.worker_version AS raw_proof_worker,g.reader_digest AS raw_proof_reader,
+  g.external_fence_digest AS raw_proof_fence
+FROM serial_pilot_release_c_raw_proof_scope p
+JOIN serial_pilot_release_c_raw_proof_grants g ON g.round_id=p.round_id AND g.raw_pause_digest=p.raw_pause_digest
+  AND g.raw_operation_token=p.raw_operation_token AND g.raw_lease_token=p.raw_lease_token
+  AND g.prepare_token=p.ledger_prepare_token AND g.dispatch_token=p.ledger_dispatch_token AND g.request_digest=p.ledger_request_digest
+  AND p.ledger_started_at<=g.approved_at
+WHERE g.revoked_at IS NULL AND g.approved_at<=strftime(''%Y-%m-%dT%H:%M:%fZ'',''now'') AND g.expires_at>strftime(''%Y-%m-%dT%H:%M:%fZ'',''now'')
+  AND NOT EXISTS(SELECT 1 FROM serial_pilot_release_c_raw_proof_grants other WHERE other.round_id=g.round_id
+    AND other.grant_digest<>g.grant_digest AND other.revoked_at IS NULL AND other.expires_at>strftime(''%Y-%m-%dT%H:%M:%fZ'',''now''))'),
+ ('view','serial_pilot_release_c_raw_proof_positive','serial_pilot_release_c_raw_proof_positive',
+  'CREATE VIEW serial_pilot_release_c_raw_proof_positive AS
+SELECT d.round_id,d.spreadsheet_id,origin.c_job_id,d.c_expense_id,origin.c_epoch_id,origin.c_source_revision,d.c_source_digest,
+  b.origin_notice_identity,b.notice_style_digest,tabs.notice_sheet_id,tabs.notice_sheet_name,tabs.daily_sheet_id,tabs.daily_sheet_name,
+  d.raw_sheet_id,d.raw_sheet_name,tabs.detail_sheet_id,tabs.detail_sheet_name,day.proof_digest,day.preimage_digest,
+  ready.ready_digest AS c_ready_digest,a.receipt_digest AS raw_receipt_digest,pause.pause_digest AS raw_pause_digest,
+  notice.pause_stamp AS raw_pause_stamp,d.raw_operation_token,d.raw_lease_token,a.lease_until AS raw_lease_until,
+  CAST(round(unixepoch(a.admitted_at,''subsec'')*1000) AS INTEGER) AS raw_pacing_admitted_ms,a.pacing_total_admissions AS raw_pacing_total_admissions,
+  d.prepare_token AS ledger_prepare_token,d.nonce AS ledger_nonce,d.reservation_marker AS ledger_reservation_marker,d.marker AS ledger_marker,
+  d.target_row AS ledger_target_row,d.before_rows AS ledger_before_rows,d.write_mode AS ledger_write_mode,d.before_digest AS ledger_before_digest,
+  d.grid_digest,d.payload_digest AS ledger_payload_digest,d.request_body,d.request_digest AS ledger_request_digest,
+  d.prepared_at AS ledger_prepared_at,s.dispatch_token AS ledger_dispatch_token,s.started_at AS ledger_started_at,j.rowid AS ledger_journal_rowid,
+  j.state AS ledger_state,r.proof_digest AS raw_proof_digest,r.preimage_digest AS raw_preimage_digest,r.verified_at AS raw_proof_verified_at,
+  g.grant_digest AS raw_proof_grant_digest,g.worker_version AS raw_proof_worker,g.reader_digest AS raw_proof_reader,
+  g.external_fence_digest AS raw_proof_fence
+FROM serial_pilot_release_c_raw_proofs r
+JOIN serial_pilot_release_c_raw_proof_grants g ON g.grant_digest=r.grant_digest AND g.round_id=r.round_id
+  AND g.prepare_token=r.prepare_token AND g.dispatch_token=r.dispatch_token AND g.request_digest=r.request_digest
+  AND g.approved_at<=r.verified_at AND r.verified_at<g.expires_at AND (g.revoked_at IS NULL OR r.verified_at<=g.revoked_at)
+JOIN serial_pilot_release_c_raw_ledger_preparations d ON d.round_id=r.round_id AND d.prepare_token=r.prepare_token
+  AND d.request_digest=r.request_digest AND d.raw_operation_token=g.raw_operation_token AND d.raw_lease_token=g.raw_lease_token
+JOIN serial_pilot_release_c_raw_ledger_spends s ON s.round_id=r.round_id AND s.prepare_token=r.prepare_token
+  AND s.dispatch_token=r.dispatch_token AND s.request_digest=r.request_digest AND d.prepared_at<=s.started_at AND s.started_at<=g.approved_at
+JOIN serial_pilot_release_c_raw_ledger_grants writer ON writer.grant_digest=d.grant_digest AND writer.round_id=d.round_id
+  AND writer.operation_token=d.raw_operation_token AND writer.lease_token=d.raw_lease_token AND writer.pause_digest=g.raw_pause_digest
+  AND writer.approved_at<=d.prepared_at AND s.started_at<writer.expires_at AND (writer.revoked_at IS NULL OR s.started_at<=writer.revoked_at)
+JOIN serial_pilot_release_c_raw_admissions a ON a.round_id=d.round_id AND a.receipt_digest=writer.raw_receipt_digest
+  AND a.operation_token=d.raw_operation_token AND a.lease_token=d.raw_lease_token AND writer.expires_at<=a.lease_until
+JOIN serial_pilot_release_c_raw_pause_results pause ON pause.round_id=a.round_id AND pause.pause_digest=g.raw_pause_digest
+  AND a.admitted_at<=pause.verified_at AND pause.verified_at<=writer.approved_at
+JOIN serial_pilot_release_c_raw_pause_attempts notice ON notice.round_id=pause.round_id AND notice.attempt_token=pause.attempt_token
+JOIN serial_pilot_release_c_after_b_reservations origin ON origin.round_id=d.round_id
+  AND origin.c_expense_id=d.c_expense_id AND origin.c_source_digest=d.c_source_digest
+JOIN serial_pilot_release_b_reservations b ON b.round_id=origin.round_id AND b.spreadsheet_id=d.spreadsheet_id
+JOIN serial_pilot_release_b_writer_grants tabs ON tabs.grant_digest=b.owner_grant_digest AND tabs.round_id=b.round_id
+  AND tabs.spreadsheet_id=b.spreadsheet_id AND tabs.raw_sheet_id=d.raw_sheet_id AND tabs.raw_sheet_name=d.raw_sheet_name
+JOIN serial_pilot_release_c_daily_proofs day ON day.round_id=d.round_id
+JOIN serial_pilot_release_c_daily_ready_results ready ON ready.round_id=day.round_id AND ready.next_stage=''EXPENSE_RAW''
+  AND day.verified_at<=ready.verified_at AND ready.verified_at<=a.admitted_at
+JOIN stable_projection_writes j ON j.rowid=r.journal_rowid AND j.spreadsheet_id=d.spreadsheet_id
+  AND j.entity_type=''EXPENSE'' AND j.entity_id=d.c_expense_id AND j.projection=''EXPENSE_RAW''
+  AND j.sheet_id=d.raw_sheet_id AND j.sheet_name=d.raw_sheet_name AND j.source_version=1 AND j.source_digest=d.c_source_digest
+  AND j.operation_token=d.raw_operation_token AND j.state=''VERIFIED'' AND j.updated_at=r.verified_at
+JOIN stable_expense_projection_preimages i ON i.spreadsheet_id=d.spreadsheet_id AND i.entity_type=''EXPENSE'' AND i.entity_id=d.c_expense_id
+  AND i.projection=''EXPENSE_RAW'' AND i.sheet_id=d.raw_sheet_id AND i.sheet_name=d.raw_sheet_name AND i.source_version=1
+  AND i.source_digest=d.c_source_digest AND i.preimage_width=26 AND i.preimage_digest=r.preimage_digest AND i.created_at=r.verified_at
+WHERE EXISTS(SELECT 1 FROM atomic_daily_marker_reservations m WHERE m.spreadsheet_id=d.spreadsheet_id AND m.sheet_id=d.raw_sheet_id
+    AND m.marker=d.reservation_marker AND m.entity_id=d.c_expense_id AND m.source_version=1
+    AND m.operation_token=d.raw_operation_token AND m.created_at=d.prepared_at)
+  AND EXISTS(SELECT 1 FROM continuous_ledger_write_evidence e WHERE e.spreadsheet_id=d.spreadsheet_id AND e.entity_id=d.c_expense_id
+    AND e.projection=''EXPENSE_RAW'' AND e.operation_kind=''CONFIRM'' AND e.sheet_id=d.raw_sheet_id AND e.sheet_name=d.raw_sheet_name
+    AND e.source_version=1 AND e.operation_token=d.raw_operation_token AND e.marker=d.marker AND e.target_row=d.target_row
+    AND e.before_rows=d.before_rows AND e.write_mode=d.write_mode AND e.before_digest=d.before_digest
+    AND e.payload_digest=d.payload_digest AND e.created_at=d.prepared_at)'),
+ ('trigger','serial_pilot_release_c_raw_proof_grant_guard','serial_pilot_release_c_raw_proof_grants',
+  'CREATE TRIGGER serial_pilot_release_c_raw_proof_grant_guard
+BEFORE INSERT ON serial_pilot_release_c_raw_proof_grants
+WHEN NEW.revoked_at IS NOT NULL OR NEW.approved_at>strftime(''%Y-%m-%dT%H:%M:%fZ'',''now'')
+ OR NEW.expires_at<=strftime(''%Y-%m-%dT%H:%M:%fZ'',''now'')
+ OR EXISTS(SELECT 1 FROM serial_pilot_release_c_raw_proof_grants g WHERE g.rowid=NEW.rowid OR g.grant_digest=NEW.grant_digest
+   OR (g.round_id=NEW.round_id AND g.revoked_at IS NULL AND g.expires_at>strftime(''%Y-%m-%dT%H:%M:%fZ'',''now'')))
+ OR NOT EXISTS(SELECT 1 FROM serial_pilot_release_c_raw_proof_integrity)
+ OR NOT EXISTS(SELECT 1 FROM serial_pilot_release_c_raw_proof_scope p WHERE p.round_id=NEW.round_id
+   AND p.raw_pause_digest=NEW.raw_pause_digest AND p.raw_operation_token=NEW.raw_operation_token AND p.raw_lease_token=NEW.raw_lease_token
+   AND p.ledger_prepare_token=NEW.prepare_token AND p.ledger_dispatch_token=NEW.dispatch_token
+   AND p.ledger_request_digest=NEW.request_digest AND p.ledger_started_at<=NEW.approved_at)
+BEGIN SELECT RAISE(ABORT,''release C RAW proof grant unverified''); END'),
+ ('trigger','serial_pilot_release_c_raw_proof_grant_update','serial_pilot_release_c_raw_proof_grants',
+  'CREATE TRIGGER serial_pilot_release_c_raw_proof_grant_update
+BEFORE UPDATE ON serial_pilot_release_c_raw_proof_grants
+WHEN OLD.rowid<>NEW.rowid OR OLD.grant_digest<>NEW.grant_digest OR OLD.round_id<>NEW.round_id
+ OR OLD.raw_pause_digest<>NEW.raw_pause_digest OR OLD.raw_operation_token<>NEW.raw_operation_token OR OLD.raw_lease_token<>NEW.raw_lease_token
+ OR OLD.prepare_token<>NEW.prepare_token OR OLD.dispatch_token<>NEW.dispatch_token OR OLD.request_digest<>NEW.request_digest
+ OR OLD.worker_version<>NEW.worker_version OR OLD.reader_digest<>NEW.reader_digest OR OLD.external_fence_digest<>NEW.external_fence_digest
+ OR OLD.approved_at<>NEW.approved_at OR OLD.expires_at<>NEW.expires_at OR OLD.revoked_at IS NOT NULL
+ OR NEW.revoked_at IS NULL OR NEW.revoked_at<>strftime(''%Y-%m-%dT%H:%M:%fZ'',''now'')
+BEGIN SELECT RAISE(ABORT,''release C RAW proof grant retained''); END'),
+ ('trigger','serial_pilot_release_c_raw_proof_grant_no_delete','serial_pilot_release_c_raw_proof_grants',
+  'CREATE TRIGGER serial_pilot_release_c_raw_proof_grant_no_delete
+BEFORE DELETE ON serial_pilot_release_c_raw_proof_grants
+BEGIN SELECT RAISE(ABORT,''release C RAW proof grant retained''); END'),
+ ('trigger','serial_pilot_release_c_raw_proof_guard','serial_pilot_release_c_raw_proofs',
+  'CREATE TRIGGER serial_pilot_release_c_raw_proof_guard
+BEFORE INSERT ON serial_pilot_release_c_raw_proofs
+WHEN NEW.verified_at<>strftime(''%Y-%m-%dT%H:%M:%fZ'',''now'')
+ OR EXISTS(SELECT 1 FROM serial_pilot_release_c_raw_proofs r WHERE r.rowid=NEW.rowid OR r.round_id=NEW.round_id
+   OR r.grant_digest=NEW.grant_digest OR r.prepare_token=NEW.prepare_token OR r.dispatch_token=NEW.dispatch_token OR r.proof_digest=NEW.proof_digest)
+ OR NOT EXISTS(SELECT 1 FROM serial_pilot_release_c_raw_proof_integrity)
+ OR NOT EXISTS(SELECT 1 FROM serial_pilot_release_c_raw_proof_authority p WHERE p.round_id=NEW.round_id
+   AND p.raw_proof_grant_digest=NEW.grant_digest AND p.ledger_prepare_token=NEW.prepare_token
+   AND p.ledger_dispatch_token=NEW.dispatch_token AND p.ledger_request_digest=NEW.request_digest AND p.ledger_journal_rowid=NEW.journal_rowid)
+BEGIN SELECT RAISE(ABORT,''release C RAW proof unverified''); END'),
+ ('trigger','serial_pilot_release_c_raw_proof_apply','serial_pilot_release_c_raw_proofs',
+  'CREATE TRIGGER serial_pilot_release_c_raw_proof_apply
+AFTER INSERT ON serial_pilot_release_c_raw_proofs
+BEGIN
+  UPDATE stable_projection_writes SET state=''VERIFIED'',updated_at=NEW.verified_at
+    FROM serial_pilot_release_c_raw_ledger_preparations d WHERE d.round_id=NEW.round_id AND d.prepare_token=NEW.prepare_token
+      AND stable_projection_writes.rowid=NEW.journal_rowid AND stable_projection_writes.spreadsheet_id=d.spreadsheet_id
+      AND stable_projection_writes.entity_type=''EXPENSE'' AND stable_projection_writes.entity_id=d.c_expense_id
+      AND stable_projection_writes.projection=''EXPENSE_RAW'' AND stable_projection_writes.sheet_id=d.raw_sheet_id
+      AND stable_projection_writes.sheet_name=d.raw_sheet_name AND stable_projection_writes.source_version=1
+      AND stable_projection_writes.source_digest=d.c_source_digest AND stable_projection_writes.operation_token=d.raw_operation_token
+      AND stable_projection_writes.state=''IN_FLIGHT'' AND stable_projection_writes.updated_at=d.prepared_at;
+  SELECT CASE WHEN changes()<>1 THEN RAISE(ABORT,''release C RAW journal proof unapplied'') END;
+  INSERT INTO stable_expense_projection_preimages(spreadsheet_id,entity_type,entity_id,projection,sheet_id,sheet_name,source_version,
+    source_digest,preimage_width,preimage_digest,created_at)
+    SELECT d.spreadsheet_id,''EXPENSE'',d.c_expense_id,''EXPENSE_RAW'',d.raw_sheet_id,d.raw_sheet_name,1,d.c_source_digest,26,
+      NEW.preimage_digest,NEW.verified_at FROM serial_pilot_release_c_raw_ledger_preparations d WHERE d.round_id=NEW.round_id;
+  SELECT CASE WHEN changes()<>1 THEN RAISE(ABORT,''release C RAW preimage proof unapplied'') END;
+END'),
+ ('trigger','serial_pilot_release_c_raw_proof_no_update','serial_pilot_release_c_raw_proofs',
+  'CREATE TRIGGER serial_pilot_release_c_raw_proof_no_update
+BEFORE UPDATE ON serial_pilot_release_c_raw_proofs
+BEGIN SELECT RAISE(ABORT,''release C RAW proof immutable''); END'),
+ ('trigger','serial_pilot_release_c_raw_proof_no_delete','serial_pilot_release_c_raw_proofs',
+  'CREATE TRIGGER serial_pilot_release_c_raw_proof_no_delete
+BEFORE DELETE ON serial_pilot_release_c_raw_proofs
+BEGIN SELECT RAISE(ABORT,''release C RAW proof immutable''); END'),
+ ('trigger','serial_pilot_release_c_raw_proof_preimage_fence','stable_expense_projection_preimages',
+  'CREATE TRIGGER serial_pilot_release_c_raw_proof_preimage_fence
+BEFORE INSERT ON stable_expense_projection_preimages
+WHEN EXISTS(SELECT 1 FROM serial_pilot_release_c_raw_ledger_preparations d
+  WHERE (NEW.spreadsheet_id=d.spreadsheet_id AND NEW.entity_type=''EXPENSE'' AND NEW.entity_id=d.c_expense_id AND NEW.projection=''EXPENSE_RAW'')
+    OR EXISTS(SELECT 1 FROM stable_expense_projection_preimages i WHERE i.rowid=NEW.rowid AND i.spreadsheet_id=d.spreadsheet_id
+      AND i.entity_type=''EXPENSE'' AND i.entity_id=d.c_expense_id AND i.projection=''EXPENSE_RAW''))
+ AND NOT EXISTS(SELECT 1 FROM serial_pilot_release_c_raw_proofs r
+   JOIN serial_pilot_release_c_raw_ledger_preparations d ON d.round_id=r.round_id AND d.prepare_token=r.prepare_token
+   JOIN stable_projection_writes j ON j.rowid=r.journal_rowid AND j.state=''VERIFIED'' AND j.updated_at=r.verified_at
+   WHERE NEW.spreadsheet_id=d.spreadsheet_id AND NEW.entity_type=''EXPENSE'' AND NEW.entity_id=d.c_expense_id AND NEW.projection=''EXPENSE_RAW''
+     AND NEW.sheet_id=d.raw_sheet_id AND NEW.sheet_name=d.raw_sheet_name AND NEW.source_version=1 AND NEW.source_digest=d.c_source_digest
+     AND NEW.preimage_width=26 AND NEW.preimage_digest=r.preimage_digest AND NEW.created_at=r.verified_at)
+BEGIN SELECT RAISE(ABORT,''release C RAW preimage fenced''); END'),
+ ('trigger','serial_pilot_release_c_raw_ledger_journal_update','stable_projection_writes',
+  'CREATE TRIGGER serial_pilot_release_c_raw_ledger_journal_update
+BEFORE UPDATE ON stable_projection_writes
+WHEN EXISTS(SELECT 1 FROM stable_projection_writes j JOIN serial_pilot_release_c_raw_ledger_preparations d
+  ON d.spreadsheet_id=j.spreadsheet_id AND d.c_expense_id=j.entity_id AND d.raw_operation_token=j.operation_token
+  WHERE j.rowid IN(OLD.rowid,NEW.rowid) AND j.entity_type=''EXPENSE'' AND j.projection=''EXPENSE_RAW'')
+ AND NOT (NEW.rowid=OLD.rowid AND NEW.spreadsheet_id=OLD.spreadsheet_id AND NEW.entity_type=OLD.entity_type
+   AND NEW.entity_id=OLD.entity_id AND NEW.projection=OLD.projection AND NEW.sheet_id=OLD.sheet_id AND NEW.sheet_name=OLD.sheet_name
+   AND NEW.source_version=OLD.source_version AND NEW.source_digest=OLD.source_digest AND NEW.operation_token=OLD.operation_token
+   AND OLD.state=''IN_FLIGHT'' AND NEW.state=''VERIFIED''
+   AND EXISTS(SELECT 1 FROM serial_pilot_release_c_raw_proofs r
+     JOIN serial_pilot_release_c_raw_ledger_preparations d ON d.round_id=r.round_id AND d.prepare_token=r.prepare_token
+     JOIN serial_pilot_release_c_raw_ledger_spends s ON s.round_id=r.round_id AND s.prepare_token=r.prepare_token
+       AND s.dispatch_token=r.dispatch_token AND s.request_digest=r.request_digest
+     WHERE r.journal_rowid=OLD.rowid AND d.spreadsheet_id=OLD.spreadsheet_id AND OLD.entity_type=''EXPENSE''
+       AND OLD.entity_id=d.c_expense_id AND OLD.projection=''EXPENSE_RAW'' AND OLD.sheet_id=d.raw_sheet_id AND OLD.sheet_name=d.raw_sheet_name
+       AND OLD.source_version=1 AND OLD.source_digest=d.c_source_digest AND OLD.operation_token=d.raw_operation_token
+       AND OLD.updated_at=d.prepared_at AND NEW.updated_at=r.verified_at))
+BEGIN SELECT RAISE(ABORT,''release C RAW journal retained''); END'),
+ ('trigger','serial_pilot_release_c_daily_projection_update','stable_projection_writes',
+  'CREATE TRIGGER serial_pilot_release_c_daily_projection_update
+BEFORE UPDATE ON stable_projection_writes
+WHEN EXISTS(SELECT 1 FROM serial_pilot_release_c_after_b_reservations a
+  WHERE a.c_claim_token IN (OLD.operation_token,NEW.operation_token)
+    OR (OLD.entity_type=''EXPENSE'' AND (OLD.entity_id=a.c_expense_id OR substr(OLD.entity_id,1,length(a.c_expense_id)+1)=a.c_expense_id||''|''))
+    OR (NEW.entity_type=''EXPENSE'' AND (NEW.entity_id=a.c_expense_id OR substr(NEW.entity_id,1,length(a.c_expense_id)+1)=a.c_expense_id||''|'')))
+ AND NOT (NEW.rowid=OLD.rowid AND OLD.entity_type=''EXPENSE'' AND OLD.projection=''DAILY'' AND OLD.source_version=1
+   AND OLD.state=''IN_FLIGHT'' AND NEW.state=''VERIFIED''
+   AND EXISTS(SELECT 1 FROM serial_pilot_release_c_daily_proofs q
+     JOIN serial_pilot_release_c_daily_dispatches s ON s.round_id=q.round_id AND s.dispatch_token=q.dispatch_token AND s.request_digest=q.request_digest
+     JOIN serial_pilot_release_c_daily_preparations d ON d.round_id=s.round_id AND d.prepare_token=s.prepare_token
+       AND d.request_digest=s.request_digest AND d.prepared_at=OLD.updated_at AND d.c_source_digest=OLD.source_digest
+     JOIN serial_pilot_release_c_after_b_reservations a ON a.round_id=d.round_id AND a.c_claim_token=d.c_claim_token
+     JOIN serial_pilot_release_b_reservations b ON b.round_id=a.round_id AND b.spreadsheet_id=OLD.spreadsheet_id
+       AND b.daily_sheet_id=OLD.sheet_id
+     WHERE q.journal_rowid=OLD.rowid AND q.verified_at=NEW.updated_at
+       AND a.c_expense_id=OLD.entity_id AND a.c_claim_token=OLD.operation_token
+       AND NOT EXISTS(SELECT 1 FROM stable_expense_projection_preimages i WHERE i.spreadsheet_id=OLD.spreadsheet_id
+         AND i.entity_type=OLD.entity_type AND i.entity_id=OLD.entity_id AND i.projection=OLD.projection)))
+ AND NOT (NEW.rowid=OLD.rowid AND NEW.spreadsheet_id=OLD.spreadsheet_id AND NEW.entity_type=OLD.entity_type
+   AND NEW.entity_id=OLD.entity_id AND NEW.projection=OLD.projection AND NEW.sheet_id=OLD.sheet_id AND NEW.sheet_name=OLD.sheet_name
+   AND NEW.source_version=OLD.source_version AND NEW.source_digest=OLD.source_digest AND NEW.operation_token=OLD.operation_token
+   AND OLD.state=''IN_FLIGHT'' AND NEW.state=''VERIFIED''
+   AND EXISTS(SELECT 1 FROM serial_pilot_release_c_raw_proofs r
+     JOIN serial_pilot_release_c_raw_ledger_preparations d ON d.round_id=r.round_id AND d.prepare_token=r.prepare_token
+     JOIN serial_pilot_release_c_raw_ledger_spends s ON s.round_id=r.round_id AND s.prepare_token=r.prepare_token
+       AND s.dispatch_token=r.dispatch_token AND s.request_digest=r.request_digest
+     WHERE r.journal_rowid=OLD.rowid AND d.spreadsheet_id=OLD.spreadsheet_id AND OLD.entity_type=''EXPENSE''
+       AND OLD.entity_id=d.c_expense_id AND OLD.projection=''EXPENSE_RAW'' AND OLD.sheet_id=d.raw_sheet_id AND OLD.sheet_name=d.raw_sheet_name
+       AND OLD.source_version=1 AND OLD.source_digest=d.c_source_digest AND OLD.operation_token=d.raw_operation_token
+       AND OLD.updated_at=d.prepared_at AND NEW.updated_at=r.verified_at))
+ AND NOT (NEW.rowid=OLD.rowid AND NEW.spreadsheet_id=OLD.spreadsheet_id AND NEW.entity_type=OLD.entity_type
+   AND NEW.entity_id=OLD.entity_id AND NEW.projection=OLD.projection AND NEW.sheet_id=OLD.sheet_id AND NEW.sheet_name=OLD.sheet_name
+   AND NEW.source_version=OLD.source_version AND NEW.source_digest=OLD.source_digest AND NEW.operation_token=OLD.operation_token
+   AND OLD.state=''IN_FLIGHT'' AND NEW.state=''VERIFIED''
+   AND EXISTS(SELECT 1 FROM serial_pilot_release_c_detail_proofs r
+     JOIN serial_pilot_release_c_detail_ledger_preparations d ON d.operation_token=r.operation_token AND d.prepare_token=r.prepare_token
+     JOIN serial_pilot_release_c_detail_ledger_spends s ON s.operation_token=d.operation_token AND s.prepare_token=d.prepare_token
+       AND s.dispatch_token=r.dispatch_token AND s.request_digest=r.request_digest
+     WHERE r.journal_rowid=OLD.rowid AND d.spreadsheet_id=OLD.spreadsheet_id AND OLD.entity_type=''EXPENSE''
+       AND OLD.entity_id=d.entity_id AND OLD.projection=''DETAIL'' AND OLD.sheet_id=d.detail_sheet_id AND OLD.sheet_name=d.detail_sheet_name
+       AND OLD.source_version=1 AND OLD.source_digest=d.c_source_digest AND OLD.operation_token=d.operation_token
+       AND OLD.updated_at=d.prepared_at AND NEW.updated_at=r.verified_at))
+BEGIN SELECT RAISE(ABORT,''release C projection journal fenced''); END')
+)
+SELECT 1 AS verified WHERE NOT EXISTS(SELECT 1 FROM expected e WHERE NOT EXISTS(SELECT 1 FROM sqlite_schema actual
+  WHERE actual.type=e.kind AND actual.name=e.name AND actual.tbl_name=e.subject AND actual.sql=e.ddl));
+
+CREATE VIEW IF NOT EXISTS serial_pilot_release_c_detail_proof_integrity AS
+WITH expected(kind,name,subject,ddl) AS (VALUES
+ ('table','serial_pilot_release_c_detail_proof_grants','serial_pilot_release_c_detail_proof_grants',
+  'CREATE TABLE serial_pilot_release_c_detail_proof_grants (
+  grant_digest TEXT PRIMARY KEY CHECK(length(grant_digest)=64 AND grant_digest NOT GLOB ''*[^a-f0-9]*''),
+  round_id TEXT NOT NULL REFERENCES serial_pilot_release_c_detail_plans(round_id),
+  operation_token TEXT NOT NULL REFERENCES serial_pilot_release_c_detail_ledger_spends(operation_token),
+  lease_token TEXT NOT NULL REFERENCES serial_pilot_release_c_detail_plans(lease_token),
+  stage_index INTEGER NOT NULL CHECK(stage_index=1),
+  item_id TEXT NOT NULL CHECK(length(item_id) BETWEEN 6 AND 133 AND substr(item_id,1,5)=''item_'' AND substr(item_id,6) NOT GLOB ''*[^A-Za-z0-9_-]*''),
+  receipt_digest TEXT NOT NULL REFERENCES serial_pilot_release_c_detail_plans(receipt_digest),
+  plan_digest TEXT NOT NULL REFERENCES serial_pilot_release_c_detail_plans(plan_digest),
+  pause_digest TEXT NOT NULL REFERENCES serial_pilot_release_c_detail_pause_results(pause_digest),
+  prepare_token TEXT NOT NULL REFERENCES serial_pilot_release_c_detail_ledger_preparations(prepare_token),
+  dispatch_token TEXT NOT NULL REFERENCES serial_pilot_release_c_detail_ledger_spends(dispatch_token),
+  request_digest TEXT NOT NULL CHECK(length(request_digest)=64 AND request_digest NOT GLOB ''*[^a-f0-9]*''),
+  worker_version TEXT NOT NULL CHECK(length(worker_version)=36),
+  reader_digest TEXT NOT NULL CHECK(length(reader_digest)=64 AND reader_digest NOT GLOB ''*[^a-f0-9]*''),
+  external_fence_digest TEXT NOT NULL CHECK(length(external_fence_digest)=64 AND external_fence_digest NOT GLOB ''*[^a-f0-9]*''),
+  approved_at TEXT NOT NULL CHECK(strftime(''%Y-%m-%dT%H:%M:%fZ'',approved_at) IS approved_at),
+  expires_at TEXT NOT NULL CHECK(strftime(''%Y-%m-%dT%H:%M:%fZ'',expires_at) IS expires_at AND expires_at>approved_at
+    AND unixepoch(expires_at)-unixepoch(approved_at)<=900),
+  revoked_at TEXT CHECK(revoked_at IS NULL OR (strftime(''%Y-%m-%dT%H:%M:%fZ'',revoked_at) IS revoked_at AND revoked_at>=approved_at))
+) STRICT'),
+ ('table','serial_pilot_release_c_detail_proofs','serial_pilot_release_c_detail_proofs',
+  'CREATE TABLE serial_pilot_release_c_detail_proofs (
+  operation_token TEXT PRIMARY KEY REFERENCES serial_pilot_release_c_detail_ledger_spends(operation_token),
+  grant_digest TEXT NOT NULL UNIQUE REFERENCES serial_pilot_release_c_detail_proof_grants(grant_digest),
+  prepare_token TEXT NOT NULL UNIQUE REFERENCES serial_pilot_release_c_detail_ledger_preparations(prepare_token),
+  dispatch_token TEXT NOT NULL UNIQUE REFERENCES serial_pilot_release_c_detail_ledger_spends(dispatch_token),
+  request_digest TEXT NOT NULL CHECK(length(request_digest)=64 AND request_digest NOT GLOB ''*[^a-f0-9]*''),
+  journal_rowid INTEGER NOT NULL UNIQUE CHECK(journal_rowid>0),
+  preimage_digest TEXT NOT NULL CHECK(length(preimage_digest)=64 AND preimage_digest NOT GLOB ''*[^a-f0-9]*''),
+  proof_digest TEXT NOT NULL UNIQUE CHECK(length(proof_digest)=64 AND proof_digest NOT GLOB ''*[^a-f0-9]*''),
+  verified_at TEXT NOT NULL CHECK(strftime(''%Y-%m-%dT%H:%M:%fZ'',verified_at) IS verified_at)
+) STRICT'),
+ ('view','serial_pilot_release_c_detail_proof_scope','serial_pilot_release_c_detail_proof_scope',
+  'CREATE VIEW serial_pilot_release_c_detail_proof_scope AS
+SELECT p.*,d.entity_id AS ledger_entity_id,d.reservation_marker AS ledger_reservation_marker,d.marker AS ledger_marker,
+  d.target_row AS ledger_target_row,d.before_rows AS ledger_before_rows,d.write_mode AS ledger_write_mode,d.before_digest AS ledger_before_digest,
+  d.grid_digest,d.payload_digest AS ledger_payload_digest,d.request_body,d.request_digest AS ledger_request_digest,
+  d.ledger_journal_rowid,d.ledger_marker_rowid,d.ledger_evidence_rowid,d.ledger_state,d.prepared_at AS ledger_prepared_at,
+  s.dispatch_token AS ledger_dispatch_token,s.started_at AS ledger_started_at,
+  CASE WHEN w.revoked_at IS NOT NULL AND w.revoked_at<w.expires_at THEN w.revoked_at ELSE w.expires_at END AS ledger_writer_closed_at
+FROM serial_pilot_release_c_detail_ledger_scope p
+JOIN serial_pilot_release_c_detail_ledger_prepared_rows d ON d.operation_token=p.operation_token AND d.prepare_token=p.ledger_prepare_token
+  AND d.grant_digest=p.prepared_grant_digest AND d.ledger_state=''IN_FLIGHT''
+JOIN serial_pilot_release_c_detail_ledger_spends s ON s.operation_token=d.operation_token AND s.prepare_token=d.prepare_token
+  AND s.request_digest=d.request_digest AND s.started_at>=d.prepared_at
+JOIN serial_pilot_release_c_detail_ledger_grants w ON w.grant_digest=d.grant_digest AND w.operation_token=d.operation_token
+  AND w.round_id=p.round_id AND w.receipt_digest=p.receipt_digest AND w.plan_digest=p.plan_digest AND w.pause_digest=p.detail_pause_digest
+  AND w.lease_token=p.lease_token AND w.stage_index=p.stage_index AND w.item_id=p.first_item_id
+  AND p.detail_pause_verified_at<=w.approved_at AND w.approved_at<=d.prepared_at AND s.started_at<w.expires_at AND w.expires_at<=p.lease_until
+  AND (w.revoked_at IS NULL OR s.started_at<=w.revoked_at)
+WHERE NOT EXISTS(SELECT 1 FROM serial_pilot_release_c_detail_proofs x WHERE x.operation_token=p.operation_token)
+  AND NOT EXISTS(SELECT 1 FROM stable_expense_projection_preimages f WHERE f.spreadsheet_id=p.spreadsheet_id
+    AND f.entity_type=''EXPENSE'' AND f.entity_id=d.entity_id AND f.projection=''DETAIL'')'),
+ ('view','serial_pilot_release_c_detail_proof_authority','serial_pilot_release_c_detail_proof_authority',
+  'CREATE VIEW serial_pilot_release_c_detail_proof_authority AS
+SELECT p.*,g.grant_digest AS detail_proof_grant_digest,g.worker_version AS detail_proof_worker,
+  g.reader_digest AS detail_proof_reader,g.external_fence_digest AS detail_proof_fence
+FROM serial_pilot_release_c_detail_proof_scope p
+JOIN serial_pilot_release_c_detail_proof_grants g ON g.operation_token=p.operation_token AND g.round_id=p.round_id
+  AND g.lease_token=p.lease_token AND g.stage_index=p.stage_index AND g.item_id=p.first_item_id
+  AND g.receipt_digest=p.receipt_digest AND g.plan_digest=p.plan_digest AND g.pause_digest=p.detail_pause_digest
+  AND g.prepare_token=p.ledger_prepare_token AND g.dispatch_token=p.ledger_dispatch_token AND g.request_digest=p.ledger_request_digest
+  AND g.approved_at>=p.ledger_started_at AND g.approved_at>=p.ledger_writer_closed_at
+WHERE g.revoked_at IS NULL AND g.approved_at<=strftime(''%Y-%m-%dT%H:%M:%fZ'',''now'') AND g.expires_at>strftime(''%Y-%m-%dT%H:%M:%fZ'',''now'')'),
+ ('view','serial_pilot_release_c_detail_proof_positive','serial_pilot_release_c_detail_proof_positive',
+  'CREATE VIEW serial_pilot_release_c_detail_proof_positive AS
+SELECT p.*,r.preimage_digest AS detail_preimage_digest,r.proof_digest AS detail_proof_digest,r.verified_at AS detail_proof_verified_at,
+  g.grant_digest AS detail_proof_grant_digest,g.worker_version AS detail_proof_worker,
+  g.reader_digest AS detail_proof_reader,g.external_fence_digest AS detail_proof_fence
+FROM serial_pilot_release_c_detail_ledger_spent p
+JOIN serial_pilot_release_c_detail_proofs r ON r.operation_token=p.operation_token AND r.prepare_token=p.ledger_prepare_token
+  AND r.dispatch_token=p.ledger_dispatch_token AND r.request_digest=p.ledger_request_digest
+  AND r.journal_rowid=p.ledger_journal_rowid AND r.verified_at=p.ledger_journal_updated_at AND p.ledger_state=''VERIFIED''
+JOIN serial_pilot_release_c_detail_proof_grants g ON g.grant_digest=r.grant_digest AND g.operation_token=p.operation_token AND g.round_id=p.round_id
+  AND g.lease_token=p.lease_token AND g.stage_index=p.stage_index AND g.item_id=p.first_item_id
+  AND g.receipt_digest=p.receipt_digest AND g.plan_digest=p.plan_digest AND g.pause_digest=p.detail_pause_digest
+  AND g.prepare_token=p.ledger_prepare_token AND g.dispatch_token=p.ledger_dispatch_token AND g.request_digest=p.ledger_request_digest
+  AND g.approved_at>=p.ledger_started_at
+  AND g.approved_at>=CASE WHEN p.ledger_grant_revoked_at IS NOT NULL AND p.ledger_grant_revoked_at<p.ledger_grant_expires_at
+    THEN p.ledger_grant_revoked_at ELSE p.ledger_grant_expires_at END
+  AND g.approved_at<=r.verified_at AND r.verified_at<g.expires_at AND (g.revoked_at IS NULL OR r.verified_at<=g.revoked_at)
+JOIN stable_expense_projection_preimages i ON i.spreadsheet_id=p.spreadsheet_id AND i.entity_type=''EXPENSE''
+  AND i.entity_id=p.ledger_entity_id AND i.projection=''DETAIL'' AND i.sheet_id=p.detail_sheet_id AND i.sheet_name=p.detail_sheet_name
+  AND i.source_version=1 AND i.source_digest=p.c_source_digest AND i.preimage_width=26 AND i.preimage_digest=r.preimage_digest AND i.created_at=r.verified_at'),
+ ('trigger','serial_pilot_release_c_detail_proof_grant_guard','serial_pilot_release_c_detail_proof_grants',
+  'CREATE TRIGGER serial_pilot_release_c_detail_proof_grant_guard
+BEFORE INSERT ON serial_pilot_release_c_detail_proof_grants
+WHEN NEW.revoked_at IS NOT NULL OR NEW.approved_at>strftime(''%Y-%m-%dT%H:%M:%fZ'',''now'')
+ OR NEW.expires_at<=strftime(''%Y-%m-%dT%H:%M:%fZ'',''now'')
+ OR EXISTS(SELECT 1 FROM serial_pilot_release_c_detail_proof_grants g WHERE g.rowid=NEW.rowid OR g.grant_digest=NEW.grant_digest
+   OR (g.operation_token=NEW.operation_token AND g.revoked_at IS NULL AND g.expires_at>strftime(''%Y-%m-%dT%H:%M:%fZ'',''now'')))
+ OR NOT EXISTS(SELECT 1 FROM serial_pilot_release_c_detail_proof_integrity)
+ OR NOT EXISTS(
+   WITH live AS MATERIALIZED (SELECT * FROM serial_pilot_release_c_detail_proof_scope WHERE operation_token=NEW.operation_token)
+   SELECT 1 FROM live p WHERE p.round_id=NEW.round_id AND p.lease_token=NEW.lease_token AND p.stage_index=NEW.stage_index
+     AND p.first_item_id=NEW.item_id AND p.receipt_digest=NEW.receipt_digest AND p.plan_digest=NEW.plan_digest
+     AND p.detail_pause_digest=NEW.pause_digest AND p.ledger_prepare_token=NEW.prepare_token AND p.ledger_dispatch_token=NEW.dispatch_token
+     AND p.ledger_request_digest=NEW.request_digest AND p.ledger_started_at<=NEW.approved_at AND p.ledger_writer_closed_at<=NEW.approved_at)
+BEGIN SELECT RAISE(ABORT,''release C DETAIL proof grant unverified''); END'),
+ ('trigger','serial_pilot_release_c_detail_proof_grant_update','serial_pilot_release_c_detail_proof_grants',
+  'CREATE TRIGGER serial_pilot_release_c_detail_proof_grant_update
+BEFORE UPDATE ON serial_pilot_release_c_detail_proof_grants
+WHEN OLD.rowid<>NEW.rowid OR OLD.grant_digest<>NEW.grant_digest OR OLD.round_id<>NEW.round_id OR OLD.operation_token<>NEW.operation_token
+ OR OLD.lease_token<>NEW.lease_token OR OLD.stage_index<>NEW.stage_index OR OLD.item_id<>NEW.item_id
+ OR OLD.receipt_digest<>NEW.receipt_digest OR OLD.plan_digest<>NEW.plan_digest OR OLD.pause_digest<>NEW.pause_digest
+ OR OLD.prepare_token<>NEW.prepare_token OR OLD.dispatch_token<>NEW.dispatch_token OR OLD.request_digest<>NEW.request_digest
+ OR OLD.worker_version<>NEW.worker_version OR OLD.reader_digest<>NEW.reader_digest OR OLD.external_fence_digest<>NEW.external_fence_digest
+ OR OLD.approved_at<>NEW.approved_at OR OLD.expires_at<>NEW.expires_at OR OLD.revoked_at IS NOT NULL
+ OR NEW.revoked_at IS NULL OR NEW.revoked_at<>strftime(''%Y-%m-%dT%H:%M:%fZ'',''now'')
+BEGIN SELECT RAISE(ABORT,''release C DETAIL proof grant retained''); END'),
+ ('trigger','serial_pilot_release_c_detail_proof_grant_no_delete','serial_pilot_release_c_detail_proof_grants',
+  'CREATE TRIGGER serial_pilot_release_c_detail_proof_grant_no_delete
+BEFORE DELETE ON serial_pilot_release_c_detail_proof_grants
+BEGIN SELECT RAISE(ABORT,''release C DETAIL proof grant retained''); END'),
+ ('trigger','serial_pilot_release_c_detail_proof_guard','serial_pilot_release_c_detail_proofs',
+  'CREATE TRIGGER serial_pilot_release_c_detail_proof_guard
+BEFORE INSERT ON serial_pilot_release_c_detail_proofs
+WHEN NEW.verified_at<>strftime(''%Y-%m-%dT%H:%M:%fZ'',''now'')
+ OR EXISTS(SELECT 1 FROM serial_pilot_release_c_detail_proofs r WHERE r.rowid=NEW.rowid OR r.operation_token=NEW.operation_token
+   OR r.grant_digest=NEW.grant_digest OR r.prepare_token=NEW.prepare_token OR r.dispatch_token=NEW.dispatch_token
+   OR r.journal_rowid=NEW.journal_rowid OR r.proof_digest=NEW.proof_digest)
+ OR NOT EXISTS(SELECT 1 FROM serial_pilot_release_c_detail_proof_integrity)
+ OR NOT EXISTS(
+   WITH live AS MATERIALIZED (SELECT operation_token,detail_proof_grant_digest,ledger_prepare_token,ledger_dispatch_token,
+     ledger_request_digest,ledger_journal_rowid FROM serial_pilot_release_c_detail_proof_authority WHERE operation_token=NEW.operation_token)
+   SELECT 1 FROM live p WHERE p.detail_proof_grant_digest=NEW.grant_digest AND p.ledger_prepare_token=NEW.prepare_token
+     AND p.ledger_dispatch_token=NEW.dispatch_token AND p.ledger_request_digest=NEW.request_digest AND p.ledger_journal_rowid=NEW.journal_rowid)
+BEGIN SELECT RAISE(ABORT,''release C DETAIL proof unverified''); END'),
+ ('trigger','serial_pilot_release_c_detail_proof_apply','serial_pilot_release_c_detail_proofs',
+  'CREATE TRIGGER serial_pilot_release_c_detail_proof_apply
+AFTER INSERT ON serial_pilot_release_c_detail_proofs
+BEGIN
+  UPDATE stable_projection_writes SET state=''VERIFIED'',updated_at=NEW.verified_at
+    FROM serial_pilot_release_c_detail_ledger_preparations d WHERE d.operation_token=NEW.operation_token AND d.prepare_token=NEW.prepare_token
+      AND stable_projection_writes.rowid=NEW.journal_rowid AND stable_projection_writes.spreadsheet_id=d.spreadsheet_id
+      AND stable_projection_writes.entity_type=''EXPENSE'' AND stable_projection_writes.entity_id=d.entity_id
+      AND stable_projection_writes.projection=''DETAIL'' AND stable_projection_writes.sheet_id=d.detail_sheet_id
+      AND stable_projection_writes.sheet_name=d.detail_sheet_name AND stable_projection_writes.source_version=1
+      AND stable_projection_writes.source_digest=d.c_source_digest AND stable_projection_writes.operation_token=d.operation_token
+      AND stable_projection_writes.state=''IN_FLIGHT'' AND stable_projection_writes.updated_at=d.prepared_at;
+  SELECT CASE WHEN changes()<>1 THEN RAISE(ABORT,''release C DETAIL journal proof unapplied'') END;
+  INSERT INTO stable_expense_projection_preimages(spreadsheet_id,entity_type,entity_id,projection,sheet_id,sheet_name,source_version,
+    source_digest,preimage_width,preimage_digest,created_at)
+    SELECT d.spreadsheet_id,''EXPENSE'',d.entity_id,''DETAIL'',d.detail_sheet_id,d.detail_sheet_name,1,d.c_source_digest,26,
+      NEW.preimage_digest,NEW.verified_at FROM serial_pilot_release_c_detail_ledger_preparations d
+      WHERE d.operation_token=NEW.operation_token AND d.prepare_token=NEW.prepare_token;
+  SELECT CASE WHEN changes()<>1 THEN RAISE(ABORT,''release C DETAIL preimage proof unapplied'') END;
+END'),
+ ('trigger','serial_pilot_release_c_detail_proof_no_update','serial_pilot_release_c_detail_proofs',
+  'CREATE TRIGGER serial_pilot_release_c_detail_proof_no_update
+BEFORE UPDATE ON serial_pilot_release_c_detail_proofs
+BEGIN SELECT RAISE(ABORT,''release C DETAIL proof immutable''); END'),
+ ('trigger','serial_pilot_release_c_detail_proof_no_delete','serial_pilot_release_c_detail_proofs',
+  'CREATE TRIGGER serial_pilot_release_c_detail_proof_no_delete
+BEFORE DELETE ON serial_pilot_release_c_detail_proofs
+BEGIN SELECT RAISE(ABORT,''release C DETAIL proof immutable''); END'),
+ ('trigger','serial_pilot_release_c_detail_proof_preimage_fence','stable_expense_projection_preimages',
+  'CREATE TRIGGER serial_pilot_release_c_detail_proof_preimage_fence
+BEFORE INSERT ON stable_expense_projection_preimages
+WHEN EXISTS(SELECT 1 FROM serial_pilot_release_c_detail_ledger_preparations d
+  WHERE (NEW.spreadsheet_id=d.spreadsheet_id AND NEW.entity_type=''EXPENSE'' AND NEW.entity_id=d.entity_id AND NEW.projection=''DETAIL'')
+    OR EXISTS(SELECT 1 FROM stable_expense_projection_preimages i WHERE i.rowid=NEW.rowid AND i.spreadsheet_id=d.spreadsheet_id
+      AND i.entity_type=''EXPENSE'' AND i.entity_id=d.entity_id AND i.projection=''DETAIL''))
+ AND NOT EXISTS(SELECT 1 FROM serial_pilot_release_c_detail_proofs r
+   JOIN serial_pilot_release_c_detail_ledger_preparations d ON d.operation_token=r.operation_token AND d.prepare_token=r.prepare_token
+   JOIN stable_projection_writes j ON j.rowid=r.journal_rowid AND j.state=''VERIFIED'' AND j.updated_at=r.verified_at
+   WHERE NEW.spreadsheet_id=d.spreadsheet_id AND NEW.entity_type=''EXPENSE'' AND NEW.entity_id=d.entity_id AND NEW.projection=''DETAIL''
+     AND NEW.sheet_id=d.detail_sheet_id AND NEW.sheet_name=d.detail_sheet_name AND NEW.source_version=1 AND NEW.source_digest=d.c_source_digest
+     AND NEW.preimage_width=26 AND NEW.preimage_digest=r.preimage_digest AND NEW.created_at=r.verified_at)
+BEGIN SELECT RAISE(ABORT,''release C DETAIL preimage fenced''); END'),
+ ('trigger','serial_pilot_release_c_daily_projection_update','stable_projection_writes',
+  'CREATE TRIGGER serial_pilot_release_c_daily_projection_update
+BEFORE UPDATE ON stable_projection_writes
+WHEN EXISTS(SELECT 1 FROM serial_pilot_release_c_after_b_reservations a
+  WHERE a.c_claim_token IN (OLD.operation_token,NEW.operation_token)
+    OR (OLD.entity_type=''EXPENSE'' AND (OLD.entity_id=a.c_expense_id OR substr(OLD.entity_id,1,length(a.c_expense_id)+1)=a.c_expense_id||''|''))
+    OR (NEW.entity_type=''EXPENSE'' AND (NEW.entity_id=a.c_expense_id OR substr(NEW.entity_id,1,length(a.c_expense_id)+1)=a.c_expense_id||''|'')))
+ AND NOT (NEW.rowid=OLD.rowid AND OLD.entity_type=''EXPENSE'' AND OLD.projection=''DAILY'' AND OLD.source_version=1
+   AND OLD.state=''IN_FLIGHT'' AND NEW.state=''VERIFIED''
+   AND EXISTS(SELECT 1 FROM serial_pilot_release_c_daily_proofs q
+     JOIN serial_pilot_release_c_daily_dispatches s ON s.round_id=q.round_id AND s.dispatch_token=q.dispatch_token AND s.request_digest=q.request_digest
+     JOIN serial_pilot_release_c_daily_preparations d ON d.round_id=s.round_id AND d.prepare_token=s.prepare_token
+       AND d.request_digest=s.request_digest AND d.prepared_at=OLD.updated_at AND d.c_source_digest=OLD.source_digest
+     JOIN serial_pilot_release_c_after_b_reservations a ON a.round_id=d.round_id AND a.c_claim_token=d.c_claim_token
+     JOIN serial_pilot_release_b_reservations b ON b.round_id=a.round_id AND b.spreadsheet_id=OLD.spreadsheet_id
+       AND b.daily_sheet_id=OLD.sheet_id
+     WHERE q.journal_rowid=OLD.rowid AND q.verified_at=NEW.updated_at
+       AND a.c_expense_id=OLD.entity_id AND a.c_claim_token=OLD.operation_token
+       AND NOT EXISTS(SELECT 1 FROM stable_expense_projection_preimages i WHERE i.spreadsheet_id=OLD.spreadsheet_id
+         AND i.entity_type=OLD.entity_type AND i.entity_id=OLD.entity_id AND i.projection=OLD.projection)))
+ AND NOT (NEW.rowid=OLD.rowid AND NEW.spreadsheet_id=OLD.spreadsheet_id AND NEW.entity_type=OLD.entity_type
+   AND NEW.entity_id=OLD.entity_id AND NEW.projection=OLD.projection AND NEW.sheet_id=OLD.sheet_id AND NEW.sheet_name=OLD.sheet_name
+   AND NEW.source_version=OLD.source_version AND NEW.source_digest=OLD.source_digest AND NEW.operation_token=OLD.operation_token
+   AND OLD.state=''IN_FLIGHT'' AND NEW.state=''VERIFIED''
+   AND EXISTS(SELECT 1 FROM serial_pilot_release_c_raw_proofs r
+     JOIN serial_pilot_release_c_raw_ledger_preparations d ON d.round_id=r.round_id AND d.prepare_token=r.prepare_token
+     JOIN serial_pilot_release_c_raw_ledger_spends s ON s.round_id=r.round_id AND s.prepare_token=r.prepare_token
+       AND s.dispatch_token=r.dispatch_token AND s.request_digest=r.request_digest
+     WHERE r.journal_rowid=OLD.rowid AND d.spreadsheet_id=OLD.spreadsheet_id AND OLD.entity_type=''EXPENSE''
+       AND OLD.entity_id=d.c_expense_id AND OLD.projection=''EXPENSE_RAW'' AND OLD.sheet_id=d.raw_sheet_id AND OLD.sheet_name=d.raw_sheet_name
+       AND OLD.source_version=1 AND OLD.source_digest=d.c_source_digest AND OLD.operation_token=d.raw_operation_token
+       AND OLD.updated_at=d.prepared_at AND NEW.updated_at=r.verified_at))
+ AND NOT (NEW.rowid=OLD.rowid AND NEW.spreadsheet_id=OLD.spreadsheet_id AND NEW.entity_type=OLD.entity_type
+   AND NEW.entity_id=OLD.entity_id AND NEW.projection=OLD.projection AND NEW.sheet_id=OLD.sheet_id AND NEW.sheet_name=OLD.sheet_name
+   AND NEW.source_version=OLD.source_version AND NEW.source_digest=OLD.source_digest AND NEW.operation_token=OLD.operation_token
+   AND OLD.state=''IN_FLIGHT'' AND NEW.state=''VERIFIED''
+   AND EXISTS(SELECT 1 FROM serial_pilot_release_c_detail_proofs r
+     JOIN serial_pilot_release_c_detail_ledger_preparations d ON d.operation_token=r.operation_token AND d.prepare_token=r.prepare_token
+     JOIN serial_pilot_release_c_detail_ledger_spends s ON s.operation_token=d.operation_token AND s.prepare_token=d.prepare_token
+       AND s.dispatch_token=r.dispatch_token AND s.request_digest=r.request_digest
+     WHERE r.journal_rowid=OLD.rowid AND d.spreadsheet_id=OLD.spreadsheet_id AND OLD.entity_type=''EXPENSE''
+       AND OLD.entity_id=d.entity_id AND OLD.projection=''DETAIL'' AND OLD.sheet_id=d.detail_sheet_id AND OLD.sheet_name=d.detail_sheet_name
+       AND OLD.source_version=1 AND OLD.source_digest=d.c_source_digest AND OLD.operation_token=d.operation_token
+       AND OLD.updated_at=d.prepared_at AND NEW.updated_at=r.verified_at))
+BEGIN SELECT RAISE(ABORT,''release C projection journal fenced''); END')
+)
+SELECT verified FROM serial_pilot_release_c_detail_ledger_integrity
+WHERE NOT EXISTS(SELECT 1 FROM expected e WHERE NOT EXISTS(SELECT 1 FROM sqlite_schema a
+ WHERE a.type=e.kind AND a.name=e.name AND a.tbl_name=e.subject AND a.sql=e.ddl));

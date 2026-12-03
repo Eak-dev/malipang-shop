@@ -8,6 +8,10 @@ import {operateNormalCompletedNoticeRecovery,operateNormalDetailPreflightRecover
 import {historicalExpenseRecoveryPath,operateHistoricalExpenseRecovery} from './historical-expense-recovery';
 import {historicalAnchorRawPath,operateHistoricalAnchorRaw} from './historical-anchor-raw';
 import {closeUnverifiedSerialRound,findOpenSerialRounds,findRecentSerialRounds,observeSerialRound,openSerialRound,readRoundReservations,readSerialRound,serialSelectionGuard} from './serial-round-store';
+import {handleReleaseRoundResult} from './serial-round-result';
+import {handleReleaseRoundStage} from './serial-round-stage';
+import {handleReleaseRoundOpen} from './serial-round-open';
+import {handleReleaseBReservationStatus} from './serial-round-b-reservation';
 import {parseParkedPilot,operateParkedPilot} from './parked-expense-handover';
 import { recoverPendingSheetJobs } from "../db/repositories";
 import { getEvidence } from "../evidence/r2";
@@ -150,6 +154,18 @@ export async function handleAdmin(request:Request,env:Env,_ctx:ExecutionContext)
     if(request.method==='POST'&&url.pathname==='/admin/stable-sync/continuous-canary'){
       const body=await request.json().catch(()=>({})) as {action?:unknown};
       return Response.json({...await operateContinuousCanary(env,body.action),servedVersion:served},{headers:{'cache-control':'no-store'}});
+    }
+    if(request.method==='POST'&&url.pathname==='/admin/stable-sync/serial-round-recovery'){
+      const body=await request.clone().json().catch(()=>null) as Record<string,unknown>|null;
+      if(body?.action==='RUN_SCOPED_STAGE')return handleReleaseRoundStage(env,body,served);
+      if(body?.action==='RESERVE_SCOPED_B'||body?.action==='READ_B_RESERVATION')
+        return handleReleaseBReservationStatus(env,body,served);
+      if(env.ISSUE348_ROUND_READ_ENABLED==='true'||env.ISSUE348_ROUND_CLOSE_ENABLED==='true'||env.ISSUE348_ROUND_OPEN_ENABLED==='true'){
+        if(body?.action==='OPEN_SCOPED_ROUND'||body?.action==='REOPEN_SCOPED_ROUND')
+          return handleReleaseRoundOpen(env,body,served);
+        if(body?.action==='READ_ROUND_RESULT'||body?.action==='CLOSE_ROUND'||body?.action==='RETIRE_SCOPED_ROUND')
+          return handleReleaseRoundResult(env,body,served);
+      }
     }
     if(request.method==='POST'&&url.pathname==='/admin/stable-sync/serial-round-recovery'&&env.CONTINUOUS_NORMAL_QUEUE_PILOT_ENABLED==='true'){
       const db=env.DB,book=env.GOOGLE_SPREADSHEET_ID,version=env.CF_VERSION_METADATA?.id,scope=dailyIncidentScope(env);

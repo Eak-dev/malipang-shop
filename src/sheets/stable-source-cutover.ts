@@ -9,7 +9,7 @@ export const stableSourceIntegrity=`(SELECT count(*) FROM sqlite_master WHERE ty
 /** The snapshot and activation must be submitted in one D1 batch only after
  * legacy writers and their provider requests are drained. This function is a
  * local building block, not a route or authorization to change production. */
-export function stableCutoverStatements(env:Env):D1PreparedStatement[]{
+export function stableCutoverStatements(env:Pick<Env,'DB'>):D1PreparedStatement[]{
   return [
     env.DB.prepare("INSERT INTO stable_pre_cutover_sources(entity_type,entity_id) SELECT 'EXPENSE',expense_id FROM expense_events"),
     env.DB.prepare("INSERT INTO stable_pre_cutover_sources(entity_type,entity_id) SELECT 'PERSONAL_USE',personal_use_id FROM owner_personal_transactions"),

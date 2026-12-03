@@ -33,9 +33,9 @@ const simulatedReadiness=require('../dist/sheets/continuous-notice-readiness.js'
 simulatedReadiness.noticeReadinessFingerprint=async()=> 'f'.repeat(64);
 simulatedReadiness.noticeReadinessReady=async()=>true;
 simulatedReadiness.noticeReadinessSql='(? IS NOT NULL AND ? IS NOT NULL AND ? IS NOT NULL AND ? IS NOT NULL)';
-async function fixture(preCutover=false,createAdmission=true,claim='claim',includeItem=false,dailySheet='draft',postingDate='2026-11-15',includePreCutoverUndo=false,{includeLegacyNeighbor=false,ledgerRows=6,itemCount=1}={}){
+async function fixture(preCutover=false,createAdmission=true,claim='claim',includeItem=false,dailySheet='draft',postingDate='2026-11-15',includePreCutoverUndo=false,{includeLegacyNeighbor=false,ledgerRows=6,itemCount=1,draft}={}){
  const [year,month,day]=postingDate.split('-').map(Number);
- const h=expenseSqlite(),names=['getSheetGridInfo','getSpreadsheetSheetProperties','getSheetCellNumberFormats','batchGetSheetFormulaValues','batchGetSheetEffectiveSerialValues','batchUpdateSpreadsheetWithReply'],saved=Object.fromEntries(names.map(k=>[k,client[k]])),originalRoute=route.continuousDailyTarget,originalOwned=claimApi.stableWorkbookClaimOwned,originalCoverage=coverage.readLegacyDailyCoverage,prepare=h.DB.prepare,batch=h.DB.batch;
+ const h=expenseSqlite({draft}),names=['getSheetGridInfo','getSpreadsheetSheetProperties','getSheetCellNumberFormats','batchGetSheetFormulaValues','batchGetSheetEffectiveSerialValues','batchUpdateSpreadsheetWithReply'],saved=Object.fromEntries(names.map(k=>[k,client[k]])),originalRoute=route.continuousDailyTarget,originalOwned=claimApi.stableWorkbookClaimOwned,originalCoverage=coverage.readLegacyDailyCoverage,prepare=h.DB.prepare,batch=h.DB.batch;
  h.DB.prepare=function(sql){const stmt=prepare.call(this,sql),run=stmt.run,all=stmt.all;stmt.run=async function(){return{...await run.call(this),success:true};};stmt.all=async function(){return{...await all.call(this),success:true};};return stmt;};h.DB.batch=async function(stmts){return(await batch.call(this,stmts)).map(x=>({...x,success:true}));};
  Object.assign(h.env,{GOOGLE_SPREADSHEET_ID:'book',SHEET_EXPENSE_DAILY:'รายวัน',SHEET_EXPENSE_RAW:'V52_EXPENSE_RAW',SHEET_PURCHASE_DETAILS:'รายละเอียดการซื้อ',APP_ENV:'test',RUNTIME_MODE:'shadow',STABLE_PHASE1_ENABLED:'true',STABLE_CANCELLATION_PREIMAGE_ENABLED:'true',CONTINUOUS_DAILY_ENABLED:'true',CONTINUOUS_DAILY_SHEET:dailySheet,CONTINUOUS_DAILY_SHEET_ID:'2',CONTINUOUS_RAW_SHEET:'raw_new',CONTINUOUS_RAW_SHEET_ID:'3',CONTINUOUS_DETAIL_SHEET:'detail_new',CONTINUOUS_DETAIL_SHEET_ID:'4'});
  h.sqlite.exec("UPDATE stable_sync_cutover SET state='ACTIVE',activated_at='now'");h.sqlite.prepare("INSERT INTO stable_workbook_claims(spreadsheet_id,operation_token,state,created_at,updated_at) VALUES('book',?,'HELD','now','now')").run(claim);
@@ -131,6 +131,37 @@ async function fixture(preCutover=false,createAdmission=true,claim='claim',inclu
  };
  return {...h,job,source,legacy,legacyNeighbor,claim,realBatchUpdate:saved.batchUpdateSpreadsheetWithReply,formula:()=>f,effective:()=>e,rawFormula:()=>rawF,rawEffective:()=>rawE,detailFormula:()=>detailF,detailEffective:()=>detailE,writes:()=>writes,setMode:x=>{mode=x;},async run(){return insertDailyExpenseUnderClaim(h.env,job,'lease',claim,source,dailySheet,2);},close(){Object.assign(client,saved);route.continuousDailyTarget=originalRoute;claimApi.stableWorkbookClaimOwned=originalOwned;coverage.readLegacyDailyCoverage=originalCoverage;h.close();}};
 }
+
+test('scoped UAT origin retains the original DAILY evidence when the accepted response is held before readback',async t=>{
+ const h=await fixture(),{ReviewRequestBudget}=require('../dist/sheets/review-request-budget.js');
+ try{
+  h.env.APP_ENV='uat';h.env.STABLE_SHEETS_PACING_ENABLED='true';
+  t.mock.method(googleAuth,'createGoogleOAuthLease',async()=>({tokenFor(){return 'synthetic';}}));
+  let accepted=0;
+  const authority={authorize:async()=>true,intentGuard:h.DB.prepare('SELECT 1 AS ok'),
+   accepted:async()=>{assert.equal(h.writes(),1);accepted++;}};
+  await assert.rejects(insertDailyExpenseUnderClaim(h.env,h.job,'lease',h.claim,h.source,'draft',2,undefined,
+   new ReviewRequestBudget(36,'invocation'),authority),/INSERT_DAILY_SNAPSHOT_UNVERIFIED/);
+  assert.equal(accepted,1);assert.equal(h.writes(),1);
+  assert.equal(h.sqlite.prepare("SELECT state FROM stable_projection_writes WHERE projection='DAILY'").get().state,'IN_FLIGHT');
+  assert.equal(h.sqlite.prepare("SELECT count(*) AS n FROM stable_expense_projection_preimages").get().n,0);
+ }finally{h.close();}
+});
+
+test('scoped UAT DAILY rejects a changed named pause after journal reservation without sending',async t=>{
+ const h=await fixture(),{ReviewRequestBudget}=require('../dist/sheets/review-request-budget.js');
+ try{
+  h.env.APP_ENV='uat';h.env.STABLE_SHEETS_PACING_ENABLED='true';
+  t.mock.method(googleAuth,'createGoogleOAuthLease',async()=>({tokenFor(){return 'synthetic';}}));
+  const pause=async()=>h.sqlite.prepare("SELECT count(*) AS n FROM stable_projection_writes WHERE state='IN_FLIGHT'").get().n===0;
+  await assert.rejects(insertDailyExpenseUnderClaim(h.env,h.job,'lease',h.claim,h.source,'draft',2,undefined,
+   new ReviewRequestBudget(48,'invocation'),{authorize:async()=>true,ownsPause:pause,
+    authorizeDispatch:async()=>true,intentGuard:h.DB.prepare('SELECT 1 AS ok'),accepted:async()=>assert.fail('POST accepted')}),
+   /INSERT_DAILY_PRE_DISPATCH_CHANGED/);
+  assert.equal(h.writes(),0);
+  assert.equal(h.sqlite.prepare("SELECT state FROM stable_projection_writes WHERE projection='DAILY'").get().state,'IN_FLIGHT');
+ }finally{h.close();}
+});
 
 test('monthly operator projects one record without replaying original incident or changing business data',async t=>{
  t.mock.timers.enable({apis:['Date'],now:new Date('2026-11-21T12:00:00.000Z')});
@@ -1876,9 +1907,9 @@ test('failed-hold read-only proof selects exactly one pinned row and rejects all
 
  assert.equal(h.writes(),1);
  }finally{h.close();}}});
-async function failedDailyProbeFixture(dailySheet,pilotJobId){
+async function failedDailyProbeFixture(dailySheet,pilotJobId,draft){
  const pilotDate=pilotJobId?new Date(Date.now()+7*3600000).toISOString().slice(0,10):undefined;
- const h=await fixture(false,true,'claim-token-recovery',false,dailySheet,pilotDate);
+ const h=await fixture(false,true,'claim-token-recovery',false,dailySheet,pilotDate,false,{draft});
  try{
   h.setMode('timeout');await assert.rejects(h.run(),/synthetic lost response/);
   if(pilotJobId){
@@ -1899,6 +1930,61 @@ async function failedDailyProbeFixture(dailySheet,pilotJobId){
  }catch(error){h.close();throw error;}
 }
 
+test('scoped exact DAILY proof accepts both writer grid shapes and rejects extra growth', async t=>{
+ const daily='รายวันต่อเนื่อง_แบบร่าง',version='aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee';
+ const {operateExactDailySettlement}=require('../dist/admin/exact-daily-settlement.js');
+ t.mock.method(googleAuth,'createGoogleOAuthLease',async()=>({tokenFor:()=> 'synthetic-sheets-token'}));
+ for(const growth of [1,2,3]){
+  const h=await failedDailyProbeFixture(daily),oldStyle=notice.stableNoticeStyleFingerprint;
+  try{
+   Object.assign(h.env,{CF_VERSION_METADATA:{id:version},EXACT_DAILY_SETTLEMENT_ENABLED:'true',
+    STABLE_RECOVERY_GATE_ENABLED:'true',STABLE_SHEETS_PACING_ENABLED:'true'});
+   notice.stableNoticeStyleFingerprint=async()=> 'a'.repeat(64);
+   const row=await readFailedDailyIncidentEvidence(h.env);
+   assert.ok(row);
+   assert.equal(h.formula().length,row.before_rows+1);
+   for(let extra=1;extra<growth;extra++){h.formula().push([]);h.effective().push([]);}
+   const request={action:'PROBE',fingerprint:await failedDailyIncidentFingerprint(row)};
+   const restriction={expenseId:row.entity_id,jobId:row.job_id,noticeSheetId:1,valid:()=>true,
+    authorizeProvider:async()=>true,settlementGuards:[]};
+   const result=await operateExactDailySettlement(h.env,request,version,restriction);
+   assert.equal(result.outcome,growth===3?'HELD':'MATCHED',JSON.stringify(result));
+   if(growth===1){
+    const standard=await operateExactDailySettlement(h.env,request,version);
+    assert.equal(standard.outcome,'HELD');
+    assert.equal(standard.stage,'GRID');
+   }
+   assert.equal(h.writes(),1);
+  }finally{notice.stableNoticeStyleFingerprint=oldStyle;h.close();}
+ }
+});
+
+test('scoped exact DAILY proof checks authority again after OAuth and before the grid request',async t=>{
+ const daily='รายวันต่อเนื่อง_แบบร่าง',version='aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee';
+ const h=await failedDailyProbeFixture(daily);
+ let approved=true;
+ try{
+  Object.assign(h.env,{CF_VERSION_METADATA:{id:version},EXACT_DAILY_SETTLEMENT_ENABLED:'true',
+   STABLE_RECOVERY_GATE_ENABLED:'true',STABLE_SHEETS_PACING_ENABLED:'true'});
+  t.mock.method(notice,'stableNoticeStyleFingerprint',async()=> 'a'.repeat(64));
+  const auth=t.mock.method(googleAuth,'createGoogleOAuthLease',async()=>{
+   approved=false;
+   return {tokenFor:()=> 'synthetic-sheets-token'};
+  });
+  const grid=t.mock.method(client,'getSheetGridInfo');
+  const row=await readFailedDailyIncidentEvidence(h.env);
+  assert.ok(row);
+  const result=await operateExactDailySettlement(h.env,{action:'PROBE',fingerprint:await failedDailyIncidentFingerprint(row)},version,{
+   expenseId:row.entity_id,jobId:row.job_id,noticeSheetId:1,valid:()=>true,
+   authorizeProvider:async()=>approved,settlementGuards:[],
+  });
+  assert.equal(result.outcome,'HELD');
+  assert.equal(result.stage,'GRID');
+  assert.equal(auth.mock.callCount(),1);
+  assert.equal(grid.mock.callCount(),0);
+ }finally{h.close();}
+});
+
 function seedPilotCutoverPrerequisites(sqlite){
  sqlite.exec(`INSERT INTO continuous_cutover_operator(spreadsheet_id,operation_token,origin,state,created_at,updated_at) VALUES('book','claim-token-recovery','NEW','STARTING','now','now');
   UPDATE continuous_cutover_operator SET state='HELD'; UPDATE continuous_cutover_operator SET state='RELEASING'; UPDATE continuous_cutover_operator SET state='COMPLETE';
@@ -1906,6 +1992,331 @@ function seedPilotCutoverPrerequisites(sqlite){
   UPDATE continuous_canary_operator SET state='CONFIRMING';UPDATE continuous_canary_operator SET state='CONFIRMED';UPDATE continuous_canary_operator SET state='ARMED_CONFIRM';
   UPDATE continuous_canary_operator SET state='DUPLICATE_ARMED',duplicate_epoch_id='duplicate_epoch';UPDATE continuous_canary_operator SET state='DUPLICATE_SEEN';UPDATE continuous_canary_operator SET state='DUPLICATE_VERIFIED';UPDATE continuous_canary_operator SET state='UNDOING';UPDATE continuous_canary_operator SET state='UNDONE';UPDATE continuous_canary_operator SET state='ARMED_UNDO';UPDATE continuous_canary_operator SET state='VERIFIED';`);
 }
+
+test('release B reservation defeats the old lease CAS and keeps unrelated #296 work', async t => {
+ const bJob='sync_33333333-3333-4333-8333-333333333333';
+ const round='44444444-4444-4444-8444-444444444444';
+ const worker='55555555-5555-4555-8555-555555555555';
+ const claim='66666666-6666-4666-8666-666666666666';
+ const epoch='normal_scoped348_'+round;
+ const adminToken='synthetic-admin-token'.repeat(2);
+ const writer='a'.repeat(64),grant='b'.repeat(64),provider='c'.repeat(64),style='d'.repeat(64);
+ const h=await failedDailyProbeFixture('รายวันต่อเนื่อง_แบบร่าง',bJob,false);
+ t.after(()=>h.close());
+ Object.assign(h.env,{ADMIN_TOKEN:adminToken,CF_VERSION_METADATA:{id:worker},
+  ISSUE348_ROUND_OPEN_ENABLED:'true',ISSUE348_ROUND_CLOSE_ENABLED:'true'});
+ const sql=h.sqlite;
+ const {stableExpensePreimageDigest}=require('../dist/sheets/stable-expense-preimage.js');
+ const {handleAdmin}=require('../dist/admin/handler.js');
+ const {claimSheetSyncJob}=require('../dist/sheets/sync.js');
+ const a=sql.prepare(DAILY_FAILED_INCIDENT_EVIDENCE_SQL).get('book');
+ const preimage=await stableExpensePreimageDigest(h.formula()[a.target_row-1],a.before_columns);
+ sql.prepare("UPDATE stable_projection_writes SET state='VERIFIED' WHERE operation_token=?").run(h.claim);
+ sql.prepare(`INSERT INTO stable_expense_projection_preimages
+  (spreadsheet_id,entity_id,projection,sheet_id,sheet_name,source_version,source_digest,preimage_width,preimage_digest,created_at)
+  VALUES ('book',?,'DAILY',?,?,?,?,?,?, 'now')`).run(a.entity_id,a.sheet_id,a.sheet_name,a.source_version,a.source_digest,a.before_columns,preimage);
+ sql.exec(`INSERT INTO admin_audit VALUES('previous-pilot','ISSUE296_PAUSED_NOTICE_HANDOVER','previous-job','old','{}','{}','now')`);
+ const fingerprint=await failedDailyIncidentFingerprint(a);
+ const call=(action,extra={})=>handleAdmin(new Request('https://example.invalid/admin/stable-sync/serial-round-recovery',{
+  method:'POST',headers:{authorization:'Bearer '+adminToken,'x-malipang-expected-worker-version':worker},
+  body:JSON.stringify({action,roundId:round,fingerprint,...extra}),
+ }),h.env,{});
+ assert.equal((await call('OPEN_SCOPED_ROUND',{preimageDigest:preimage,jobs:[bJob]})).status,200);
+ const reserve=values=>sql.prepare(`INSERT INTO serial_pilot_release_b_reservations
+  (round_id,spreadsheet_id,incident_fingerprint,origin_job_id,origin_claim_token,origin_notice_stamp,
+   origin_notice_identity,preimage_digest,source_revision,ordinal,job_id,expense_id,source_version,trace_id,posting_month,worker_version,
+   daily_sheet_id,raw_sheet_id,detail_sheet_id,notice_sheet_id,writer_digest,owner_grant_digest,
+   provider_proof_digest,notice_style_digest,claim_token,epoch_id,audit_id,reserved_at)
+   VALUES(:round,'book',:fingerprint,:origin,:oldClaim,:oldStamp,:oldIdentity,:preimage,:revision,0,:bJob,'exp_pilot',
+    1,:trace,:month,:worker,2,3,4,1,:writer,:grant,:provider,:style,:claim,:epoch,:audit,:timestamp)`).run(values);
+ const now=new Date().toISOString();
+ const values={round,fingerprint,origin:a.job_id,oldClaim:h.claim,oldStamp:a.notice_stamp,oldIdentity:a.notice_identity,
+  preimage,revision:a.source_revision,
+  bJob,trace:'trace-b',month:sql.prepare("SELECT substr(transaction_date,1,7) AS month FROM expense_events WHERE expense_id='exp_pilot'").get().month,
+  worker,writer,grant,provider,style,claim,epoch,audit:'issue348:release-b:'+round,timestamp:now};
+ assert.throws(()=>reserve(values),/release B reservation unverified/);
+ sql.prepare(`INSERT INTO serial_pilot_release_b_writer_grants
+  (grant_digest,round_id,spreadsheet_id,incident_fingerprint,origin_job_id,origin_claim_token,preimage_digest,source_revision,
+   job_id,expense_id,source_version,trace_id,posting_month,worker_version,notice_sheet_id,notice_sheet_name,daily_sheet_id,daily_sheet_name,
+   raw_sheet_id,raw_sheet_name,detail_sheet_id,detail_sheet_name,writer_digest,external_fence_digest,provider_proof_digest,
+   notice_style_digest,approved_at,expires_at)
+  VALUES(:grant,:round,'book',:fingerprint,:origin,:oldClaim,:preimage,:revision,:bJob,'exp_pilot',1,:trace,:month,:worker,
+    1,'รายวัน',2,'รายวันต่อเนื่อง_แบบร่าง',3,'raw_new',4,'detail_new',:writer,:style,:provider,:style,
+    :timestamp,strftime('%Y-%m-%dT%H:%M:%fZ','now','+1 minute'))`)
+  .run(Object.fromEntries(Object.entries(values).filter(([key])=>!['oldStamp','oldIdentity','claim','epoch','audit'].includes(key))));
+ assert.throws(()=>reserve({...values,revision:values.revision+1}),/release B reservation unverified/);
+ sql.exec('BEGIN');
+ try{
+  sql.exec("UPDATE stable_source_revision SET revision=revision+1 WHERE singleton=1");
+  assert.throws(()=>reserve({...values,revision:values.revision+1}),/release B reservation unverified/);
+  assert.equal(sql.prepare("SELECT operation_token FROM stable_workbook_claims WHERE spreadsheet_id='book'").get().operation_token,h.claim);
+ }finally{sql.exec('ROLLBACK');}
+ assert.throws(()=>reserve({...values,trace:'wrong-trace'}),/release B reservation unverified/);
+ sql.exec('BEGIN');
+ try{
+  sql.exec("UPDATE stable_workbook_claims SET notice_identity='drifted' WHERE spreadsheet_id='book'");
+  assert.throws(()=>reserve(values),/release B reservation unverified/);
+ }finally{sql.exec('ROLLBACK');}
+ assert.throws(()=>reserve({...values,oldStamp:'wrong-stamp'}),/release B reservation unverified/);
+ for(const version of [1,2]){
+  sql.exec('BEGIN');
+  try{
+   sql.prepare(`INSERT INTO failed_jobs(id,queue_name,trace_id,job_key,payload_json,error,status,attempt_count,created_at,updated_at)
+    VALUES('b-history','malipang-jobs','history',?,'{}','synthetic','RESOLVED',1,?,?)`).run('EXPENSE:exp_pilot:'+version,now,now);
+   assert.equal(sql.prepare('SELECT revision FROM stable_source_revision WHERE singleton=1').get().revision,values.revision);
+   assert.throws(()=>reserve(values),/release B reservation unverified/);
+   assert.equal(sql.prepare("SELECT operation_token FROM stable_workbook_claims WHERE spreadsheet_id='book'").get().operation_token,h.claim);
+  }finally{sql.exec('ROLLBACK');}
+ }
+ const beforeA=sql.prepare('SELECT * FROM stable_projection_writes WHERE entity_id=?').get(a.entity_id);
+ const beforeFailure=sql.prepare('SELECT * FROM failed_jobs WHERE id=?').get(a.failed_id);
+ sql.exec('BEGIN');
+ try{
+  const oldLease=await claimSheetSyncJob(h.env,{kind:'SHEETS_SYNC',entityType:'EXPENSE',entityKey:'exp_pilot',entityVersion:1,traceId:'trace-b'});
+  assert.ok(oldLease);
+  assert.throws(()=>reserve(values),/release B reservation unverified/);
+ }finally{sql.exec('ROLLBACK');}
+ sql.exec('BEGIN');
+ try{
+  sql.prepare("INSERT INTO serial_pilot_release_round_retirements VALUES(?,?,0,?)").run(round,values.revision,now);
+  assert.throws(()=>reserve(values),/release B reservation unverified/);
+ }finally{sql.exec('ROLLBACK');}
+ sql.exec('BEGIN');
+ try{
+  sql.exec("CREATE TRIGGER test_stop_b_admission BEFORE INSERT ON continuous_normal_recovery_admissions BEGIN SELECT RAISE(ABORT,'test veto'); END");
+  assert.throws(()=>reserve(values),/test veto/);
+  assert.equal(sql.prepare('SELECT count(*) AS n FROM serial_pilot_release_b_reservations').get().n,0);
+  assert.equal(sql.prepare("SELECT operation_token FROM stable_workbook_claims WHERE spreadsheet_id='book'").get().operation_token,h.claim);
+ }finally{sql.exec('ROLLBACK');}
+ assert.equal(reserve(values).changes,1);
+ assert.throws(()=>reserve(values),/release B reservation unverified/);
+ const retainedNotice=sql.prepare('SELECT origin_notice_stamp,origin_notice_identity FROM serial_pilot_release_b_reservations WHERE round_id=?').get(round);
+ assert.equal(retainedNotice.origin_notice_stamp,values.oldStamp);
+ assert.equal(retainedNotice.origin_notice_identity,values.oldIdentity);
+ assert.throws(()=>sql.exec("UPDATE serial_pilot_release_b_reservations SET writer_digest=owner_grant_digest"),/immutable/);
+ assert.equal((await call('RETIRE_SCOPED_ROUND')).status,409);
+ assert.equal((await call('CLOSE_ROUND')).status,409);
+ assert.deepEqual(sql.prepare('SELECT * FROM stable_projection_writes WHERE entity_id=?').get(a.entity_id),beforeA);
+ assert.deepEqual(sql.prepare('SELECT * FROM failed_jobs WHERE id=?').get(a.failed_id),beforeFailure);
+ assert.equal(sql.prepare("SELECT operation_token FROM stable_workbook_claims WHERE spreadsheet_id='book'").get().operation_token,claim);
+ assert.equal(sql.prepare('SELECT target_key FROM stable_recovery_epochs WHERE epoch_id=?').get(epoch).target_key,'exp_pilot');
+ assert.equal(sql.prepare('SELECT expense_id FROM continuous_normal_recovery_admissions WHERE epoch_id=?').get(epoch).expense_id,'exp_pilot');
+ const bMessage={kind:'SHEETS_SYNC',entityType:'EXPENSE',entityKey:'exp_pilot',entityVersion:1,traceId:'trace-b'};
+ await assert.rejects(claimSheetSyncJob(h.env,bMessage),/RELEASE_B_QUEUE_FENCED/);
+ assert.throws(()=>sql.exec("UPDATE sync_jobs SET status='REVIEW' WHERE entity_key='exp_pilot'"),/release B job mutation fenced/);
+ assert.throws(()=>sql.exec("DELETE FROM stable_workbook_claims WHERE spreadsheet_id='book'"),/release B workbook claim retained/);
+ sql.exec("INSERT INTO stable_workbook_claims(spreadsheet_id,operation_token,state,created_at,updated_at) VALUES('other-book','other-claim','HELD','now','now')");
+ assert.throws(()=>sql.exec("UPDATE OR REPLACE stable_workbook_claims SET spreadsheet_id='book' WHERE spreadsheet_id='other-book'"),/release B workbook claim retained/);
+ assert.throws(()=>sql.prepare(`INSERT OR REPLACE INTO stable_recovery_epochs
+  VALUES(?,'book','CLOSED','EXPENSE','other-expense',1,?,?)`).run(epoch,now,now),/release B provider operation fenced/);
+ const auth=sql.prepare(`INSERT INTO serial_pilot_release_b_first_leases
+  (round_id,job_id,epoch_id,stage,worker_version,writer_digest,owner_grant_digest,lease_token,issued_at,lease_until)
+  VALUES(?,?,?,'DAILY',?,?,?,?,?,?)`);
+ const lease='77777777-7777-4777-8777-777777777777';
+ const leaseNow=Date.now(),issued=new Date(leaseNow).toISOString(),until=new Date(leaseNow+15*60000).toISOString();
+ const authorize=(version=worker,pin=grant)=>auth.run(round,bJob,epoch,version,writer,pin,lease,issued,until);
+ assert.throws(()=>authorize('88888888-8888-4888-8888-888888888888'),/release B first lease (?:writer grant )?unverified/);
+ assert.throws(()=>authorize(worker,writer),/release B first lease (?:writer grant )?unverified/);
+ sql.exec('BEGIN');
+ try{
+  sql.exec("UPDATE stable_source_revision SET revision=revision+1 WHERE singleton=1");
+  assert.throws(()=>authorize(),/release B first lease unverified/);
+ }finally{sql.exec('ROLLBACK');}
+ assert.equal(authorize().changes,1);
+ assert.throws(()=>authorize(),/release B first lease unverified/);
+ await assert.rejects(claimSheetSyncJob({...h.env,STABLE_PHASE1_ENABLED:'false'},bMessage,leaseNow+16*60000),/RELEASE_B_QUEUE_FENCED/);
+ assert.equal(sql.prepare('SELECT lease_token FROM sync_jobs WHERE job_id=?').get(bJob).lease_token,lease);
+ assert.throws(()=>sql.prepare("INSERT INTO stable_recovery_operations VALUES(?,?,'ADMITTED',?,NULL)").run(claim,epoch,issued),/release B provider operation fenced/);
+ assert.equal(sql.prepare("SELECT action FROM admin_audit WHERE id='previous-pilot'").get().action,'ISSUE296_PAUSED_NOTICE_HANDOVER');
+ sql.exec(`INSERT INTO admin_audit VALUES('issue296:parked:other-claim','ISSUE296_PAUSED_NOTICE_HANDOVER',
+  'unrelated-job','old','{"book":"another-book","job":"unrelated-origin","oldToken":"other-claim"}','{}','now')`);
+ assert.ok(await claimSheetSyncJob(h.env,{...bMessage,entityKey:'unrelated-expense',traceId:'old-flow'}));
+ assert.equal(h.writes(),1);
+ assert.deepEqual(sql.prepare('PRAGMA foreign_key_check').all(),[]);
+});
+
+test('a new release round retains the exact held incident and ordered eligible jobs after a lost open reply', async t => {
+ const jobId='sync_30303030-3030-4030-8030-303030303030';
+ const roundId='40404040-4040-4040-8040-404040404040';
+ const version='50505050-5050-4050-8050-505050505050';
+ const token='synthetic-admin-token'.repeat(2);
+ const h=await failedDailyProbeFixture('รายวันต่อเนื่อง_แบบร่าง',jobId,false);
+ t.after(()=>h.close());
+ Object.assign(h.env,{ADMIN_TOKEN:token,CF_VERSION_METADATA:{id:version},ISSUE348_ROUND_OPEN_ENABLED:'true'});
+ const {stableExpensePreimageDigest}=require('../dist/sheets/stable-expense-preimage.js');
+ const row=h.sqlite.prepare(DAILY_FAILED_INCIDENT_EVIDENCE_SQL).get('book');
+ const preimageDigest=await stableExpensePreimageDigest(h.formula()[row.target_row-1],row.before_columns);
+ h.sqlite.prepare("UPDATE stable_projection_writes SET state='VERIFIED' WHERE operation_token=?").run(h.claim);
+ h.sqlite.prepare(`INSERT INTO stable_expense_projection_preimages
+  (spreadsheet_id,entity_id,projection,sheet_id,sheet_name,source_version,source_digest,preimage_width,preimage_digest,created_at)
+  VALUES ('book',?,'DAILY',?,?,?,?,?,?, 'now')`).run(row.entity_id,row.sheet_id,row.sheet_name,row.source_version,row.source_digest,row.before_columns,preimageDigest);
+ h.sqlite.prepare(`INSERT INTO admin_audit(id,action,entity_key,reason,before_json,after_json,created_at)
+  VALUES('previous-pilot','ISSUE296_PAUSED_NOTICE_HANDOVER','previous-job','old','{}','{}','now')`).run();
+ const fingerprint=await failedDailyIncidentFingerprint(row);
+ const {handleAdmin}=require('../dist/admin/handler.js');
+ const request={action:'OPEN_SCOPED_ROUND',roundId,fingerprint,preimageDigest,jobs:[jobId]};
+ const call=(body=request)=>handleAdmin(new Request('https://example.invalid/admin/stable-sync/serial-round-recovery',{
+  method:'POST',headers:{authorization:'Bearer '+token,'x-malipang-expected-worker-version':h.env.CF_VERSION_METADATA.id},body:JSON.stringify(body),
+ }),h.env,{});
+ h.env.ISSUE348_ROUND_OPEN_ENABLED='false';
+ assert.equal((await call()).status,404);
+ h.env.ISSUE348_ROUND_OPEN_ENABLED='true';
+ assert.equal((await call({...request,jobs:[jobId,jobId]})).status,400);
+ assert.equal((await call({...request,preimageDigest:'f'.repeat(64)})).status,409);
+ assert.equal((await call({...request,jobs:[]})).status,409);
+ const previouslyFailed='sync_20202020-2020-4020-8020-202020202020';
+ h.sqlite.exec(`INSERT INTO expense_events
+   (expense_id,message_id,line_user_id,description,amount_satang,payment_key,source_wallet,category,transaction_date,status,created_at,version)
+   SELECT 'exp_prior_failure','msg_prior_failure',line_user_id,description,amount_satang,payment_key,source_wallet,category,transaction_date,
+     'CONFIRMED','now',1 FROM expense_events WHERE expense_id='exp_pilot';
+   INSERT INTO failed_jobs(id,queue_name,trace_id,job_key,payload_json,error,status,attempt_count,created_at,updated_at)
+   VALUES('prior-failure','malipang-jobs','prior','EXPENSE:exp_prior_failure:1','{}','prior terminal failure','RESOLVED',1,'now','now')`);
+ h.sqlite.prepare(`INSERT INTO sync_jobs(job_id,entity_type,entity_key,entity_version,trace_id,status,updated_at)
+  VALUES(?,'EXPENSE','exp_prior_failure',1,'prior','PENDING','earlier')`).run(previouslyFailed);
+ const refreshed=h.sqlite.prepare(DAILY_FAILED_INCIDENT_EVIDENCE_SQL).get('book');
+ request.fingerprint=await failedDailyIncidentFingerprint(refreshed);
+ assert.equal((await call({...request,jobs:[previouslyFailed,jobId]})).status,409);
+ assert.equal(h.sqlite.prepare('SELECT count(*) n FROM serial_pilot_rounds').get().n,0);
+ h.sqlite.exec('CREATE TABLE serial_pilot_round_fence_activation(singleton INTEGER PRIMARY KEY)');
+ assert.equal((await call()).status,409);
+ assert.equal(h.sqlite.prepare('SELECT count(*) n FROM serial_pilot_rounds').get().n,0);
+ h.sqlite.exec('DROP TABLE serial_pilot_round_fence_activation');
+ const ordinalGuard=h.DB.batch;
+ let committed=0;
+ h.DB.batch=async function(statements){
+  if(statements.some(statement=>statement.sql.includes('serial_pilot_release_round_open_receipts'))){
+   this.failAfterCommit=++committed===1;
+   try{return await ordinalGuard.call(this,statements);}
+   finally{this.failAfterCommit=false;}
+  }
+  return ordinalGuard.call(this,statements);
+ };
+ const opened=await call();
+ assert.equal(opened.status,200);
+ const first=await opened.json();
+ assert.equal(first.outcome,'OPEN');
+ assert.equal(first.selected,1);
+ const insertLegacyRoot=h.sqlite.prepare(`INSERT INTO admin_audit
+  (id,action,entity_key,reason,before_json,after_json,created_at) VALUES(?,?,?,?,?,?,'now')`);
+ const legacyRoot=({book='book',oldToken=h.claim,incidentJob=row.job_id,incident=request.fingerprint,action='ISSUE296_PAUSED_NOTICE_HANDOVER',scope}={})=>
+  insertLegacyRoot.run('issue296:parked:'+oldToken,action,jobId,incident,
+    JSON.stringify({book,oldToken,job:incidentJob}),JSON.stringify(scope?{roundId:scope}:{}));
+ assert.throws(()=>legacyRoot(),/release round owns original claim/);
+ assert.throws(()=>legacyRoot({scope:roundId}),/release round owns original claim/);
+ h.sqlite.exec('BEGIN');
+ try{
+  assert.doesNotThrow(()=>legacyRoot({oldToken:'another-token'}));
+  assert.doesNotThrow(()=>legacyRoot({book:'another-book'}), 'unrelated workbook');
+  h.sqlite.prepare('DELETE FROM admin_audit WHERE id=?').run('issue296:parked:'+h.claim);
+  h.sqlite.exec("UPDATE expense_events SET description='unrelated source revision change' WHERE expense_id='exp_prior_failure'");
+  const currentIncident=h.sqlite.prepare(DAILY_FAILED_INCIDENT_EVIDENCE_SQL).get('book');
+  const updatedFingerprint=await failedDailyIncidentFingerprint(currentIncident);
+  assert.notEqual(updatedFingerprint,request.fingerprint);
+  assert.equal(currentIncident.source_digest,refreshed.source_digest);
+  assert.throws(()=>legacyRoot({incident:updatedFingerprint}),/release round owns original claim/);
+  assert.doesNotThrow(()=>legacyRoot({action:'ISSUE296_HISTORICAL_DAILY_SETTLED'}),'separate historical audit action');
+ }finally{h.sqlite.exec('ROLLBACK');}
+ const conflict='60606060-6060-4060-8060-606060606060';
+ assert.equal((await call({...request,roundId:conflict})).status,409);
+ h.sqlite.prepare("UPDATE sync_jobs SET next_attempt_at='2099-01-01T00:00:00.000Z' WHERE job_id=?").run(jobId);
+ assert.deepEqual(await (await call()).json(),first);
+ const replacement='70707070-7070-4070-8070-707070707070';
+ h.env.CF_VERSION_METADATA={id:replacement};
+ assert.deepEqual(await (await call()).json(),{...first,servedVersion:replacement});
+ assert.equal(committed,2);
+ assert.deepEqual(h.sqlite.prepare('SELECT opened_by_version FROM serial_pilot_release_round_open_receipts').all().map(row=>row.opened_by_version),[version]);
+ assert.equal(h.sqlite.prepare('SELECT job_id FROM serial_pilot_round_items').get().job_id,jobId);
+ assert.equal(h.sqlite.prepare("SELECT status FROM sync_jobs WHERE job_id=?").get(jobId).status,'PENDING');
+ assert.equal(h.sqlite.prepare('SELECT operation_token FROM stable_workbook_claims').get().operation_token,h.claim);
+ assert.equal(h.sqlite.prepare("SELECT action FROM admin_audit WHERE id='previous-pilot'").get().action,'ISSUE296_PAUSED_NOTICE_HANDOVER');
+ assert.equal(h.writes(),1);
+ const fence=h.sqlite.prepare("SELECT sql FROM sqlite_schema WHERE type='trigger' AND name='serial_pilot_release_open_legacy_root_fence'").get().sql;
+ h.sqlite.exec('DROP TRIGGER serial_pilot_release_open_legacy_root_fence');
+ assert.equal((await call()).status,409);
+ h.sqlite.exec(fence);
+ const receiptGuard=h.sqlite.prepare("SELECT sql FROM sqlite_schema WHERE type='trigger' AND name='serial_pilot_release_open_receipt_no_update'").get().sql;
+ h.sqlite.exec('DROP TRIGGER serial_pilot_release_open_receipt_no_update');
+ assert.equal((await call()).status,409);
+ assert.equal(h.sqlite.prepare('SELECT count(*) n FROM serial_pilot_release_round_open_receipts').get().n,1);
+ h.sqlite.exec(receiptGuard);
+
+ const closeBody={action:'CLOSE_ROUND',roundId,fingerprint:request.fingerprint};
+ const retireBody={...closeBody,action:'RETIRE_SCOPED_ROUND'};
+ h.env.ISSUE348_ROUND_CLOSE_ENABLED='false';
+ assert.equal((await call(retireBody)).status,404);
+ h.env.ISSUE348_ROUND_CLOSE_ENABLED='true';
+ h.env.ISSUE348_ROUND_READ_ENABLED='true';
+ assert.equal((await call(closeBody)).status,409);
+ h.sqlite.exec("UPDATE expense_events SET description='new source revision before retirement' WHERE expense_id='exp_prior_failure'");
+ const originalClaim=h.sqlite.prepare('SELECT * FROM stable_workbook_claims').get();
+ const originalJobs=h.sqlite.prepare('SELECT * FROM sync_jobs ORDER BY job_id').all();
+ const currentBatch=h.DB.batch;
+ h.DB.batch=function(statements){
+  if(statements.some(statement=>statement.sql.includes('INSERT INTO serial_pilot_release_round_retirements'))){
+   h.sqlite.prepare("UPDATE sync_jobs SET status='PROCESSING',lease_token='late-lease',lease_until='2099-01-01T00:00:00.000Z' WHERE job_id=?").run(jobId);
+  }
+  return currentBatch.call(this,statements);
+ };
+ assert.equal((await call(retireBody)).status,409);
+ assert.equal(h.sqlite.prepare('SELECT count(*) AS n FROM serial_pilot_release_round_retirements').get().n,0);
+ assert.equal(h.sqlite.prepare('SELECT count(*) AS n FROM serial_pilot_round_results').get().n,0);
+ assert.deepEqual(h.sqlite.prepare('SELECT * FROM stable_workbook_claims').get(),originalClaim);
+ h.sqlite.prepare("UPDATE sync_jobs SET status='PENDING',lease_token=NULL,lease_until=NULL WHERE job_id=?").run(jobId);
+ const lostRecoveries=new Set();
+ h.DB.batch=async function(statements){
+  const receipt=['serial_pilot_release_round_retirements','serial_pilot_release_round_reopens'].find(table=>
+   statements.some(statement=>statement.sql.includes('INSERT INTO '+table)));
+  if(!receipt||lostRecoveries.has(receipt))return currentBatch.call(this,statements);
+  lostRecoveries.add(receipt);
+  this.failAfterCommit=true;
+  try{return await currentBatch.call(this,statements);}
+  finally{this.failAfterCommit=false;}
+ };
+ const retired=await call(retireBody);
+ assert.equal(retired.status,200);
+ const result=await retired.json();
+ assert.equal(result.outcome,'CLOSED');
+ assert.equal(result.retired,true);
+ assert.deepEqual(result.results,[{jobId,category:'RECONCILE',evidence:'UNVERIFIED',successorJobId:null}]);
+ assert.deepEqual(await (await call(retireBody)).json(),result);
+ assert.deepEqual(await (await call({...retireBody,action:'READ_ROUND_RESULT'})).json(),result);
+ assert.deepEqual(h.sqlite.prepare('SELECT * FROM stable_workbook_claims').get(),originalClaim);
+ assert.deepEqual(h.sqlite.prepare('SELECT * FROM sync_jobs ORDER BY job_id').all(),originalJobs);
+ assert.throws(()=>legacyRoot(),/release round owns original claim/);
+ h.sqlite.prepare('UPDATE sync_jobs SET next_attempt_at=NULL WHERE job_id=?').run(jobId);
+ const liveIncident=await failedDailyIncidentFingerprint(h.sqlite.prepare(DAILY_FAILED_INCIDENT_EVIDENCE_SQL).get('book'));
+ assert.notEqual(liveIncident,request.fingerprint);
+ const reopenedBody={action:'REOPEN_SCOPED_ROUND',roundId:conflict,previousRoundId:roundId,
+  fingerprint:liveIncident,preimageDigest,jobs:[jobId]};
+ assert.equal((await call({...reopenedBody,fingerprint:request.fingerprint})).status,409);
+ const reopened=await call(reopenedBody);
+ assert.equal(reopened.status,200);
+ const successor=await reopened.json();
+ assert.equal(successor.outcome,'OPEN');
+ assert.equal(successor.previousRoundId,roundId);
+ assert.deepEqual(await (await call(reopenedBody)).json(),successor);
+ assert.equal((await call({...reopenedBody,roundId:'80808080-8080-4080-8080-808080808080'})).status,409);
+ assert.equal(h.sqlite.prepare("SELECT count(*) AS n FROM serial_pilot_rounds WHERE state='OPEN'").get().n,1);
+ assert.deepEqual(h.sqlite.prepare('SELECT * FROM stable_workbook_claims').get(),originalClaim);
+ assert.throws(()=>legacyRoot({incident:liveIncident}),/release round owns original claim/);
+ assert.equal(lostRecoveries.size,2);
+ const {undoConfirmedExpense}=require('../dist/expense/undo.js');
+ const lineUserId=h.sqlite.prepare('SELECT line_user_id FROM expense_events WHERE expense_id=?').get(row.entity_id).line_user_id;
+ assert.equal(await undoConfirmedExpense(h.env,{expenseId:row.entity_id,lineUserId,traceId:row.trace_id,
+  actorEmployeeId:null,branchId:null},{auditId:'undo-scoped-origin',expectedVersion:1}),2);
+ const pendingUndo=h.sqlite.prepare('SELECT job_id,status,lease_token FROM sync_jobs WHERE entity_key=? AND entity_version=2').get(row.entity_id);
+ const successorRetire={action:'RETIRE_SCOPED_ROUND',roundId:conflict,fingerprint:liveIncident};
+ const retiredUndo=await call(successorRetire);
+ assert.equal(retiredUndo.status,200);
+ const terminalProof=await retiredUndo.json();
+ assert.equal(terminalProof.retired,true);
+ assert.equal(terminalProof.originSuperseded,true);
+ assert.deepEqual(await (await call(successorRetire)).json(),terminalProof);
+ assert.deepEqual(h.sqlite.prepare('SELECT job_id,status,lease_token FROM sync_jobs WHERE entity_key=? AND entity_version=2').get(row.entity_id),pendingUndo);
+ assert.deepEqual(h.sqlite.prepare('SELECT * FROM stable_workbook_claims').get(),originalClaim);
+ assert.equal((await call({...reopenedBody,previousRoundId:conflict,roundId:'80808080-8080-4080-8080-808080808080'})).status,409);
+ assert.equal(h.writes(),1);
+});
 test('failed-hold provider probe is read-only and rejects changed failed row',async()=>{const h=await failedDailyProbeFixture(),oldStyle=notice.stableNoticeStyleFingerprint;try{
  h.formula().push(Array(29).fill(null));h.effective().push(Array(29).fill(null));
  const row=h.sqlite.prepare(DAILY_FAILED_INCIDENT_EVIDENCE_SQL).get('book'),hash=await failedDailyIncidentFingerprint(row);notice.stableNoticeStyleFingerprint=async()=> 'a'.repeat(64);
@@ -4093,4 +4504,1178 @@ test('round opening pins settled A and rejects candidate drift before the atomic
   assert.equal((await call()).status,200);assert.equal(h.sqlite.prepare('SELECT count(*) n FROM serial_pilot_round_items').get().n,1);
   assert.equal(h.sqlite.prepare("SELECT state FROM stable_workbook_claims WHERE operation_token='claim-token-round'").get().state,'REVIEW');
  }finally{notice.stableNoticeStyleFingerprint=oldStyle;h.close();}
+});
+
+async function releaseBAuthorityFixture(t, { successor = false } = {}) {
+ const jobId='sync_63333333-3333-4333-8333-333333333333';
+ const roundId='64444444-4444-4444-8444-444444444444';
+ const worker='65555555-5555-4555-8555-555555555555';
+ const adminToken='synthetic-admin-token'.repeat(2);
+ const email='writer@synthetic-book.iam.gserviceaccount.com';
+ const grantDigest='b'.repeat(64),fenceDigest='c'.repeat(64),style='d'.repeat(64);
+ const h=await failedDailyProbeFixture('รายวันต่อเนื่อง_แบบร่าง',jobId,false);
+ t.after(()=>h.close());
+ Object.assign(h.env,{ADMIN_TOKEN:adminToken,CF_VERSION_METADATA:{id:worker},
+  GOOGLE_SERVICE_ACCOUNT_EMAIL:email,GOOGLE_PRIVATE_KEY_BASE64:'synthetic-key',
+  STABLE_SHEETS_PACING_ENABLED:'true',STABLE_RECOVERY_GATE_ENABLED:'true',
+  ISSUE348_ROUND_OPEN_ENABLED:'true',ISSUE348_ROUND_READ_ENABLED:'true',ISSUE348_ROUND_B_RESERVATION_ENABLED:'true'});
+ const sql=h.sqlite;
+ const cJobId='sync_67777777-7777-4777-8777-777777777777';
+ if(successor)sql.exec(`UPDATE sync_jobs SET updated_at='2020-01-01T00:00:00.000Z' WHERE job_id='${jobId}';
+   INSERT INTO expense_events(expense_id,message_id,line_user_id,description,amount_satang,payment_key,
+   source_wallet,category,transaction_date,status,created_at,version)
+   VALUES('exp_successor','msg_c','local','successor',130,'transfer','SHOP_BANK','ingredients',date('now','+7 hours'),'CONFIRMED','now',1);
+   INSERT INTO sync_jobs(job_id,entity_type,entity_key,entity_version,trace_id,status,updated_at)
+   VALUES('${cJobId}','EXPENSE','exp_successor',1,'trace-c','PENDING','9999');`);
+ const {handleAdmin}=require('../dist/admin/handler.js');
+ const {stableExpensePreimageDigest}=require('../dist/sheets/stable-expense-preimage.js');
+ const incident=sql.prepare(DAILY_FAILED_INCIDENT_EVIDENCE_SQL).get('book');
+ const preimage=await stableExpensePreimageDigest(h.formula()[incident.target_row-1],incident.before_columns);
+ sql.prepare("UPDATE stable_projection_writes SET state='VERIFIED' WHERE operation_token=?").run(h.claim);
+ sql.prepare(`INSERT INTO stable_expense_projection_preimages
+  (spreadsheet_id,entity_id,projection,sheet_id,sheet_name,source_version,source_digest,preimage_width,preimage_digest,created_at)
+  VALUES('book',?,'DAILY',?,?,?,?,?,?, 'now')`)
+  .run(incident.entity_id,incident.sheet_id,incident.sheet_name,incident.source_version,incident.source_digest,incident.before_columns,preimage);
+ const fingerprint=await failedDailyIncidentFingerprint(incident);
+ const call=(action,body={},auth=adminToken,version=worker)=>handleAdmin(new Request('https://example.invalid/admin/stable-sync/serial-round-recovery',{
+  method:'POST',headers:{authorization:'Bearer '+auth,'x-malipang-expected-worker-version':version},
+  body:JSON.stringify({action,roundId,fingerprint,...body}),
+ }),h.env,{});
+ assert.equal((await call('OPEN_SCOPED_ROUND',{preimageDigest:preimage,jobs:successor?[jobId,cJobId]:[jobId]})).status,200);
+ const authority=require('../dist/admin/serial-round-b-reservation.js');
+ const tabs=[[1,'รายวัน'],[2,h.env.CONTINUOUS_DAILY_SHEET],[3,'raw_new'],[4,'detail_new']];
+ const writer=await authority.releaseBWriterDigest(email);
+ const month=sql.prepare("SELECT substr(transaction_date,1,7) AS month FROM expense_events WHERE expense_id='exp_pilot'").get().month;
+ const proofDigest=await authority.releaseBProviderProofDigest({
+  roundId,book:'book',fingerprint,originClaim:incident.claim_token,preimage,revision:incident.source_revision,
+  jobId,expenseId:'exp_pilot',sourceVersion:1,traceId:'trace-b',postingMonth:month,worker,writer,fenceDigest,tabs,style,
+ });
+ const insert=values=>sql.prepare(`INSERT INTO serial_pilot_release_b_writer_grants
+  (grant_digest,round_id,spreadsheet_id,incident_fingerprint,origin_job_id,origin_claim_token,preimage_digest,source_revision,
+   job_id,expense_id,source_version,trace_id,posting_month,worker_version,notice_sheet_id,notice_sheet_name,daily_sheet_id,daily_sheet_name,
+   raw_sheet_id,raw_sheet_name,detail_sheet_id,detail_sheet_name,writer_digest,external_fence_digest,provider_proof_digest,
+   notice_style_digest,approved_at,expires_at)
+  VALUES(:grant,:round,'book',:fingerprint,:originJob,:claim,:preimage,:revision,:job,'exp_pilot',1,'trace-b',:month,:worker,
+    1,'รายวัน',2,:daily,3,:raw,4,'detail_new',:writer,:fence,:proof,:style,
+    strftime('%Y-%m-%dT%H:%M:%fZ','now',:start),strftime('%Y-%m-%dT%H:%M:%fZ','now',:end))`).run({
+   grant:grantDigest,round:roundId,fingerprint,originJob:incident.job_id,claim:incident.claim_token,preimage,revision:incident.source_revision,
+   job:jobId,month,worker,daily:h.env.CONTINUOUS_DAILY_SHEET,raw:'raw_new',writer,fence:fenceDigest,proof:proofDigest,style,
+   start:'-1 minute',end:'+5 minutes',...values,
+  });
+ const input={roundId,fingerprint,jobId,grantDigest,proofDigest};
+ const evidence=require('../dist/sheets/exact-daily-provider-proof.js');
+ const oauth=t.mock.method(googleAuth,'createGoogleOAuthLease',async()=>({tokenFor:()=> 'synthetic-sheets-token'}));
+ let noticeReads=0;
+ t.mock.method(notice,'stableNoticeStyleFingerprint',async(_env,_id,_status,_stamp,_budget,_strict,_sheetId,authorize)=>{
+  if(!await authorize())return null;
+  noticeReads++;
+  return style;
+ });
+ const realProperties=client.getSpreadsheetSheetProperties;
+ const correctProperties=async(...args)=>[
+  ...(await realProperties(...args)).filter(sheet=>sheet.sheetId!==1&&sheet.sheetId!==2),
+  {sheetId:1,title:'รายวัน',rowCount:60,columnCount:29},
+  {sheetId:2,title:h.env.CONTINUOUS_DAILY_SHEET,rowCount:h.formula().length,columnCount:29},
+ ];
+ const properties=t.mock.method(client,'getSpreadsheetSheetProperties',correctProperties);
+ const realProof=evidence.proveDailyProviderPostimage;
+ const prove=t.mock.method(evidence,'proveDailyProviderPostimage',async(_env,_job,_claim,_row,_source,_target,policy,valid,_readSource,verifyNotice)=>{
+  assert.equal(await policy.authorizeRead(),true);
+  assert.equal(valid(),true);
+  assert.equal(await verifyNotice(),true);
+  return {snapshot:{formula:h.formula(),effective:h.effective()}};
+ });
+ const assertOriginal=()=>{
+  assert.equal(sql.prepare("SELECT operation_token FROM stable_workbook_claims WHERE spreadsheet_id='book'").get().operation_token,h.claim);
+  assert.equal(sql.prepare('SELECT count(*) AS n FROM serial_pilot_release_b_reservations').get().n,0);
+  assert.equal(h.writes(),1);
+  assert.equal(h.queue.length,0);
+ };
+ return {h,sql,worker,input,cJobId,call,insert,oauth,properties,correctProperties,prove,realProof,assertOriginal,noticeReads:()=>noticeReads,reserve:(over={},pin=worker)=>
+  authority.reserveReleaseRoundB(h.env,{...input,...over},pin)};
+}
+
+test('release B public action is unavailable after authentication and Worker pinning, even with a live grant',async t=>{
+ const p=await releaseBAuthorityFixture(t);
+ p.insert();
+ const {jobId,grantDigest,proofDigest}=p.input;
+ const body={jobId,grantDigest,proofDigest};
+ assert.equal((await p.call('RESERVE_SCOPED_B',body,'wrong')).status,401);
+ assert.equal((await p.call('RESERVE_SCOPED_B',body,undefined,'55555555-5555-4555-8555-555555555555')).status,409);
+ assert.equal((await p.call('RESERVE_SCOPED_B',body)).status,404);
+ assert.equal((await p.call('READ_B_RESERVATION',body)).status,409);
+ assert.equal(p.oauth.mock.callCount(),0);
+ p.assertOriginal();
+});
+
+test('release B uses the scoped reservation under the normal production flags',async t=>{
+ const p=await releaseBAuthorityFixture(t);
+ p.insert();
+ Object.assign(p.h.env,{STABLE_RECOVERY_GATE_ENABLED:'false',MONTHLY_REPORT_OPERATOR_ENABLED:'true'});
+ const {acquireReleaseBFirstLease}=require('../dist/sheets/release-b-queue.js');
+ p.h.env.CONTINUOUS_NORMAL_QUEUE_PILOT_ENABLED='true';
+ assert.equal((await p.reserve()).outcome,'HELD');
+ p.assertOriginal();
+ p.h.env.CONTINUOUS_NORMAL_QUEUE_PILOT_ENABLED='false';
+ const result=await p.reserve();
+ assert.equal(result.outcome,'RESERVED');
+ const job={kind:'SHEETS_SYNC',entityType:'EXPENSE',entityKey:'exp_pilot',entityVersion:1,traceId:'trace-b'};
+ assert.match(await acquireReleaseBFirstLease(p.h.env,job),/^[0-9a-f-]{36}$/);
+ assert.equal(p.h.env.STABLE_RECOVERY_GATE_ENABLED,'false');
+ assert.equal(p.h.env.MONTHLY_REPORT_OPERATOR_ENABLED,'true');
+});
+
+for(const boundary of ['before provider reads','at commit']) {
+ test(`release B retains A when a monthly report request is unresolved ${boundary}`,async t=>{
+  const p=await releaseBAuthorityFixture(t);
+  const {h,sql}=p;
+  p.insert();
+  Object.assign(h.env,{STABLE_RECOVERY_GATE_ENABLED:'false',MONTHLY_REPORT_OPERATOR_ENABLED:'true'});
+  const pendingMonthlyWrite=()=>{
+   const run='b'.repeat(32);
+   sql.prepare(`INSERT INTO monthly_report_runs
+     VALUES(?, 'book',2,?,strftime('%Y-%m','now','+7 hours'),60,29,?, ?, ?,'OPEN','now','now')`)
+    .run(run,h.env.CONTINUOUS_DAILY_SHEET,'c'.repeat(64),p.input.fingerprint,'d'.repeat(64));
+   sql.prepare(`INSERT INTO monthly_report_intents
+     VALUES(?,?,'exp_pilot',1,?,?,60,61,'IN_FLIGHT','now','now')`)
+    .run('a'.repeat(32),run,'e'.repeat(64),'MRP1_'+'f'.repeat(32));
+  };
+  if(boundary==='before provider reads') pendingMonthlyWrite();
+  else {
+   const batch=h.DB.batch;
+   h.DB.batch=function(statements){
+    if(statements.some(statement=>/INSERT\s+INTO\s+serial_pilot_release_b_reservations/i.test(statement.sql))) pendingMonthlyWrite();
+    return batch.call(this,statements);
+   };
+  }
+  assert.equal((await p.reserve()).outcome,boundary==='at commit'?'UNVERIFIED':'HELD');
+  assert.equal(p.oauth.mock.callCount(),boundary==='at commit'?1:0);
+  assert.equal(sql.prepare("SELECT count(*) AS n FROM monthly_report_intents WHERE state='IN_FLIGHT'").get().n,1);
+  p.assertOriginal();
+ });
+}
+
+test('release B does not reach OAuth for a wrong grant, fingerprint, tab binding, Worker, expiry or source revision',async t=>{
+ const p=await releaseBAuthorityFixture(t);
+ p.insert();
+ const {h,worker}=p;
+ assert.equal((await p.reserve({grantDigest:'0'.repeat(64)})).outcome,'HELD');
+ assert.equal((await p.reserve({proofDigest:'0'.repeat(64)})).outcome,'HELD');
+ assert.equal((await p.reserve({fingerprint:'0'.repeat(64)})).outcome,'HELD');
+ const replacement='55555555-5555-4555-8555-555555555555';
+ assert.equal((await p.reserve({},replacement)).outcome,'HELD');
+ h.env.CF_VERSION_METADATA={id:replacement};
+ assert.equal((await p.reserve({},replacement)).outcome,'HELD');
+ h.env.CF_VERSION_METADATA={id:worker};
+ h.env.CONTINUOUS_RAW_SHEET='different-raw';
+ assert.equal((await p.reserve()).outcome,'HELD');
+ h.env.CONTINUOUS_RAW_SHEET='raw_new';
+ h.env.GOOGLE_SERVICE_ACCOUNT_EMAIL='other@synthetic-book.iam.gserviceaccount.com';
+ assert.equal((await p.reserve()).outcome,'HELD');
+ h.env.GOOGLE_SERVICE_ACCOUNT_EMAIL='writer@synthetic-book.iam.gserviceaccount.com';
+ p.sql.exec('BEGIN');
+ try{
+  p.sql.exec('UPDATE stable_source_revision SET revision=revision+1 WHERE singleton=1');
+  assert.equal((await p.reserve()).outcome,'HELD');
+ }finally{p.sql.exec('ROLLBACK');}
+ p.insert({grant:'e'.repeat(64),start:'-5 minutes',end:'-1 minute'});
+ assert.equal((await p.reserve({grantDigest:'e'.repeat(64)})).outcome,'HELD');
+ assert.throws(()=>p.sql.exec("UPDATE serial_pilot_release_b_writer_grants SET expires_at=approved_at"),/retained/);
+ assert.throws(()=>p.sql.exec('DELETE FROM serial_pilot_release_b_writer_grants'),/retained/);
+ assert.equal(p.oauth.mock.callCount(),0);
+ p.assertOriginal();
+});
+
+test('release B rejects live physical-tab and provider proof drift before any claim swap',async t=>{
+ const p=await releaseBAuthorityFixture(t);
+ p.insert();
+ const good=p.correctProperties;
+ p.properties.mock.mockImplementation(async(...args)=>(await good(...args)).map(sheet=>
+  sheet.title==='raw_new'?{...sheet,sheetId:999}:sheet));
+ assert.equal((await p.reserve()).outcome,'HELD');
+ assert.equal(p.prove.mock.callCount(),0);
+ p.properties.mock.mockImplementation(good);
+ p.prove.mock.mockImplementation(async()=>({snapshot:{formula:[],effective:[]}}));
+ assert.equal((await p.reserve()).outcome,'HELD');
+ p.assertOriginal();
+});
+
+test('release B stops subsequent provider reads when A evidence or B eligibility changes during the first read',async t=>{
+ for(const drift of ['A failure audit','B failed history']){
+  await t.test(drift,async t=>{
+   const p=await releaseBAuthorityFixture(t);
+   p.insert();
+   p.properties.mock.mockImplementation(async(...args)=>{
+    if(drift==='A failure audit')p.sql.exec("UPDATE failed_jobs SET payload_json=json_set(payload_json,'$.drift',1) WHERE id='failed'");
+    else p.sql.exec(`INSERT INTO failed_jobs(id,queue_name,trace_id,job_key,payload_json,error,status,attempt_count,created_at,updated_at)
+      VALUES('b-history','malipang-jobs','trace-b','EXPENSE:exp_pilot:1','{}','synthetic','RESOLVED',1,'now','now')`);
+    return p.correctProperties(...args);
+   });
+   assert.equal((await p.reserve()).outcome,'HELD');
+   assert.equal(p.properties.mock.callCount(),1);
+   assert.equal(p.noticeReads(),0);
+   assert.equal(p.prove.mock.callCount(),0);
+   p.assertOriginal();
+  });
+ }
+});
+
+async function seededReleaseBWorkerd(t, sql) {
+ const {Miniflare}=await import('miniflare');
+ const {mkdtempSync,readdirSync,copyFileSync,rmSync}=await import('node:fs');
+ const {tmpdir}=await import('node:os');
+ const {join}=await import('node:path');
+ const dir=mkdtempSync(join(tmpdir(),'release-b-d1-')),source=join(dir,'fixture.sqlite');
+ sql.exec(`VACUUM INTO '${source.replaceAll("'","''")}'`);
+ const options={modules:true,compatibilityDate:'2026-07-20',d1Databases:{DB:'release-b'},d1Persist:dir,
+  script:'export default {async fetch(_r,e){await e.DB.prepare("SELECT 1").first();return new Response("ok")}}'};
+ let mf=new Miniflare(options);
+ t.after(async()=>{await mf.dispose();rmSync(dir,{recursive:true,force:true});});
+ await mf.dispatchFetch('http://local/');
+ await mf.dispose();
+ const folder=join(dir,'miniflare-D1DatabaseObject'),file=readdirSync(folder).find(name=>name.endsWith('.sqlite'));
+ for(const ext of ['-wal','-shm'])rmSync(join(folder,file+ext),{force:true});
+ copyFileSync(source,join(folder,file));
+ mf=new Miniflare(options);
+ return mf.getD1Database('DB');
+}
+
+test('release B reserves on Workerd D1 using the exact current provider postimage proof with mocked Sheets',async t=>{
+ const p=await releaseBAuthorityFixture(t);
+ p.insert();
+ p.prove.mock.mockImplementation(p.realProof);
+ p.h.env.DB=await seededReleaseBWorkerd(t, p.sql);
+ Object.assign(p.h.env,{STABLE_RECOVERY_GATE_ENABLED:'false',MONTHLY_REPORT_OPERATOR_ENABLED:'true'});
+ const result=await p.reserve();
+ assert.equal(result.outcome,'RESERVED');
+ await assertReleaseBObservation(p, 'PROVIDER_OUTCOME_UNPROVEN', result.receipt);
+ assert.equal((await p.h.env.DB.prepare('SELECT count(*) n FROM serial_pilot_release_b_reservations').first()).n,1);
+ assert.equal(p.h.writes(),1);
+ assert.equal(p.h.queue.length,0);
+});
+
+test('release B commit rechecks revocation inside D1 and exact readback recovers lost replies',async t=>{
+ const p=await releaseBAuthorityFixture(t);
+ p.insert();
+ const {h,sql,input,worker}=p,batch=h.DB.batch;
+ let mode='revoked',submissions=0;
+ h.DB.batch=async function(statements){
+  if(!statements.some(statement=>/INSERT\s+INTO\s+serial_pilot_release_b_reservations/i.test(statement.sql)))return batch.call(this,statements);
+  submissions++;
+  if(mode==='revoked')sql.prepare("UPDATE serial_pilot_release_b_writer_grants SET revoked_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE grant_digest=?").run(input.grantDigest);
+  if(mode==='fail')throw Error('synthetic commit failure');
+  if(mode==='lost')this.failAfterCommit=true;
+  try{return await batch.call(this,statements);}finally{this.failAfterCommit=false;}
+ };
+ assert.equal((await p.reserve()).outcome,'UNVERIFIED');
+ p.assertOriginal();
+ assert.throws(()=>sql.exec("UPDATE serial_pilot_release_b_writer_grants SET revoked_at=NULL"),/retained/);
+ const another='e'.repeat(64);
+ p.insert({grant:another});
+ mode='fail';
+ assert.equal((await p.reserve({grantDigest:another})).outcome,'UNVERIFIED');
+ p.assertOriginal();
+ mode='lost';
+ const reads=p.prove.mock.callCount();
+ const result=await p.reserve({grantDigest:another});
+ assert.equal(result.outcome,'RESERVED');
+ assert.equal(result.receipt.jobId,input.jobId);
+ assert.equal(p.prove.mock.callCount(),reads+1);
+ assert.deepEqual(await p.reserve({grantDigest:another}),result);
+ assert.equal(p.prove.mock.callCount(),reads+1);
+ assert.equal(submissions,3);
+ assert.equal(h.writes(),1);
+ assert.equal(h.queue.length,0);
+ const b=sql.prepare('SELECT * FROM serial_pilot_release_b_reservations').get();
+ assert.equal(b.owner_grant_digest,another);
+ assert.equal(b.worker_version,worker);
+ assert.equal(sql.prepare("SELECT operation_token FROM stable_workbook_claims WHERE spreadsheet_id='book'").get().operation_token,b.claim_token);
+ assert.throws(()=>sql.prepare("INSERT INTO stable_recovery_operations VALUES(?,?,'ADMITTED',?,NULL)").run(b.claim_token,b.epoch_id,b.reserved_at),/provider operation fenced/);
+ assert.equal((await p.call('READ_B_RESERVATION',{jobId:input.jobId,grantDigest:input.grantDigest,proofDigest:input.proofDigest})).status,409);
+ sql.prepare("UPDATE serial_pilot_release_b_writer_grants SET revoked_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE grant_digest=?").run(another);
+ assert.throws(()=>sql.prepare(`INSERT INTO serial_pilot_release_b_first_leases
+   (round_id,job_id,epoch_id,stage,worker_version,writer_digest,owner_grant_digest,lease_token,issued_at,lease_until)
+   VALUES(?,?,?,'DAILY',?,?,?,? ,strftime('%Y-%m-%dT%H:%M:%fZ','now'),strftime('%Y-%m-%dT%H:%M:%fZ','now','+15 minutes'))`)
+  .run(b.round_id,b.job_id,b.epoch_id,b.worker_version,b.writer_digest,b.owner_grant_digest,'77777777-7777-4777-8777-777777777777'),
+  /release B first lease writer grant unverified/);
+ assert.equal(sql.prepare('SELECT attempt_count FROM sync_jobs WHERE job_id=?').get(b.job_id).attempt_count,0);
+ const replaced='55555555-5555-4555-8555-555555555555';
+ h.env.CF_VERSION_METADATA={id:replaced};
+ const reply=await p.call('READ_B_RESERVATION',{jobId:input.jobId,grantDigest:another,proofDigest:input.proofDigest},undefined,replaced);
+ assert.equal(reply.status,200);
+ assert.deepEqual((await reply.json()).receipt,result.receipt);
+ const body={jobId:input.jobId,grantDigest:another,proofDigest:input.proofDigest};
+ h.env.ISSUE348_ROUND_READ_ENABLED='false';
+ assert.equal((await p.call('READ_B_RESERVATION',body,undefined,replaced)).status,404);
+ h.env.ISSUE348_ROUND_READ_ENABLED='true';
+ h.env.GOOGLE_SPREADSHEET_ID='different-book';
+ assert.equal((await p.call('READ_B_RESERVATION',body,undefined,replaced)).status,409);
+ assert.deepEqual(sql.prepare('PRAGMA foreign_key_check').all(),[]);
+});
+
+for (const mode of ['live', 'revoked', 'expired', 'wrong-worker', 'wrong-writer', 'stale-trace', 'drifted-revision', 'broken-schema', 'missing-receipt']) {
+ test(`release B queue contains overlapping ordinary and DLQ deliveries (${mode})`, async t => {
+  const p = await releaseBAuthorityFixture(t);
+  p.insert();
+  assert.equal((await p.reserve()).outcome, 'RESERVED');
+  const {h, sql} = p;
+  const job = {kind:'SHEETS_SYNC', entityType:'EXPENSE', entityKey:'exp_pilot', entityVersion:1, traceId:'trace-b'};
+  if (mode === 'revoked') sql.exec("UPDATE serial_pilot_release_b_writer_grants SET revoked_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')");
+  if (mode === 'expired') sql.exec("DROP TRIGGER serial_pilot_release_b_grant_immutable; UPDATE serial_pilot_release_b_writer_grants SET expires_at=strftime('%Y-%m-%dT%H:%M:%fZ','now','-1 second')");
+  if (mode === 'wrong-worker') h.env.CF_VERSION_METADATA = {id:'55555555-5555-4555-8555-555555555555'};
+  if (mode === 'wrong-writer') h.env.GOOGLE_SERVICE_ACCOUNT_EMAIL = 'replacement@synthetic-book.iam.gserviceaccount.com';
+  if (mode === 'drifted-revision') sql.exec('UPDATE stable_source_revision SET revision=revision+1 WHERE singleton=1');
+  if (mode === 'stale-trace') job.traceId = 'stale-delivery';
+  if (mode === 'broken-schema') sql.exec('DROP TRIGGER serial_pilot_release_b_job_update');
+  if (mode === 'missing-receipt') sql.exec('DROP TABLE serial_pilot_release_b_reservations');
+  const writer = require('../dist/index.js').default;
+  const dispatch = require('../dist/sheets/stable-phase1-dispatch.js');
+  const {acquireReleaseBFirstLease} = require('../dist/sheets/release-b-queue.js');
+  const states = () => sql.prepare("SELECT * FROM sync_jobs WHERE entity_key='exp_pilot'").get();
+  const claim = () => sql.prepare("SELECT * FROM stable_workbook_claims WHERE spreadsheet_id='book'").get();
+  const initial = states(), initialClaim = claim(), calls = p.oauth.mock.callCount();
+  let acks = 0, retries = 0;
+  const message = (body = job) => ({body, attempts:6, ack(){acks++}, retry(){retries++}});
+  await Promise.all([
+   writer.queue({queue:'malipang-jobs', messages:[message(), message()]}, h.env, {}),
+   writer.queue({queue:'malipang-jobs-dlq', messages:[message()]}, h.env, {}),
+  ]);
+  assert.equal(acks, 0);
+  assert.equal(retries, 3);
+  assert.equal(await dispatch.dispatchStablePhase1(h.env, job), 'SCOPED_B_RETRY');
+  if (mode !== 'live') assert.equal(await acquireReleaseBFirstLease(h.env, job), null);
+  if (mode === 'live') {
+   const {recoverArmedSheetJob, recoverPendingSheetJobs} = require('../dist/db/repositories.js');
+   assert.equal(await recoverArmedSheetJob(h.env, 0), 0);
+   const unarmed = {...h.env, STABLE_RECOVERY_GATE_ENABLED:'false'};
+   assert.equal(await recoverPendingSheetJobs(unarmed, 0), 0);
+   const unrelated = message({...job, entityKey:'exp_test', traceId:'fixture'});
+   await writer.queue({queue:'malipang-jobs', messages:[message(), unrelated]}, h.env, {});
+   assert.equal(acks, 1);
+   assert.equal(retries, 4);
+  }
+  assert.deepEqual(states(), initial);
+  assert.deepEqual(claim(), initialClaim);
+  assert.equal(sql.prepare("SELECT count(*) AS n FROM failed_jobs WHERE job_key='EXPENSE:exp_pilot:1'").get().n, 0);
+  assert.equal(sql.prepare('SELECT count(*) AS n FROM serial_pilot_release_b_first_leases').get().n, 0);
+  assert.equal(p.oauth.mock.callCount(), calls);
+  assert.equal(h.writes(), 1);
+  assert.equal(h.queue.length, 0);
+ });
+}
+
+test('release B first lease recovers only its original acknowledgement across overlapping invocations', async t => {
+ const p = await releaseBAuthorityFixture(t);
+ p.insert();
+ assert.equal((await p.reserve()).outcome, 'RESERVED');
+ const {h, sql} = p;
+ const {acquireReleaseBFirstLease} = require('../dist/sheets/release-b-queue.js');
+ const job = {kind:'SHEETS_SYNC', entityType:'EXPENSE', entityKey:'exp_pilot', entityVersion:1, traceId:'trace-b'};
+ assert.equal(await acquireReleaseBFirstLease(h.env, {...job, traceId:'stale'}), null);
+ const oldPrepare = h.DB.prepare;
+ let committed = 0;
+ h.DB.prepare = function(query) {
+  const statement = oldPrepare.call(this, query);
+  if (/INSERT\s+INTO\s+serial_pilot_release_b_first_leases/i.test(query)) {
+   const run = statement.run;
+   statement.run = async function() {
+    const result = await run.call(this);
+    if (result.meta.changes > 0) {
+     committed++;
+     throw Error('synthetic first lease acknowledgement lost');
+    }
+    return result;
+   };
+  }
+  return statement;
+ };
+ const tokens = await Promise.all([acquireReleaseBFirstLease(h.env, job), acquireReleaseBFirstLease(h.env, job)]);
+ const durable = sql.prepare("SELECT status,attempt_count,lease_token FROM sync_jobs WHERE entity_key='exp_pilot'").get();
+ assert.equal(committed, 1);
+ assert.deepEqual(tokens.filter(Boolean), [durable.lease_token]);
+ assert.deepEqual({...durable}, {status:'PROCESSING', attempt_count:1, lease_token:tokens.find(Boolean)});
+ assert.equal(await acquireReleaseBFirstLease(h.env, job), null);
+ assert.equal(h.writes(), 1);
+});
+
+test('release B opt-in lookup ignores an unscoped #296 epoch', async t => {
+ const h=expenseSqlite({draft:false});
+ t.after(()=>h.close());
+ const {readReleaseBTargets}=require('../dist/sheets/release-b-queue.js');
+ h.sqlite.exec("INSERT INTO stable_recovery_epochs VALUES('normal_pilot296_legacy','book','ARMED','EXPENSE','legacy-expense',1,'now','now')");
+ assert.deepEqual(await readReleaseBTargets(h.DB,['legacy-expense']),new Set());
+});
+
+test('release B Workerd fence wins a reservation race after a negative DLQ classification', async t => {
+ const p = await releaseBAuthorityFixture(t);
+ p.insert();
+ const db = await seededReleaseBWorkerd(t, p.sql);
+ const wrapInsert = (stmt, onRun) => ({
+  bind(...args) { return wrapInsert(stmt.bind(...args), onRun); },
+  async run() { await onRun(); return stmt.run(); },
+ });
+ let intercepted = false;
+ p.h.env.DB = new Proxy(db, {get(target, name) {
+  if (name === 'prepare') return query => {
+   const prepared = target.prepare(query);
+   if (!/INSERT INTO failed_jobs\(/i.test(query)) return prepared;
+   return wrapInsert(prepared, async () => {
+    if (intercepted) return;
+    intercepted = true;
+    assert.equal((await p.reserve()).outcome, 'RESERVED');
+   });
+  };
+  const member = target[name];
+  return typeof member === 'function' ? member.bind(target) : member;
+ }});
+ const worker = require('../dist/index.js').default;
+ const job = {kind:'SHEETS_SYNC', entityType:'EXPENSE', entityKey:'exp_pilot', entityVersion:1, traceId:'stale-race'};
+ let retries = 0, acks = 0;
+ await worker.queue({queue:'malipang-jobs-dlq', messages:[{body:job, attempts:6, ack(){acks++}, retry(){retries++}}]}, p.h.env, {});
+ assert.equal(intercepted, true);
+ assert.equal(retries, 1);
+ assert.equal(acks, 0);
+ assert.equal((await db.prepare("SELECT count(*) n FROM failed_jobs WHERE job_key='EXPENSE:exp_pilot:1'").first()).n, 0);
+ assert.equal((await db.prepare("SELECT status FROM sync_jobs WHERE entity_key='exp_pilot'").first()).status, 'PENDING');
+ assert.equal((await db.prepare("SELECT phase FROM stable_workbook_claims WHERE spreadsheet_id='book'").first()).phase, 'SERIAL_PILOT_ADOPTED');
+});
+
+for (const disposition of ['parked', 'stable BLOCKED', 'legacy IGNORED']) {
+ test(`release B rechecks before acknowledging ${disposition} after concurrent reservation`, async t => {
+  const p = await releaseBAuthorityFixture(t);
+  p.insert();
+  const worker = require('../dist/index.js').default;
+  const job = {kind:'SHEETS_SYNC', entityType:'EXPENSE', entityKey:'exp_pilot', entityVersion:1, traceId:'trace-b'};
+  const env = {...p.h.env};
+  let armed = false, acks = 0, retries = 0;
+  const arm = async () => {
+   if (armed) return;
+   armed = true;
+   assert.equal((await p.reserve()).outcome, 'RESERVED');
+  };
+  if (disposition === 'parked') {
+   const batch = p.h.DB.batch;
+   t.mock.method(p.h.DB,'batch',async statements => {
+    if (statements.some(stmt => /INSERT INTO sync_jobs/i.test(stmt.sql))) await arm();
+    return batch.call(p.h.DB, statements);
+   });
+  } else {
+   Object.assign(env,{STABLE_RECOVERY_GATE_ENABLED:'false', STABLE_SHEETS_PACING_ENABLED:'false'});
+   if (disposition === 'stable BLOCKED') {
+    t.mock.method(require('../dist/sheets/stable-workbook-claim.js'), 'stableWorkbookInReview', async () => {
+     await arm();
+     return true;
+    });
+   } else {
+    env.STABLE_PHASE1_ENABLED = 'false';
+    t.mock.method(require('../dist/sheets/sync.js'), 'syncJob', async () => {
+     await arm();
+     return 'IGNORED';
+    });
+   }
+  }
+  await worker.queue({queue:'malipang-jobs', messages:[{body:job, attempts:1, ack(){acks++}, retry(){retries++}}]}, env, {});
+  assert.equal(armed, true);
+  assert.deepEqual([acks,retries], [0,1]);
+  assert.equal(p.sql.prepare("SELECT status FROM sync_jobs WHERE entity_key='exp_pilot'").get().status, 'PENDING');
+ });
+}
+
+test('release B failure fence protects rows from legacy resolve, update and replacement', async t => {
+ const p = await releaseBAuthorityFixture(t);
+ p.insert();
+ assert.equal((await p.reserve()).outcome, 'RESERVED');
+ const {h, sql} = p;
+ const failures = require('../dist/db/repositories.js');
+ const job = {kind:'SHEETS_SYNC', entityType:'EXPENSE', entityKey:'exp_pilot', entityVersion:1, traceId:'trace-b'};
+ const trigger = sql.prepare("SELECT sql FROM sqlite_schema WHERE name='serial_pilot_release_b_failure_insert'").get().sql;
+ sql.exec('DROP TRIGGER serial_pilot_release_b_failure_insert'); // Simulate a late legacy failure retained from 0074.
+ await failures.createFailedJob(h.env, 'malipang-jobs', job.traceId, job, 'legacy error');
+ sql.exec(trigger);
+ const row = sql.prepare("SELECT * FROM failed_jobs WHERE job_key='EXPENSE:exp_pilot:1'").get();
+ await assert.rejects(failures.createFailedJob(h.env, 'malipang-jobs', job.traceId, job, 'new legacy error'), /RELEASE_B_FAILURE_FENCED/);
+ await assert.rejects(failures.resolveFailedJobs(h.env, 'malipang-jobs', job.traceId, job), /RELEASE_B_FAILURE_FENCED/);
+ assert.throws(() => sql.prepare("UPDATE failed_jobs SET job_key='EXPENSE:unscoped:1' WHERE id=?").run(row.id), /RELEASE_B_FAILURE_FENCED/);
+ assert.throws(() => sql.prepare("INSERT OR REPLACE INTO failed_jobs(id,queue_name,trace_id,job_key,payload_json,error,status,created_at,updated_at) VALUES(?,'malipang-jobs','other','EXPENSE:unscoped:1','{}','other','OPEN','now','now')").run(row.id), /RELEASE_B_FAILURE_FENCED/);
+ assert.throws(() => sql.prepare("DELETE FROM failed_jobs WHERE id=?").run(row.id), /RELEASE_B_FAILURE_FENCED/);
+ assert.deepEqual(sql.prepare('SELECT * FROM failed_jobs WHERE id=?').get(row.id), row);
+ const unrelated = {...job, entityKey:'unrelated', traceId:'unrelated'};
+ assert.equal(await failures.createFailedJob(h.env, 'malipang-jobs', unrelated.traceId, unrelated, 'ordinary error'), 'RECORDED');
+ await failures.resolveFailedJobs(h.env, 'malipang-jobs', unrelated.traceId, unrelated);
+ assert.equal(sql.prepare("SELECT status FROM failed_jobs WHERE job_key='EXPENSE:unrelated:1'").get().status, 'RESOLVED');
+});
+
+function releaseBReadBody({input}) {
+ return {jobId:input.jobId, grantDigest:input.grantDigest, proofDigest:input.proofDigest};
+}
+
+async function assertReleaseBObservation(p, reason, receipt, version = p.worker) {
+ const previous = [p.oauth.mock.callCount(), p.h.writes(), p.h.DB.runs?.length, p.h.DB.batches?.length];
+ const reply = await p.call('READ_B_RESERVATION', releaseBReadBody(p), undefined, version);
+ assert.equal(reply.status, 200);
+ assert.equal(reply.headers.get('cache-control'), 'no-store');
+ assert.deepEqual(await reply.json(), {
+  ok:true, outcome:'RESERVED', receipt, observation:{outcome:'RECONCILE', reason}, servedVersion:version,
+ });
+ assert.deepEqual([p.oauth.mock.callCount(), p.h.writes(), p.h.DB.runs?.length, p.h.DB.batches?.length], previous);
+}
+
+test('release B readback retains an exact receipt without promoting a pending job or a replaced Worker', async t => {
+ const p = await releaseBAuthorityFixture(t);
+ p.insert();
+ const reserved = await p.reserve();
+ assert.equal(reserved.outcome, 'RESERVED');
+ await assertReleaseBObservation(p, 'PROVIDER_OUTCOME_UNPROVEN', reserved.receipt);
+ assert.equal((await p.call('READ_B_RESERVATION', {...releaseBReadBody(p), proofDigest:'c'.repeat(64)})).status,409);
+ const replacement = 'dddddddd-dddd-4ddd-8ddd-dddddddddddd';
+ p.h.env.CF_VERSION_METADATA = {id:replacement};
+ assert.equal((await p.call('READ_B_RESERVATION',releaseBReadBody(p))).status,409);
+ await assertReleaseBObservation(p, 'WORKER_REPLACED', reserved.receipt, replacement);
+ p.sql.exec("UPDATE serial_pilot_release_b_writer_grants SET revoked_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')");
+ await assertReleaseBObservation(p, 'WRITER_GRANT_REVOKED', reserved.receipt, replacement);
+});
+
+test('release B readback keeps an expired grant and original receipt for reconciliation', async t => {
+ const p = await releaseBAuthorityFixture(t);
+ p.insert();
+ const reserved = await p.reserve();
+ assert.equal(reserved.outcome, 'RESERVED');
+ const guard = p.sql.prepare("SELECT sql FROM sqlite_schema WHERE name='serial_pilot_release_b_grant_immutable'").get().sql;
+ p.sql.exec(`DROP TRIGGER serial_pilot_release_b_grant_immutable;
+   UPDATE serial_pilot_release_b_writer_grants SET expires_at=strftime('%Y-%m-%dT%H:%M:%fZ','now','-1 second');
+   ${guard}`);
+ await assertReleaseBObservation(p, 'WRITER_GRANT_EXPIRED', reserved.receipt);
+});
+
+test('release B readback treats in-flight and apparently verified projection journals as unresolved', async t => {
+ const p = await releaseBAuthorityFixture(t);
+ p.insert();
+ const reserved = await p.reserve();
+ assert.equal(reserved.outcome, 'RESERVED');
+ const {expense_id, claim_token} = p.sql.prepare('SELECT expense_id,claim_token FROM serial_pilot_release_b_reservations').get();
+ const insertJournal = () => p.sql.prepare(`INSERT INTO stable_projection_writes
+  (spreadsheet_id,entity_type,entity_id,projection,sheet_id,sheet_name,source_version,source_digest,operation_token,state,updated_at)
+  VALUES('book','EXPENSE',?,'DAILY',2,?,1,?,?,'IN_FLIGHT','now')`).run(expense_id,p.h.env.CONTINUOUS_DAILY_SHEET,'c'.repeat(64),claim_token);
+ const fenceName = 'serial_pilot_release_b_adoption_no_projection';
+ const fence = p.sql.prepare('SELECT sql FROM sqlite_schema WHERE name=?').get(fenceName).sql;
+ assert.throws(insertJournal, /release B provider journal fenced/);
+ // Seed a pre-existing journal in this fixture to exercise read-only reconciliation.
+ p.sql.exec(`DROP TRIGGER ${fenceName}`);
+ try { insertJournal(); } finally { p.sql.exec(fence); }
+ await assertReleaseBObservation(p, 'PROVIDER_HISTORY_UNPROVEN', reserved.receipt);
+ const markVerified = () => p.sql.prepare("UPDATE stable_projection_writes SET state='VERIFIED' WHERE operation_token=?").run(claim_token);
+ const updateFenceName = 'serial_pilot_release_b_daily_no_projection_update';
+ const updateFence = p.sql.prepare('SELECT sql FROM sqlite_schema WHERE name=?').get(updateFenceName).sql;
+ assert.throws(markVerified, /release B provider journal fenced/);
+ p.sql.exec(`DROP TRIGGER ${updateFenceName}`);
+ try { markVerified(); } finally { p.sql.exec(updateFence); }
+ await assertReleaseBObservation(p, 'PROVIDER_HISTORY_UNPROVEN', reserved.receipt);
+});
+
+for (const [kind, reason, trigger, edit] of [
+ ['source', 'SOURCE_DRIFT', null, 'UPDATE stable_source_revision SET revision=revision+1 WHERE singleton=1'],
+ ['claim', 'CLAIM_OR_EPOCH_DRIFT', 'serial_pilot_release_b_claim_delete', "DELETE FROM stable_workbook_claims WHERE phase='SERIAL_PILOT_ADOPTED'"],
+ ['lease', 'LEASE_OR_JOB_DRIFT', 'serial_pilot_release_b_job_update', "UPDATE sync_jobs SET lease_token='unrelated' WHERE entity_key='exp_pilot'"],
+]) {
+ test(`release B readback detects ${kind} drift and returns the original receipt only for the exact key`, async t => {
+  const p = await releaseBAuthorityFixture(t);
+  p.insert();
+  const reserved = await p.reserve();
+  assert.equal(reserved.outcome, 'RESERVED');
+  if (trigger) {
+   const ddl = p.sql.prepare('SELECT sql FROM sqlite_schema WHERE name=?').get(trigger).sql;
+   p.sql.exec(`DROP TRIGGER ${trigger}; ${edit}; ${ddl}`);
+  } else p.sql.exec(edit);
+  await assertReleaseBObservation(p,reason,reserved.receipt);
+  const bad = await p.call('READ_B_RESERVATION',{...releaseBReadBody(p), grantDigest:'1'.repeat(64)});
+  assert.equal(bad.status,409);
+  assert.deepEqual(await bad.json(),{ok:false,outcome:'UNVERIFIED',servedVersion:p.worker});
+ });
+}
+
+test('release B readback keeps a retained or expired lease as RECONCILE without exposing its token', async t => {
+ const p = await releaseBAuthorityFixture(t);
+ p.insert();
+ const reserved = await p.reserve();
+ assert.equal(reserved.outcome, 'RESERVED');
+ const {acquireReleaseBFirstLease} = require('../dist/sheets/release-b-queue.js');
+ const job = {kind:'SHEETS_SYNC', entityType:'EXPENSE', entityKey:'exp_pilot', entityVersion:1, traceId:'trace-b'};
+ const token = await acquireReleaseBFirstLease(p.h.env,job);
+ assert.ok(token);
+ await assertReleaseBObservation(p, 'LEASE_RETAINED', reserved.receipt);
+ const oldPrepare = p.h.DB.prepare;
+ t.mock.method(p.h.DB, 'prepare', function(query) {
+  return oldPrepare.call(this, query.replace(
+   "l.lease_until<=strftime('%Y-%m-%dT%H:%M:%fZ','now')",
+   "l.lease_until<=strftime('%Y-%m-%dT%H:%M:%fZ','now','+16 minutes')",
+  ));
+ });
+ await assertReleaseBObservation(p, 'LEASE_EXPIRED', reserved.receipt);
+ assert.equal(p.sql.prepare("SELECT lease_token FROM sync_jobs WHERE entity_key='exp_pilot'").get().lease_token,token);
+});
+
+test('release B readback fails closed when the exact D1 snapshot is unreadable', async t => {
+ const p = await releaseBAuthorityFixture(t);
+ p.insert();
+ assert.equal((await p.reserve()).outcome,'RESERVED');
+ const previous = p.oauth.mock.callCount();
+ const oldPrepare = p.h.DB.prepare;
+ t.mock.method(p.h.DB, 'prepare', function(query) {
+  if (/WITH receipt AS/.test(query)) throw Error('synthetic private D1 diagnostic');
+  return oldPrepare.call(this,query);
+ });
+ const reply = await p.call('READ_B_RESERVATION',releaseBReadBody(p));
+ assert.equal(reply.status,409);
+ assert.deepEqual(await reply.json(),{ok:false,outcome:'UNVERIFIED',servedVersion:p.worker});
+ assert.equal(p.oauth.mock.callCount(),previous);
+ assert.equal(p.h.writes(),1);
+});
+
+test('release B Workerd rejects stale ordinary, parked and DLQ writes without optional scope reads', async t => {
+ const p=await releaseBAuthorityFixture(t);
+ p.insert();
+ p.sql.exec("UPDATE sync_jobs SET updated_at='2000-01-01T00:00:00.000Z' WHERE entity_key='exp_pilot'");
+ const db=await seededReleaseBWorkerd(t,p.sql);
+ p.h.env.DB=db;
+ assert.equal((await p.reserve()).outcome,'RESERVED');
+ let scopeReads=0;
+ const wrapped=new Proxy(db,{get(target,name){
+  if(name==='prepare')return query=>{
+   if(query.includes('AS release_b_scope_ready'))scopeReads++;
+   return target.prepare(query);
+  };
+  const member=target[name];
+  return typeof member==='function'?member.bind(target):member;
+ }});
+ const worker=require('../dist/index.js').default;
+ const {acquireReleaseBFirstLease}=require('../dist/sheets/release-b-queue.js');
+ const job={kind:'SHEETS_SYNC',entityType:'EXPENSE',entityKey:'exp_pilot',entityVersion:1,traceId:'stale-trace'};
+ const env={...p.h.env,DB:wrapped,ISSUE348_ROUND_B_RESERVATION_ENABLED:'false',STABLE_RECOVERY_GATE_ENABLED:'false',
+  STABLE_PHASE1_ENABLED:'false',STABLE_SHEETS_PACING_ENABLED:'false',CONTINUOUS_DAILY_ENABLED:'false'};
+ assert.equal(await acquireReleaseBFirstLease({...p.h.env,ISSUE348_ROUND_B_RESERVATION_ENABLED:'false'},{...job,traceId:'trace-b'}),null);
+ const status=()=>db.prepare("SELECT * FROM sync_jobs WHERE entity_key='exp_pilot'").first();
+ const claim=()=>db.prepare("SELECT * FROM stable_workbook_claims WHERE spreadsheet_id='book'").first();
+ const [beforeJob,beforeClaim]=await Promise.all([status(),claim()]);
+ let acks=0,retries=0;
+ const message=(body=job)=>({body,attempts:2,ack(){acks++},retry(){retries++}});
+ await worker.queue({queue:'malipang-jobs',messages:[message()]},env,{});
+ const alerts=require('../dist/line/sync-failure-alerts.js');
+ t.mock.method(alerts,'sweepSyncFailureAlerts',async()=>0);
+ await worker.queue({queue:'malipang-jobs',messages:[message(),message({kind:'SYNC_ALERT_SWEEP',traceId:'test'})]},env,{});
+ await worker.queue({queue:'malipang-jobs-dlq',messages:[message()]},env,{});
+ assert.deepEqual([acks,retries,scopeReads],[1,3,0]);
+ await db.prepare("INSERT INTO sync_jobs(job_id,entity_type,entity_key,entity_version,trace_id,status,updated_at) VALUES('ordinary-job','ATTENDANCE_EVENT','ordinary',1,'ordinary-trace','PENDING','2000-01-01T00:00:00.000Z')").run();
+ const {recoverPendingSheetJobs}=require('../dist/db/repositories.js');
+ assert.equal(await recoverPendingSheetJobs(env,0),1);
+ assert.equal(p.h.queue.length,1);
+ assert.equal(p.h.queue[0].body.entityKey,'ordinary');
+ assert.deepEqual(await status(),beforeJob);
+ assert.deepEqual(await claim(),beforeClaim);
+ assert.equal((await db.prepare("SELECT count(*) n FROM failed_jobs WHERE job_key='EXPENSE:exp_pilot:1'").first()).n,0);
+ assert.equal((await db.prepare('SELECT count(*) n FROM serial_pilot_release_b_first_leases').first()).n,0);
+ assert.equal((await db.prepare("SELECT count(*) n FROM stable_recovery_operations WHERE epoch_id GLOB 'normal_scoped348_*'").first()).n,0);
+ assert.equal((await db.prepare("SELECT count(*) n FROM continuous_publication_intents WHERE entity_id='exp_pilot'").first()).n,0);
+ assert.equal(p.h.writes(),1);
+});
+
+test('release B explicitly armed queue retries when the older D1 lacks the scoped schema',async t=>{
+ const {DatabaseSync}=require('node:sqlite');
+ const sql=new DatabaseSync(':memory:');
+ t.after(()=>sql.close());
+ const db=await seededReleaseBWorkerd(t,sql);
+ const worker=require('../dist/index.js').default;
+ const job={kind:'SHEETS_SYNC',entityType:'EXPENSE',entityKey:'legacy',entityVersion:1,traceId:'legacy'};
+ let retries=0;
+ await worker.queue({queue:'malipang-jobs',messages:[{body:job,attempts:1,
+  ack(){assert.fail('unverified schema must not acknowledge');},retry(){retries++;}
+ }]},{DB:db,ISSUE348_ROUND_B_RESERVATION_ENABLED:'true'},{});
+ assert.equal(retries,1);
+});
+
+for(const stage of ['reservation','first lease']){
+ test(`release B ${stage} requires the strengthened outbox fence after an older 0075`,async t=>{
+  const p=await releaseBAuthorityFixture(t);
+  p.insert();
+  if(stage==='first lease')assert.equal((await p.reserve()).outcome,'RESERVED');
+  // Model a D1 already marked as applied at the earlier 0075 definition.
+  const oldMigration=readFileSync(new URL('../migrations/0073_issue348_release_b_reservation.sql',import.meta.url),'utf8');
+  const oldTrigger=oldMigration.match(/CREATE TRIGGER IF NOT EXISTS serial_pilot_release_b_job_insert[\s\S]+?END;/)?.[0];
+  assert.ok(oldTrigger);
+  p.sql.exec(`DROP TRIGGER serial_pilot_release_b_job_insert; ${oldTrigger}
+   DROP VIEW serial_pilot_release_b_queue_integrity;
+   CREATE VIEW serial_pilot_release_b_queue_integrity AS SELECT verified FROM serial_pilot_release_b_grant_integrity;`);
+  if(stage==='reservation'){
+   assert.equal((await p.reserve()).outcome,'UNVERIFIED');
+   p.assertOriginal();
+  }else{
+   const {acquireReleaseBFirstLease}=require('../dist/sheets/release-b-queue.js');
+   const job={kind:'SHEETS_SYNC',entityType:'EXPENSE',entityKey:'exp_pilot',entityVersion:1,traceId:'trace-b'};
+   assert.equal(await acquireReleaseBFirstLease(p.h.env,job),null);
+   assert.equal(p.sql.prepare('SELECT count(*) n FROM serial_pilot_release_b_first_leases').get().n,0);
+   assert.equal(p.sql.prepare("SELECT status FROM sync_jobs WHERE entity_key='exp_pilot'").get().status,'PENDING');
+  }
+ });
+}
+
+async function releaseCParkFixture(t) {
+ const p=await releaseBAuthorityFixture(t,{successor:true});
+ p.insert();
+ assert.equal((await p.reserve()).outcome,'RESERVED');
+ const b=p.sql.prepare('SELECT * FROM serial_pilot_release_b_reservations').get();
+ const request={roundId:p.input.roundId,fingerprint:p.input.fingerprint,bJobId:p.input.jobId,cJobId:p.cJobId,
+  grantDigest:'1'.repeat(64),proofDigest:'2'.repeat(64),externalFenceDigest:'3'.repeat(64),pauseStyleDigest:b.notice_style_digest};
+ const grant=(expiry='+5 minutes')=>p.sql.prepare(`INSERT INTO serial_pilot_release_c_park_grants
+  (grant_digest,round_id,c_job_id,c_expense_id,c_trace_id,worker_version,writer_digest,external_fence_digest,proof_digest,approved_at,expires_at)
+  VALUES(?,?,?,'exp_successor','trace-c',?,?,?,?,
+    strftime('%Y-%m-%dT%H:%M:%fZ','now','-1 minute'),strftime('%Y-%m-%dT%H:%M:%fZ','now',?))`)
+  .run(request.grantDigest,request.roundId,request.cJobId,p.worker,b.writer_digest,request.externalFenceDigest,request.proofDigest,expiry);
+ return {...p,b,request,grant};
+}
+
+test('release C parks untouched B and reserves the exact ordinal-one successor once',async t=>{
+ const api=require('../dist/admin/serial-round-c-reservation.js');
+ const p=await releaseCParkFixture(t);
+ p.grant();
+ const {h,sql,b,request}=p;
+ const financial=()=>sql.prepare('SELECT * FROM expense_events ORDER BY expense_id').all();
+ const original=financial();
+ const aOutbox=sql.prepare("SELECT * FROM sync_jobs WHERE job_id='job'");
+ const originalA=aOutbox.get();
+ const oauthReads=p.oauth.mock.callCount();
+ const results=await Promise.all([api.recordReleaseCPark(h.env,request),api.recordReleaseCPark(h.env,request)]);
+ assert.equal(results[0].outcome,'PARKED_UNADOPTED');
+ assert.deepEqual(results[1],results[0]);
+ assert.equal(results[0].successorJobId,request.cJobId);
+ assert.equal(sql.prepare('SELECT count(*) n FROM serial_pilot_release_c_park_reservations').get().n,1);
+ assert.deepEqual({...sql.prepare('SELECT status,attempt_count,lease_token FROM sync_jobs WHERE job_id=?').get(b.job_id)},
+  {status:'REVIEW',attempt_count:0,lease_token:null});
+ assert.deepEqual({...sql.prepare('SELECT state FROM stable_recovery_epochs WHERE epoch_id=?').get(b.epoch_id)},{state:'CLOSED'});
+ assert.deepEqual({...sql.prepare("SELECT state,phase,notice_stamp FROM stable_workbook_claims WHERE spreadsheet_id='book'").get()},
+  {state:'HELD',phase:'SERIAL_PILOT_ADOPTED',notice_stamp:null});
+ assert.equal(sql.prepare("SELECT count(*) n FROM stable_recovery_epochs WHERE state='ARMED' AND target_key='exp_successor'").get().n,1);
+ assert.equal(sql.prepare("SELECT count(*) n FROM stable_recovery_operations").get().n,0);
+ assert.deepEqual(financial(),original);
+ assert.deepEqual(aOutbox.get(),originalA);
+ assert.equal(p.oauth.mock.callCount(),oauthReads);
+ const beforeRerun=releaseCParkSnapshot(sql);
+ sql.exec(readFileSync(new URL('../migrations/0078_issue348_release_c_park.sql',import.meta.url),'utf8'));
+ assert.deepEqual(releaseCParkSnapshot(sql),beforeRerun);
+ assert.deepEqual(await api.readReleaseCPark(h.env,request),results[0]);
+ assert.deepEqual(sql.prepare('PRAGMA foreign_key_check').all(),[]);
+});
+
+function releaseCParkSnapshot(sql) {
+ return {
+  outbox:sql.prepare('SELECT * FROM sync_jobs ORDER BY job_id').all(),
+  claims:sql.prepare('SELECT * FROM stable_workbook_claims ORDER BY spreadsheet_id').all(),
+  epochs:sql.prepare('SELECT * FROM stable_recovery_epochs ORDER BY epoch_id').all(),
+  admissions:sql.prepare('SELECT * FROM continuous_normal_recovery_admissions ORDER BY epoch_id').all(),
+  alerts:sql.prepare('SELECT * FROM sync_alert_incidents ORDER BY incident_id').all(),
+  edges:sql.prepare('SELECT * FROM serial_pilot_release_c_park_reservations ORDER BY round_id').all(),
+ };
+}
+
+test('release C leaves the original claim and epoch on drift, expiry, adoption or unknown D1 state', async t => {
+ const {recordReleaseCPark, readReleaseCPark}=require('../dist/admin/serial-round-c-reservation.js');
+ const {acquireReleaseBFirstLease}=require('../dist/sheets/release-b-queue.js');
+ const {adoptReleaseB}=require('../dist/sheets/release-b-adoption.js');
+ const bJob={kind:'SHEETS_SYNC',entityType:'EXPENSE',entityKey:'exp_pilot',entityVersion:1,traceId:'trace-b'};
+ const cases={
+  'wrong pause proof':p=>{p.request.pauseStyleDigest='4'.repeat(64);},
+  'wrong external fence':p=>{p.request.externalFenceDigest='4'.repeat(64);},
+  'replaced worker':p=>{p.h.env.CF_VERSION_METADATA={id:'70444444-4444-4444-8444-444444444444'};},
+  'physical tab mismatch':p=>{p.h.env.CONTINUOUS_RAW_SHEET='synthetic-other-raw';},
+  'source revision':p=>p.sql.exec('UPDATE stable_source_revision SET revision=revision+1 WHERE singleton=1'),
+  'expired grant':()=>{},
+  'revoked grant':p=>p.sql.exec("UPDATE serial_pilot_release_c_park_grants SET revoked_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"),
+  'missing dispatch guard':p=>p.sql.exec('DROP TRIGGER serial_pilot_release_b_daily_dispatch_guard'),
+  'missing dispatch history table':p=>p.sql.exec('DROP TABLE serial_pilot_release_b_daily_dispatches'),
+  'bare first lease':async p=>assert.ok(await acquireReleaseBFirstLease(p.h.env,bJob)),
+  'adoption receipt':async p=>{
+   p.h.env.STABLE_CANCELLATION_PREIMAGE_ENABLED='true';
+   assert.equal((await adoptReleaseB(p.h.env,bJob)).outcome,'ADOPTED');
+  },
+  'successor insertion failure rolls back the park':p=>p.sql.exec(`CREATE TRIGGER fixture_c_epoch_failure
+    BEFORE INSERT ON stable_recovery_epochs WHEN NEW.epoch_id GLOB 'normal_scoped348_c_*'
+    BEGIN SELECT RAISE(ABORT,'synthetic epoch failure'); END;`),
+ };
+ for(const [scenario,modify] of Object.entries(cases)) await t.test(scenario,async sub=>{
+  const p=await releaseCParkFixture(sub);
+  p.grant(scenario==='expired grant'?'-1 second':undefined);
+  await modify(p);
+  const before=releaseCParkSnapshot(p.sql);
+  const oauth=p.oauth.mock.callCount();
+  assert.deepEqual(await recordReleaseCPark(p.h.env,p.request),{outcome:'RECONCILE'});
+  assert.deepEqual(await readReleaseCPark(p.h.env,p.request),{outcome:'RECONCILE'});
+  assert.deepEqual(releaseCParkSnapshot(p.sql),before);
+  assert.equal(p.oauth.mock.callCount(),oauth);
+ });
+});
+
+test('release C has an exact Workerd receipt after a lost response and fences stale queue and B permit writes', async t => {
+ const {recordReleaseCPark,readReleaseCPark}=require('../dist/admin/serial-round-c-reservation.js');
+ const worker=require('../dist/index.js').default;
+ const p=await releaseCParkFixture(t);
+ p.grant();
+ const {h,sql,request,b}=p;
+ const db=await seededReleaseBWorkerd(t,sql);
+ const oauth=p.oauth.mock.callCount();
+ const writes=h.writes(),queue=h.queue.length;
+ const prepare=db.prepare.bind(db);
+ const transientRequest={...request};
+ let committed=0;
+ h.env.DB={prepare(statement){
+  if(!/INSERT INTO serial_pilot_release_c_park_reservations/i.test(statement))return prepare(statement);
+  return {bind(...params){
+   return {async run(){
+    const result=await prepare(statement).bind(...params).run();
+    if(result.meta.changes>0)committed++;
+    transientRequest.proofDigest='4'.repeat(64);
+    throw Error('synthetic D1 response lost');
+   }};
+  }};
+ }};
+ const [receipt, concurrent]=await Promise.all([recordReleaseCPark(h.env,transientRequest),recordReleaseCPark(h.env,request)]);
+ assert.equal(committed,1);
+ assert.deepEqual(concurrent,receipt);
+ assert.equal(receipt.outcome,'PARKED_UNADOPTED');
+ h.env.DB=db;
+ assert.deepEqual(await recordReleaseCPark(h.env,request),receipt);
+ await db.prepare("UPDATE serial_pilot_release_c_park_grants SET revoked_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')").run();
+ Object.assign(h.env,{ISSUE348_ROUND_B_RESERVATION_ENABLED:'false',CF_VERSION_METADATA:{id:'70444444-4444-4444-8444-444444444444'}});
+ assert.deepEqual(await readReleaseCPark(h.env,request),receipt);
+ assert.deepEqual(await readReleaseCPark(h.env,{...request,cJobId:request.bJobId}),{outcome:'RECONCILE'});
+ assert.deepEqual(await readReleaseCPark(h.env,{...request,externalFenceDigest:'4'.repeat(64)}),{outcome:'RECONCILE'});
+ assert.deepEqual(await readReleaseCPark(h.env,{...request,proofDigest:'4'.repeat(64)}),{outcome:'RECONCILE'});
+ const c=await prepare('SELECT * FROM serial_pilot_release_c_park_reservations').first();
+ assert.match(c.c_epoch_id,/^normal_scoped348_c_/);
+ await assert.rejects(prepare('DELETE FROM stable_workbook_claims WHERE operation_token=?').bind(c.c_claim_token).run(),/release C claim fenced/);
+ const job={kind:'SHEETS_SYNC',entityType:'EXPENSE',entityKey:'exp_successor',entityVersion:1,traceId:'late-other-trace'};
+ let acks=0,retries=0;
+ for(const [queueName,opts] of [
+  ['malipang-jobs',{ISSUE348_ROUND_B_RESERVATION_ENABLED:'true'}],
+  ['malipang-jobs',{ISSUE348_ROUND_B_RESERVATION_ENABLED:'false',STABLE_PHASE1_ENABLED:'false',STABLE_RECOVERY_GATE_ENABLED:'false',STABLE_SHEETS_PACING_ENABLED:'false'}],
+  ['malipang-jobs-dlq',{ISSUE348_ROUND_B_RESERVATION_ENABLED:'false'}],
+ ]){
+  await worker.queue({queue:queueName,messages:[{body:job,attempts:1,ack(){acks++;},retry(){retries++;}}]},
+   {...h.env,...opts},{});
+ }
+ assert.deepEqual([acks,retries],[0,3]);
+ const lateB=[
+  ["INSERT INTO serial_pilot_release_b_adoptions(round_id,lease_token,pause_style_digest,pacing_admitted_ms,adopted_at) VALUES(?,? ,?,1,?)",
+   [b.round_id,c.c_claim_token,b.notice_style_digest,c.parked_at]],
+  ['INSERT INTO serial_pilot_release_b_first_leases(round_id,lease_token) VALUES(?,?)',
+   [b.round_id,c.c_claim_token]],
+  ['INSERT INTO serial_pilot_release_b_daily_preparations(round_id) VALUES(?)',[b.round_id]],
+  ['INSERT INTO serial_pilot_release_b_daily_dispatches(round_id) VALUES(?)',[b.round_id]],
+ ];
+ for(const [statement,args] of lateB){
+  await assert.rejects(prepare(statement).bind(...args).run(),/release B permanently parked/);
+ }
+ await assert.rejects(prepare("UPDATE sync_jobs SET status='PROCESSING' WHERE job_id=?").bind(c.c_job_id).run(),/RELEASE_B_QUEUE_FENCED/);
+ await assert.rejects(prepare("INSERT INTO stable_recovery_operations VALUES(?,?,'ADMITTED','now',NULL)")
+  .bind(c.c_claim_token,c.c_epoch_id).run(),/release C provider operation fenced/);
+ await assert.rejects(prepare("INSERT INTO atomic_daily_marker_reservations VALUES('book',2,'synthetic','exp_successor',1,?,'now')")
+  .bind(c.c_claim_token).run(),/release C provider marker fenced/);
+ assert.deepEqual(await prepare('SELECT status,attempt_count,lease_token FROM sync_jobs WHERE job_id=?').bind(c.c_job_id).first(),
+  {status:'PENDING',attempt_count:0,lease_token:null});
+ assert.equal((await prepare("SELECT count(*) AS n FROM failed_jobs WHERE job_key='EXPENSE:exp_successor:1'").first()).n,0);
+ assert.equal((await prepare('SELECT count(*) AS n FROM serial_pilot_release_c_park_reservations').first()).n,1);
+ assert.deepEqual([p.oauth.mock.callCount(),h.writes(),h.queue.length],[oauth,writes,queue]);
+});
+
+async function releaseCAdoptionFixture(t) {
+ const p=await releaseCParkFixture(t);
+ p.grant();
+ const {recordReleaseCPark}=require('../dist/admin/serial-round-c-reservation.js');
+ const parkReceipt=await recordReleaseCPark(p.h.env,p.request);
+ assert.equal(parkReceipt.outcome,'PARKED_UNADOPTED');
+ const edge=p.sql.prepare('SELECT * FROM serial_pilot_release_c_park_reservations').get();
+ const selection={roundId:p.request.roundId,fingerprint:p.request.fingerprint,jobId:p.request.cJobId,
+  grantDigest:'5'.repeat(64),externalFenceDigest:'6'.repeat(64)};
+ const job={kind:'SHEETS_SYNC',entityType:'EXPENSE',entityKey:'exp_successor',entityVersion:1,traceId:'trace-c'};
+ p.h.env.STABLE_CANCELLATION_PREIMAGE_ENABLED='true';
+ const grant=({expiry='+5 minutes',workerVersion=p.worker,writer=p.b.writer_digest}={})=>p.sql.prepare(`
+  INSERT INTO serial_pilot_release_c_adoption_grants
+   (grant_digest,round_id,c_job_id,worker_version,writer_digest,external_fence_digest,approved_at,expires_at)
+  VALUES(?,?,?,?,?,?,?,strftime('%Y-%m-%dT%H:%M:%fZ','now',?))`)
+  .run(selection.grantDigest,selection.roundId,selection.jobId,workerVersion,writer,selection.externalFenceDigest,edge.parked_at,expiry);
+ return {...p,edge,parkReceipt,selection,job,grant};
+}
+
+test('release C adoption reads the inherited Pause and gives one invocation the first lease',async t=>{
+ const {adoptReleaseC}=require('../dist/sheets/release-c-adoption.js');
+ const p=await releaseCAdoptionFixture(t);
+ p.grant();
+ const {h,sql,b,edge,job,selection}=p;
+ const reads=p.noticeReads(),writes=h.writes(),queue=h.queue.length;
+ const before=sql.prepare("SELECT * FROM sync_jobs WHERE job_id=?").get(b.job_id);
+ const results=await Promise.all([adoptReleaseC(h.env,job,selection),adoptReleaseC(h.env,job,selection)]);
+ const own=results.filter(r=>r.outcome==='ADOPTED');
+ assert.equal(own.length,1);
+ assert.deepEqual(await adoptReleaseC(h.env,job,selection),{outcome:'UNVERIFIED'});
+ const receipt=sql.prepare('SELECT * FROM serial_pilot_release_c_adoptions').get();
+ assert.equal(receipt.lease_token,own[0].leaseToken);
+ assert.equal(receipt.round_id,edge.round_id);
+ assert.deepEqual({...sql.prepare("SELECT status,attempt_count,lease_token FROM sync_jobs WHERE job_id=?").get(edge.c_job_id)},
+  {status:'PROCESSING',attempt_count:1,lease_token:own[0].leaseToken});
+ assert.deepEqual({...sql.prepare("SELECT notice_stamp,notice_identity FROM stable_workbook_claims WHERE operation_token=?")
+  .get(edge.c_claim_token)},{notice_stamp:b.origin_notice_stamp,notice_identity:b.origin_notice_identity});
+ assert.deepEqual({...sql.prepare("SELECT epoch_id,state FROM stable_recovery_operations WHERE operation_token=?").get(edge.c_claim_token)},
+  {epoch_id:edge.c_epoch_id,state:'ADMITTED'});
+ assert.deepEqual(sql.prepare("SELECT * FROM sync_jobs WHERE job_id=?").get(b.job_id),before);
+ assert.ok(p.noticeReads()>reads);
+ const noticeArgs=notice.stableNoticeStyleFingerprint.mock.calls.at(-1).arguments;
+ assert.deepEqual(noticeArgs.slice(1,4),[b.origin_notice_identity,'พักแก้ไฟล์',b.origin_notice_stamp]);
+ assert.equal(noticeArgs[6],b.notice_sheet_id);
+ assert.deepEqual([h.writes(),h.queue.length],[writes,queue]);
+
+ const {readOriginalReleaseCPark}=require('../dist/admin/serial-round-c-reservation.js');
+ assert.deepEqual(await readOriginalReleaseCPark(h.env,p.request),p.parkReceipt);
+ const retain=sql.prepare("SELECT sql FROM sqlite_schema WHERE name='continuous_normal_recovery_no_delete'").get().sql;
+ sql.exec('DROP TRIGGER continuous_normal_recovery_no_delete');
+ sql.prepare('DELETE FROM continuous_normal_recovery_admissions WHERE epoch_id=?').run(edge.c_epoch_id);
+ sql.exec(retain);
+ assert.deepEqual(await readOriginalReleaseCPark(h.env,p.request),{outcome:'RECONCILE'});
+
+});
+
+function releaseCAdoptionState(sql) {
+ return {
+  park:releaseCParkSnapshot(sql),
+  receipts:sql.prepare('SELECT * FROM serial_pilot_release_c_adoptions ORDER BY round_id').all(),
+  operations:sql.prepare('SELECT * FROM stable_recovery_operations ORDER BY operation_token').all(),
+  pacing:sql.prepare('SELECT * FROM stable_sheet_pacing ORDER BY spreadsheet_id').all(),
+ };
+}
+
+test('release C adoption fails closed before OAuth on expired, revoked or misbound authority',async t=>{
+ const {adoptReleaseC}=require('../dist/sheets/release-c-adoption.js');
+ const cases={
+  'expired':async p=>{p.grant({expiry:'0.02 seconds'});await new Promise(resolve=>setTimeout(resolve,30));},
+  'revoked':p=>{p.grant();p.sql.exec("UPDATE serial_pilot_release_c_adoption_grants SET revoked_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')");},
+  'someone else’s worker':p=>p.grant({workerVersion:'70444444-4444-4444-8444-444444444444'}),
+  'different writer':p=>p.grant({writer:'7'.repeat(64)}),
+  'wrong exact external fence':p=>{p.grant();p.selection.externalFenceDigest='7'.repeat(64);},
+  'source revision drift':p=>{p.grant();p.sql.exec('UPDATE stable_source_revision SET revision=revision+1 WHERE singleton=1');},
+  'required C provider fence missing':p=>{p.grant();p.sql.exec('DROP TRIGGER serial_pilot_release_c_no_projection');},
+ };
+ for(const [name,setup] of Object.entries(cases))await t.test(name,async sub=>{
+  const p=await releaseCAdoptionFixture(sub);
+  await setup(p);
+  const before=releaseCAdoptionState(p.sql),oauth=p.oauth.mock.callCount();
+  assert.deepEqual(await adoptReleaseC(p.h.env,p.job,p.selection),{outcome:'UNVERIFIED'});
+  assert.deepEqual(releaseCAdoptionState(p.sql),before);
+  assert.equal(p.oauth.mock.callCount(),oauth);
+ });
+});
+
+test('release C adoption rechecks the inherited Pause and rolls back pacing and adoption on D1 failure',async t=>{
+ const {adoptReleaseC}=require('../dist/sheets/release-c-adoption.js');
+ const cases={
+  'physical tab drift':p=>p.properties.mock.mockImplementation(async (...args)=>
+    (await p.correctProperties(...args)).map(tab=>tab.sheetId===p.b.notice_sheet_id?{...tab,title:'changed'}:tab)),
+  'changed inherited style':(_p,sub)=>sub.mock.method(notice,'stableNoticeStyleFingerprint',async ()=>'f'.repeat(64)),
+  'mid-read worker change':p=>p.properties.mock.mockImplementation(async (...args)=>{
+    p.h.env.CF_VERSION_METADATA={id:'70444444-4444-4444-8444-444444444444'};
+    return p.correctProperties(...args);
+  }),
+  'revoked just before batch':p=>{
+    const batch=p.h.DB.batch;
+    p.h.DB.batch=async statements=>{
+     p.sql.exec("UPDATE serial_pilot_release_c_adoption_grants SET revoked_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')");
+     return batch.call(p.h.DB,statements);
+    };
+  },
+  'operation creation fails after leasing':p=>p.sql.exec(`CREATE TRIGGER synthetic_c_admission_failure
+    BEFORE INSERT ON stable_recovery_operations WHEN NEW.epoch_id GLOB 'normal_scoped348_c_*'
+    BEGIN SELECT RAISE(ABORT,'synthetic unconfirmed operation'); END;`),
+  'pacing unavailable until next window':p=>{
+    const now=Date.now();
+    p.sql.prepare("INSERT INTO stable_sheet_pacing VALUES('book',?,52,?,1)").run(Math.floor(now/60000),now);
+  },
+ };
+ for(const [name,setup] of Object.entries(cases))await t.test(name,async sub=>{
+  const p=await releaseCAdoptionFixture(sub);
+  p.grant();
+  setup(p,sub);
+  const before=releaseCAdoptionState(p.sql),writes=p.h.writes(),queue=p.h.queue.length;
+  assert.deepEqual(await adoptReleaseC(p.h.env,p.job,p.selection),{outcome:'UNVERIFIED'});
+  assert.deepEqual(releaseCAdoptionState(p.sql),before);
+  assert.deepEqual([p.h.writes(),p.h.queue.length],[writes,queue]);
+ });
+});
+
+test('release C adoption recovers a Workerd lost ACK once and retains the original park across replacement',async t=>{
+ const {adoptReleaseC}=require('../dist/sheets/release-c-adoption.js');
+ const {readReleaseCPark,readOriginalReleaseCPark,recordReleaseCPark}=require('../dist/admin/serial-round-c-reservation.js');
+ const {claimSheetSyncJob}=require('../dist/sheets/sync.js');
+ const p=await releaseCAdoptionFixture(t);
+ p.grant();
+ const {h,sql,edge,job,selection,request}=p;
+ const db=await seededReleaseBWorkerd(t,sql);
+ let committed=0;
+ h.env.DB=new Proxy(db,{get(target,member){
+  if(member==='batch')return async statements=>{
+   await target.batch(statements);
+   committed++;
+   throw Error('synthetic committed response lost');
+  };
+  const value=target[member];
+  return typeof value==='function'?value.bind(target):value;
+ }});
+ const writes=h.writes(),queue=h.queue.length;
+ const results=await Promise.all([adoptReleaseC(h.env,job,selection),adoptReleaseC(h.env,job,selection)]);
+ const owned=results.filter(result=>result.outcome==='ADOPTED');
+ assert.equal(committed,1);
+ assert.equal(owned.length,1);
+ assert.equal((await db.prepare('SELECT lease_token FROM serial_pilot_release_c_adoptions').first()).lease_token,owned[0].leaseToken);
+ h.env.DB=db;
+ assert.deepEqual(await readReleaseCPark(h.env,request),{outcome:'RECONCILE'});
+ await db.prepare("UPDATE serial_pilot_release_c_adoption_grants SET revoked_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')").run();
+ await db.prepare("UPDATE serial_pilot_release_c_park_grants SET revoked_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')").run();
+ Object.assign(h.env,{CF_VERSION_METADATA:{id:'70444444-4444-4444-8444-444444444444'}});
+ assert.deepEqual(await readOriginalReleaseCPark(h.env,request),p.parkReceipt);
+ assert.deepEqual(await readOriginalReleaseCPark(h.env,{...request,proofDigest:'a'.repeat(64)}),{outcome:'RECONCILE'});
+ assert.deepEqual(await recordReleaseCPark(h.env,request),{outcome:'RECONCILE'});
+ assert.deepEqual(await adoptReleaseC(h.env,job,selection),{outcome:'UNVERIFIED'});
+ assert.equal((await db.prepare('SELECT count(*) AS n FROM serial_pilot_release_c_park_reservations').first()).n,1);
+ assert.equal((await db.prepare('SELECT count(*) AS n FROM serial_pilot_release_c_adoptions').first()).n,1);
+ const stale={...h.env,STABLE_PHASE1_ENABLED:'false',ISSUE348_ROUND_B_RESERVATION_ENABLED:'false'};
+ await assert.rejects(claimSheetSyncJob(stale,job,Date.now()+16*60000),/RELEASE_B_QUEUE_FENCED/);
+ await assert.rejects(db.prepare("UPDATE stable_recovery_operations SET state='VERIFIED',verified_at='now' WHERE operation_token=?")
+  .bind(edge.c_claim_token).run(),/release C provider operation fenced/);
+ await assert.rejects(db.prepare("UPDATE stable_workbook_claims SET phase='OPERATION' WHERE operation_token=?")
+  .bind(edge.c_claim_token).run(),/release C claim fenced/);
+ await assert.rejects(db.prepare("INSERT INTO atomic_daily_marker_reservations VALUES('book',2,'synthetic','exp_successor',1,?,'now')")
+  .bind(edge.c_claim_token).run(),/release C provider marker fenced/);
+ await assert.rejects(db.prepare(`INSERT INTO stable_projection_writes VALUES
+  ('book','EXPENSE','exp_successor','DAILY',2,?,1,?,?,'IN_FLIGHT','now')`)
+  .bind(h.env.CONTINUOUS_DAILY_SHEET,'0'.repeat(64),edge.c_claim_token).run(),/release C provider projection fenced/);
+ assert.ok(await claimSheetSyncJob(stale,{...job,entityKey:'unscoped',traceId:'old-trace'}));
+ assert.deepEqual([h.writes(),h.queue.length],[writes,queue]);
+});
+
+test('release C adoption can use a newly granted worker, withholds a revoked lost ACK and preserves the same receipt',async t=>{
+ const {adoptReleaseC}=require('../dist/sheets/release-c-adoption.js');
+ const {readOriginalReleaseCPark}=require('../dist/admin/serial-round-c-reservation.js');
+ const p=await releaseCAdoptionFixture(t);
+ const {h,sql,job,selection,request}=p;
+ const workerVersion='70444444-4444-4444-8444-444444444444';
+ p.grant({workerVersion});
+ const before=p.oauth.mock.callCount();
+ assert.deepEqual(await adoptReleaseC(h.env,job,selection),{outcome:'UNVERIFIED'});
+ assert.equal(p.oauth.mock.callCount(),before);
+ h.env.CF_VERSION_METADATA={id:workerVersion};
+ const batch=h.DB.batch;
+ h.DB.batch=async statements=>{
+  await batch.call(h.DB,statements);
+  sql.exec("UPDATE serial_pilot_release_c_adoption_grants SET revoked_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')");
+  throw Error('synthetic committed response lost after grant revocation');
+ };
+ assert.deepEqual(await adoptReleaseC(h.env,job,selection),{outcome:'UNVERIFIED'});
+ const receipt=sql.prepare('SELECT * FROM serial_pilot_release_c_adoptions').get();
+ assert.ok(receipt.lease_token);
+ assert.deepEqual(await adoptReleaseC(h.env,job,selection),{outcome:'UNVERIFIED'});
+ assert.deepEqual(sql.prepare('SELECT * FROM serial_pilot_release_c_adoptions').get(),receipt);
+ assert.deepEqual(await readOriginalReleaseCPark(h.env,request),p.parkReceipt);
+ assert.equal(p.oauth.mock.callCount(),before+1);
+});
+
+for(const useWorkerd of [false,true])test(`release parked-B C bridge verifies only the original adoption (${useWorkerd?'Workerd':'SQLite'})`,async t=>{
+ const {adoptReleaseC}=require('../dist/sheets/release-c-adoption.js');
+ const {bridgeReleaseCParkedAdoption,readReleaseCParkBridge,releaseCParkBridgeReaderDigest}=
+  require('../dist/sheets/release-c-park-bridge.js');
+ const p=await releaseCAdoptionFixture(t);
+ p.grant();
+ const {h,sql,edge,job}=p;
+ if(useWorkerd)h.env.DB=await seededReleaseBWorkerd(t,sql);
+ const adopted=await adoptReleaseC(h.env,job,p.selection);
+ assert.equal(adopted.outcome,'ADOPTED');
+ const db=h.env.DB;
+ const read=(query,...args)=>db.prepare(query).bind(...args).first();
+ const source=await readStableExpenseSource(h.env,job,adopted.leaseToken,edge.c_claim_token);
+ assert.ok(source);
+ const before=await Promise.all([
+  read('SELECT * FROM sync_jobs WHERE job_id=?',p.b.job_id),
+  read('SELECT * FROM sync_jobs WHERE job_id=?',edge.c_job_id),
+  read('SELECT * FROM stable_workbook_claims WHERE operation_token=?',edge.c_claim_token),
+  read('SELECT * FROM stable_recovery_operations WHERE operation_token=?',edge.c_claim_token),
+  read("SELECT * FROM stable_sheet_pacing WHERE spreadsheet_id='book'"),
+ ]);
+ const current='30777777-7777-4777-8777-777777777777',replacement='30777777-6666-4666-8666-666666666666';
+ const selection={roundId:edge.round_id,cJobId:edge.c_job_id,claimToken:edge.c_claim_token,leaseToken:adopted.leaseToken,
+  grantDigest:'43'.repeat(32),externalFenceDigest:'44'.repeat(32)};
+ h.env.CF_VERSION_METADATA={id:current};
+ h.env.ISSUE348_ROUND_C_PARK_BRIDGE_ENABLED='true';
+ h.env.ISSUE348_ROUND_READ_ENABLED='true';
+ h.env.STABLE_RECOVERY_GATE_ENABLED='false';
+ h.env.MONTHLY_REPORT_OPERATOR_ENABLED='true';
+ const now="strftime('%Y-%m-%dT%H:%M:%fZ','now')";
+ const issue=async lease=>db.prepare(`INSERT INTO serial_pilot_release_c_park_bridge_grants
+  (grant_digest,round_id,c_job_id,c_claim_token,c_epoch_id,lease_token,c_source_revision,c_source_digest,
+   worker_version,reader_digest,external_fence_digest,approved_at,expires_at)
+  VALUES(?,?,?,?,?,?,?,?,?,?,?,${now},strftime('%Y-%m-%dT%H:%M:%fZ','now','+3 minutes'))`)
+  .bind(selection.grantDigest,edge.round_id,edge.c_job_id,edge.c_claim_token,edge.c_epoch_id,lease,source.revision,source.digest,
+   current,await releaseCParkBridgeReaderDigest(h.env.GOOGLE_SERVICE_ACCOUNT_EMAIL),selection.externalFenceDigest).run();
+ await assert.rejects(issue(replacement),/parked-B C bridge grant unverified/);
+ await issue(adopted.leaseToken);
+ const physical={calls:p.noticeReads(),writes:h.writes(),queued:h.queue.length};
+ assert.deepEqual(await bridgeReleaseCParkedAdoption(h.env,job,{...selection,leaseToken:replacement}),{outcome:'RECONCILE'});
+ assert.equal(p.noticeReads(),physical.calls);
+ const bridged=await bridgeReleaseCParkedAdoption(h.env,job,selection);
+ assert.equal(bridged.outcome,'C_PARK_BRIDGE_RECORDED');
+ const reads=p.noticeReads();
+ assert.ok(reads>physical.calls);
+ assert.deepEqual(await bridgeReleaseCParkedAdoption(h.env,job,selection),bridged);
+ assert.equal(p.noticeReads(),reads);
+ await db.prepare(`UPDATE serial_pilot_release_c_park_bridge_grants SET revoked_at=${now} WHERE grant_digest=?`).bind(selection.grantDigest).run();
+ h.env.CF_VERSION_METADATA={id:replacement};
+ assert.deepEqual(await readReleaseCParkBridge(h.env,selection,replacement),bridged);
+ assert.equal((await read('SELECT count(*) AS n FROM serial_pilot_release_c_park_bridges WHERE round_id=?',edge.round_id)).n,1);
+ assert.deepEqual(await Promise.all([
+  read('SELECT * FROM sync_jobs WHERE job_id=?',p.b.job_id),
+  read('SELECT * FROM sync_jobs WHERE job_id=?',edge.c_job_id),
+  read('SELECT * FROM stable_workbook_claims WHERE operation_token=?',edge.c_claim_token),
+  read('SELECT * FROM stable_recovery_operations WHERE operation_token=?',edge.c_claim_token),
+  read("SELECT * FROM stable_sheet_pacing WHERE spreadsheet_id='book'"),
+ ]),before);
+ assert.deepEqual([h.writes(),h.queue.length],[physical.writes,physical.queued]);
+});
+
+test('production scoped stage authenticates the exact round member and recovers the original B lease',async t=>{
+ const {handleAdmin}=require('../dist/admin/handler.js');
+ const p=await releaseBAuthorityFixture(t);
+ p.insert();
+ const reserved=await p.reserve();
+ assert.equal(reserved.outcome,'RESERVED');
+ const {h,worker}=p;
+ const {roundId,jobId}=reserved.receipt;
+ const payload={action:'RUN_SCOPED_STAGE',stage:'B_ADOPT',mode:'RUN',jobId,selection:{roundId}};
+ const request=(body=payload,version=worker,auth=h.env.ADMIN_TOKEN)=>handleAdmin(new Request(
+  'https://example.invalid/admin/stable-sync/serial-round-recovery',{
+   method:'POST',headers:{authorization:'Bearer '+auth,'x-malipang-expected-worker-version':version},
+   body:JSON.stringify(body)
+  }),h.env,{});
+ assert.equal((await request()).status,404);
+ h.env.ISSUE348_ROUND_TYPED_STAGES_ENABLED='true';
+ h.env.ISSUE348_ROUND_READ_ENABLED='true';
+ h.env.STABLE_CANCELLATION_PREIMAGE_ENABLED='true';
+ const reads=p.oauth.mock.callCount(),writes=h.writes();
+ assert.equal((await request(payload,worker,'synthetic-invalid-token')).status,401);
+ assert.equal((await request(payload,'9a222222-2222-4222-8222-222222222222')).status,409);
+ assert.equal((await request({...payload,stage:'__proto__'})).status,400);
+ assert.equal((await request({...payload,selection:{roundId,spreadsheetId:'unrelated'}})).status,400);
+ assert.equal((await request({...payload,jobId:'sync_fd222222-2222-4222-8222-222222222222'})).status,409);
+ assert.equal(p.oauth.mock.callCount(),reads);
+ const adopted=await request();
+ assert.equal(adopted.status,200);
+ const first=await adopted.json();
+ assert.equal(first.outcome,'ADOPTED');
+ assert.equal(first.roundId,roundId);
+ assert.ok(first.leaseToken);
+ const repeat=await request({...payload,mode:'READ'});
+ assert.equal(repeat.status,200);
+ assert.deepEqual(await repeat.json(),first);
+ assert.equal(h.writes(),writes);
 });

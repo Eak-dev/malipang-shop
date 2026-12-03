@@ -14,7 +14,12 @@ header{font:600 15px/1.4 -apple-system,'Thonburi',sans-serif;letter-spacing:.045
 #p3 .node{padding-block:8px 9px}
 #p3 .notes{margin-top:14px}
 #p3 .micro{margin-top:4px}
-</style><nav aria-label="เลือกแผนผัง"><a href="#p1">ภาพรวม</a><a href="#p2">สายงาน</a><a href="#p3">เส้นทางค่าใช้จ่าย</a><a href="#p4">จุดติดขัด</a><a href="#p5">จบงานเดิม</a><a href="#p6">จบงานทดลอง</a><a href="#p7">แผนที่โค้ด</a><a href="#p8">รอบจำลอง #348</a></nav><main>
+#p8 .node{padding-block:7px 8px}
+#p8 .alert{padding-block:6px;margin-top:8px}
+#p8 p.lead{margin-bottom:14px}
+#p8 .release-round-note{font-size:13px;line-height:1.3}
+#p8 .notes{margin-top:10px;padding-top:7px}
+</style><nav aria-label="เลือกแผนผัง"><a href="#p1">ภาพรวม</a><a href="#p2">สายงาน</a><a href="#p3">เส้นทางค่าใช้จ่าย</a><a href="#p4">จุดติดขัด</a><a href="#p5">จบงานเดิม</a><a href="#p6">จบงานทดลอง</a><a href="#p7">แผนที่โค้ด</a><a href="#p8">รอบ #348</a></nav><main>
 <section id="p1" class="page">
 <header><span>MaliPang Backend V5.2</span><span>22 พ.ย. 2569 &nbsp; / &nbsp; 01</span></header>
 <h1>จาก LINE ถึงรายงานของร้าน</h1><p class="lead">Webhook รับคำขอจาก LINE ส่วน Worker ที่รับข้อความคิวประมวลผลเหตุการณ์และงานส่งรายงานคนละรอบ</p>
@@ -84,7 +89,7 @@ header{font:600 15px/1.4 -apple-system,'Thonburi',sans-serif;letter-spacing:.045
 </section>
 <section id="p3" class="page">
 <header><span>MaliPang Backend V5.2</span><span>30 พ.ย. 2569 &nbsp; / &nbsp; 03</span></header>
-<h1>ค่าใช้จ่ายหนึ่งรายการเดินทางอย่างไร</h1><p class="lead">ตัวส่งคิวปกติแบบ stable ทำทีละขั้น แล้วคืนงานเดิมเข้าคิวจนตรวจครบทุกแถวที่ต้องเขียน</p>
+<h1>ค่าใช้จ่ายหนึ่งรายการเดินทางอย่างไร</h1><p class="lead">คิว stable คืนงานเดิมทีละขั้นจนตรวจครบ · #348 ตรวจ FINAL และ trace ก่อน ACK ข้อความเดิมของ B หรือ C</p>
 <div class="flow">
 <div class="row"><article class="node ">
 <h3>ผู้ใช้ยืนยันค่าใช้จ่าย</h3>
@@ -294,14 +299,15 @@ header{font:600 15px/1.4 -apple-system,'Thonburi',sans-serif;letter-spacing:.045
 <footer><span>หลักฐาน &nbsp; <a href="https://github.com/Eak-dev/malipang-shop/blob/05fd3ebd3a0b04ab62e2eee85cfa8f4179315537/README.md">ภาพรวมโครงการ</a> · <a href="https://github.com/Eak-dev/malipang-shop/blob/05fd3ebd3a0b04ab62e2eee85cfa8f4179315537/AGENTS.md">ข้อกำหนดการปล่อยรุ่น</a> · <a href="https://github.com/Eak-dev/malipang-shop/blob/05fd3ebd3a0b04ab62e2eee85cfa8f4179315537/docs/ISSUE296_NORMAL_QUEUE_PILOT_TH.md">คู่มือทดลองหนึ่งรายการ</a></span><span>7 / 8</span></footer>
 </section>
 <section id="p8" class="page">
-<header><span>MALIPANG / ระบบรายงานค่าใช้จ่าย</span><span>ISSUE #348 · ร่างทดสอบในเครื่อง</span></header>
+<header><span>MALIPANG / ระบบรายงานค่าใช้จ่าย</span><span>ISSUE #348 · ทดสอบในเครื่องและเตรียม UAT</span></header>
 <h1>รับช่วงหลายรายการและเก็บผลรอบ</h1>
-<p class="lead">แผนผังร่างนี้อธิบายพฤติกรรมจำลอง ไม่ใช่หลักฐานว่า Production ได้รับการปล่อยหรือเขียนข้อมูลแล้ว</p>
+<p class="lead">ขั้นตอน B → C ด้านล่างมาจากการทดสอบในเครื่อง ส่วน UAT แยกใช้ข้อมูลสมมติและมีขั้นตรวจ A ก่อนเปิดรอบและจอง B</p>
 <div class="row"><div class="node db"><h3>1 · ชุดของรอบ</h3><div>local test บันทึก identity ก่อน SETTLE/OPEN แล้ว D1 ผนึกสมาชิกและ fingerprint; marker เดิมหรือไม่ชัดให้หยุด ไม่สร้างรอบใหม่</div></div><div class="arrow">→</div><div class="node warn"><h3>2 · พัก B</h3><div>CAS แข่ง lease พัก B เป็น REVIEW และเก็บ claim เดิมไว้ ผลเขียนไม่ชัดต้องเก็บ intent และห้ามส่งซ้ำ</div></div><div class="arrow">→</div><div class="node future"><h3>3 · สิทธิ์ C จำลอง</h3><div>ก่อนเซ็น พบหลักฐานขัดกัน → context เป็น null งดจอง หลังเซ็น ก่อนส่ง batch พบหลักฐานขัดกัน → HELD งดส่ง หากผ่านจึงตรวจ B อีกครั้งใน batch</div></div></div>
 <div class="drop left">↓</div><div class="row"><div class="node external"><h3>4 · ตรวจผล C</h3><div>ติดตาม DAILY → RAW → DETAIL ทุกชิ้น → FINAL; หาก lease ของ C หมดและ intent ค้างตรงสาย ให้ C เข้า REVIEW และเก็บ claim; proof v2 ผูก source, journal, marker และ preimage</div></div><div class="arrow">→</div><div class="node db"><h3>5 · ปิดรอบจำลอง</h3><div>ตรวจหลักฐานซ้ำใน D1 แล้วบันทึก VERIFIED, PARKED, NOT_STARTED หรือ RECONCILE ตามหลักฐาน ผลจบรอบไม่เท่ากับทุกงานสำเร็จ</div></div></div>
 <aside class="alert"><b>ถ้าพบหลักฐานใหม่ของ B ใน batch:</b> ย้อนทั้ง batch เก็บ claim เดิม คืน UNCERTAIN ให้หยุดจอง ตรวจหลักฐานเดิม และห้ามส่งซ้ำ</aside>
 <div class="notes"><div><h4>เมื่อคำตอบหายหรือตัวรันหยุด</h4><p>restart หรือ RECOVER พบ OPEN ให้ RECONCILE แม้ receipt ตรง; CLOSED อ่านผลเดิม ไม่ส่งซ้ำ claim ที่แสดงเป็นของทั้งไฟล์</p></div><div><h4>เดือนหรือ Worker เปลี่ยน</h4><p>READ_HISTORICAL และ READ_ROUND อ่านย้อนหลังเท่านั้น หาก snapshot ขาดหรือขัดกันให้ RECONCILE; ยังไม่ให้สิทธิ์ข้ามรุ่น</p></div></div>
-<aside class="alert"><b>ขอบเขต #348:</b> พัฒนา ทดสอบในเครื่อง และ dry-run เท่านั้น • barriers ปิด • การเขียน Google/D1 จริงและการปล่อยรุ่นต้องผ่าน authority และ gate แยกของ #296 รวม external fence ที่พิสูจน์ได้</aside>
-<footer><span>ร่างท้องถิ่น · ดู acceptance audit และ sequence ฉบับล่าสุด</span><span>8 / 8</span></footer>
+<aside class="alert"><b>UAT แยก</b> หลังตรวจ A และจอง B ให้ตรวจ FINAL หรือหลักฐานพักก่อนเขียนจึงจอง C ครั้งเดียว เมื่อพร้อมใช้ <code>CLOSE_ROUND</code> ทวนหลักฐาน D1 ในธุรกรรมและผนึกหนึ่งผลต่องานพร้อมกั้นการจองใหม่ หากหลักฐานเปลี่ยนคง OPEN และเก็บ claim เดิม หากคำตอบหายใช้ <code>READ_ROUND_EVIDENCE</code> อ่านผลของรอบเดิม</aside>
+<aside class="alert release-round-note"><b>Release schema</b> <code>OPEN_SCOPED_ROUND</code> คง claim ของ A และกั้นการส่งต่อเดิม ก่อนจองใช้ <code>RETIRE_SCOPED_ROUND</code> ผนึก <code>RECONCILE</code> โดยคง claim ของ A หาก A ยังยืนยันได้ใช้ <code>REOPEN_SCOPED_ROUND</code> เปิดรอบถัดไปหนึ่งรอบ <code>CLOSE_ROUND</code> ตรวจ claim ของสมุดและหลักฐานสมาชิก <code>READ_ROUND_RESULT</code> อ่านผลเดิม<br><b>ทดสอบจอง B</b> ทวน A สิทธิ์ และคำขอรายเดือนก่อนจอง ใช้ <code>READ_B_RESERVATION</code> อ่านใบรับเดิมพร้อมเหตุ <code>RECONCILE</code> คิวและ DLQ ทวนใบรับ FINAL และ trace ก่อน ACK B/C · ทดสอบส่ง DAILY และ RAW ครั้งเดียว ทวน FINAL และป้ายพร้อมเพื่อผนึกผล B จากนั้น C เดิน DETAIL ตามแผนและทวนทุกแถวก่อนผนึกผลรอบสี่สถานะ</aside>
+<footer><span>อ่านเงื่อนไขการทดสอบและหลักฐานใน <a href="https://github.com/Eak-dev/malipang-shop/blob/c1f31915188fba491ebccdca0a73b0112ab9511f/docs/ISSUE348_ACCEPTANCE_AUDIT_TH.md#ตรวจและบันทึกหลักฐานของ-a-สำหรับ-uat">acceptance audit</a></span><span>8 / 8</span></footer>
 </section>
 </main></html>

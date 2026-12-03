@@ -1,7 +1,7 @@
 import { isPilotJobId, pilotUuid } from '../admin/serial-pilot-identity';
 import { sha256Hex } from '../shared/ids';
 import type { Env, SheetsSyncJob } from '../types';
-import { authenticateCarrierLedgerSnapshot } from './atomic-expense-ledger-auth';
+import { authenticateCarrierLedgerSnapshot, type PreparedAbsentDetailCarrier } from './atomic-expense-ledger-auth';
 import { decodeLedgerCarrier } from './atomic-expense-ledger-template';
 import { indexCarrierLedgerSnapshot, resolveCarrierLedgerTarget } from './atomic-expense-ledger-writer';
 import { assertContinuousDailyActivated } from './continuous-daily-route';
@@ -99,7 +99,7 @@ export async function loadReleaseCRawProofPause(db:D1Database,book:string,p:Scop
     externalFenceDigest:parent.raw_pause_observer_fence},parent)?parent:null;
 }
 
-type DetailPostimageExpectation={completedPrefix:number;pendingItemId?:string};
+type DetailPostimageExpectation={completedPrefix:number;pendingItemId?:string;preparedAbsent?:PreparedAbsentDetailCarrier};
 
 /** Prove the same C DAILY and RAW request against one late grouped read under the caller's physical notice authority. */
 export async function proveReleaseCRawPhysical(sheets:Env,job:SheetsSyncJob,p:Scope,parent:ReleaseCRawPauseEvidence,
@@ -115,6 +115,9 @@ export async function proveReleaseCRawPhysical(sheets:Env,job:SheetsSyncJob,p:Sc
   const planned=planStableExpenseProjections(source),record=planned.record;
   const candidateItems=detailItemIds&&new Set(detailItemIds);
   const completed=detailPostimage?.completedPrefix??0,pending=detailPostimage?.pendingItemId;
+  const preparedAbsent=detailPostimage?.preparedAbsent;
+  if(preparedAbsent&&(pending||!detailItemIds?.[completed]||
+    preparedAbsent.entityId!==`${job.entityKey}|${detailItemIds[completed]}`))return null;
   if(!Number.isInteger(completed)||completed<0||(completed>0||pending)&&
     (!detailItemIds||completed>detailItemIds.length||pending&&detailItemIds[completed]!==pending||
       JSON.stringify(planned.details.map(item=>item.itemId))!==JSON.stringify(detailItemIds)))return null;
@@ -165,7 +168,7 @@ export async function proveReleaseCRawPhysical(sheets:Env,job:SheetsSyncJob,p:Sc
   if(candidateItems&&!pending){
     const index=snapshot.specs.findIndex(tab=>tab.sheetId===p.detail_sheet_id);
     await authenticateCarrierLedgerSnapshot(sheets,{formula:snapshot.formula[index]!,effective:snapshot.effective[index]!},
-      snapshot.specs[index]!.rows,'DETAIL',p.detail_sheet_name,p.detail_sheet_id);
+      snapshot.specs[index]!.rows,'DETAIL',p.detail_sheet_name,p.detail_sheet_id,preparedAbsent);
   }
   if(!stable())return null;
   retainVerifiedSnapshot?.(snapshot);

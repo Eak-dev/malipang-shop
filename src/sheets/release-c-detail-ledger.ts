@@ -96,7 +96,7 @@ export async function readReleaseCDetailLedger(env:Env,selection:Selection,serve
   }
 }
 
-function detailGrid(snapshot:PublicationBatchSnapshot,sheetId:number,legacyTitle:string) {
+export function scopedReleaseCDetailGrid(snapshot:PublicationBatchSnapshot,sheetId:number,legacyTitle:string) {
   const i=snapshot.specs.findIndex(spec=>spec.sheetId===sheetId);
   const grid=snapshot.specs[i],legacy=snapshot.metadata.filter(tab=>tab.title===legacyTitle);
   const combined=snapshot.specs.find(spec=>spec.sheetName==='V52_PURCHASE_DETAIL_ALL');
@@ -155,7 +155,7 @@ export async function dispatchReleaseCDetailLedger(env:DetailEnv,job:SheetsSyncJ
     const before=captured.snapshot;
     if(!before||image!==ready.raw_preimage_digest||!stable())return reconcile;
     const legacyTitle=sheets.SHEET_PURCHASE_DETAILS||'รายละเอียดการซื้อ';
-    const grid=detailGrid(before,detail.sheetId,legacyTitle);
+    const grid=scopedReleaseCDetailGrid(before,detail.sheetId,legacyTitle);
     const base:CarrierLedgerRow={projection,expenseId:job.entityKey,itemId:item.itemId,confirmedVersion:1,status:'CONFIRMED',
       cancelVersion:null,cancelledAt:'',values:item.values};
     const nonce=crypto.randomUUID().replaceAll('-',''),plan=await planScopedLedgerConfirmation(grid,detail.sheetId,base,nonce);
@@ -191,7 +191,7 @@ export async function dispatchReleaseCDetailLedger(env:DetailEnv,job:SheetsSyncJ
         if(await hash([last.metadata,last.formula.slice(0,count),last.effective.slice(0,count)])!==beforeDigest||!stable())
           throw Error('C_DETAIL_LEDGER_GRID_DRIFT');
         await verifyInstalledReportFormulaSnapshot(reportGroups,last);
-        const checked=await planScopedLedgerConfirmation(detailGrid(last,detail.sheetId,legacyTitle),detail.sheetId,base,nonce);
+        const checked=await planScopedLedgerConfirmation(scopedReleaseCDetailGrid(last,detail.sheetId,legacyTitle),detail.sheetId,base,nonce);
         if(checked.requestBody!==saved.request_body||checked.beforeDigest!==plan.beforeDigest||checked.gridDigest!==saved.grid_digest||
           await releaseCDetailLedgerRequestDigest(book,p,checked.requestBody)!==requestDigest||!stable())throw Error('C_DETAIL_LEDGER_REQUEST_DRIFT');
         oauth.tokenFor(sheets);

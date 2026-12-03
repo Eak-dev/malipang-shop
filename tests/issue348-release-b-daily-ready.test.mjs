@@ -3388,9 +3388,11 @@ async function setupFinalProof(t,{workerd=false,detail,pausedFinal}={}) {
         if(!clean.some(entry=>entry[1]==='exp_c'))clean.push([serial,'exp_c','C',2,'SHOP_BANK','ingredients','V52_CONFIRMED']);
         throw new TypeError('synthetic committed C RAW ledger reply lost');
       }
-      if(closeTransport.stage==='C_DETAIL_LEDGER'){
-        const d=await h.read(`SELECT request_body,ledger_target_row,ledger_write_mode,detail_sheet_id,first_item_id,ledger_marker
-          FROM serial_pilot_release_c_detail_ledger_spent`);
+      if(['C_DETAIL_LEDGER','C_DETAIL_RECURRING_LEDGER'].includes(closeTransport.stage)){
+        const recurring=closeTransport.stage==='C_DETAIL_RECURRING_LEDGER';
+        const d=await h.read(`SELECT request_body,ledger_target_row,ledger_write_mode,detail_sheet_id,
+          ${recurring?'item_id':'first_item_id'} AS item_id,ledger_marker
+          FROM serial_pilot_release_c_detail_${recurring?'recurring_':''}ledger_spent`);
         assert.equal(init.body,d.request_body);
         const [request]=JSON.parse(init.body).requests;
         const row=d.ledger_target_row-1,appending=d.ledger_write_mode==='APPEND';
@@ -3410,7 +3412,7 @@ async function setupFinalProof(t,{workerd=false,detail,pausedFinal}={}) {
         const {decodeLedgerCarrier,ledgerCarrierDisplay}=require('../dist/sheets/atomic-expense-ledger-template.js');
         const payload=detailGrid.formula[row][25],carrier=decodeLedgerCarrier(payload);
         assert.equal(carrier.expenseId,'exp_c');
-        assert.equal(carrier.itemId,d.first_item_id);
+        assert.equal(carrier.itemId,d.item_id);
         assert.equal(carrier.writeMarker,d.ledger_marker);
         for(const [index,value] of ledgerCarrierDisplay(carrier).entries())detailGrid.effective[row][index]=value;
         detailGrid.effective[row][25]=payload;
@@ -6539,4 +6541,154 @@ test('release C recurring DETAIL PAUSE preserves a lost spend receipt with zero 
   assert.deepEqual(await h.runRecurringPause('OBSERVE'),{outcome:'RECONCILE'});
   await assertCRecurringDetailPauseHeld(h);
   assert.equal(h.posts(),posts);
+});
+
+
+async function setupCRecurringDetailLedger(t,options={}){
+  const h=await setupCRecurringDetailPause(t,{prodProfile:true,...options});
+  await h.runRecurringPause('DISPATCH');
+  await h.chooseObserver();
+  await assertCRecurringDetailPaused(h,await h.runRecurringPause('OBSERVE'));
+  await h.revoke(h.readerGrant);
+  const p=await h.read(`SELECT receipt_digest,plan_digest,continuation_digest,detail_pause_digest,operation_token,lease_token,stage_index,item_id
+    FROM serial_pilot_release_c_detail_recurring_pause_attached`);
+  const {dispatchReleaseCRecurringDetailLedger,observeReleaseCRecurringDetailLedger,readReleaseCRecurringDetailLedgerProof,
+    releaseCRecurringDetailLedgerAuthorityDigest}=require('../dist/sheets/release-c-detail-recurring-ledger.js');
+  const {InvocationBindingBudget}=require('../dist/sheets/invocation-binding-budget.js');
+  const writer='88883377-9999-4999-8999-999999999999',reader='88883377-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+  const writerGrant='64'.repeat(32),readerGrant='65'.repeat(32),fence='fd'.repeat(32);
+  const now="strftime('%Y-%m-%dT%H:%M:%fZ','now')";
+  const key={roundId:round,cJobId:successorJobId,receiptDigest:p.receipt_digest,planDigest:p.plan_digest,
+    continuationDigest:p.continuation_digest,pauseDigest:p.detail_pause_digest,operationToken:p.operation_token,leaseToken:p.lease_token,
+    stageIndex:p.stage_index,itemId:p.item_id,externalFenceDigest:fence};
+  const cJob={kind:'SHEETS_SYNC',entityType:'EXPENSE',entityKey:'exp_c',entityVersion:1,traceId:'trace-c'};
+  const issue=async(mode,grant,version,spent=null,item=key.itemId)=>h.db.prepare(`INSERT INTO serial_pilot_release_c_detail_recurring_ledger_grants
+    (grant_digest,round_id,receipt_digest,plan_digest,continuation_digest,pause_digest,operation_token,lease_token,stage_index,item_id,
+     worker_version,actor_digest,external_fence_digest,mode,observer_dispatch_token,approved_at,expires_at)
+    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,${now},strftime('%Y-%m-%dT%H:%M:%fZ','now','+3 minutes'))`)
+    .bind(grant,round,key.receiptDigest,key.planDigest,key.continuationDigest,key.pauseDigest,key.operationToken,key.leaseToken,key.stageIndex,item,
+      version,await releaseCRecurringDetailLedgerAuthorityDigest(email,mode),fence,mode,spent?.ledger_dispatch_token??null).run();
+  const revoke=(grant=writerGrant)=>h.db.prepare(`UPDATE serial_pilot_release_c_detail_recurring_ledger_grants SET revoked_at=${now}
+    WHERE grant_digest=?`).bind(grant).run();
+  const chosen=await h.state();
+  h.env.CF_VERSION_METADATA={id:writer};
+  h.env.ISSUE348_ROUND_C_DETAIL_RECURRING_LEDGER_ENABLED='true';
+  await assert.rejects(issue('DISPATCH',writerGrant,writer,null,orderedSuccessorDetailIds[2]),/recurring DETAIL ledger grant unverified/);
+  await issue('DISPATCH',writerGrant,writer);
+  h.configureClose({stage:'C_DETAIL_RECURRING_LEDGER'});
+  const send=(env=h.env,overrides={})=>dispatchReleaseCRecurringDetailLedger(env,cJob,{...key,grantDigest:writerGrant,...overrides});
+  const spent=()=>h.read(`SELECT ledger_prepare_token,ledger_dispatch_token,ledger_request_digest,ledger_state,operation_token,stage_index,item_id,
+    ledger_entity_id,ledger_target_row,ledger_write_mode FROM serial_pilot_release_c_detail_recurring_ledger_spent`);
+  const choose=async()=>{
+    const d=await spent();
+    assert.ok(d);
+    await assert.rejects(issue('OBSERVE',readerGrant,reader,d),/recurring DETAIL ledger grant unverified/);
+    await revoke();
+    h.env.CF_VERSION_METADATA={id:reader};
+    await issue('OBSERVE',readerGrant,reader,d);
+    return {...key,grantDigest:readerGrant,prepareToken:d.ledger_prepare_token,dispatchToken:d.ledger_dispatch_token,requestDigest:d.ledger_request_digest};
+  };
+  const observe=(selection,env=h.env)=>observeReleaseCRecurringDetailLedger(env,cJob,selection);
+  const metered=async run=>{
+    const budget=new InvocationBindingBudget({d1:50,queue:1});
+    const result=await run({...h.env,DB:budget.wrapD1(h.env.DB)});
+    return {result,budget:budget.snapshot()};
+  };
+  return {...h,chosen,revokeBusiness:revoke,writerGrant,readerGrant,send,spent,choose,observe,metered,
+    readLedgerProof:s=>readReleaseCRecurringDetailLedgerProof(h.env,s,h.env.CF_VERSION_METADATA.id)};
+}
+
+test('release C recurring DETAIL ledger sends and proves the next ordered business row exactly once',async t=>{
+  const h=await setupCRecurringDetailLedger(t),posts=h.posts();
+  const sent=await h.metered(h.send);
+  assert.deepEqual(sent.result,{outcome:'RECONCILE'});
+  assert.equal(h.posts(),posts+1);
+  assert.equal((await h.spent()).ledger_state,'IN_FLIGHT');
+  assert.deepEqual(await h.send(),{outcome:'RECONCILE'});
+  assert.equal(h.posts(),posts+1);
+  const selection=await h.choose();
+  let late=false;
+  h.atFinalCNotice(()=>{
+    late=true;
+    h.changeCombinedDetailHeader('changed header');
+  });
+  assert.deepEqual(await h.observe(selection),{outcome:'RECONCILE'});
+  assert.equal(late,true);
+  assert.equal((await h.spent()).ledger_state,'IN_FLIGHT');
+  h.changeCombinedDetailHeader('Expense_ID');
+  h.env.DB=interceptCDetailLedger(h.db,'proofs',async apply=>{
+    assert.ok(await apply());
+    throw Error('synthetic committed recurring C DETAIL proof acknowledgment lost');
+  },'serial_pilot_release_c_detail_recurring_ledger_');
+  const observed=await h.metered(env=>h.observe(selection,env));
+  assert.equal(observed.result.outcome,'C_RECURRING_DETAIL_LEDGER_VERIFIED');
+  assert.equal(observed.result.itemId,orderedSuccessorDetailIds[1]);
+  assert.equal(observed.result.stageIndex,2);
+  assert.equal((await h.spent()).ledger_state,'VERIFIED');
+  assert.deepEqual(await h.state(),h.chosen);
+  h.env.DB=h.db;
+  await h.revokeBusiness(h.readerGrant);
+  h.env.CF_VERSION_METADATA={id:h.replacement};
+  h.env.ISSUE348_ROUND_READ_ENABLED='true';
+  const reads=h.reads();
+  assert.equal((await h.readLedgerProof(selection)).proofDigest,observed.result.proofDigest);
+  assert.equal(h.reads(),reads);
+  assert.equal(h.posts(),posts+1);
+  t.diagnostic('C recurring DETAIL ledger D1 '+sent.budget.used.d1+'/'+observed.budget.used.d1);
+});
+
+
+test('release C recurring DETAIL ledger keeps one spend after lost D1 reply with zero outbound write',async t=>{
+  const h=await setupCRecurringDetailLedger(t),posts=h.posts();
+  let committed=false;
+  h.env.DB=interceptCDetailLedger(h.db,'spends',async apply=>{
+    assert.ok(await apply());
+    committed=true;
+    throw Error('synthetic committed recurring C DETAIL spend acknowledgment lost');
+  },'serial_pilot_release_c_detail_recurring_ledger_');
+  assert.deepEqual(await h.send(),{outcome:'RECONCILE'});
+  assert.equal(committed,true);
+  h.env.DB=h.db;
+  const original=await h.spent();
+  assert.deepEqual(await h.send(),{outcome:'RECONCILE'});
+  assert.equal(h.posts(),posts);
+  const selection=await h.choose();
+  assert.deepEqual(await h.observe(selection),{outcome:'RECONCILE'});
+  assert.deepEqual(await h.spent(),original);
+  assert.equal(original.ledger_state,'IN_FLIGHT');
+  assert.deepEqual(await h.state(),h.chosen);
+  assert.equal(h.posts(),posts);
+});
+
+test('release C recurring DETAIL ledger requires the installed canonical schema and an original spend',t=>{
+  const h=releaseBFixture(t),ddl=h.sqlite.prepare(`SELECT sql FROM sqlite_schema WHERE name='serial_pilot_release_c_detail_recurring_ledger_proof_apply'`).get();
+  assert.equal(h.sqlite.prepare('SELECT verified FROM serial_pilot_release_c_detail_recurring_ledger_integrity').get()?.verified,1);
+  h.sqlite.exec('DROP TRIGGER serial_pilot_release_c_detail_recurring_ledger_proof_apply');
+  assert.equal(h.sqlite.prepare('SELECT verified FROM serial_pilot_release_c_detail_recurring_ledger_integrity').get(),undefined);
+  h.sqlite.exec(ddl.sql);
+  assert.equal(h.sqlite.prepare('SELECT verified FROM serial_pilot_release_c_detail_recurring_ledger_integrity').get()?.verified,1);
+  assert.equal(h.sqlite.prepare('SELECT operation_token FROM serial_pilot_release_c_detail_recurring_ledger_positive').get(),undefined);
+});
+
+
+test('release C recurring DETAIL ledger compiles live authority and catalogue separately on local Workerd',async t=>{
+  const h=releaseBFixture(t),prefix='serial_pilot_release_c_detail_recurring_ledger_';
+  const keys=h.sqlite.prepare(`SELECT name FROM pragma_table_info('${prefix}positive')`).all().map(row=>row.name);
+  assert.ok(keys.length<100);
+  assert.ok(!keys.some(name=>name.includes(':')));
+  const db=await workerdFixture(t,h.sqlite);
+  const [authority,catalogue,receipt]=await db.batch([
+    db.prepare(`SELECT a.* FROM ${prefix}authority a WHERE a.spreadsheet_id=? AND a.ledger_worker=? AND a.ledger_actor=?
+      AND a.c_expense_id=? AND a.c_trace_id=? AND a.notice_sheet_name=? AND a.daily_sheet_id=? AND a.daily_sheet_name=?
+      AND a.raw_sheet_id=? AND a.raw_sheet_name=? AND a.detail_sheet_id=? AND a.detail_sheet_name=? AND a.round_id=? AND a.c_job_id=?
+      AND a.receipt_digest=? AND a.plan_digest=? AND a.continuation_digest=? AND a.detail_pause_digest=? AND a.operation_token=?
+      AND a.lease_token=? AND a.stage_index=? AND a.item_id=? AND a.ledger_grant_digest=? AND a.ledger_fence=? AND a.mode=?
+      AND a.current_prepare_token IS NULL`).bind('book','none','none','exp_c','trace-c','none',0,'none',0,'none',0,'none',
+        round,successorJobId,'none','none','none','none','none','none',2,'item_none','none','none','DISPATCH'),
+    db.prepare(`SELECT verified FROM ${prefix}integrity`),
+    db.prepare(`SELECT a.* FROM ${prefix}positive a WHERE a.operation_token=?`).bind('none'),
+  ]);
+  assert.deepEqual(authority.results,[]);
+  assert.deepEqual(catalogue.results,[{verified:1}]);
+  assert.deepEqual(receipt.results,[]);
 });

@@ -3,7 +3,7 @@ import { withProviderReadAuthority } from './approved-sheet-read';
 import { getSpreadsheetSheetProperties } from './client';
 import { assertContinuousDailyActivated } from './continuous-daily-route';
 import { createGoogleOAuthLease } from './google-auth';
-import { bindReleaseBLeaseScope, exactReleaseBLeaseScope, releaseBLeaseAuthority } from './release-b-queue';
+import { bindReleaseBLeaseScope, exactReleaseBLeaseScope, releaseBLeaseAuthority, releaseRecoveryModeConfigured } from './release-b-queue';
 import { ReviewRequestBudget } from './review-request-budget';
 import { stableNoticeStyleFingerprint } from './stable-edit-notice';
 import { stablePacingAdmissionStatements, stablePacingValid } from './stable-sheet-pacing';
@@ -33,23 +33,36 @@ const expectOne = "SELECT CASE WHEN changes()=1 THEN 1 ELSE json_extract('invali
 const competingFlags = [
   'CONTINUOUS_NORMAL_QUEUE_PILOT_ENABLED','CONTINUOUS_NORMAL_EXPENSE_RECOVERY_ENABLED',
   'CONTINUOUS_PUBLICATION_ENABLED','CONTINUOUS_NORMAL_NOTICE_HANDOFF_ENABLED','CONTINUOUS_CANARY_OPERATOR_ENABLED',
-  'CANARY_UNWRITTEN_RECOVERY_ENABLED','MONTHLY_REPORT_OPERATOR_ENABLED','EXACT_DAILY_SETTLEMENT_ENABLED',
+  'CANARY_UNWRITTEN_RECOVERY_ENABLED','EXACT_DAILY_SETTLEMENT_ENABLED',
+] as const satisfies readonly (keyof AdoptionEnv)[];
+const operatorProfile = [
+  'ISSUE348_ROUND_B_RESERVATION_ENABLED','STABLE_RECOVERY_GATE_ENABLED','STABLE_SHEETS_PACING_ENABLED',
+  'SHEETS_SYNC_ENABLED','MONTHLY_REPORT_OPERATOR_ENABLED',...competingFlags,
 ] as const satisfies readonly (keyof AdoptionEnv)[];
 const adoptionProfile = [
-  'ISSUE348_ROUND_B_RESERVATION_ENABLED','STABLE_CANCELLATION_PREIMAGE_ENABLED','GOOGLE_PRIVATE_KEY_BASE64',
+  'STABLE_CANCELLATION_PREIMAGE_ENABLED','GOOGLE_PRIVATE_KEY_BASE64',
   'STABLE_SHEETS_READ_BUDGET_PER_MINUTE','EXTERNAL_API_TIMEOUT_MS','APP_ENV','RUNTIME_MODE','TIMEZONE',
   'SHEET_EXPENSE_RAW','SHEET_PURCHASE_DETAILS','SHEET_PERSONAL_USE_RAW','SHEET_STAFF_CONFIG','SHEET_ATTENDANCE_RAW',
   'SHEET_DAILY_PAYROLL','SHEET_WEEKLY_PAYROLL','SHEET_WAGE_HISTORY','SHEET_SHIFT_SCHEDULE','SHEET_OT_REQUESTS','SHEET_SYSTEM_LOG',
   'CONTINUOUS_REVOKE_REVIEW_CLOSE_ENABLED','CONTINUOUS_REVIEW_CLOSE_ENABLED','CONTINUOUS_NOTICE_DISPATCH_ENABLED',
-  'CONTINUOUS_NOTICE_DEPLOYMENT_ID',...competingFlags,
+  'CONTINUOUS_NOTICE_DEPLOYMENT_ID',
 ] as const satisfies readonly (keyof AdoptionEnv)[];
 
-export function captureReleaseBAdoptionProfile(env: AdoptionEnv): (() => boolean) | null {
-  if (env.ISSUE348_ROUND_B_RESERVATION_ENABLED!=='true' || env.STABLE_CANCELLATION_PREIMAGE_ENABLED!=='true' ||
-      !env.GOOGLE_PRIVATE_KEY_BASE64 || !stablePacingValid(env) ||
+export function captureReleaseBOperatorProfile(env: AdoptionEnv): (() => boolean) | null {
+  if (env.ISSUE348_ROUND_B_RESERVATION_ENABLED!=='true' || env.STABLE_SHEETS_PACING_ENABLED!=='true' ||
+      env.SHEETS_SYNC_ENABLED!=='true' || !releaseRecoveryModeConfigured(env.STABLE_RECOVERY_GATE_ENABLED) ||
+      ![undefined,'false','true'].includes(env.MONTHLY_REPORT_OPERATOR_ENABLED) ||
       !competingFlags.every(key => env[key]===undefined || env[key]==='false')) return null;
+  const values = operatorProfile.map(key => env[key]);
+  return () => operatorProfile.every((key,index) => env[key]===values[index]);
+}
+
+export function captureReleaseBAdoptionProfile(env: AdoptionEnv): (() => boolean) | null {
+  const operatorUnchanged = captureReleaseBOperatorProfile(env);
+  if (!operatorUnchanged || env.STABLE_CANCELLATION_PREIMAGE_ENABLED!=='true' ||
+      !env.GOOGLE_PRIVATE_KEY_BASE64 || !stablePacingValid(env)) return null;
   const values = adoptionProfile.map(key => env[key]);
-  return () => adoptionProfile.every((key,index) => env[key]===values[index]);
+  return () => operatorUnchanged() && adoptionProfile.every((key,index) => env[key]===values[index]);
 }
 
 /** Internal, read-only Sheets adoption. No route or queue caller enables it.

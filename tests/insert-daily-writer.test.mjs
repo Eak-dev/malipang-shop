@@ -4608,6 +4608,53 @@ test('release B public action is unavailable after authentication and Worker pin
  p.assertOriginal();
 });
 
+test('release B uses the scoped reservation under the normal production flags',async t=>{
+ const p=await releaseBAuthorityFixture(t);
+ p.insert();
+ Object.assign(p.h.env,{STABLE_RECOVERY_GATE_ENABLED:'false',MONTHLY_REPORT_OPERATOR_ENABLED:'true'});
+ const {acquireReleaseBFirstLease}=require('../dist/sheets/release-b-queue.js');
+ p.h.env.CONTINUOUS_NORMAL_QUEUE_PILOT_ENABLED='true';
+ assert.equal((await p.reserve()).outcome,'HELD');
+ p.assertOriginal();
+ p.h.env.CONTINUOUS_NORMAL_QUEUE_PILOT_ENABLED='false';
+ const result=await p.reserve();
+ assert.equal(result.outcome,'RESERVED');
+ const job={kind:'SHEETS_SYNC',entityType:'EXPENSE',entityKey:'exp_pilot',entityVersion:1,traceId:'trace-b'};
+ assert.match(await acquireReleaseBFirstLease(p.h.env,job),/^[0-9a-f-]{36}$/);
+ assert.equal(p.h.env.STABLE_RECOVERY_GATE_ENABLED,'false');
+ assert.equal(p.h.env.MONTHLY_REPORT_OPERATOR_ENABLED,'true');
+});
+
+for(const boundary of ['before provider reads','at commit']) {
+ test(`release B retains A when a monthly report request is unresolved ${boundary}`,async t=>{
+  const p=await releaseBAuthorityFixture(t);
+  const {h,sql}=p;
+  p.insert();
+  Object.assign(h.env,{STABLE_RECOVERY_GATE_ENABLED:'false',MONTHLY_REPORT_OPERATOR_ENABLED:'true'});
+  const pendingMonthlyWrite=()=>{
+   const run='b'.repeat(32);
+   sql.prepare(`INSERT INTO monthly_report_runs
+     VALUES(?, 'book',2,?,strftime('%Y-%m','now','+7 hours'),60,29,?, ?, ?,'OPEN','now','now')`)
+    .run(run,h.env.CONTINUOUS_DAILY_SHEET,'c'.repeat(64),p.input.fingerprint,'d'.repeat(64));
+   sql.prepare(`INSERT INTO monthly_report_intents
+     VALUES(?,?,'exp_pilot',1,?,?,60,61,'IN_FLIGHT','now','now')`)
+    .run('a'.repeat(32),run,'e'.repeat(64),'MRP1_'+'f'.repeat(32));
+  };
+  if(boundary==='before provider reads') pendingMonthlyWrite();
+  else {
+   const batch=h.DB.batch;
+   h.DB.batch=function(statements){
+    if(statements.some(statement=>/INSERT\s+INTO\s+serial_pilot_release_b_reservations/i.test(statement.sql))) pendingMonthlyWrite();
+    return batch.call(this,statements);
+   };
+  }
+  assert.equal((await p.reserve()).outcome,boundary==='at commit'?'UNVERIFIED':'HELD');
+  assert.equal(p.oauth.mock.callCount(),boundary==='at commit'?1:0);
+  assert.equal(sql.prepare("SELECT count(*) AS n FROM monthly_report_intents WHERE state='IN_FLIGHT'").get().n,1);
+  p.assertOriginal();
+ });
+}
+
 test('release B does not reach OAuth for a wrong grant, fingerprint, tab binding, Worker, expiry or source revision',async t=>{
  const p=await releaseBAuthorityFixture(t);
  p.insert();
@@ -4698,6 +4745,7 @@ test('release B reserves on Workerd D1 using the exact current provider postimag
  p.insert();
  p.prove.mock.mockImplementation(p.realProof);
  p.h.env.DB=await seededReleaseBWorkerd(t, p.sql);
+ Object.assign(p.h.env,{STABLE_RECOVERY_GATE_ENABLED:'false',MONTHLY_REPORT_OPERATOR_ENABLED:'true'});
  const result=await p.reserve();
  assert.equal(result.outcome,'RESERVED');
  await assertReleaseBObservation(p, 'PROVIDER_OUTCOME_UNPROVEN', result.receipt);

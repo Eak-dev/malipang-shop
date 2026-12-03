@@ -6,7 +6,7 @@ import { InvocationBindingBudget } from '../sheets/invocation-binding-budget';
 import { captureReleaseBAdoptionProfile } from '../sheets/release-b-adoption';
 import { verifyReleaseBFinalCloseEvidence, type ReleaseBFinalCloseEvidence } from '../sheets/release-b-final-close';
 import { proveReleaseBFinalProvider } from '../sheets/release-b-final-postimage';
-import { bindReleaseBLeaseScope } from '../sheets/release-b-queue';
+import { bindReleaseBLeaseScope, releaseMonthlyWriterIdle } from '../sheets/release-b-queue';
 import { ReviewRequestBudget } from '../sheets/review-request-budget';
 import { planStableExpenseProjections } from '../sheets/stable-expense-projection-plan';
 import { readReleaseCAfterBSource } from '../sheets/stable-expense-source';
@@ -37,7 +37,8 @@ const authority=`FROM serial_pilot_release_c_after_b_authority p
     AND p.notice_sheet_name=? AND p.daily_sheet_id=? AND p.daily_sheet_name=? AND p.raw_sheet_id=? AND p.raw_sheet_name=?
     AND p.detail_sheet_id=? AND p.detail_sheet_name=? AND p.round_id=? AND p.incident_fingerprint=? AND p.job_id=?
     AND p.close_token=? AND p.close_digest=? AND p.c_job_id=? AND p.c_source_digest=?
-    AND p.successor_grant_digest=? AND p.successor_fence=? AND ${integrity}`;
+    AND p.successor_grant_digest=? AND p.successor_fence=? AND ${integrity}
+    AND ${releaseMonthlyWriterIdle('p.spreadsheet_id')}`;
 const witnessed=`AND p.c_expense_id=? AND p.c_trace_id=? AND p.c_updated_at=? AND p.source_revision=?
   AND p.source_digest=? AND p.provider_digest=? AND p.recorded_ready_status=? AND p.recorded_ready_stamp=?`;
 const history=`FROM serial_pilot_release_c_after_b_lineage p

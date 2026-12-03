@@ -61,12 +61,23 @@ export function releaseBWriterDigest(email: string): Promise<string> {
   return sha256Hex(encoded.buffer);
 }
 
+export const releaseRecoveryModeConfigured = (mode: string | undefined): boolean =>
+  mode === 'true' || mode === 'false';
+
+/** The monthly operator records its intent before sending and requires its
+ * original held incident immediately before dispatch. Check for its unfinished
+ * intents again in the statement that transfers or acquires the workbook claim. */
+export const releaseMonthlyWriterIdle = (workbook: string): string => `NOT EXISTS(
+  SELECT 1 FROM monthly_report_intents intent
+  JOIN monthly_report_runs run ON run.run_id=intent.run_id
+  WHERE run.spreadsheet_id=${workbook} AND intent.state IN ('IN_FLIGHT','RECEIPT_IN_FLIGHT','REVIEW'))`;
+
 function leaseBinding(env: Env) {
   return [env.DB, env.GOOGLE_SPREADSHEET_ID, env.CF_VERSION_METADATA?.id, env.GOOGLE_SERVICE_ACCOUNT_EMAIL,
     env.SHEET_EXPENSE_DAILY, env.CONTINUOUS_DAILY_SHEET_ID, env.CONTINUOUS_DAILY_SHEET, env.CONTINUOUS_RAW_SHEET_ID,
     env.CONTINUOUS_RAW_SHEET, env.CONTINUOUS_DETAIL_SHEET_ID, env.CONTINUOUS_DETAIL_SHEET,
-    env.SHEETS_SYNC_ENABLED, env.STABLE_PHASE1_ENABLED, env.STABLE_SHEETS_PACING_ENABLED,
-    env.STABLE_RECOVERY_GATE_ENABLED, env.CONTINUOUS_DAILY_ENABLED, env.ISSUE348_ROUND_B_RESERVATION_ENABLED] as const;
+    env.STABLE_RECOVERY_GATE_ENABLED, env.SHEETS_SYNC_ENABLED, env.STABLE_PHASE1_ENABLED,
+    env.STABLE_SHEETS_PACING_ENABLED, env.CONTINUOUS_DAILY_ENABLED, env.ISSUE348_ROUND_B_RESERVATION_ENABLED] as const;
 }
 
 export const releaseBLeaseAuthority = `FROM serial_pilot_release_b_reservations b
@@ -106,8 +117,9 @@ export async function bindReleaseBLeaseScope(env: Env, job: SheetsSyncJob) {
   const { entityKey, traceId } = job;
   if (!isReleaseBSource(job) || !entityKey || !traceId) return null;
   const binding = leaseBinding(env);
-  const [db, book, worker, email, notice, dailyId, daily, rawId, raw, detailId, detail, ...flags] = binding;
-  if (!book || !worker || !email || !notice || !daily || !raw || !detail || flags.some(flag => flag !== 'true') ||
+  const [db, book, worker, email, notice, dailyId, daily, rawId, raw, detailId, detail, recoveryMode, ...flags] = binding;
+  if (!book || !worker || !email || !notice || !daily || !raw || !detail ||
+    !releaseRecoveryModeConfigured(recoveryMode) || flags.some(flag => flag !== 'true') ||
     ![dailyId, rawId, detailId].every(id => id && /^(0|[1-9]\d*)$/.test(id) && Number(id) <= 2147483647)) return null;
   const stable = () => isReleaseBSource(job) && job.entityKey===entityKey && job.traceId===traceId &&
     leaseBinding(env).every((value, index) => value === binding[index]);

@@ -67,7 +67,7 @@ export async function settleReleaseBDailyReady(env: ReadyEnv, selection: Selecti
       selection.roundId,selection.grantDigest,selection.proofDigest,selection.externalFenceDigest] as const;
     const initial = binding();
     const stable = () => env.CF_VERSION_METADATA?.id===servedVersion && env.SHEETS_SYNC_ENABLED==='true' &&
-      env.STABLE_RECOVERY_GATE_ENABLED==='true' && profile() && binding().every((x,i) => x===initial[i]);
+      profile() && binding().every((x,i) => x===initial[i]);
     const reader = await releaseBDailyReadyReaderDigest(email);
     if (!stable()) return reconcile;
 

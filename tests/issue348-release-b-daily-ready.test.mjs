@@ -3784,6 +3784,7 @@ async function assertSuccessorReserved(h,result,original){
 
 test('release C reserves only ordered member one after completed B',async t=>{
   const h=await setupCAfterB(t);
+  Object.assign(h.env,{STABLE_RECOVERY_GATE_ENABLED:'false',MONTHLY_REPORT_OPERATOR_ENABLED:'true'});
   const [original]=await h.state();
   const posts=h.posts(),prepare=h.db.prepare;
   h.db.prepare=function(sql){

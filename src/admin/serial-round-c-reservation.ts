@@ -1,6 +1,7 @@
 import type { Env } from '../types';
 import type { ParkedPilotEnv } from '../sheets/parked-notice-adoption';
-import { releaseBWriterDigest } from '../sheets/release-b-queue';
+import { captureReleaseBOperatorProfile } from '../sheets/release-b-adoption';
+import { releaseBWriterDigest, releaseMonthlyWriterIdle } from '../sheets/release-b-queue';
 import { isPilotJobId, pilotUuid } from './serial-pilot-identity';
 
 type ParkSelection = {
@@ -102,16 +103,10 @@ export async function recordReleaseCPark(env: ParkedPilotEnv, selection: ParkSel
   const [notice, dailyId, daily, rawId, raw, detailId, detail] = sheetBinding;
   const key = book && selectionKey(book, selection);
   if (!book || !key) return reconcile;
-  const off = (flag?: string) => flag === undefined || flag === 'false';
+  const profile = captureReleaseBOperatorProfile(env);
   const stable = () => env.DB === db && env.GOOGLE_SPREADSHEET_ID === book && env.CF_VERSION_METADATA?.id === version &&
     env.GOOGLE_SERVICE_ACCOUNT_EMAIL === email && sheets().every((value, index) => value === sheetBinding[index]) &&
-    env.ISSUE348_ROUND_B_RESERVATION_ENABLED === 'true' &&
-    env.STABLE_SHEETS_PACING_ENABLED === 'true' && env.STABLE_RECOVERY_GATE_ENABLED === 'true' &&
-    env.SHEETS_SYNC_ENABLED === 'true' && [
-      env.CONTINUOUS_NORMAL_QUEUE_PILOT_ENABLED, env.CONTINUOUS_NORMAL_EXPENSE_RECOVERY_ENABLED,
-      env.CONTINUOUS_PUBLICATION_ENABLED, env.CONTINUOUS_NORMAL_NOTICE_HANDOFF_ENABLED, env.CONTINUOUS_CANARY_OPERATOR_ENABLED,
-      env.CANARY_UNWRITTEN_RECOVERY_ENABLED, env.MONTHLY_REPORT_OPERATOR_ENABLED, env.EXACT_DAILY_SETTLEMENT_ENABLED,
-    ].every(off);
+    !!profile?.();
 
   try {
     const prior = await readReceipt(db, key);
@@ -134,7 +129,8 @@ export async function recordReleaseCPark(env: ParkedPilotEnv, selection: ParkSel
       WHERE round_id=? AND spreadsheet_id=? AND incident_fingerprint=? AND b_job_id=? AND c_job_id=? AND grant_digest=?
         AND proof_digest=? AND external_fence_digest=? AND notice_style_digest=? AND worker_version=? AND writer_digest=?
         AND notice_sheet_name=? AND daily_sheet_id=? AND daily_sheet_name=? AND raw_sheet_id=? AND raw_sheet_name=?
-        AND detail_sheet_id=? AND detail_sheet_name=?`)
+        AND detail_sheet_id=? AND detail_sheet_name=?
+        AND ${releaseMonthlyWriterIdle('serial_pilot_release_c_park_eligible.spreadsheet_id')}`)
       .bind(crypto.randomUUID(), ...key, version, writer, notice, Number(dailyId), daily, Number(rawId), raw,
         Number(detailId), detail).run();
   } catch {

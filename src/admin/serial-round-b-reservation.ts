@@ -4,7 +4,8 @@ import { getSpreadsheetSheetProperties } from '../sheets/client';
 import { assertContinuousDailyActivated } from '../sheets/continuous-daily-route';
 import { proveDailyProviderPostimage } from '../sheets/exact-daily-provider-proof';
 import { createGoogleOAuthLease } from '../sheets/google-auth';
-import { releaseBQueueIntegrity, releaseBWriterDigest } from '../sheets/release-b-queue';
+import { captureReleaseBOperatorProfile } from '../sheets/release-b-adoption';
+import { releaseBQueueIntegrity, releaseBWriterDigest, releaseMonthlyWriterIdle } from '../sheets/release-b-queue';
 import type { ParkedPilotEnv } from '../sheets/parked-notice-adoption';
 import { ReviewRequestBudget } from '../sheets/review-request-budget';
 import { stableNoticeStyleFingerprint } from '../sheets/stable-edit-notice';
@@ -175,18 +176,13 @@ export async function reserveReleaseRoundB(env: ParkedPilotEnv, input: Selection
   const held = { ok: false, outcome: 'HELD' } as const;
   const unverified = { ok: false, outcome: 'UNVERIFIED' } as const;
   const { DB: db, GOOGLE_SPREADSHEET_ID: book, GOOGLE_SERVICE_ACCOUNT_EMAIL: email } = env;
-  const off = (flag?: string) => flag === undefined || flag === 'false';
+  const profile = captureReleaseBOperatorProfile(env);
   const scope = dailyIncidentScope(env);
-  const stable = () => env.DB === db && env.CF_VERSION_METADATA?.id === version && dailyIncidentScope(env) === scope &&
-    env.ISSUE348_ROUND_B_RESERVATION_ENABLED === 'true';
-  if (!book || !pilotUuid.test(version) || !exactSelection(input) || !stable() ||
-    !email || !/^[a-z0-9-]+@[a-z0-9-]+\.iam\.gserviceaccount\.com$/.test(email) || !env.GOOGLE_PRIVATE_KEY_BASE64 ||
-    env.STABLE_SHEETS_PACING_ENABLED !== 'true' || env.STABLE_RECOVERY_GATE_ENABLED !== 'true' ||
-    env.SHEETS_SYNC_ENABLED !== 'true' || ![
-      env.CONTINUOUS_NORMAL_QUEUE_PILOT_ENABLED, env.CONTINUOUS_NORMAL_EXPENSE_RECOVERY_ENABLED,
-      env.CONTINUOUS_PUBLICATION_ENABLED, env.CONTINUOUS_NORMAL_NOTICE_HANDOFF_ENABLED, env.CONTINUOUS_CANARY_OPERATOR_ENABLED,
-      env.CANARY_UNWRITTEN_RECOVERY_ENABLED, env.MONTHLY_REPORT_OPERATOR_ENABLED, env.EXACT_DAILY_SETTLEMENT_ENABLED,
-    ].every(off)) return held;
+  if (!profile || !book || !pilotUuid.test(version) || !exactSelection(input) ||
+    !email || !/^[a-z0-9-]+@[a-z0-9-]+\.iam\.gserviceaccount\.com$/.test(email) || !env.GOOGLE_PRIVATE_KEY_BASE64) return held;
+  const stable = () => env.DB === db && env.CF_VERSION_METADATA?.id === version &&
+    dailyIncidentScope(env) === scope && profile();
+  if (!stable()) return held;
   let submitted = false;
   const observe = async () => {
     const receipt = await readReservation(db, book, input);
@@ -205,7 +201,8 @@ export async function reserveReleaseRoundB(env: ParkedPilotEnv, input: Selection
       AND raw_sheet_id=? AND raw_sheet_name=? AND detail_sheet_id=? AND detail_sheet_name=?`;
     const params = [...selectionArgs(book, input), version, writer, env.SHEET_EXPENSE_DAILY, target.sheetId, target.sheet,
       Number(env.CONTINUOUS_RAW_SHEET_ID), env.CONTINUOUS_RAW_SHEET!, Number(env.CONTINUOUS_DETAIL_SHEET_ID), env.CONTINUOUS_DETAIL_SHEET!];
-    const query = `FROM serial_pilot_release_b_live_writer_grants WHERE ${grantKey}`;
+    const query = `FROM serial_pilot_release_b_live_writer_grants WHERE ${grantKey}
+      AND ${releaseMonthlyWriterIdle('serial_pilot_release_b_live_writer_grants.spreadsheet_id')}`;
     const grant = await db.prepare(`SELECT * ${query}`).bind(...params).first<LiveGrant>();
     if (!grant || !stable()) return held;
     const tabs: readonly Tab[] = [[grant.notice_sheet_id, grant.notice_sheet_name], [grant.daily_sheet_id, grant.daily_sheet_name],

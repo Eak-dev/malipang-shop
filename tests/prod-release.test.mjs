@@ -484,7 +484,7 @@ test('historical pilot accepts only the current reviewed #348 release schema whe
     '0088_issue348_release_b_detail_pause.sql','0089_issue348_release_b_detail_ledger.sql',
     '0090_issue348_release_b_detail_proof.sql','0091_issue348_release_b_detail_ready.sql',
     '0092_issue348_release_b_detail_continuation.sql','0093_issue348_release_b_final_admission.sql',
-    '0094_issue348_release_b_final_pause.sql','0095_issue348_release_b_final_proof.sql'];
+    '0094_issue348_release_b_final_pause.sql','0095_issue348_release_b_final_proof.sql','0096_issue348_release_b_final_close.sql'];
  assert.deepEqual(local.slice(-tail.length),tail);
  const exact=pilotWorld({local,ledger:local});
  assert.equal(await exact.go('preflight',`PREFLIGHT ${S}`,pilotOptions),0,exact.text());

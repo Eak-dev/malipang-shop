@@ -34,8 +34,9 @@ const detailContinuation='0092_issue348_release_b_detail_continuation.sql';
 const finalAdmission='0093_issue348_release_b_final_admission.sql';
 const finalPause='0094_issue348_release_b_final_pause.sql';
 const finalProof='0095_issue348_release_b_final_proof.sql';
+const finalClose='0096_issue348_release_b_final_close.sql';
 const expectedTail=[historicalAudit,scopedRounds,roundOpen,legacyFence,retirement,reservation,writerGrants,failureFence,
-  adoption,dailyIntent,parkedSuccessor,dailyProof,successorAdoption,dailyReady,rawAdmission,rawPause,rawLedger,rawProof,rawReady,detailAdmission,detailPause,detailLedger,detailProof,detailReady,detailContinuation,finalAdmission,finalPause,finalProof];
+  adoption,dailyIntent,parkedSuccessor,dailyProof,successorAdoption,dailyReady,rawAdmission,rawPause,rawLedger,rawProof,rawReady,detailAdmission,detailPause,detailLedger,detailProof,detailReady,detailContinuation,finalAdmission,finalPause,finalProof,finalClose];
 
 test('release inventory ends at the scoped B DETAIL ledger intent and excludes all serial drafts',()=>{
   const local=localMigrations();

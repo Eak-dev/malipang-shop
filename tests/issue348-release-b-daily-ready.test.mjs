@@ -3872,3 +3872,161 @@ test('release C PAUSE keeps the original spend and sends nothing when revocation
   assert.equal(h.posts(),posts);
   assert.deepEqual(await h.state(),h.before);
 });
+
+async function setupCCompletedAdoption(t,{workerd=false,detail}={}){
+  const h=await setupCPause(t,{workerd,detail});
+  assert.deepEqual(await h.run('DISPATCH'),{outcome:'RECONCILE'});
+  await h.switchReader();
+  await assertCPauseObserved(h,await h.run('OBSERVE'));
+  const pause=await h.read('SELECT * FROM serial_pilot_release_c_pause_positive');
+  assert.equal((await h.read('SELECT verified FROM serial_pilot_release_c_after_b_adoption_integrity'))?.verified,1);
+  const {adoptReleaseCAfterB,readReleaseCAfterBAdoption}=require('../dist/sheets/release-c-after-b-adoption.js');
+  const {releaseBWriterDigest}=require('../dist/sheets/release-b-queue.js');
+  const {InvocationBindingBudget}=require('../dist/sheets/invocation-binding-budget.js');
+  const now="strftime('%Y-%m-%dT%H:%M:%fZ','now')";
+  const at=workerd?Date.now():Date.parse((await h.read(`SELECT ${now} AS at`)).at);
+  if(!workerd)t.mock.method(Date,'now',()=>at);
+  const writerDigest=await releaseBWriterDigest(email);
+  const version='79994444-4444-4444-8444-444444444444',grant='9c'.repeat(32),fence='9d'.repeat(32);
+  const cJob={kind:'SHEETS_SYNC',entityType:'EXPENSE',entityKey:'exp_c',entityVersion:1,traceId:'trace-c'};
+  h.env.CF_VERSION_METADATA={id:version};
+  h.env.ISSUE348_ROUND_C_AFTER_B_ADOPTION_ENABLED='true';
+  const selection={...h.selection,cClaimToken:pause.c_claim_token,cEpochId:pause.c_epoch_id,reservationDigest:pause.receipt_digest,
+    grantDigest:grant,externalFenceDigest:fence,pauseDigest:pause.c_pause_digest};
+  const issue=async(grantDigest=grant,worker=version,pauseDigest=pause.c_pause_digest)=>h.db.prepare(`INSERT INTO serial_pilot_release_c_after_b_adoption_grants
+    (grant_digest,round_id,c_job_id,c_claim_token,c_epoch_id,reservation_digest,pause_digest,c_source_revision,
+     c_source_digest,worker_version,writer_digest,external_fence_digest,approved_at,expires_at)
+    SELECT ?,p.round_id,p.c_job_id,p.c_claim_token,p.c_epoch_id,p.receipt_digest,?,p.c_source_revision,p.c_source_digest,?,?,?,
+      ${now},strftime('%Y-%m-%dT%H:%M:%fZ','now','+3 minutes')
+    FROM serial_pilot_release_c_pause_positive p WHERE p.round_id=?`)
+    .bind(grantDigest,pauseDigest,worker,writerDigest,fence,round).run();
+  const revoke=()=>h.db.prepare(`UPDATE serial_pilot_release_c_after_b_adoption_grants SET revoked_at=${now} WHERE grant_digest=?`).bind(grant).run();
+  const pace=seconds=>h.db.prepare("UPDATE stable_sheet_pacing SET last_admission_ms=?,window_minute=? WHERE spreadsheet_id='book'")
+    .bind(at-seconds*1000,Math.floor((at-seconds*1000)/60000)).run();
+  await pace(150);
+  await issue();
+  const pacing=()=>h.read("SELECT * FROM stable_sheet_pacing WHERE spreadsheet_id='book'");
+  const run=(overrides={},env=h.env)=>adoptReleaseCAfterB(env,cJob,{...selection,...overrides});
+  const metered=async()=>{
+    const budget=new InvocationBindingBudget({d1:50,queue:1});
+    const result=await run({}, {...h.env,DB:budget.wrapD1(h.env.DB)});
+    return {result,budget:budget.snapshot()};
+  };
+  return {...h,pause,pacing,pace,issue,revoke,run,metered,adoptionVersion:version,
+    readPause:h.history,history:()=>readReleaseCAfterBAdoption(h.env,selection,h.env.CF_VERSION_METADATA.id)};
+}
+
+function interceptCAdoptionBatch(db,hook){
+  const commits=new WeakSet();
+  return {
+    prepare(sql){
+      const statement=db.prepare(sql);
+      if(!sql.startsWith('INSERT INTO serial_pilot_release_c_after_b_adoptions'))return statement;
+      return {bind(...args){
+        const selected=statement.bind(...args);
+        commits.add(selected);
+        return selected;
+      }};
+    },
+    batch(statements){
+      const apply=()=>db.batch(statements);
+      return statements.some(statement=>commits.has(statement))?hook(apply):apply();
+    },
+  };
+}
+
+async function assertCompletedCAdopted(h,result,pacing){
+  assert.equal(result.outcome,'C_ADOPTED');
+  const receipt=await h.read('SELECT * FROM serial_pilot_release_c_after_b_adoptions');
+  const [current,claim,epoch,admission]=await h.state();
+  assert.equal(current.status,'PROCESSING');
+  assert.equal(current.attempt_count,1);
+  assert.equal(current.lease_token,receipt.lease_token);
+  assert.equal(current.lease_token,result.leaseToken);
+  assert.equal(current.lease_until,result.leaseUntil);
+  assert.equal(result.receiptDigest,receipt.adoption_digest);
+  assert.equal(result.operationToken,claim.operation_token);
+  assert.equal(claim.operation_token,h.pause.c_claim_token);
+  assert.equal(claim.state,'HELD');
+  assert.equal(claim.notice_stamp,h.pause.c_pause_stamp);
+  assert.equal(claim.notice_identity,h.pause.origin_notice_identity);
+  assert.deepEqual(epoch,h.before[2]);
+  assert.deepEqual(admission,h.before[3]);
+  assert.equal(epoch.state,'ARMED');
+  const operation=await h.read('SELECT * FROM stable_recovery_operations WHERE operation_token=?',claim.operation_token);
+  assert.equal(operation.epoch_id,epoch.epoch_id);
+  assert.equal(operation.state,'ADMITTED');
+  assert.equal(operation.admitted_at,receipt.adopted_at);
+  assert.equal((await h.pacing()).total_admissions,pacing.total_admissions+1);
+  assert.equal((await h.read('SELECT status FROM sync_jobs WHERE job_id=?',jobId)).status,'COMPLETED');
+  assert.equal(await h.read('SELECT lease_token FROM serial_pilot_release_c_adoptions'),null);
+  assert.equal(h.queue.length,0);
+}
+
+test('release C completed-B adoption requires the sealed PAUSE and grants the first lease once',async t=>{
+  const h=await setupCCompletedAdoption(t);
+  const pace=await h.pacing(),posts=h.posts();
+  await assert.rejects(h.issue('9e'.repeat(32),h.writer),/adoption grant unverified/);
+  const reads=h.reads();
+  assert.deepEqual(await h.run({pauseDigest:'9e'.repeat(32)}),{outcome:'RECONCILE'});
+  assert.equal(h.reads(),reads);
+  let ackLost=false;
+  h.env.DB=interceptCAdoptionBatch(h.db,async apply=>{await apply();ackLost=true;throw Error('synthetic committed adoption ACK lost');});
+  const results=await Promise.all([h.metered(),h.metered()]);
+  const winner=results.find(entry=>entry.result.outcome==='C_ADOPTED');
+  assert.ok(winner);
+  assert.equal(ackLost,true);
+  assert.equal(results.filter(entry=>entry.result.outcome==='C_ADOPTED').length,1);
+  t.diagnostic('C adoption D1 calls '+winner.budget.used.d1);
+  await assertCompletedCAdopted(h,winner.result,pace);
+  assert.deepEqual(await h.run(),{outcome:'RECONCILE'});
+  assert.equal(h.posts(),posts);
+
+  h.env.ISSUE348_ROUND_READ_ENABLED='true';
+  h.env.CF_VERSION_METADATA={id:h.observer};
+  await h.revoke();
+  const historyReads=h.reads(),known=await h.history();
+  assert.equal(known.outcome,'C_ADOPTION_RECORDED');
+  assert.equal(known.receiptDigest,winner.result.receiptDigest);
+  assert.equal(Object.hasOwn(known,'leaseToken'),false);
+  assert.equal((await h.readPause()).outcome,'C_PAUSE_OBSERVED');
+  assert.equal(h.reads(),historyReads);
+  await assert.rejects(h.db.prepare("UPDATE stable_recovery_operations SET state='VERIFIED',verified_at='now' WHERE operation_token=?")
+    .bind(h.pause.c_claim_token).run(),/release C provider operation fenced/);
+  await assert.rejects(h.db.prepare("UPDATE sync_jobs SET lease_token='old' WHERE job_id=?").bind(successorJobId).run(),/RELEASE_B_QUEUE_FENCED/);
+});
+
+test('release C completed-B adoption holds on changed PAUSE, pacing denial and revocation during commit',async t=>{
+  const h=await setupCCompletedAdoption(t);
+  const posts=h.posts();
+  assert.deepEqual(await h.run({}, {...h.env,CF_VERSION_METADATA:{id:h.observer}}),{outcome:'RECONCILE'});
+  h.changeNoticeStamp(h.pause.recorded_ready_stamp);
+  assert.deepEqual(await h.run(),{outcome:'RECONCILE'});
+  h.changeNoticeStamp(h.pause.c_pause_stamp);
+  await h.pace(0);
+  const currentPacing=await h.pacing();
+  assert.deepEqual(await h.run(),{outcome:'RECONCILE'});
+  assert.deepEqual(await h.pacing(),currentPacing);
+  await h.pace(150);
+  const agedPacing=await h.pacing();
+  let reachedCommit=false;
+  h.env.DB=interceptCAdoptionBatch(h.db,async apply=>{reachedCommit=true;await h.revoke();return apply();});
+  assert.deepEqual(await h.run(),{outcome:'RECONCILE'});
+  assert.equal(reachedCommit,true);
+  assert.deepEqual(await h.pacing(),agedPacing);
+  assert.deepEqual(await h.state(),h.before);
+  assert.equal(await h.read('SELECT lease_token FROM serial_pilot_release_c_after_b_adoptions'),null);
+  assert.equal(h.posts(),posts);
+});
+
+test('release C completed-B adoption retains a revoked committed lease for history only',async t=>{
+  const h=await setupCCompletedAdoption(t);
+  h.env.DB=interceptCAdoptionBatch(h.db,async apply=>{await apply();await h.revoke();throw Error('synthetic applied then revoked ACK lost');});
+  assert.deepEqual(await h.run(),{outcome:'RECONCILE'});
+  assert.ok(await h.read('SELECT lease_token FROM serial_pilot_release_c_after_b_adoptions'));
+  h.env.ISSUE348_ROUND_READ_ENABLED='true';
+  h.env.CF_VERSION_METADATA={id:h.observer};
+  assert.equal((await h.history()).outcome,'C_ADOPTION_RECORDED');
+  assert.equal((await h.state())[0].status,'PROCESSING');
+  assert.deepEqual(await h.run(),{outcome:'RECONCILE'});
+});

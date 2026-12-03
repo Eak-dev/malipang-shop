@@ -20,12 +20,14 @@ export type ReleaseCDetailAdmissionSelection={
 type Selection=ReleaseCDetailAdmissionSelection;
 type Scope=Pick<ReleaseCRawReadyEvidence,'incident_fingerprint'|'c_epoch_id'|'c_source_revision'|'c_source_digest'|'raw_ready_status'|
   'raw_ready_stamp'|'raw_preimage_digest'|'preimage_digest'|'raw_pause_digest'|'raw_pacing_admitted_ms'|'raw_pacing_total_admissions'>;
-type Plan={
+export type ReleaseCDetailPlanEvidence={
   round_id:string;spreadsheet_id:string;c_job_id:string;c_source_revision:number;c_source_digest:string;c_epoch_id:string;
   ready_digest:string;raw_operation_token:string;raw_lease_token:string;raw_proof_digest:string;
   grant_digest:string;detail_fence:string;admission_token:string;plan_json:string;plan_digest:string;receipt_digest:string;
   item_count:number;first_item_id:string|null;next_stage:'DETAIL'|'FINAL';operation_token:string|null;lease_token:string|null;
 };
+
+type Plan=ReleaseCDetailPlanEvidence;
 
 const unverified={outcome:'UNVERIFIED'} as const;
 const digest=/^[a-f0-9]{64}$/;
@@ -64,15 +66,31 @@ function receiptDigest(book:string,request:Selection,p:ReleaseCRawReadyEvidence,
     token,planDigest,op,lease]);
 }
 
-function loadReady(db:D1Database,book:string,key:NonNullable<ReturnType<typeof selectionKey>>) {
+export function loadReleaseCDetailReady(db:D1Database,book:string,key:Pick<Selection,'roundId'|'cJobId'|'readyDigest'|'rawOperationToken'|'rawLeaseToken'>) {
   return db.prepare(`SELECT a.* FROM serial_pilot_release_c_raw_ready_positive a WHERE a.spreadsheet_id=? AND ${readyWhere} AND ${integrity}`)
-    .bind(book,...key.slice(0,5)).first<ReleaseCRawReadyEvidence>();
+    .bind(book,key.roundId,key.cJobId,key.readyDigest,key.rawOperationToken,key.rawLeaseToken).first<ReleaseCRawReadyEvidence>();
 }
 
 function verifyReady(book:string,p:ReleaseCRawReadyEvidence) {
   return verifyReleaseCRawReadyEvidence(book,{roundId:p.round_id,cJobId:p.c_job_id,rawProofDigest:p.raw_proof_digest,
     operationToken:p.raw_operation_token,leaseToken:p.raw_lease_token,grantDigest:p.raw_ready_observer_grant_digest,
     externalFenceDigest:p.raw_ready_observer_fence},p);
+}
+
+export async function verifyReleaseCDetailPlan(book:string,p:Plan,prior:ReleaseCRawReadyEvidence) {
+  const request={roundId:p.round_id,cJobId:p.c_job_id,readyDigest:p.ready_digest,rawOperationToken:p.raw_operation_token,
+    rawLeaseToken:p.raw_lease_token,grantDigest:p.grant_digest,externalFenceDigest:p.detail_fence};
+  if(!selectionKey(request)||p.spreadsheet_id!==book||!pilotUuid.test(p.admission_token)||prior.round_id!==p.round_id||
+    prior.c_job_id!==p.c_job_id||prior.raw_ready_digest!==p.ready_digest||prior.raw_operation_token!==p.raw_operation_token||
+    prior.raw_lease_token!==p.raw_lease_token||prior.raw_proof_digest!==p.raw_proof_digest||prior.c_epoch_id!==p.c_epoch_id||
+    prior.c_source_revision!==p.c_source_revision||prior.c_source_digest!==p.c_source_digest||!await verifyReady(book,prior))return null;
+  const ordered:unknown=JSON.parse(p.plan_json);
+  if(!Array.isArray(ordered)||ordered.length!==p.item_count||ordered.length>500||new Set(ordered).size!==ordered.length||
+    !ordered.every(value=>typeof value==='string'&&itemId.test(value))||JSON.stringify(ordered)!==p.plan_json||
+    (ordered[0]??null)!==p.first_item_id||p.next_stage!==(ordered.length?'DETAIL':'FINAL')||
+    await releaseCDetailPlanDigest(book,p.round_id,p.ready_digest,p.c_source_revision,p.c_source_digest,ordered)!==p.plan_digest||
+    await receiptDigest(book,request,prior,p.admission_token,p.plan_digest,p.operation_token,p.lease_token)!==p.receipt_digest)return null;
+  return ordered as string[];
 }
 
 function planSummary(p:Plan) {
@@ -90,15 +108,8 @@ export async function readReleaseCDetailAdmission(env:Env,selection:Selection,se
     const plan=await db.prepare(`SELECT p.* FROM serial_pilot_release_c_detail_transition p
       WHERE p.spreadsheet_id=? AND ${historyWhere} AND ${integrity}`).bind(book,...key).first<Plan>();
     if(!plan)return unverified;
-    const prior=await loadReady(db,book,key),ordered:unknown=JSON.parse(plan.plan_json);
-    if(!prior||!await verifyReady(book,prior)||prior.raw_proof_digest!==plan.raw_proof_digest||prior.c_epoch_id!==plan.c_epoch_id||
-      prior.c_source_revision!==plan.c_source_revision||prior.c_source_digest!==plan.c_source_digest||
-      !Array.isArray(ordered)||ordered.length!==plan.item_count||ordered.length>500||new Set(ordered).size!==ordered.length||
-      !ordered.every(value=>typeof value==='string'&&itemId.test(value))||JSON.stringify(ordered)!==plan.plan_json||
-      (ordered[0]??null)!==plan.first_item_id||plan.next_stage!==(ordered.length?'DETAIL':'FINAL')||
-      await releaseCDetailPlanDigest(book,request.roundId,request.readyDigest,plan.c_source_revision,plan.c_source_digest,ordered)!==plan.plan_digest||
-      await receiptDigest(book,request,prior,plan.admission_token,plan.plan_digest,plan.operation_token,plan.lease_token)!==plan.receipt_digest||
-      !stable())return unverified;
+    const prior=await loadReleaseCDetailReady(db,book,request);
+    if(!prior||!await verifyReleaseCDetailPlan(book,plan,prior)||!stable())return unverified;
     return {outcome:'C_DETAIL_ADMISSION_HISTORY',...planSummary(plan)} as const;
   } catch {
     return unverified;
@@ -121,7 +132,7 @@ export async function admitReleaseCDetail(env:DetailEnv,job:SheetsSyncJob,select
     const pins=[book,version,reader,...physical,...key];
     const current=await db.prepare(`SELECT a.* ${authority}`).bind(...pins).first<Scope>();
     if(!current||!stable())return unverified;
-    const prior=await loadReady(db,book,key);
+    const prior=await loadReleaseCDetailReady(db,book,request);
     if(!prior||!await verifyReady(book,prior)||prior.incident_fingerprint!==current.incident_fingerprint||
       prior.c_epoch_id!==current.c_epoch_id||prior.c_source_revision!==current.c_source_revision||prior.c_source_digest!==current.c_source_digest||
       prior.raw_ready_status!==current.raw_ready_status||prior.raw_ready_stamp!==current.raw_ready_stamp||

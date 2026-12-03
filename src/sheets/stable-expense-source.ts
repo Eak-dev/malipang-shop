@@ -55,6 +55,8 @@ type ReleaseCRawReady={kind:'release-c-raw-ready';roundId:string;cJobId:string;r
  grantDigest:string;worker:string;reader:string;externalFenceDigest:string;mode:'DISPATCH'|'OBSERVE'};
 type ReleaseCDetailAdmission={kind:'release-c-detail-admission';roundId:string;cJobId:string;readyDigest:string;rawLeaseToken:string;
  grantDigest:string;worker:string;reader:string;externalFenceDigest:string};
+type ReleaseCDetailPause={kind:'release-c-detail-pause';roundId:string;cJobId:string;receiptDigest:string;planDigest:string;leaseToken:string;
+ stageIndex:number;itemId:string;grantDigest:string;worker:string;reader:string;externalFenceDigest:string;mode:'DISPATCH'|'OBSERVE'};
 type ReleaseBFinalClose={kind:'release-b-final-close';roundId:string;grantDigest:string;planDigest:string;pauseDigest:string;
  proofSealToken:string;proofDigest:string;admissionToken:string;worker:string;reader:string;externalFenceDigest:string;mode:'DISPATCH'|'OBSERVE'};
 type ReleaseBFinalProof={kind:'release-b-final-proof';roundId:string;grantDigest:string;planDigest:string;pauseDigest:string;
@@ -185,6 +187,10 @@ export function readReleaseCDetailAdmissionSource(env:Env,job:SheetsSyncJob,clai
  return readSource(env,job,claim,{...scope,kind:'release-c-detail-admission'});
 }
 
+export function readReleaseCDetailPauseSource(env:Env,job:SheetsSyncJob,claim:string,scope:Omit<ReleaseCDetailPause,'kind'>) {
+ return readSource(env,job,claim,{...scope,kind:'release-c-detail-pause'});
+}
+
 export function readReleaseBFinalCloseSource(env:Env,job:SheetsSyncJob,claim:string,
  scope:Omit<ReleaseBFinalClose,'kind'>):Promise<StableExpenseSource|null>{
  return readSource(env,job,claim,{...scope,kind:'release-b-final-close'});
@@ -276,7 +282,7 @@ export async function readHistoricalExpenseItemIds(env:Env,source:StableExpenseS
  });
 }
 
-async function readSource(env:Env,job:SheetsSyncJob,claim:string|null,mode:ReleaseBDailyVerification|ReleaseBDailyReadyVerification|ReleaseBRawVerification|ReleaseBRawReadyVerification|ReleaseBDetailAdmission|ReleaseBDetailPause|ReleaseBFinalPause|ReleaseBFinalProof|ReleaseBFinalClose|ReleaseCAfterB|ReleaseCPause|ReleaseCAfterBAdoption|ReleaseCDaily|ReleaseCDailyProof|ReleaseCDailyReady|ReleaseCRawAdmission|ReleaseCRawPause|ReleaseCRawLedger|ReleaseCRawProof|ReleaseCRawReady|ReleaseCDetailAdmission|ReleaseBDetailProof|ReleaseBDetailReady|ReleaseBDetailContinuation|ReleaseBFinalAdmission|{kind:'leased';lease:string}|{kind:'review';authority:NormalNoticeAuthority}|{kind:'ledger-review';projection:'EXPENSE_RAW'|'DETAIL';entity:string;authority:NormalNoticeAuthority}|{kind:'final-handoff'}|{kind:'publication-handoff';transitionId:string}|{kind:'observed-incident';sourceDigest:string;marker:string;state:'IN_FLIGHT'|'VERIFIED';reason:ObservedDailyReason}|{kind:'completed-pilot';jobId:string;epochId:string}|{kind:'completed-canary';jobId:string;epochId:string}|{kind:'held-pre-cutover';jobId:string;afterAdmission:boolean}|{kind:'verified-neighbor';sourceDigest:string}):Promise<StableExpenseSource|null>{
+async function readSource(env:Env,job:SheetsSyncJob,claim:string|null,mode:ReleaseBDailyVerification|ReleaseBDailyReadyVerification|ReleaseBRawVerification|ReleaseBRawReadyVerification|ReleaseBDetailAdmission|ReleaseBDetailPause|ReleaseBFinalPause|ReleaseBFinalProof|ReleaseBFinalClose|ReleaseCAfterB|ReleaseCPause|ReleaseCAfterBAdoption|ReleaseCDaily|ReleaseCDailyProof|ReleaseCDailyReady|ReleaseCRawAdmission|ReleaseCRawPause|ReleaseCRawLedger|ReleaseCRawProof|ReleaseCRawReady|ReleaseCDetailAdmission|ReleaseCDetailPause|ReleaseBDetailProof|ReleaseBDetailReady|ReleaseBDetailContinuation|ReleaseBFinalAdmission|{kind:'leased';lease:string}|{kind:'review';authority:NormalNoticeAuthority}|{kind:'ledger-review';projection:'EXPENSE_RAW'|'DETAIL';entity:string;authority:NormalNoticeAuthority}|{kind:'final-handoff'}|{kind:'publication-handoff';transitionId:string}|{kind:'observed-incident';sourceDigest:string;marker:string;state:'IN_FLIGHT'|'VERIFIED';reason:ObservedDailyReason}|{kind:'completed-pilot';jobId:string;epochId:string}|{kind:'completed-canary';jobId:string;epochId:string}|{kind:'held-pre-cutover';jobId:string;afterAdmission:boolean}|{kind:'verified-neighbor';sourceDigest:string}):Promise<StableExpenseSource|null>{
  const db=env.DB,book=env.GOOGLE_SPREADSHEET_ID;
  if(job.kind!=='SHEETS_SYNC'||job.entityType!=='EXPENSE'||!/^exp_[A-Za-z0-9_-]{1,128}$/.test(job.entityKey)||!Number.isSafeInteger(job.entityVersion)||job.entityVersion<1||!book||
    (mode.kind!=='completed-pilot'&&mode.kind!=='held-pre-cutover'&&mode.kind!=='verified-neighbor'&&!claim)||(mode.kind==='leased'&&!mode.lease))return null;
@@ -392,6 +398,12 @@ async function readSource(env:Env,job:SheetsSyncJob,claim:string|null,mode:Relea
       AND e.version=1 AND a.c_trace_id=? AND a.raw_operation_token=? AND a.round_id=? AND a.c_job_id=? AND a.raw_ready_digest=?
       AND a.raw_lease_token=? AND a.detail_grant_digest=? AND a.detail_worker=? AND a.detail_reader=? AND a.detail_fence=?)
       AND EXISTS(SELECT 1 FROM serial_pilot_release_c_detail_admission_integrity)`
+  :mode.kind==='release-c-detail-pause'
+  ?`EXISTS(SELECT 1 FROM serial_pilot_release_c_detail_pause_authority a WHERE a.spreadsheet_id=? AND a.c_expense_id=e.expense_id
+      AND e.version=1 AND a.c_trace_id=? AND a.operation_token=? AND a.round_id=? AND a.c_job_id=? AND a.receipt_digest=?
+      AND a.plan_digest=? AND a.lease_token=? AND a.stage_index=? AND a.first_item_id=? AND a.pause_grant_digest=?
+      AND a.pause_worker=? AND a.pause_reader=? AND a.pause_fence=? AND a.mode=?)
+      AND EXISTS(SELECT 1 FROM serial_pilot_release_c_detail_pause_integrity)`
   :mode.kind==='release-b-final-close'
   ?`EXISTS(SELECT 1 FROM serial_pilot_release_b_final_close_authority p WHERE p.spreadsheet_id=? AND p.expense_id=e.expense_id
       AND p.source_version=e.version AND p.trace_id=? AND p.operation_token=? AND p.round_id=? AND p.close_grant_digest=?
@@ -510,6 +522,9 @@ async function readSource(env:Env,job:SheetsSyncJob,claim:string|null,mode:Relea
   :mode.kind==='release-c-detail-admission'
   ? [job.entityKey,job.entityVersion,job.entityKey,book,job.traceId,claim,mode.roundId,mode.cJobId,mode.readyDigest,mode.rawLeaseToken,
      mode.grantDigest,mode.worker,mode.reader,mode.externalFenceDigest]
+  :mode.kind==='release-c-detail-pause'
+  ? [job.entityKey,job.entityVersion,job.entityKey,book,job.traceId,claim,mode.roundId,mode.cJobId,mode.receiptDigest,mode.planDigest,mode.leaseToken,
+     mode.stageIndex,mode.itemId,mode.grantDigest,mode.worker,mode.reader,mode.externalFenceDigest,mode.mode]
   :mode.kind==='release-b-final-close'
   ? [job.entityKey,job.entityVersion,job.entityKey,book,job.traceId,claim,mode.roundId,mode.grantDigest,mode.planDigest,
      mode.pauseDigest,mode.proofSealToken,mode.proofDigest,mode.admissionToken,mode.worker,mode.reader,mode.externalFenceDigest,mode.mode]

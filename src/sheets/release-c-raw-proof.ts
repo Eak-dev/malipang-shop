@@ -87,8 +87,9 @@ export function verifyStoredReleaseCRawProof(book:string,p:ReleaseCRawProofEvide
     requestDigest:p.ledger_request_digest,grantDigest:p.raw_proof_grant_digest,externalFenceDigest:p.raw_proof_fence},p);
 }
 
-export async function loadReleaseCRawProofPause(db:D1Database,book:string,p:Scope) {
-  const parent=await db.prepare(`SELECT a.* FROM serial_pilot_release_c_raw_pause_attached a WHERE a.spreadsheet_id=? AND a.round_id=?
+export async function loadReleaseCRawProofPause(db:D1Database,book:string,p:Scope,historical=false) {
+  const relation=historical?'serial_pilot_release_c_raw_pause_positive':'serial_pilot_release_c_raw_pause_attached';
+  const parent=await db.prepare(`SELECT a.* FROM ${relation} a WHERE a.spreadsheet_id=? AND a.round_id=?
     AND a.c_job_id=? AND a.raw_pause_digest=? AND a.raw_operation_token=? AND a.raw_lease_token=?
     AND a.raw_receipt_digest=? AND a.c_source_revision=? AND a.c_source_digest=? AND a.raw_pause_stamp=? AND a.preimage_digest=?
     AND ${integrity}`).bind(book,p.round_id,p.c_job_id,p.raw_pause_digest,p.raw_operation_token,p.raw_lease_token,

@@ -148,7 +148,7 @@ export async function proveReleaseCDetailPhysical(sheets:Env,job:SheetsSyncJob,p
     !stable()||!p.operation_token)return null;
   const captured:{snapshot?:PublicationBatchSnapshot}={};
   const rawProof=await proveReleaseCRawPhysical(sheets,job,ready,parent,source,daily,authority,
-    notice,ordered,snapshot=>{captured.snapshot=snapshot;},item.itemId);
+    notice,ordered,snapshot=>{captured.snapshot=snapshot;},{completedPrefix:0,pendingItemId:item.itemId});
   if(rawProof!==ready.raw_preimage_digest||!captured.snapshot||!stable())return null;
   const snapshot=captured.snapshot,i=snapshot.specs.findIndex(spec=>spec.sheetId===detail.sheetId),grid=snapshot.specs[i];
   if(!grid||grid.rows!==plan.rowCount||grid.columns!==26)return null;

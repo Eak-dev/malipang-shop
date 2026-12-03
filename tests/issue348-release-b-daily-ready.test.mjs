@@ -3417,7 +3417,8 @@ async function setupFinalProof(t,{workerd=false,detail,pausedFinal}={}) {
         matrix['V52_PURCHASE_DETAIL_ALL'].effective.push([carrier.itemId,carrier.expenseId]);
         throw new TypeError('synthetic committed C DETAIL ledger reply lost');
       }
-      const tables=closeTransport.stage==='C_DETAIL_READY'?'serial_pilot_release_c_detail_ready':
+      const tables=closeTransport.stage==='C_DETAIL_RECURRING_PAUSE'?'serial_pilot_release_c_detail_recurring_pause':
+        closeTransport.stage==='C_DETAIL_READY'?'serial_pilot_release_c_detail_ready':
         closeTransport.stage==='C_DETAIL_PAUSE'?'serial_pilot_release_c_detail_pause':
         closeTransport.stage==='C_RAW_READY'?'serial_pilot_release_c_raw_ready':
         closeTransport.stage==='C_RAW_PAUSE'?'serial_pilot_release_c_raw_pause':
@@ -6374,4 +6375,168 @@ test('release C DETAIL continuation records FINAL only for the completed singlet
   await assertCDetailContinued(h,result,true);
   assert.equal(h.posts(),posts);
   t.diagnostic('C DETAIL continuation FINAL D1 '+budget.used.d1);
+});
+
+test('release C recurring DETAIL PAUSE installs an independently checked release schema',t=>{
+  const h=releaseBFixture(t);
+  assert.equal(h.sqlite.prepare('SELECT verified FROM serial_pilot_release_c_detail_recurring_pause_integrity').get()?.verified,1);
+  assert.equal(h.sqlite.prepare('SELECT count(*) AS n FROM serial_pilot_release_c_detail_recurring_pause_attached').get().n,0);
+});
+
+async function setupCRecurringDetailPause(t,{partial=false,...options}={}){
+  const {transitionReleaseCRecurringDetailPause,readReleaseCRecurringDetailPause,releaseCRecurringDetailPauseReaderDigest}=
+    require('../dist/sheets/release-c-detail-recurring-pause.js');
+  const {InvocationBindingBudget}=require('../dist/sheets/invocation-binding-budget.js');
+  const h=await setupCDetailContinuation(t,options);
+  const next=await h.runContinuation();
+  await assertCDetailContinued(h,next,false);
+  await h.revokeContinuation();
+  const before=await h.state(),pace=await h.pacing(),old=h.attached;
+  const writer='88883377-7777-4777-8777-777777777777',observer='88883377-8888-4888-8888-888888888888';
+  const writerGrant='62'.repeat(32),readerGrant='63'.repeat(32),fence='fc'.repeat(32);
+  const now="strftime('%Y-%m-%dT%H:%M:%fZ','now')";
+  const {stableNoticeTimestamp}=require('../dist/sheets/stable-edit-notice.js');
+  if(options.workerd){
+    const ready=await h.read('SELECT detail_ready_stamp FROM serial_pilot_release_c_detail_ready_positive');
+    if(stableNoticeTimestamp()===ready.detail_ready_stamp)await new Promise(resolve=>setTimeout(resolve,1050-Date.now()%1000));
+  }else{
+    const at=await h.read(`SELECT ${now} AS now`),clock=new DatabaseSync(':memory:');
+    const following=new Date(Date.parse(at.now)+1000).toISOString();
+    t.after(()=>clock.close());
+    h.sql.function('strftime',{varargs:true},(...args)=>clock.prepare(
+      `SELECT strftime(${args.map(()=>'?').join(',')}) AS value`).get(...args.map(value=>value==='now'?following:value)).value);
+    h.setFinalNoticeClock((await h.read("SELECT strftime('%Y-%m-%d %H:%M:%S','now','+7 hours') AS stamp")).stamp);
+  }
+  h.env.CF_VERSION_METADATA={id:writer};
+  h.env.ISSUE348_ROUND_C_DETAIL_RECURRING_PAUSE_ENABLED='true';
+  const issue=async(mode,grant,version,attempt=null,item=next.itemId)=>h.db.prepare(`INSERT INTO serial_pilot_release_c_detail_recurring_pause_grants
+    (grant_digest,round_id,receipt_digest,plan_digest,continuation_digest,operation_token,lease_token,stage_index,item_id,
+     worker_version,reader_digest,external_fence_digest,mode,observer_attempt_token,approved_at,expires_at)
+    VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,${now},strftime('%Y-%m-%dT%H:%M:%fZ','now','+3 minutes'))`)
+    .bind(grant,round,old.receipt_digest,old.plan_digest,next.continuationDigest,next.operationToken,next.leaseToken,next.stageIndex,item,
+      version,await releaseCRecurringDetailPauseReaderDigest(email,mode),fence,mode,attempt).run();
+  await assert.rejects(issue('DISPATCH',writerGrant,writer,null,orderedSuccessorDetailIds[2]),/recurring DETAIL PAUSE grant unverified/);
+  await issue('DISPATCH',writerGrant,writer);
+  const revoke=(grant=writerGrant)=>h.db.prepare(`UPDATE serial_pilot_release_c_detail_recurring_pause_grants SET revoked_at=${now}
+    WHERE grant_digest=?`).bind(grant).run();
+  const chooseObserver=async()=>{
+    const original=await h.read('SELECT attempt_token FROM serial_pilot_release_c_detail_recurring_pause_spent');
+    assert.ok(original);
+    await assert.rejects(issue('OBSERVE',readerGrant,observer,original.attempt_token),/recurring DETAIL PAUSE grant unverified/);
+    await revoke();
+    h.env.CF_VERSION_METADATA={id:observer};
+    await issue('OBSERVE',readerGrant,observer,original.attempt_token);
+  };
+  h.configureClose({stage:'C_DETAIL_RECURRING_PAUSE',partial});
+  const cJob={kind:'SHEETS_SYNC',entityType:'EXPENSE',entityKey:'exp_c',entityVersion:1,traceId:'trace-c'};
+  const selected={roundId:round,cJobId:successorJobId,receiptDigest:old.receipt_digest,planDigest:old.plan_digest,
+    continuationDigest:next.continuationDigest,operationToken:next.operationToken,leaseToken:next.leaseToken,
+    stageIndex:next.stageIndex,itemId:next.itemId,externalFenceDigest:fence};
+  const run=(mode,overrides={},env=h.env)=>transitionReleaseCRecurringDetailPause(env,cJob,
+    {...selected,grantDigest:mode==='DISPATCH'?writerGrant:readerGrant,...overrides},mode);
+  const metered=async mode=>{
+    const budget=new InvocationBindingBudget({d1:50,queue:1});
+    const result=await run(mode,{},{...h.env,DB:budget.wrapD1(h.env.DB)});
+    return {result,budget:budget.snapshot()};
+  };
+  return {...h,next,beforeRecurringPause:before,paceBeforeRecurringPause:pace,writerGrant,readerGrant,revoke,chooseObserver,
+    runRecurringPause:run,meterRecurringPause:metered,recurringPauseHistory:(grantDigest=readerGrant)=>
+      readReleaseCRecurringDetailPause(h.env,{...selected,grantDigest},h.env.CF_VERSION_METADATA.id)};
+}
+
+async function assertCRecurringDetailPaused(h,result){
+  assert.equal(result.outcome,'C_RECURRING_DETAIL_PAUSE_RECORDED');
+  assert.equal(result.stageIndex,2);
+  assert.equal(result.itemId,orderedSuccessorDetailIds[1]);
+  const p=await h.read(`SELECT detail_pause_digest,detail_pause_stamp,detail_pause_verified_at,operation_token,lease_token,continuation_digest
+    FROM serial_pilot_release_c_detail_recurring_pause_attached`);
+  assert.equal(p?.detail_pause_digest,result.pauseDigest);
+  assert.equal(p.operation_token,h.next.operationToken);
+  assert.equal(p.lease_token,h.next.leaseToken);
+  assert.equal(p.continuation_digest,h.next.continuationDigest);
+  const [job,claim,...rest]=await h.state(),[oldJob,oldClaim,...oldRest]=h.beforeRecurringPause;
+  assert.deepEqual(job,oldJob);
+  assert.deepEqual({...claim},{...oldClaim,notice_stamp:p.detail_pause_stamp,notice_identity:h.attached.origin_notice_identity,updated_at:p.detail_pause_verified_at});
+  assert.equal((await h.read("SELECT count(*) AS n FROM stable_projection_writes WHERE operation_token=?",h.next.operationToken)).n,0);
+  assert.deepEqual(rest,oldRest);
+  assert.deepEqual(await h.pacing(),h.paceBeforeRecurringPause);
+  assert.equal(h.queue.length,0);
+}
+
+test('release C recurring DETAIL PAUSE attaches the exact second ordinal once after independent observation',async t=>{
+  const h=await setupCRecurringDetailPause(t,{prodProfile:true}),posts=h.posts(),reads=h.reads();
+  assert.deepEqual(await h.runRecurringPause('DISPATCH',{itemId:orderedSuccessorDetailIds[2]}),{outcome:'RECONCILE'});
+  assert.equal(h.reads(),reads);
+  const sent=await h.meterRecurringPause('DISPATCH');
+  assert.deepEqual(sent.result,{outcome:'RECONCILE'});
+  assert.equal(h.posts(),posts+1);
+  assert.deepEqual(await h.runRecurringPause('DISPATCH'),{outcome:'RECONCILE'});
+  assert.equal(h.posts(),posts+1);
+  await h.chooseObserver();
+  let stored=false;
+  h.env.DB=interceptCDetailLedger(h.db,'results',async apply=>{
+    assert.ok(await apply());
+    stored=true;
+    throw Error('synthetic committed recurring C DETAIL PAUSE acknowledgment lost');
+  },'serial_pilot_release_c_detail_recurring_pause_');
+  const observed=await h.meterRecurringPause('OBSERVE');
+  assert.equal(stored,true);
+  await assertCRecurringDetailPaused(h,observed.result);
+  h.env.DB=h.db;
+  await h.revoke(h.readerGrant);
+  h.env.CF_VERSION_METADATA={id:h.replacement};
+  h.env.ISSUE348_ROUND_READ_ENABLED='true';
+  const readback=h.reads();
+  assert.equal((await h.recurringPauseHistory()).pauseDigest,observed.result.pauseDigest);
+  assert.equal((await h.recurringPauseHistory(h.writerGrant)).pauseDigest,observed.result.pauseDigest);
+  assert.equal((await h.readyHistory()).readyDigest,h.ready.readyDigest);
+  assert.equal(h.reads(),readback);
+  assert.equal(h.posts(),posts+1);
+  t.diagnostic('C recurring DETAIL PAUSE D1 '+sent.budget.used.d1+'/'+observed.budget.used.d1);
+});
+
+async function assertCRecurringDetailPauseHeld(h) {
+  assert.equal((await h.read('SELECT count(*) AS n FROM serial_pilot_release_c_detail_recurring_pause_results')).n,0);
+  assert.deepEqual(await h.state(),h.beforeRecurringPause);
+  assert.deepEqual(await h.pacing(),h.paceBeforeRecurringPause);
+  assert.equal(h.queue.length,0);
+}
+
+test('release C recurring DETAIL PAUSE rejects a partial pair and late completed-prefix drift',async t=>{
+  const h=await setupCRecurringDetailPause(t,{partial:true}),posts=h.posts();
+  assert.deepEqual(await h.runRecurringPause('DISPATCH'),{outcome:'RECONCILE'});
+  assert.equal(h.posts(),posts+1);
+  const attempt=await h.read('SELECT pause_stamp FROM serial_pilot_release_c_detail_recurring_pause_spent');
+  await h.chooseObserver();
+  assert.deepEqual(await h.runRecurringPause('OBSERVE'),{outcome:'RECONCILE'});
+  await assertCRecurringDetailPauseHeld(h);
+  h.changeNoticeStamp(attempt.pause_stamp);
+  let changed=false;
+  h.atFinalCNotice(()=>{
+    changed=true;
+    h.detailGrid.formula[h.spent.ledger_target_row-1][25]='late damaged first DETAIL';
+  });
+  assert.deepEqual(await h.runRecurringPause('OBSERVE'),{outcome:'RECONCILE'});
+  assert.equal(changed,true);
+  await assertCRecurringDetailPauseHeld(h);
+  assert.equal(h.posts(),posts+1);
+});
+
+test('release C recurring DETAIL PAUSE preserves a lost spend receipt with zero POST and no replay',async t=>{
+  const h=await setupCRecurringDetailPause(t),posts=h.posts();
+  let spent=false;
+  h.env.DB=interceptCDetailLedger(h.db,'spends',async apply=>{
+    assert.ok(await apply());
+    spent=true;
+    throw Error('synthetic committed recurring C NOTICE spend acknowledgment lost');
+  },'serial_pilot_release_c_detail_recurring_pause_');
+  assert.deepEqual(await h.runRecurringPause('DISPATCH'),{outcome:'RECONCILE'});
+  assert.equal(spent,true);
+  h.env.DB=h.db;
+  assert.deepEqual(await h.runRecurringPause('DISPATCH'),{outcome:'RECONCILE'});
+  assert.equal(h.posts(),posts);
+  await h.chooseObserver();
+  assert.deepEqual(await h.runRecurringPause('OBSERVE'),{outcome:'RECONCILE'});
+  await assertCRecurringDetailPauseHeld(h);
+  assert.equal(h.posts(),posts);
 });

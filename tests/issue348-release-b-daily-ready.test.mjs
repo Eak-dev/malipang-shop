@@ -1312,7 +1312,7 @@ async function setupRawProof(t,{workerd=false,drift,append=false,expired=false}=
   });
   const selection={...h.selection,grantDigest,externalFenceDigest,prepareToken:sent.ledger_prepare_token,
     dispatchToken:sent.dispatch_token,requestDigest:sent.ledger_request_digest};
-  return {...h,db,read,grant,sent,state,proofPosts:()=>proofPosts,rawReads:()=>rawReads,noticePairs:()=>noticePairs,reportsRead:()=>reportRead,
+  return {...h,db,read,grant,sent,state,selection,proofPosts:()=>proofPosts,rawReads:()=>rawReads,noticePairs:()=>noticePairs,reportsRead:()=>reportRead,
     observe:()=>observeReleaseBRawProof(h.env,job,selection)};
 }
 
@@ -1408,4 +1408,26 @@ test('release B RAW positive proof rolls back the journal and receipt if the can
   assert.equal(await h.read('SELECT * FROM serial_pilot_release_b_raw_proofs'),null);
   assert.deepEqual(await h.state(),prior);
   assert.equal(h.proofPosts(),0);
+});
+
+test('release B RAW proof receipt stays readable after grant and Worker replacement',async t=>{
+  const {readReleaseBRawProof}=require('../dist/sheets/release-b-raw-proof.js');
+  const h=await setupRawProof(t);
+  assert.deepEqual(await h.observe(),{outcome:'PROOF_RECORDED',stage:'EXPENSE_RAW'});
+  const original=await h.read('SELECT * FROM serial_pilot_release_b_raw_proofs');
+  assert.equal((await h.db.prepare(`UPDATE serial_pilot_release_b_raw_proof_grants
+    SET revoked_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE grant_digest=?`).bind(original.grant_digest).run()).success,true);
+  const originalWorker=h.env.CF_VERSION_METADATA.id;
+  const replacement='77777777-7777-4777-8777-777777777777';
+  h.env.CF_VERSION_METADATA={id:replacement};
+  h.env.ISSUE348_ROUND_READ_ENABLED='true';
+  const seenGoogle=globalThis.fetch.mock.callCount();
+  const expected={outcome:'PROOF_RECORDED',stage:'EXPENSE_RAW',proofDigest:original.proof_digest,verifiedByVersion:originalWorker};
+  assert.deepEqual(await readReleaseBRawProof(h.env,h.selection,replacement),expected);
+  assert.deepEqual(await readReleaseBRawProof(h.env,h.selection,replacement),expected);
+  assert.deepEqual(await readReleaseBRawProof(h.env,{...h.selection,requestDigest:'1'.repeat(64)},replacement),{outcome:'RECONCILE'});
+  assert.deepEqual(await readReleaseBRawProof(h.env,h.selection,originalWorker),{outcome:'RECONCILE'});
+  assert.deepEqual(await readReleaseBRawProof({...h.env,GOOGLE_SPREADSHEET_ID:'unrelated'},h.selection,replacement),{outcome:'RECONCILE'});
+  assert.equal(globalThis.fetch.mock.callCount(),seenGoogle);
+  assert.deepEqual(await h.read('SELECT * FROM serial_pilot_release_b_raw_proofs'),original);
 });

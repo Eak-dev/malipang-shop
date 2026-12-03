@@ -74,6 +74,53 @@ function restoreOriginalGrid(after:Snapshot,scope:Scope) {
   return {formula,effective};
 }
 
+async function readReceipt(db:D1Database,book:string,key:Selection) {
+  const {roundId,fingerprint,jobId,operationToken,leaseToken,pauseDigest,grantDigest,
+    externalFenceDigest,prepareToken,dispatchToken,requestDigest}=key;
+  const row=await db.prepare(`SELECT r.proof_digest,g.worker_version
+    FROM serial_pilot_release_b_raw_proofs r
+    JOIN serial_pilot_release_b_raw_ledger_retained d ON d.round_id=r.round_id AND d.ledger_prepare_token=r.prepare_token
+      AND d.ledger_request_digest=r.request_digest AND d.ledger_state='VERIFIED'
+    JOIN serial_pilot_release_b_raw_ledger_spends s ON s.round_id=r.round_id AND s.prepare_token=r.prepare_token
+      AND s.dispatch_token=r.dispatch_token AND s.request_digest=r.request_digest AND s.started_at<=r.verified_at
+    JOIN serial_pilot_release_b_raw_proof_grants g ON g.grant_digest=r.grant_digest AND g.round_id=r.round_id
+      AND g.prepare_token=r.prepare_token AND g.dispatch_token=r.dispatch_token AND g.request_digest=r.request_digest
+      AND g.owner_grant_digest=d.owner_grant_digest AND g.approved_at<=r.verified_at AND r.verified_at<g.expires_at
+      AND (g.revoked_at IS NULL OR r.verified_at<=g.revoked_at)
+    JOIN stable_projection_writes j ON j.rowid=d.ledger_journal_rowid AND j.updated_at=r.verified_at
+    JOIN stable_expense_projection_preimages i ON i.spreadsheet_id=d.spreadsheet_id AND i.entity_type='EXPENSE'
+      AND i.entity_id=d.expense_id AND i.projection='EXPENSE_RAW' AND i.sheet_id=d.raw_sheet_id AND i.sheet_name=d.raw_sheet_name
+      AND i.source_version=d.source_version AND i.source_digest=d.source_digest AND i.preimage_width=26
+      AND i.preimage_digest=r.preimage_digest AND i.created_at=r.verified_at
+    WHERE d.spreadsheet_id=? AND d.round_id=? AND d.incident_fingerprint=? AND d.job_id=? AND d.raw_operation_token=?
+      AND d.raw_lease_token=? AND d.pause_digest=? AND r.grant_digest=? AND g.external_fence_digest=?
+      AND r.prepare_token=? AND r.dispatch_token=? AND r.request_digest=?
+      AND EXISTS(SELECT 1 FROM serial_pilot_release_b_raw_proof_integrity)`)
+    .bind(book,roundId,fingerprint,jobId,operationToken,leaseToken,pauseDigest,grantDigest,externalFenceDigest,
+      prepareToken,dispatchToken,requestDigest).first<{proof_digest:string;worker_version:string}>();
+  return row&&digest.test(row.proof_digest)&&pilotUuid.test(row.worker_version)
+    ? {...recorded,proofDigest:row.proof_digest,verifiedByVersion:row.worker_version}
+    : reconcile;
+}
+
+/** Read historical RAW proof from D1 without live observation authority. */
+export async function readReleaseBRawProof(env:Env,selection:Selection,servedVersion:string) {
+  const key={...selection};
+  const {DB:db,GOOGLE_SPREADSHEET_ID:book}=env;
+  const {roundId,operationToken,leaseToken,prepareToken,dispatchToken,jobId,fingerprint,pauseDigest,
+    grantDigest,externalFenceDigest,requestDigest}=key;
+  const stable=()=>env.DB===db&&env.GOOGLE_SPREADSHEET_ID===book&&env.CF_VERSION_METADATA?.id===servedVersion&&
+    env.ISSUE348_ROUND_READ_ENABLED==='true';
+  if (!book||!stable()||![roundId,operationToken,leaseToken,prepareToken,dispatchToken,servedVersion].every(value=>pilotUuid.test(value))||
+      !isPilotJobId(jobId,false)||![fingerprint,pauseDigest,grantDigest,externalFenceDigest,requestDigest].every(value=>digest.test(value))) return reconcile;
+  try {
+    const receipt=await readReceipt(db,book,key);
+    return stable()?receipt:reconcile;
+  } catch {
+    return reconcile;
+  }
+}
+
 /** Verify an original RAW spend from independent provider readback. The
  * current read grant requires physical writer exclusion across the Sheets
  * calls. This capability cannot write Sheets or release the retained claim.
@@ -101,16 +148,9 @@ export async function observeReleaseBRawProof(env:RawProofEnv,job:SheetsSyncJob,
     if (!scope||!stable()||!await assertContinuousDailyActivated(sheets)||!stable()) return reconcile;
 
     const readApplied=async (expected?:string)=>{
-      const receipt=await db.prepare(`SELECT r.proof_digest FROM serial_pilot_release_b_raw_proofs r
-        JOIN serial_pilot_release_b_raw_proof_authority p ON p.round_id=r.round_id AND p.proof_grant_digest=r.grant_digest
-          AND p.ledger_prepare_token=r.prepare_token AND p.ledger_dispatch_token=r.dispatch_token AND p.ledger_request_digest=r.request_digest
-        JOIN stable_expense_projection_preimages i ON i.spreadsheet_id=p.spreadsheet_id AND i.entity_type='EXPENSE'
-          AND i.entity_id=p.expense_id AND i.projection='EXPENSE_RAW' AND i.sheet_id=p.raw_sheet_id AND i.sheet_name=p.raw_sheet_name
-          AND i.source_version=p.source_version AND i.source_digest=p.source_digest AND i.preimage_width=26
-          AND i.preimage_digest=r.preimage_digest AND i.created_at=r.verified_at
-        WHERE ${scopePredicate} AND p.ledger_state='VERIFIED' AND p.ledger_journal_updated_at=r.verified_at`)
-        .bind(...pins).first<{proof_digest:string}>();
-      return !!receipt && digest.test(receipt.proof_digest) && (expected===undefined||receipt.proof_digest===expected) && stable();
+      const receipt=await readReceipt(db,String(book),{roundId,fingerprint,jobId,operationToken,leaseToken,pauseDigest,
+        grantDigest,externalFenceDigest,prepareToken,dispatchToken,requestDigest});
+      return receipt.outcome==='PROOF_RECORDED'&&(expected===undefined||receipt.proofDigest===expected)&&stable();
     };
     if (scope.ledger_state!=='IN_FLIGHT') return await readApplied()?recorded:reconcile;
     const target=resolveCarrierLedgerTarget(sheets,projection);

@@ -4,7 +4,7 @@ import type { Env, SheetsSyncJob } from '../types';
 import { insertContinuousDailyRowRequests } from './append-daily-template';
 import { assertContinuousDailyActivated } from './continuous-daily-route';
 import { proveDailyProviderPostimage } from './exact-daily-provider-proof';
-import { createGoogleOAuthLease } from './google-auth';
+import { createGoogleOAuthLease, type GoogleOAuthLease } from './google-auth';
 import { InvocationBindingBudget } from './invocation-binding-budget';
 import { publicationSnapshotRange, type PublicationBatchSnapshot } from './publication-batch-snapshot';
 import { captureReleaseBAdoptionProfile } from './release-b-adoption';
@@ -15,7 +15,7 @@ import type { ReleaseCPauseEvidence } from './release-c-pause';
 import { ReviewRequestBudget } from './review-request-budget';
 import { stableNoticeStyleFingerprint } from './stable-edit-notice';
 import { stableExpensePreimageDigest } from './stable-expense-preimage';
-import { readReleaseCDailyProofSource } from './stable-expense-source';
+import { readReleaseCDailyProofSource, type StableExpenseSource } from './stable-expense-source';
 
 type ProofEnv=Env&{ ISSUE348_ROUND_C_DAILY_PROOF_ENABLED?:string };
 export type ReleaseCDailyProofSelection={
@@ -143,42 +143,9 @@ export async function observeReleaseCDailyProof(env:ProofEnv,job:SheetsSyncJob,s
     const authorize=async()=>stable()&&(await db.prepare(`SELECT 1 AS ok ${live} ${witness}`)
       .bind(...args).first<{ok:number}>())?.ok===1&&stable();
     const budget=new ReviewRequestBudget(32,'invocation'),oauth=await createGoogleOAuthLease(sheets,budget,60000);
-    const policy={kind:'continuous-expense',budget,oauthLease:oauth,authorizeRead:authorize,authorizeOnceWithOAuthLease:true,exactRanges:true} as const;
-    const tabPins=[[p.notice_sheet_id,p.notice_sheet_name],[p.daily_sheet_id,p.daily_sheet_name],
-      [p.raw_sheet_id,p.raw_sheet_name],[p.detail_sheet_id,p.detail_sheet_name]] as const;
-    let originalTabs:SheetMeta[]|undefined;
-    const verifyMetadata=(all:SheetMeta[])=>{
-      const same=tabPins.map(([id,title])=>all.filter(tab=>tab.sheetId===id||tab.title===title));
-      if(same.some((tabs,i)=>tabs.length!==1||tabs[0]?.sheetId!==tabPins[i]![0]||tabs[0]?.title!==tabPins[i]![1]))return false;
-      const tabs=same.map(rows=>rows[0]!);
-      if(tabs.slice(2).some(tab=>tab.rowCount<2||tab.rowCount>5000||tab.columnCount!==26))return false;
-      if(originalTabs)return JSON.stringify(tabs)===JSON.stringify(originalTabs);
-      originalTabs=tabs;
-      return true;
-    };
-    const verifyNotice=async()=>{
-      if(!originalTabs)return false;
-      return await stableNoticeStyleFingerprint(sheets,p.origin_notice_identity,pause,p.c_pause_stamp,budget,true,p.notice_sheet_id,
-        authorize,oauth,originalTabs.map(tab=>({sheetId:tab.sheetId,title:tab.title,rows:tab.rowCount,columns:tab.columnCount,
-          ledger:tab.sheetId===p.raw_sheet_id||tab.sheetId===p.detail_sheet_id})))===p.notice_style_digest&&stable();
-    };
-    const verifySnapshot=(snapshot:PublicationBatchSnapshot)=>verifyMetadata(snapshot.metadata)&&
-      (['FORMULA','EFFECTIVE'] as const).every(render=>{
-        const [pair]=publicationSnapshotRange(snapshot,p.notice_sheet_id,1,1,2,3,render);
-        return pair?.[0]===pause&&pair[1]===p.c_pause_stamp;
-      });
-    const verifyRequest=async(payload:string,growth:number)=>{
-      if(growth!==1&&!(growth===2&&p.blank_tail===1))return false;
-      const body=JSON.stringify({requests:insertContinuousDailyRowRequests(p.daily_sheet_id,p.target_row,p.before_rows,payload,undefined,p.blank_tail===1)});
-      return body===p.request_body&&await releaseCDailyRequestDigest(book,originalSend(p),p,body)===p.request_digest;
-    };
-    const evidence={...p,sheet_id:p.daily_sheet_id,sheet_name:p.daily_sheet_name,source_version:1,source_digest:p.c_source_digest,
-      operation_token:p.c_claim_token,notice_stamp:p.c_pause_stamp,notice_identity:p.origin_notice_identity,projection_state:p.journal_state};
-    const proof=await proveDailyProviderPostimage(sheets,job,p.c_claim_token,evidence,source,target,policy,stable,readSource,
-      verifyNotice,'either',()=>{},false,undefined,{legacySheetId:p.notice_sheet_id,verifyRequest,verifyMetadata,verifySnapshot,recheckPostimageAfterReports:true});
-    const row=proof?.snapshot.formula[p.target_row-1];
-    if(!row||!stable())return reconcile;
-    const image=await stableExpensePreimageDigest(row,p.before_columns);
+    const image=await proveReleaseCDailyPhysical(sheets,job,p,source,target,{budget,oauth,authorize,stable,readSource},
+      {status:pause,stamp:p.c_pause_stamp});
+    if(!image||!stable())return reconcile;
     const seal=await positiveDigest(book,request,p,image);
     oauth.tokenFor(sheets);
     if(!stable())return reconcile;
@@ -194,4 +161,52 @@ export async function observeReleaseCDailyProof(env:ProofEnv,job:SheetsSyncJob,s
   } catch {
     return reconcile;
   }
+}
+
+type PhysicalAuthority={
+  budget:ReviewRequestBudget;oauth:GoogleOAuthLease;authorize:()=>Promise<boolean>;stable:()=>boolean;
+  readSource:()=>Promise<StableExpenseSource|null>;
+};
+
+/** Re-prove the original DAILY business mutation under the caller's current notice authority. */
+export async function proveReleaseCDailyPhysical(sheets:Env,job:SheetsSyncJob,p:ProofScope,source:StableExpenseSource,
+  target:{sheet:string;sheetId:number},authority:PhysicalAuthority,
+  notice:{status:string;stamp:string;verifyNoticeBeforeFinalPostimage?:true}) {
+  const {budget,oauth,authorize,stable,readSource}=authority,book=sheets.GOOGLE_SPREADSHEET_ID;
+  const policy={kind:'continuous-expense',budget,oauthLease:oauth,authorizeRead:authorize,authorizeOnceWithOAuthLease:true,exactRanges:true} as const;
+  const tabPins=[[p.notice_sheet_id,p.notice_sheet_name],[p.daily_sheet_id,p.daily_sheet_name],
+    [p.raw_sheet_id,p.raw_sheet_name],[p.detail_sheet_id,p.detail_sheet_name]] as const;
+  let originalTabs:SheetMeta[]|undefined;
+  const verifyMetadata=(all:SheetMeta[])=>{
+    const same=tabPins.map(([id,title])=>all.filter(tab=>tab.sheetId===id||tab.title===title));
+    if(same.some((tabs,i)=>tabs.length!==1||tabs[0]?.sheetId!==tabPins[i]![0]||tabs[0]?.title!==tabPins[i]![1]))return false;
+    const tabs=same.map(rows=>rows[0]!);
+    if(tabs.slice(2).some(tab=>tab.rowCount<2||tab.rowCount>5000||tab.columnCount!==26))return false;
+    if(originalTabs)return JSON.stringify(tabs)===JSON.stringify(originalTabs);
+    originalTabs=tabs;
+    return true;
+  };
+  const verifyNotice=async()=>{
+    if(!originalTabs)return false;
+    return await stableNoticeStyleFingerprint(sheets,p.origin_notice_identity,notice.status,notice.stamp,budget,true,p.notice_sheet_id,
+      authorize,oauth,originalTabs.map(tab=>({sheetId:tab.sheetId,title:tab.title,rows:tab.rowCount,columns:tab.columnCount,
+        ledger:tab.sheetId===p.raw_sheet_id||tab.sheetId===p.detail_sheet_id})))===p.notice_style_digest&&stable();
+  };
+  const verifySnapshot=(snapshot:PublicationBatchSnapshot)=>verifyMetadata(snapshot.metadata)&&
+    (['FORMULA','EFFECTIVE'] as const).every(render=>{
+      const [pair]=publicationSnapshotRange(snapshot,p.notice_sheet_id,1,1,2,3,render);
+      return pair?.[0]===notice.status&&pair[1]===notice.stamp;
+    });
+  const verifyRequest=async(payload:string,growth:number)=>{
+    if(growth!==1&&!(growth===2&&p.blank_tail===1))return false;
+    const body=JSON.stringify({requests:insertContinuousDailyRowRequests(p.daily_sheet_id,p.target_row,p.before_rows,payload,undefined,p.blank_tail===1)});
+    return body===p.request_body&&await releaseCDailyRequestDigest(book,originalSend(p),p,body)===p.request_digest;
+  };
+  const evidence={...p,sheet_id:p.daily_sheet_id,sheet_name:p.daily_sheet_name,source_version:1,source_digest:p.c_source_digest,
+    operation_token:p.c_claim_token,notice_stamp:p.c_pause_stamp,notice_identity:p.origin_notice_identity,projection_state:p.journal_state};
+  const proof=await proveDailyProviderPostimage(sheets,job,p.c_claim_token,evidence,source,target,policy,stable,readSource,
+    verifyNotice,'either',()=>{},false,undefined,{legacySheetId:p.notice_sheet_id,verifyRequest,verifyMetadata,verifySnapshot,
+      recheckPostimageAfterReports:true,...(notice.verifyNoticeBeforeFinalPostimage?{verifyNoticeBeforeFinalPostimage:true}:{})});
+  const row=proof?.snapshot.formula[p.target_row-1];
+  return row&&stable()?stableExpensePreimageDigest(row,p.before_columns):null;
 }

@@ -18,10 +18,15 @@ import {capturePublicationBatchSnapshot,type PublicationBatchSnapshot} from './p
 
 type Evidence={sheet_id:number;sheet_name:string;source_version:number;source_digest:string;operation_token:string;marker:string;target_row:number;before_rows:number;before_columns:number;before_digest:string;payload_digest:string;notice_stamp:string;notice_identity:string;projection_state:string};
 type HistoricalDailyReadback=Readonly<{fingerprint:string;receipt:HistoricalDailyReceipt}>;
+type ScopedDailyReadback={
+ legacySheetId:number;
+ verifyRequest?:(payload:string,growth:number)=>Promise<boolean>;
+ recheckPostimageAfterReports?:true;
+};
 /** Read-only formula/effective and scoped target-format proof, not full CellData.
  * Notes, validation, protection and comment anchors are outside this proof.
  * Caller authenticates source and notice; success never grants mutation authority. */
-export async function proveDailyProviderPostimage(env:Env,job:SheetsSyncJob,operationToken:string,row:Evidence,source:StableExpenseSource,target:{sheet:string;sheetId:number},policy:EvidenceRangeReadPolicy,stable:()=>boolean,readSource:()=>Promise<StableExpenseSource|null>,verifyNotice:()=>Promise<boolean>,allowExtraBlankTail:boolean|'either',mark:(stage:string)=>void,repeatFormatAndReports=false,historical?:HistoricalDailyReadback,scoped?:{legacySheetId:number;verifyRequest?:(payload:string,growth:number)=>Promise<boolean>}):Promise<{snapshot:{formula:unknown[][];effective:unknown[][]}}|null>{
+export async function proveDailyProviderPostimage(env:Env,job:SheetsSyncJob,operationToken:string,row:Evidence,source:StableExpenseSource,target:{sheet:string;sheetId:number},policy:EvidenceRangeReadPolicy,stable:()=>boolean,readSource:()=>Promise<StableExpenseSource|null>,verifyNotice:()=>Promise<boolean>,allowExtraBlankTail:boolean|'either',mark:(stage:string)=>void,repeatFormatAndReports=false,historical?:HistoricalDailyReadback,scoped?:ScopedDailyReadback):Promise<{snapshot:{formula:unknown[][];effective:unknown[][]}}|null>{
  const book=env.GOOGLE_SPREADSHEET_ID,db=env.DB,pin=env.EXACT_DAILY_HISTORICAL_RECEIPT_SHA256;
  const sameScope=historical?()=>stable()&&env.GOOGLE_SPREADSHEET_ID===book&&env.DB===db&&env.EXACT_DAILY_HISTORICAL_RECEIPT_SHA256===pin:stable;
  if(historical&&(!pin||allowExtraBlankTail!==true||
@@ -90,6 +95,15 @@ export async function proveDailyProviderPostimage(env:Env,job:SheetsSyncJob,oper
  mark('REPORT');if(await readContinuousReportHealth(env,undefined,undefined,policy)!=='OK')return null;
  mark(historical?'FINAL_SOURCE':'FINAL_READS');const latest=await readSource();
  if(!latest||latest.revision!==source.revision||latest.digest!==source.digest||latest.fingerprint!==source.fingerprint||historical&&!sameScope())return null;
+ const recheckFormatAndReports=async()=>{
+  if(historical)mark('FINAL_FORMAT');
+  if(JSON.stringify(await readFormat())!==JSON.stringify(formats))return false;
+  if(historical)mark('FINAL_REPORT');
+  return await readContinuousReportHealth(env,undefined,undefined,policy)==='OK';
+ };
+ // Verify the committed carrier after the report sweep can no longer obscure later edits.
+ const postimageLast=scoped?.recheckPostimageAfterReports===true;
+ if(postimageLast&&!await recheckFormatAndReports())return null;
  if(historical)mark('FINAL_DAILY_GRID');
  const finalCapture=await batch?.();
  if(JSON.stringify(await take(finalCapture))!==JSON.stringify(snapshot))return null;
@@ -97,12 +111,7 @@ export async function proveDailyProviderPostimage(env:Env,job:SheetsSyncJob,oper
  if(JSON.stringify(await readLegacyDailyCoverage(env,payment.postingYear,payment.postingMonth,target.sheet,policy,finalCapture))!==JSON.stringify(legacy))return null;
  if(historical)mark('FINAL_LEGACY_IDS');
  if(JSON.stringify(await readIds(finalCapture))!==JSON.stringify(legacyIds))return null;
- if(repeatFormatAndReports||historical){
-  if(historical)mark('FINAL_FORMAT');
-  if(JSON.stringify(await readFormat())!==JSON.stringify(formats))return null;
-  if(historical)mark('FINAL_REPORT');
-  if(await readContinuousReportHealth(env,undefined,undefined,policy)!=='OK')return null;
- }
+ if(!postimageLast&&(repeatFormatAndReports||historical)&&!await recheckFormatAndReports())return null;
  if(historical)mark('FINAL_NOTICE');
  if(!await verifyNotice()||!sameScope())return null;
  return {snapshot};

@@ -128,7 +128,7 @@ export async function verifyReleaseBDailyProof(env:Env,input:Selection,servedVer
     if (!source || source.revision!==row.source_revision || source.digest!==row.source_digest || !await authorize()) return await observe();
     const budget = new ReviewRequestBudget(48,'invocation');
     const oauthLease = await createGoogleOAuthLease(env,budget,60000);
-    const policy = {kind:'continuous-expense',budget,oauthLease,authorizeRead:authorize,authorizeOnceWithOAuthLease:true} as const;
+    const policy = {kind:'continuous-expense',budget,oauthLease,authorizeRead:authorize,authorizeOnceWithOAuthLease:true,exactRanges:true} as const;
     const verifyNotice = async () => await stableNoticeStyleFingerprint(env,row.notice_identity,'พักแก้ไฟล์',row.notice_stamp,
       budget,true,row.notice_sheet_id,authorize,oauthLease)===row.notice_style_digest;
     const verifyRequest = async (payload:string,growth:number) => {
@@ -140,7 +140,7 @@ export async function verifyReleaseBDailyProof(env:Env,input:Selection,servedVer
       return false;
     };
     const proof = await proveDailyProviderPostimage(env,job,row.operation_token,row,source,target,policy,stable,readSource,
-      verifyNotice,'either',()=>{},true,undefined,{legacySheetId:row.notice_sheet_id,verifyRequest});
+      verifyNotice,'either',()=>{},false,undefined,{legacySheetId:row.notice_sheet_id,verifyRequest,recheckPostimageAfterReports:true});
     const cells = proof?.snapshot.formula[row.target_row-1];
     if (!cells || !stable()) return await observe();
     const preimage = await stableExpensePreimageDigest(cells,row.before_columns);

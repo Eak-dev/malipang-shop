@@ -125,7 +125,7 @@ const verifier = '75555555-5555-4555-8555-555555555555';
 const reader = 'reader@synthetic-book.iam.gserviceaccount.com';
 const verificationGrant = '1'.repeat(64);
 
-async function spentFixture(t, {spend=true, padding=true, badRequest=false}={}) {
+async function spentFixture(t, {spend=true, padding=true, badRequest=false, lateCarrierChange=false}={}) {
   const h = fixture(t);
   const oauth = require('../dist/sheets/google-auth.js');
   t.mock.method(oauth,'createGoogleOAuthLease',async env => new oauth.GoogleOAuthLease('synthetic-token',
@@ -232,7 +232,7 @@ async function spentFixture(t, {spend=true, padding=true, badRequest=false}={}) 
   const publication = require('../dist/sheets/publication-batch-snapshot.js');
   const capture = t.mock.method(publication,'capturePublicationBatchSnapshot',async (_env,specs,_budget,_oauth,allowed)=>{
     assert.ok(await allowed());
-    return {specs,metadata,formula:[after.formula,[],[]],effective:[after.effective,[],[]]};
+    return structuredClone({specs,metadata,formula:[after.formula,[],[]],effective:[after.effective,[],[]]});
   });
   const formats = Array.from({length:17},(_x,i)=>i<15?{type:'NUMBER',pattern:'#,##0.00'}:i===16?{type:'DATE',pattern:'dd/MM/yyyy'}:null);
   t.mock.method(client,'getSheetCellNumberFormats',async (_env,sheet,id,position)=>{
@@ -243,13 +243,18 @@ async function spentFixture(t, {spend=true, padding=true, badRequest=false}={}) 
   t.mock.method(legacy,'readLegacyDailyCoverage',async ()=>({grid:metadata[0],
     coverage:{status:'VERIFIED',year:payment.postingYear,month:payment.postingMonth,legacyDebitSatang:0,openingSatang:10000}}));
   t.mock.method(require('../dist/sheets/daily-carrier-auth.js'),'verifyDailyCarrierEvidence',async ()=>true);
-  t.mock.method(require('../dist/sheets/continuous-report-health.js'),'readContinuousReportHealth',async (_env,_expected,_publication,policy)=>{
+  let reports = 0;
+  const report = t.mock.method(require('../dist/sheets/continuous-report-health.js'),'readContinuousReportHealth',async (_env,_expected,_publication,policy)=>{
     assert.ok(await policy.authorizeRead());
+    if (++reports===2 && lateCarrierChange) {
+      after.formula[4][24]='';
+      after.effective[4][24]='';
+    }
     return 'OK';
   });
 
   const keys = {roundId:round,grantDigest:verificationGrant,requestDigest};
-  return {...h,after,sheets,metadata,paused,capture,grant,proof,keys,spent:dispatch};
+  return {...h,after,sheets,metadata,paused,capture,report,grant,proof,keys,spent:dispatch};
 }
 
 function heldState(h) {
@@ -296,6 +301,18 @@ test('original DAILY spend is proved once after sender replacement and an expire
   assert.deepEqual(await h.proof.readReleaseBDailyProof(h.env,{...h.keys,requestDigest:'3'.repeat(64)},worker),{outcome:'UNVERIFIED'});
   assert.equal(h.capture.mock.callCount(),captured);
   assert.throws(()=>h.sqlite.exec("UPDATE serial_pilot_release_b_daily_proofs SET proof_digest=preimage_digest"),/proof immutable/);
+  assert.ok(h.report.mock.calls.every(({arguments:args})=>args[3].exactRanges===true));
+});
+
+test('late DAILY carrier drift during the final report read leaves the original spend held',async t=>{
+  const h = await spentFixture(t,{lateCarrierChange:true});
+  await h.grant();
+  const original = heldState(h);
+  assert.deepEqual(await h.proof.verifyReleaseBDailyProof(h.env,h.keys,verifier),{outcome:'UNVERIFIED'});
+  assert.equal(h.report.mock.callCount(),2);
+  assert.deepEqual(heldState(h),original);
+  assert.deepEqual({...proofState(h)},{state:'IN_FLIGHT',proofs:0,preimages:0,spends:1});
+  assert.equal(h.queue.length,0);
 });
 
 test('no proof when the immutable original spend or request identity cannot be established',async t=>{

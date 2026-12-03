@@ -17,9 +17,12 @@ const failureFence='0075_issue348_release_b_failure_fence.sql';
 const adoption='0076_issue348_release_b_adoption.sql';
 const dailyIntent='0077_issue348_release_b_daily_intent.sql';
 const parkedSuccessor='0078_issue348_release_c_park.sql';
-const expectedTail=[historicalAudit,scopedRounds,roundOpen,legacyFence,retirement,reservation,writerGrants,failureFence,adoption,dailyIntent,parkedSuccessor];
+const dailyProof='0079_issue348_release_b_daily_proof.sql';
+const successorAdoption='0080_issue348_release_c_adoption.sql';
+const expectedTail=[historicalAudit,scopedRounds,roundOpen,legacyFence,retirement,reservation,writerGrants,failureFence,
+  adoption,dailyIntent,parkedSuccessor,dailyProof,successorAdoption];
 
-test('release inventory ends at the scoped B park and C reservation and excludes all serial drafts',()=>{
+test('release inventory ends at the scoped C adoption and excludes all serial drafts',()=>{
   const local=localMigrations();
   const drafts=migrationFiles({draft:true}).filter(file=>file.url.pathname.includes('/migrations-draft/'));
   assert.deepEqual(local.slice(-expectedTail.length),expectedTail);

@@ -133,6 +133,8 @@ async function setup(t,mode='ack',workerd=false) {
     assert.equal(init.method??'GET','GET');
     if(url.pathname==='/v4/spreadsheets/book/values:batchGet') {
       const isFormula=url.searchParams.get('valueRenderOption')==='FORMULA';
+      if (!isFormula && mode==='late-ready-reversion' && status===heldReady && reportSweeps===4) time=stamp;
+      if (!isFormula && mode==='late-pause-drift' && status===paused && reportSweeps===2) time='2026-12-03 12:00:01';
       const valueRanges=url.searchParams.getAll('ranges').map(range=>({
         range,majorDimension:'ROWS',values:range.startsWith("'draft'!") ? (isFormula ? daily.formula : daily.effective)
           : range.startsWith("'รายวัน'!X") ? [] : legacy(isFormula),
@@ -451,4 +453,28 @@ test('READY proves the current source with a replacement verifier after the DAIL
   assert.equal(h.posts(),1);
   assert.equal((await run('OBSERVE')).outcome,'READY_RECORDED');
   completed(h);
+});
+
+test('READY rejects notice changes during the final DAILY values read',async t=>{
+  await t.test('READY time reverts during OBSERVE',async t=>{
+    const h=await setup(t,'late-ready-reversion');
+    assert.equal((await h.run('DISPATCH')).outcome,'RECONCILE');
+    assert.equal(h.posts(),1);
+    const readJob=()=>h.read('SELECT status,lease_token,lease_until FROM sync_jobs WHERE job_id=?',jobId);
+    const original=await readJob();
+    assert.equal(original.status,'PROCESSING');
+    assert.ok(original.lease_token);
+    assert.equal((await h.run('OBSERVE')).outcome,'RECONCILE');
+    assert.equal(h.posts(),1);
+    assert.equal(await h.read('SELECT next_stage FROM serial_pilot_release_b_daily_ready_results'),null);
+    assert.deepEqual(await readJob(),original);
+    assert.equal((await h.read('SELECT state FROM stable_recovery_operations WHERE epoch_id=?',epoch)).state,'ADMITTED');
+    assert.deepEqual(await h.read('SELECT * FROM stable_workbook_claims WHERE operation_token=?',claim),h.sentinel);
+  });
+  await t.test('Pause time changes during DISPATCH',async t=>{
+    const h=await setup(t,'late-pause-drift');
+    assert.equal((await h.run('DISPATCH')).outcome,'RECONCILE');
+    assert.equal(h.posts(),0);
+    assert.equal(await h.read('SELECT dispatch_token FROM serial_pilot_release_b_daily_ready_spends'),null);
+  });
 });

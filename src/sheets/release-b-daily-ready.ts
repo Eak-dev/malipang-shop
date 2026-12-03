@@ -196,7 +196,9 @@ export async function settleReleaseBDailyReady(env: ReadyEnv, selection: Selecti
         SELECT b.round_id,?,?,b.grant_digest,?,'EXPENSE_RAW',${now} ${authority}
           AND ${attemptSql} AND ${spendSql} RETURNING attempt_token`)
         .bind(saved.attempt_token,dispatch,proof,...pins,saved.attempt_token,saved.attempt_token,dispatch);
-      if (!stable()) return reconcile;
+      // Bracket the final DAILY values read with the exact notice under the workbook writer fence.
+      if (await notice(saved.ready_status,saved.ready_stamp,saved.attempt_token,dispatch)!==scope.notice_style_digest ||
+          !stable()) return reconcile;
       try {
         await finish.first<{attempt_token:string}>();
       } catch { /* Only the exact applied state can resolve the D1 ACK. */ }
@@ -222,11 +224,14 @@ export async function settleReleaseBDailyReady(env: ReadyEnv, selection: Selecti
       const dispatch = crypto.randomUUID();
       await batchUpdateSpreadsheetWithReply(env,requests,async () => {
         if (!await proveDaily('พักแก้ไฟล์',scope.origin_notice_stamp,token)) throw Error('RELEASE_B_READY_PREIMAGE');
-        oauth.tokenFor(env);
         const spend = db.prepare(`INSERT INTO serial_pilot_release_b_daily_ready_spends
           (round_id,attempt_token,dispatch_token,request_digest,started_at)
           SELECT b.round_id,?,?,?,${now} ${authority} AND b.mode='DISPATCH'
             AND ${attemptSql} RETURNING dispatch_token`).bind(token,dispatch,bodyDigest,...pins,token);
+        if (await notice('พักแก้ไฟล์',scope.origin_notice_stamp,token)!==scope.notice_style_digest) {
+          throw Error('RELEASE_B_READY_PREIMAGE');
+        }
+        oauth.tokenFor(env);
         if (!stable() || (await spend.first<{dispatch_token:string}>())?.dispatch_token!==dispatch || !stable()) {
           throw Error('RELEASE_B_READY_DISPATCH_UNVERIFIED');
         }

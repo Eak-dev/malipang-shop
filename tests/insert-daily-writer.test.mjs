@@ -4843,24 +4843,12 @@ test('release B first lease recovers only its original acknowledgement across ov
  assert.equal(h.writes(), 1);
 });
 
-test('release B lookup preserves older schemas and the unscoped #296 epoch', async () => {
- const {DatabaseSync} = require('node:sqlite');
- const sql = new DatabaseSync(':memory:');
- const makeStatement = (statement, args = []) => ({
-  bind(...bound) { return makeStatement(statement, bound); },
-  async first() { return sql.prepare(statement).get(...args) ?? null; },
-  async all() { return {success:true, results:sql.prepare(statement).all(...args)}; },
- });
- const {readReleaseBTargets} = require('../dist/sheets/release-b-queue.js');
- const db = {prepare:makeStatement};
- try {
-  assert.deepEqual(await readReleaseBTargets(db, ['legacy-expense']), new Set());
-  sql.exec(`CREATE TABLE stable_recovery_epochs (epoch_id TEXT, target_type TEXT, target_key TEXT, target_version INTEGER);
-    INSERT INTO stable_recovery_epochs VALUES ('normal_pilot296_legacy','EXPENSE','legacy-expense',1);`);
-  assert.deepEqual(await readReleaseBTargets(db, ['legacy-expense']), new Set());
- } finally {
-  sql.close();
- }
+test('release B opt-in lookup ignores an unscoped #296 epoch', async t => {
+ const h=expenseSqlite({draft:false});
+ t.after(()=>h.close());
+ const {readReleaseBTargets}=require('../dist/sheets/release-b-queue.js');
+ h.sqlite.exec("INSERT INTO stable_recovery_epochs VALUES('normal_pilot296_legacy','book','ARMED','EXPENSE','legacy-expense',1,'now','now')");
+ assert.deepEqual(await readReleaseBTargets(h.DB,['legacy-expense']),new Set());
 });
 
 test('release B Workerd fence wins a reservation race after a negative DLQ classification', async t => {
@@ -5087,7 +5075,7 @@ test('release B Workerd rejects stale ordinary, parked and DLQ writes without op
  let scopeReads=0;
  const wrapped=new Proxy(db,{get(target,name){
   if(name==='prepare')return query=>{
-   if(query.includes('AS receipts'))scopeReads++;
+   if(query.includes('AS release_b_scope_ready'))scopeReads++;
    return target.prepare(query);
   };
   const member=target[name];

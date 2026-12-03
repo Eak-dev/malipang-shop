@@ -25,42 +25,32 @@ export const isReleaseBEpoch = (epochId: string): boolean => epochId.startsWith(
 export const isReleaseBSource = (job: SheetsSyncJob): boolean =>
   job.entityType === 'EXPENSE' && job.entityVersion === 1;
 
-/** Classify from durable records, independent of the delivery trace and Worker
- * settings. A receipt or its scoped epoch suffices to exclude a job from
- * ordinary handling. The epoch also covers a missing receipt table. */
-export async function readReleaseBTargets(db: D1Database, keys: readonly string[], requireScopedSchema = false): Promise<Set<string>> {
-  if (keys.length === 0) return new Set();
-  const schema = await db.prepare(`SELECT
-    EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='serial_pilot_release_b_reservations') AS receipts,
-    EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='stable_recovery_epochs') AS epochs,
-    EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='serial_pilot_release_b_writer_grants') AS grants`)
-    .first<{receipts: number; epochs: number; grants: number}>();
-  if (!schema || ![schema.receipts, schema.epochs, schema.grants].every(value => value === 0 || value === 1) ||
-    (!schema.epochs && (schema.receipts || schema.grants)) ||
-    (requireScopedSchema && (!schema.epochs || (!schema.receipts && !schema.grants)))) throw Error('RELEASE_B_QUEUE_SCHEMA_UNVERIFIED');
-  if (!schema.epochs) return new Set();
-
-  // A surviving grant can still identify an affected job if the receipt
-  // table is missing. It grants nothing in this broken schema.
-  const identityTable = schema.receipts ? 'serial_pilot_release_b_reservations' :
-    schema.grants ? 'serial_pilot_release_b_writer_grants' : null;
-  const args = JSON.stringify(keys);
-  const result = await db.prepare(`SELECT target_key AS entity_key FROM stable_recovery_epochs
-    WHERE target_type='EXPENSE' AND target_version=1 AND epoch_id GLOB ?
-      AND target_key IN (SELECT value FROM json_each(?))
-    ${identityTable ? `UNION SELECT expense_id FROM ${identityTable}
-      WHERE source_version=1 AND expense_id IN (SELECT value FROM json_each(?))` : ''}`)
-    .bind(releaseBEpochPrefix + '*', args, ...(identityTable ? [args] : []))
-    .all<{entity_key: string}>();
+/** Read the exact scope and its schema proof in one opt-in D1 snapshot.
+ * An epoch or receipt excludes work regardless of delivery trace. Missing
+ * or inconsistent scoped storage must retry, never look like an empty set. */
+export async function readReleaseBTargets(db: D1Database, keys: readonly string[]): Promise<Set<string>> {
+  if (!keys.length) return new Set();
+  const result = await db.prepare(`WITH requested AS (SELECT value FROM json_each(?))
+    SELECT NULL AS entity_key, (${releaseBQueueIntegrity}) AS release_b_scope_ready
+    UNION ALL SELECT target_key,0 FROM stable_recovery_epochs
+      WHERE target_type='EXPENSE' AND target_version=1 AND epoch_id GLOB ?
+        AND target_key IN (SELECT value FROM requested)
+    UNION ALL SELECT expense_id,0 FROM serial_pilot_release_b_reservations
+      WHERE source_version=1 AND expense_id IN (SELECT value FROM requested)`)
+    .bind(JSON.stringify(keys), releaseBEpochPrefix + '*')
+    .all<{entity_key: string | null; release_b_scope_ready: number}>();
   if (result.success !== true || !Array.isArray(result.results) ||
-    result.results.some(row => !keys.includes(row.entity_key))) throw Error('RELEASE_B_QUEUE_TARGET_UNVERIFIED');
-  return new Set(result.results.map(row => row.entity_key));
+    result.results.filter(row => row.entity_key === null && row.release_b_scope_ready === 1).length !== 1 ||
+    result.results.some(row => row.entity_key !== null && !keys.includes(row.entity_key))) {
+    throw Error('RELEASE_B_QUEUE_TARGET_UNVERIFIED');
+  }
+  return new Set(result.results.flatMap(row => row.entity_key === null ? [] : [row.entity_key]));
 }
 
 export async function releaseBDeliveryRequiresRetry(env: Env, job: SheetsSyncJob): Promise<boolean> {
   if (!releaseBQueueChecksEnabled(env) || !isReleaseBSource(job)) return false;
   try {
-    return (await readReleaseBTargets(env.DB, [job.entityKey], true)).has(job.entityKey);
+    return (await readReleaseBTargets(env.DB, [job.entityKey])).has(job.entityKey);
   } catch {
     return true;
   }

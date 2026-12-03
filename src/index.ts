@@ -69,7 +69,7 @@ export default{
     // for retry too. A later slice must handle the typed state explicitly.
     const releaseBKeys = releaseBQueueChecksEnabled(env) ? scopedExpenseKeys(batch.messages) : [];
     if (releaseBKeys.length) {
-      const held = await readReleaseBTargets(env.DB, releaseBKeys, true).catch(() => new Set(releaseBKeys));
+      const held = await readReleaseBTargets(env.DB, releaseBKeys).catch(() => new Set(releaseBKeys));
       if (held.size) {
         const remaining = batch.messages.filter(message => {
           const job = message.body;
@@ -161,17 +161,17 @@ export default{
     }
     // A paced workbook-only batch also has one writer. Account conservatively
     // for pre-wrap D1 calls (recovery target, fairness CAS, parked batch,
-    // and two scoped B reads for expense hints). All other messages are
+    // and one scoped B read for expense hints). All other messages are
     // already persisted and only ack or retry. Never grant this evidence to
     // a LINE batch, invalid pacing, a failed park, unknown job, or an HR writer.
     const selected=chosenSheet?.body as WorkbookQueueJob|undefined;
     if(!bindingBudget&&env.CONTINUOUS_PUBLICATION_ENABLED==='true'&&batch.queue==='malipang-jobs'&&stablePacingValid(env)&&!includesLine&&!parkedBatchFailed&&selected?.kind==='SHEETS_SYNC'&&selected.entityType==='EXPENSE'&&batch.messages.every(m=>isWorkbookQueueJob(m.body as WorkbookQueueJob))&&parked.every(m=>parkedReady.get(m)===true)){
-      bindingBudget=new InvocationBindingBudget({d1:850,queue:8});for(let i=0;i<(releaseBKeys.length?5:3);i++)bindingBudget.consume('d1');const scope=bindingBudget.invocationScope();
+      bindingBudget=new InvocationBindingBudget({d1:850,queue:8});for(let i=0;i<(releaseBKeys.length?4:3);i++)bindingBudget.consume('d1');const scope=bindingBudget.invocationScope();
       env={...env,DB:bindingBudget.wrapD1(env.DB,scope),JOB_QUEUE:bindingBudget.wrapQueue(env.JOB_QUEUE,scope),...(env.NOTICE_QUEUE?{NOTICE_QUEUE:bindingBudget.wrapQueue(env.NOTICE_QUEUE,scope)}:{})};
     }
     try{
     const parkedKeys=releaseBQueueChecksEnabled(env)&&!parkedBatchFailed?scopedExpenseKeys(parked):[];
-    const lateScoped=await readReleaseBTargets(env.DB,parkedKeys,true).catch(()=>new Set(parkedKeys));
+    const lateScoped=await readReleaseBTargets(env.DB,parkedKeys).catch(()=>new Set(parkedKeys));
     await Promise.all(batch.messages.map(async message=>{const job=message.body as QueueJob|StaffConfigSyncJob,attempt=queueMessageAttempt(message),invocationBudget=job.kind==='SHEETS_SYNC'&&job.entityType==='EXPENSE'&&env.CONTINUOUS_PUBLICATION_ENABLED==='true'?new ReviewRequestBudget(48,'invocation',bindingBudget):undefined;
       // If parked outbox persistence failed, do not spend an expense writer's
       // budget alongside individual HR fallback checks in this invocation.

@@ -223,7 +223,7 @@ export async function recoverPendingSheetJobs(env:Env,staleAfterSeconds=300,incl
   const rows=await env.DB.prepare(`SELECT s.entity_type,s.entity_key,s.entity_version,s.trace_id,s.status,s.updated_at,s.next_attempt_at,s.lease_until,EXISTS(SELECT 1 FROM failed_jobs f WHERE f.queue_name='malipang-jobs' AND f.job_key=s.entity_type || ':' || s.entity_key || ':' || s.entity_version AND f.status='OPEN' AND f.error='DEAD_LETTER_MAX_RETRIES') AS terminal_dlq_open FROM sync_jobs s WHERE s.status IN ('PENDING','FAILED','PROCESSING') AND (?=1 OR NOT EXISTS(SELECT 1 FROM failed_jobs f WHERE f.queue_name='malipang-jobs' AND f.job_key=s.entity_type || ':' || s.entity_key || ':' || s.entity_version AND f.status='OPEN' AND f.error='DEAD_LETTER_MAX_RETRIES')) ORDER BY s.updated_at LIMIT 200`).bind(terminalDlqAllowed).all<RecoverableSheetJobRow>();
   const candidates=(rows.results||[]).filter(row=>(terminalDlqAllowed===1||Number(row.terminal_dlq_open||0)!==1)&&isRecoverableSheetJob(row,now,stale));
   const scopedKeys=releaseBQueueChecksEnabled(env)?candidates.filter(row=>row.entity_type==='EXPENSE'&&Number(row.entity_version)===1).map(row=>String(row.entity_key)):[];
-  const scoped=await readReleaseBTargets(env.DB,scopedKeys,true).catch(()=>new Set(scopedKeys));
+  const scoped=await readReleaseBTargets(env.DB,scopedKeys).catch(()=>new Set(scopedKeys));
   const recoverable=candidates.filter(row=>row.entity_type!=='EXPENSE'||Number(row.entity_version)!==1||!scoped.has(String(row.entity_key)));
   if(stable){
     for(const row of recoverable.filter(r=>r.status==='FAILED'||r.status==='PROCESSING')){

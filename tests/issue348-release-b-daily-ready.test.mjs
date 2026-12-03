@@ -1884,7 +1884,7 @@ test('release B DETAIL history checks the stored plan against its digest',async 
   assert.equal(h.reads(),reads);
 });
 
-async function setupDetailPause(t,{workerd=false,mode='ACK',corruptPlan=false}={}) {
+async function setupDetailPause(t,{workerd=false,mode='ACK'}={}) {
   const h=await setupDetailAdmission(t,{workerd,detailItems:threeDetailItems});
   if(workerd) {
     const due=Date.parse(h.before[2].admitted_at)+75100;
@@ -1892,12 +1892,6 @@ async function setupDetailPause(t,{workerd=false,mode='ACK',corruptPlan=false}={
   }
   const admitted=await h.admit();
   assert.equal(admitted.outcome,'ADMITTED');
-  if(corruptPlan){
-    const {sql}=h.sql.prepare("SELECT sql FROM sqlite_schema WHERE name='serial_pilot_release_b_detail_admission_no_update'").get();
-    h.sql.exec('DROP TRIGGER serial_pilot_release_b_detail_admission_no_update');
-    h.sql.prepare('UPDATE serial_pilot_release_b_detail_admissions SET plan_digest=?').run('d'.repeat(64));
-    h.sql.exec(sql);
-  }
   const row=await h.read('SELECT * FROM serial_pilot_release_b_detail_admissions');
   const prior=await h.read(`SELECT a.ready_status,a.ready_stamp FROM serial_pilot_release_b_raw_ready_results r
     JOIN serial_pilot_release_b_raw_ready_attempts a USING(round_id)`);
@@ -2037,8 +2031,11 @@ test('release B DETAIL PAUSE denies changed authority immediately before or afte
 });
 
 test('release B DETAIL PAUSE recomputes the ordered plan digest before any sheet read',async t=>{
-  const h=await setupDetailPause(t,{corruptPlan:true});
+  const h=await setupDetailPause(t);
+  const plan=require('../dist/sheets/release-b-detail-admission.js');
+  const computed=t.mock.method(plan,'releaseBDetailPlanDigest',async()=> 'd'.repeat(64));
   assert.deepEqual(await h.run('DISPATCH'),{outcome:'RECONCILE'});
+  assert.equal(computed.mock.callCount(),1);
   assert.equal(h.reads(),0);
   assert.equal(h.posts(),0);
   assert.equal(await h.read('SELECT * FROM serial_pilot_release_b_detail_pause_attempts'),null);

@@ -1,7 +1,9 @@
 import { isPilotJobId, pilotUuid } from '../admin/serial-pilot-identity';
 import { sha256Hex } from '../shared/ids';
 import type { Env, SheetsSyncJob } from '../types';
-import { resolveCarrierLedgerTarget } from './atomic-expense-ledger-writer';
+import { authenticateCarrierLedgerSnapshot } from './atomic-expense-ledger-auth';
+import { decodeLedgerCarrier } from './atomic-expense-ledger-template';
+import { indexCarrierLedgerSnapshot, resolveCarrierLedgerTarget } from './atomic-expense-ledger-writer';
 import { assertContinuousDailyActivated } from './continuous-daily-route';
 import { createGoogleOAuthLease } from './google-auth';
 import { InvocationBindingBudget } from './invocation-binding-budget';
@@ -99,7 +101,7 @@ export async function loadReleaseCRawProofPause(db:D1Database,book:string,p:Scop
 /** Prove the same C DAILY and RAW request against one late grouped read under the caller's physical notice authority. */
 export async function proveReleaseCRawPhysical(sheets:Env,job:SheetsSyncJob,p:Scope,parent:ReleaseCRawPauseEvidence,
   source:Parameters<typeof proveReleaseCDailyPhysical>[3],target:Parameters<typeof proveReleaseCDailyPhysical>[4],
-  provider:Parameters<typeof proveReleaseCDailyPhysical>[5],notice:{status:string;stamp:string}) {
+  provider:Parameters<typeof proveReleaseCDailyPhysical>[5],notice:{status:string;stamp:string},detailItemIds?:readonly string[]) {
   const {GOOGLE_SPREADSHEET_ID:book}=sheets,{stable}=provider;
   const scope={...p,expense_id:p.c_expense_id,source_revision:p.c_source_revision,source_digest:p.c_source_digest,pause_stamp:p.raw_pause_stamp};
   const plan=releaseRawLedgerPostimagePlan(scope,source);
@@ -107,18 +109,33 @@ export async function proveReleaseCRawPhysical(sheets:Env,job:SheetsSyncJob,p:Sc
   const captured:{snapshot?:PublicationBatchSnapshot}={};
   let observedRaw:string|undefined;
   const record=planStableExpenseProjections(source).record;
+  const candidateItems=detailItemIds&&new Set(detailItemIds);
   const image=await proveReleaseCDailyPhysical(sheets,job,parent,source,target,provider,
     {...notice,verifyNoticeBeforeFinalPostimage:true,retainRawSnapshot:snapshot=>{captured.snapshot=snapshot;},
       verifyRawPostimage:{
+        ...(candidateItems?{captureDetailLedger:true as const}:{}),
         report:{expenseId:job.entityKey,transactionDate:record.transactionDate,amountSatang:Number(source.expense.amount_satang),
-          wallet:record.sourceWallet,category:record.category,canonicalRawDescription:record.description.trim(),itemIds:[]},
+          wallet:record.sourceWallet,category:record.category,canonicalRawDescription:record.description.trim(),itemIds:[],
+          ...(detailItemIds?{absentItemIds:[...detailItemIds]}:{})},
         verifySnapshot:snapshot=>{
           const index=snapshot.specs.findIndex(spec=>spec.sheetId===p.raw_sheet_id),spec=snapshot.specs[index];
           const view=snapshot.specs.findIndex(spec=>spec.sheetName==='V52_EXPENSE_RAW_ALL');
           if(spec?.rows!==plan.rowCount||spec.columns!==26||view<0||
             snapshot.formula[index]?.[plan.coordinates.row-1]?.[25]!==plan.payload||
             snapshot.effective[index]?.[plan.coordinates.row-1]?.[25]!==plan.payload)return false;
-          const observed=JSON.stringify([snapshot.formula[index],snapshot.effective[index],snapshot.formula[view],snapshot.effective[view]]);
+          const readings=[snapshot.formula[index],snapshot.effective[index],snapshot.formula[view],snapshot.effective[view]];
+          if(candidateItems){
+            const detail=snapshot.specs.findIndex(tab=>tab.sheetId===p.detail_sheet_id),grid=snapshot.specs[detail];
+            if(!grid)return false;
+            const formula=snapshot.formula[detail]!,effective=snapshot.effective[detail]!;
+            indexCarrierLedgerSnapshot({formula,effective},grid.rows,grid.columns,'DETAIL');
+            if(formula.slice(1).some(row=>{
+              const carrier=decodeLedgerCarrier(row[25]);
+              return !!carrier&&(carrier.expenseId===job.entityKey||candidateItems.has(carrier.itemId));
+            }))return false;
+            readings.push(formula,effective);
+          }
+          const observed=JSON.stringify(readings);
           if(observedRaw===undefined)observedRaw=observed;
           return observed===observedRaw;
         },
@@ -128,7 +145,13 @@ export async function proveReleaseCRawPhysical(sheets:Env,job:SheetsSyncJob,p:Sc
   const index=snapshot.specs.findIndex(spec=>spec.sheetId===p.raw_sheet_id);
   const preimage=await verifyRawLedgerPostimage(sheets,scope,p.raw_operation_token,
     {formula:snapshot.formula[index]!,effective:snapshot.effective[index]!},plan);
-  return preimage&&stable()?preimage:null;
+  if(!preimage||!stable())return null;
+  if(candidateItems){
+    const index=snapshot.specs.findIndex(tab=>tab.sheetId===p.detail_sheet_id);
+    await authenticateCarrierLedgerSnapshot(sheets,{formula:snapshot.formula[index]!,effective:snapshot.effective[index]!},
+      snapshot.specs[index]!.rows,'DETAIL',p.detail_sheet_name,p.detail_sheet_id);
+  }
+  return stable()?preimage:null;
 }
 
 function receipt(p:ReleaseCRawProofEvidence) {

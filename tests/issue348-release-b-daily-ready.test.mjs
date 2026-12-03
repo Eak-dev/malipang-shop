@@ -25,11 +25,12 @@ const reportViews=[
 ];
 
 const fullDailyCarrierFixtures=new WeakSet();
+const successorDetailFixtures=new WeakMap();
 
 async function setup(t,mode='ack',workerd=false,reports,detailItems) {
   const before=[[],[],Array(7).fill(null).concat('เงินโอน')];
   const h=releaseBFixture(t,{canonicalLegacy:true,reports,views:reportViews,detailItems,successor:true,
-    originDailyBefore:fullDailyCarrierFixtures.has(t)?before:undefined});
+    originDailyBefore:fullDailyCarrierFixtures.has(t)?before:undefined,successorDetailItems:successorDetailFixtures.get(t)});
   const beforeFormula=h.originDaily?[...before,[],h.originDaily.formula]:before;
   const beforeEffective=h.originDaily?[...before,[],h.originDaily.effective]:before;
   const sql=h.sqlite;
@@ -3439,6 +3440,7 @@ async function setupFinalProof(t,{workerd=false,detail,pausedFinal}={}) {
     driftCarrierOnFinalCNotice:()=>{noticeCarrierDrift=2;onFinalNotice=()=>{h.daily.formula[cDailyFormat.row-1][24]=null;};},
     atFinalCNotice:action=>{noticeCarrierDrift=2;onFinalNotice=action;},
     expenseClean:clean,
+    detailGrid,
     addReportedCRaw:()=>{
       const rawIds=matrix['V52_EXPENSE_RAW_ALL'].effective;
       rawIds.push(['exp_c']);
@@ -5317,5 +5319,187 @@ test('release C RAW READY consumes the original spend without posting after late
   assert.equal(await h.read('SELECT round_id FROM serial_pilot_release_c_raw_ready_results'),null);
   assert.deepEqual(await h.state(),h.beforeReady);
   assert.deepEqual(await h.run('DISPATCH'),{outcome:'RECONCILE'});
+  assert.equal(h.posts(),posts);
+});
+
+test('release C DETAIL admission installs an independently checked release schema',t=>{
+  const h=releaseBFixture(t);
+  assert.equal(h.sqlite.prepare('SELECT verified FROM serial_pilot_release_c_detail_admission_integrity').get()?.verified,1);
+  assert.equal(h.sqlite.prepare('SELECT count(*) AS count FROM serial_pilot_release_c_detail_plans').get().count,0);
+});
+
+const successorDetailItems=[['item_c_a','2025-01-02'],['item_c_z','2025-01-01'],['item_c_b','2025-01-02']];
+const orderedSuccessorDetailIds=['item_c_z','item_c_a','item_c_b'];
+
+async function setupCDetailAdmission(t,{detail,workerd=false,append=false,items=[]}={}){
+  const {admitReleaseCDetail,readReleaseCDetailAdmission,releaseCDetailAdmissionReaderDigest}=require('../dist/sheets/release-c-detail-admission.js');
+  const {InvocationBindingBudget}=require('../dist/sheets/invocation-binding-budget.js');
+  successorDetailFixtures.set(t,items);
+  const h=await setupCRawReady(t,{detail,workerd,append});
+  const posts=h.posts();
+  assert.deepEqual(await h.run('DISPATCH'),{outcome:'RECONCILE'});
+  assert.equal(h.posts(),posts+1);
+  await h.chooseObserver();
+  await assertCRawReady(h,await h.run('OBSERVE'));
+  await h.revokeReady(h.readerGrant);
+  const prior=await h.read('SELECT * FROM serial_pilot_release_c_raw_ready_cursor');
+  const before=await h.state(),previousPacing=await h.pacing();
+  const version='9ab11c33-2222-4222-8222-222222222222',grant='ba'.repeat(32),fence='de'.repeat(32);
+  const now="strftime('%Y-%m-%dT%H:%M:%fZ','now')";
+  const moment=await h.read(`SELECT ${now} AS now`),remaining=previousPacing.last_admission_ms+75050-Date.parse(moment.now);
+  if(workerd){
+    if(items.length&&remaining>0)await new Promise(resolve=>setTimeout(resolve,remaining));
+  }else if(items.length&&remaining>0){
+    const clock=new DatabaseSync(':memory:'),at=new Date(Date.parse(moment.now)+remaining).toISOString();
+    t.after(()=>clock.close());
+    h.sql.function('strftime',{varargs:true},(...args)=>clock.prepare(
+      `SELECT strftime(${args.map(()=>'?').join(',')}) AS value`).get(...args.map(value=>value==='now'?at:value)).value);
+  }
+  h.env.CF_VERSION_METADATA={id:version};
+  h.env.ISSUE348_ROUND_C_DETAIL_ADMISSION_ENABLED='true';
+  const issue=async(grantDigest=grant,workerVersion=version)=>h.db.prepare(`INSERT INTO serial_pilot_release_c_detail_admission_grants
+    (grant_digest,round_id,c_job_id,ready_digest,raw_operation_token,raw_lease_token,worker_version,reader_digest,external_fence_digest,approved_at,expires_at)
+    VALUES(?,?,?,?,?,?,?,?,?,${now},strftime('%Y-%m-%dT%H:%M:%fZ','now','+3 minutes'))`)
+    .bind(grantDigest,round,successorJobId,prior.raw_ready_digest,prior.raw_operation_token,prior.raw_lease_token,
+      workerVersion,await releaseCDetailAdmissionReaderDigest(email),fence).run();
+  await issue();
+  const cJob={kind:'SHEETS_SYNC',entityType:'EXPENSE',entityKey:'exp_c',entityVersion:1,traceId:'trace-c'};
+  const selection={roundId:round,cJobId:successorJobId,readyDigest:prior.raw_ready_digest,rawOperationToken:prior.raw_operation_token,
+    rawLeaseToken:prior.raw_lease_token,grantDigest:grant,externalFenceDigest:fence};
+  const run=(env=h.env)=>admitReleaseCDetail(env,cJob,selection);
+  const metered=async()=>{
+    const budget=new InvocationBindingBudget({d1:50,queue:1});
+    const result=await run({...h.env,DB:budget.wrapD1(h.env.DB)});
+    return {result,budget:budget.snapshot()};
+  };
+  const revokeDetail=()=>h.db.prepare(`UPDATE serial_pilot_release_c_detail_admission_grants SET revoked_at=${now} WHERE grant_digest=?`).bind(grant).run();
+  return {...h,run,metered,issue,prior,before,previousPacing,grant,revokeDetail,readRawReady:h.history,
+    history:()=>readReleaseCDetailAdmission(h.env,selection,h.env.CF_VERSION_METADATA.id)};
+}
+
+function interceptCDetailAdmission(db,hook){
+  return {
+    prepare(sql){
+      const statement=db.prepare(sql);
+      if(!sql.startsWith('INSERT INTO serial_pilot_release_c_detail_plans'))return statement;
+      return {bind(...args){
+        const target=statement.bind(...args);
+        return {first:(...fields)=>hook(()=>target.first(...fields))};
+      }};
+    },
+    batch:statements=>db.batch(statements),
+  };
+}
+
+async function assertCDetailAdmission(h,result,ordered){
+  const t=await h.read('SELECT * FROM serial_pilot_release_c_detail_transition');
+  assert.ok(t);
+  assert.equal(result.receiptDigest,t.receipt_digest);
+  assert.equal(result.planDigest,t.plan_digest);
+  assert.equal(result.itemCount,ordered.length);
+  assert.deepEqual(JSON.parse(t.plan_json),ordered);
+  assert.equal(t.raw_operation_token,h.prior.raw_operation_token);
+  assert.equal(t.raw_lease_token,h.prior.raw_lease_token);
+  assert.equal(t.c_epoch_id,h.prior.c_epoch_id);
+  assert.equal(t.ready_digest,h.prior.raw_ready_digest);
+  if(!ordered.length){
+    assert.equal(result.outcome,'C_FINAL_CURSOR_RECORDED');
+    assert.equal(result.nextStage,'FINAL');
+    assert.equal(t.operation_token,null);
+    assert.equal(t.lease_token,null);
+    assert.deepEqual(await h.state(),h.before);
+    assert.deepEqual(await h.pacing(),h.previousPacing);
+    assert.ok(await h.read('SELECT round_id FROM serial_pilot_release_c_empty_detail_final_cursors'));
+  }else{
+    assert.equal(result.outcome,'C_DETAIL_ADMITTED');
+    assert.equal(result.itemId,ordered[0]);
+    assert.equal(t.stage_index,1);
+    assert.equal(t.operation_token,result.operationToken);
+    assert.equal(t.lease_token,result.leaseToken);
+    const [jobState,claimState]=await h.state();
+    assert.equal(jobState.attempt_count,3);
+    assert.equal(jobState.lease_token,t.lease_token);
+    assert.equal(claimState.operation_token,t.operation_token);
+    assert.equal(claimState.notice_stamp,null);
+    assert.equal(claimState.notice_identity,null);
+    assert.equal((await h.read('SELECT state FROM stable_recovery_operations WHERE operation_token=?',t.raw_operation_token)).state,'VERIFIED');
+    assert.equal((await h.read('SELECT state FROM stable_recovery_operations WHERE operation_token=?',t.operation_token)).state,'ADMITTED');
+    assert.equal((await h.pacing()).total_admissions,h.previousPacing.total_admissions+1);
+    assert.ok(await h.read('SELECT round_id FROM serial_pilot_release_c_detail_initial'));
+    for(let i=0;i<ordered.length;i++){
+      const item=await h.read('SELECT stage_index,item_id FROM serial_pilot_release_c_detail_order WHERE stage_index=?',i+1);
+      assert.equal(item.stage_index,i+1);
+      assert.equal(item.item_id,ordered[i]);
+    }
+  }
+  assert.equal((await h.read('SELECT state FROM stable_recovery_epochs WHERE epoch_id=?',t.c_epoch_id)).state,'ARMED');
+  assert.equal(await h.read("SELECT entity_id FROM stable_projection_writes WHERE entity_id='exp_c' AND projection='DETAIL'"),null);
+  assert.equal(h.queue.length,0);
+}
+
+test('release C DETAIL admission records an empty FINAL cursor with the original RAW hold',async t=>{
+  const h=await setupCDetailAdmission(t),posts=h.posts();
+  const {result,budget}=await h.metered();
+  await assertCDetailAdmission(h,result,[]);
+  assert.equal(h.posts(),posts);
+  t.diagnostic('C empty DETAIL D1='+budget.used.d1);
+});
+
+test('release C DETAIL admission seals canonical order and recovers only one winning lease',async t=>{
+  const h=await setupCDetailAdmission(t,{items:successorDetailItems}),posts=h.posts();
+  await assert.rejects(h.issue('a8'.repeat(32),h.replacement),/C DETAIL grant unverified/);
+  await assert.rejects(h.db.prepare(`INSERT INTO serial_pilot_release_c_detail_plans
+    (round_id,grant_digest,ready_digest,admission_token,plan_json,plan_digest,receipt_digest,operation_token,lease_token,
+      pacing_limit,pacing_total_admissions,admitted_at,lease_until)
+    VALUES(?,?,?,?,?,?,?,?,?,?,?,strftime('%Y-%m-%dT%H:%M:%fZ','now'),strftime('%Y-%m-%dT%H:%M:%fZ','now','+15 minutes'))`)
+    .bind(round,h.grant,h.prior.raw_ready_digest,crypto.randomUUID(),JSON.stringify([...orderedSuccessorDetailIds].reverse()),
+      '9e'.repeat(32),'9f'.repeat(32),crypto.randomUUID(),crypto.randomUUID(),55,h.previousPacing.total_admissions+1).run(),
+  /C DETAIL admission unverified/);
+  let applied=0;
+  h.env.DB=interceptCDetailAdmission(h.db,async apply=>{
+    if(await apply())applied++;
+    throw Error('synthetic committed first DETAIL reply lost');
+  });
+  const [a,b]=await Promise.all([h.metered(),h.metered()]);
+  const won=[a,b].filter(entry=>entry.result.outcome==='C_DETAIL_ADMITTED');
+  assert.equal(won.length,1);
+  assert.equal(applied,1);
+  const {result,budget}=won[0];
+  await assertCDetailAdmission(h,result,orderedSuccessorDetailIds);
+  await h.revokeDetail();
+  h.env.CF_VERSION_METADATA={id:h.replacement};
+  h.env.ISSUE348_ROUND_READ_ENABLED='true';
+  const reads=h.reads();
+  const history=await h.history();
+  assert.equal(history.receiptDigest,result.receiptDigest);
+  assert.equal(history.outcome,'C_DETAIL_ADMISSION_HISTORY');
+  assert.equal(history.operationToken,undefined);
+  assert.equal((await h.readRawReady()).readyDigest,h.prior.raw_ready_digest);
+  assert.equal(h.reads(),reads);
+  assert.equal(h.posts(),posts);
+  t.diagnostic('C nonempty DETAIL D1='+budget.used.d1);
+});
+
+test('release C DETAIL admission keeps the RAW hold on late READY, report, or source changes',async t=>{
+  const h=await setupCDetailAdmission(t,{items:successorDetailItems}),posts=h.posts(),report=h.expenseClean.find(row=>row[1]==='exp_c');
+  const amount=report[3];
+  h.atFinalCNotice(()=>{report[3]=0;});
+  assert.deepEqual(await h.run(),{outcome:'UNVERIFIED'});
+  assert.equal(report[3],0);
+  report[3]=amount;
+  h.atFinalCNotice(()=>h.changeNoticeStamp('2025-01-01 01:00:00'));
+  assert.deepEqual(await h.run(),{outcome:'UNVERIFIED'});
+  h.changeNoticeStamp(h.prior.raw_ready_stamp);
+  let reached=false;
+  h.env.DB=interceptCDetailAdmission(h.db,async apply=>{
+    reached=true;
+    await h.db.prepare("UPDATE expense_document_items SET description='updated after read' WHERE item_id='item_c_z'").run();
+    return apply();
+  });
+  assert.deepEqual(await h.run(),{outcome:'UNVERIFIED'});
+  assert.equal(reached,true);
+  assert.equal(await h.read('SELECT round_id FROM serial_pilot_release_c_detail_plans'),null);
+  assert.deepEqual(await h.state(),h.before);
+  assert.deepEqual(await h.pacing(),h.previousPacing);
   assert.equal(h.posts(),posts);
 });

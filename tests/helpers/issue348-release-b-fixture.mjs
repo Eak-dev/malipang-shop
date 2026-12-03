@@ -24,7 +24,7 @@ const fence = 'e'.repeat(64);
 const source = 'f'.repeat(64);
 const job = { kind:'SHEETS_SYNC', entityType:'EXPENSE', entityKey:'exp_b', entityVersion:1, traceId:'trace-b' };
 
-export function releaseBFixture(t,{canonicalLegacy=false,reports,views,detailItems=[],successor=false,originDailyBefore}={}) {
+export function releaseBFixture(t,{canonicalLegacy=false,reports,views,detailItems=[],successor=false,successorDetailItems=[],originDailyBefore}={}) {
   const legacy=canonicalLegacy ? 'รายวัน' : 'old';
   const h = expenseSqlite({ draft:false });
   t.after(() => h.close());
@@ -121,6 +121,15 @@ export function releaseBFixture(t,{canonicalLegacy=false,reports,views,detailIte
       VALUES('exp_c','msg-c','synthetic','C',200,'transfer','SHOP_BANK','ingredients',date('now','+7 hours'),'CONFIRMED','now',1)`);
     sql.prepare("INSERT INTO sync_jobs(job_id,entity_type,entity_key,entity_version,trace_id,status,updated_at) VALUES(?,'EXPENSE','exp_c',1,'trace-c','PENDING','now')")
       .run(successorJobId);
+    if(successorDetailItems.length){
+      sql.exec(`INSERT INTO expense_documents(document_id,message_id,line_user_id,document_type,status,created_at,expense_id)
+          VALUES('doc_detail_c','detail-doc-c','synthetic','RECEIPT','CONFIRMED','now','exp_c');
+        INSERT INTO expense_document_links(link_id,expense_id,document_id,relation_type,match_method,created_at)
+          VALUES('link_detail_c','exp_c','doc_detail_c','PRIMARY_PURCHASE_DOCUMENT','MANUAL','now');`);
+      const insert=sql.prepare(`INSERT INTO expense_document_items(item_id,document_id,expense_id,description,line_total_satang,created_at,updated_at)
+        VALUES(?,'doc_detail_c','exp_c','synthetic C item',20,?,?)`);
+      for(const [id,created] of successorDetailItems) insert.run(id,created,created);
+    }
   }
   sql.prepare("INSERT INTO serial_pilot_rounds(round_id,selected_count,state,created_at) VALUES(?,?,'PREPARING','now')").run(round,successor?2:1);
   sql.prepare('INSERT INTO serial_pilot_round_items VALUES(?,0,?)').run(round,jobId);

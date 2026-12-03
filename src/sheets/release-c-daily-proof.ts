@@ -176,7 +176,7 @@ export async function proveReleaseCDailyPhysical(sheets:Env,job:SheetsSyncJob,p:
   target:{sheet:string;sheetId:number},authority:PhysicalAuthority,
   notice:{status:string;stamp:string;verifyNoticeBeforeFinalPostimage?:true;verifyRawAbsence?:true;
     retainRawSnapshot?:(snapshot:PublicationBatchSnapshot)=>void;
-    verifyRawPostimage?:{report:ReportExpectation;verifySnapshot:(snapshot:PublicationBatchSnapshot)=>boolean}}) {
+    verifyRawPostimage?:{report:ReportExpectation;verifySnapshot:(snapshot:PublicationBatchSnapshot)=>boolean;captureDetailLedger?:true}}) {
   const {budget,oauth,authorize,stable,readSource}=authority,book=sheets.GOOGLE_SPREADSHEET_ID;
   const policy={kind:'continuous-expense',budget,oauthLease:oauth,authorizeRead:authorize,authorizeOnceWithOAuthLease:true,exactRanges:true} as const;
   const tabPins=[[p.notice_sheet_id,p.notice_sheet_name],[p.daily_sheet_id,p.daily_sheet_name],
@@ -238,7 +238,8 @@ export async function proveReleaseCDailyPhysical(sheets:Env,job:SheetsSyncJob,p:
     verifyNotice,'either',()=>{},false,undefined,{legacySheetId:p.notice_sheet_id,verifyRequest,verifyMetadata,verifySnapshot,
       recheckPostimageAfterReports:true,...(notice.verifyNoticeBeforeFinalPostimage?{verifyNoticeBeforeFinalPostimage:true}:{}),
       ...(rawAbsence||rawReport?{
-        extraSnapshotSpecs:tabs=>tabs.filter(tab=>tab.sheetId===p.raw_sheet_id||captureCombinedRaw&&reportColumns.has(tab.title))
+        extraSnapshotSpecs:tabs=>tabs.filter(tab=>tab.sheetId===p.raw_sheet_id||
+          rawReport?.captureDetailLedger&&tab.sheetId===p.detail_sheet_id||captureCombinedRaw&&reportColumns.has(tab.title))
           .map(tab=>{
             const endColumn=reportColumns.get(tab.title);
             return {sheetId:tab.sheetId,sheetName:tab.title,rows:tab.rowCount,columns:tab.columnCount,

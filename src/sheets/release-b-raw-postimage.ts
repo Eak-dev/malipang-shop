@@ -48,6 +48,33 @@ function restoreOriginalGrid(after:Snapshot,scope:ReleaseBRawProviderScope) {
   return {formula,effective};
 }
 
+/** Reconstruct a canonical RAW request from the exact versioned expense. */
+export function releaseRawLedgerPostimagePlan(scope:ReleaseBRawProviderScope,source:StableExpenseSource) {
+  const coordinates:LedgerEvidenceCoordinates={sheetId:scope.raw_sheet_id,row:scope.ledger_target_row,
+    beforeRows:scope.ledger_before_rows,projection,kind:'CONFIRM',mode:scope.ledger_write_mode};
+  const rowCount=coordinates.beforeRows+(coordinates.mode==='APPEND'?1:0);
+  const carrier:CarrierLedgerRow={projection,expenseId:scope.expense_id,itemId:'',confirmedVersion:1,status:'CONFIRMED',
+    cancelVersion:null,cancelledAt:'',values:planStableExpenseProjections(source).raw,writeMarker:scope.ledger_marker};
+  const payload=encodeLedgerCarrier(carrier);
+  return {coordinates,rowCount,carrier,payload,body:originalRequest(scope,payload)};
+}
+
+/** Verify the exact full-grid transform and authenticate its one pending carrier. */
+export async function verifyRawLedgerPostimage(sheets:Env,scope:ReleaseBRawProviderScope,operationToken:string,after:Snapshot,
+  plan:ReturnType<typeof releaseRawLedgerPostimagePlan>) {
+  const {coordinates,rowCount,carrier,payload}=plan;
+  if (!await matchesCommittedLedgerMutation(after,coordinates,payload,scope.ledger_before_digest,scope.ledger_payload_digest)||
+      verifyCarrierLedgerSnapshot(after,rowCount,26,projection,carrier)!==coordinates.row) return null;
+  const postimage=after.formula[coordinates.row-1]!;
+  if (coordinates.mode==='APPEND'&&Object.entries(ledgerCarrierAppendFormulas(projection))
+      .some(([column,formula])=>postimage[Number(column)]!==formula)) return null;
+  const original=restoreOriginalGrid(after,scope);
+  if (await hash(['MP348_B_RAW_GRID_V1',scope.raw_sheet_id,coordinates.beforeRows,original.formula,original.effective])!==scope.grid_digest) return null;
+  await authenticateCarrierLedgerSnapshot(sheets,after,rowCount,projection,scope.raw_sheet_name,scope.raw_sheet_id,
+    {entityId:scope.expense_id,version:1,claim:operationToken,payload,kind:'CONFIRMED'});
+  return stableExpensePreimageDigest(postimage,26);
+}
+
 type Authority = {
   roundId:string; operationToken:string; requestDigest:string; notice:{status:string;stamp:string};
   budget:ReviewRequestBudget; oauthLease?:GoogleOAuthLease; stable:()=>boolean; allow:()=>Promise<boolean>;
@@ -62,14 +89,10 @@ export async function proveReleaseBRawProvider(sheets:Env,scope:ReleaseBRawProvi
   const {roundId,operationToken,requestDigest,notice,budget,oauthLease,stable,allow,readSource}=authority;
   const target=resolveCarrierLedgerTarget(sheets,projection);
   if (target.sheetId!==scope.raw_sheet_id||target.sheet!==scope.raw_sheet_name) return null;
-  const coordinates:LedgerEvidenceCoordinates={sheetId:scope.raw_sheet_id,row:scope.ledger_target_row,
-    beforeRows:scope.ledger_before_rows,projection,kind:'CONFIRM',mode:scope.ledger_write_mode};
-  const rowCount=coordinates.beforeRows+(coordinates.mode==='APPEND'?1:0);
   const source=await readSource();
   if (!source||source.digest!==scope.source_digest||source.revision!==scope.source_revision||!stable()) return null;
-  const carrier:CarrierLedgerRow={projection,expenseId:scope.expense_id,itemId:'',confirmedVersion:1,status:'CONFIRMED',
-    cancelVersion:null,cancelledAt:'',values:planStableExpenseProjections(source).raw,writeMarker:scope.ledger_marker};
-  const payload=encodeLedgerCarrier(carrier),body=originalRequest(scope,payload);
+  const plan=releaseRawLedgerPostimagePlan(scope,source);
+  const {coordinates,rowCount,body}=plan;
   if (body!==scope.request_body||await hash(['MP348_B_RAW_LEDGER_POST_V1',book,roundId,operationToken,body])!==requestDigest) return null;
 
   const oauth=oauthLease??await createGoogleOAuthLease(sheets,budget,60000);
@@ -103,19 +126,11 @@ export async function proveReleaseBRawProvider(sheets:Env,scope:ReleaseBRawProvi
   }
 
   const after=await snapshot();
-  if (!await matchesCommittedLedgerMutation(after,coordinates,payload,scope.ledger_before_digest,scope.ledger_payload_digest)||
-      verifyCarrierLedgerSnapshot(after,rowCount,26,projection,carrier)!==coordinates.row) return null;
-  const postimage=after.formula[coordinates.row-1]!;
-  if (coordinates.mode==='APPEND'&&Object.entries(ledgerCarrierAppendFormulas(projection))
-      .some(([column,formula])=>postimage[Number(column)]!==formula)) return null;
-  const original=restoreOriginalGrid(after,scope);
-  if (await hash(['MP348_B_RAW_GRID_V1',target.sheetId,coordinates.beforeRows,original.formula,original.effective])!==scope.grid_digest) return null;
-  await authenticateCarrierLedgerSnapshot(sheets,after,rowCount,projection,target.sheet,target.sheetId,
-    {entityId:scope.expense_id,version:1,claim:operationToken,payload,kind:'CONFIRMED'});
+  const preimage=await verifyRawLedgerPostimage(sheets,scope,operationToken,after,plan);
+  if (!preimage) return null;
   await verifyInstalledReportFormulas(sheets,properties,policy);
   const latest=await readSource();
   if (!latest||latest.revision!==source.revision||latest.digest!==source.digest||latest.fingerprint!==source.fingerprint||!stable()) return null;
-  const preimage=await stableExpensePreimageDigest(postimage,26);
   if (JSON.stringify(await snapshot())!==JSON.stringify(after)||!await noticeMatches()||!stable()) return null;
   oauth.tokenFor(sheets);
   return {preimage,sourceRevision:source.revision,sourceDigest:source.digest,oauth};

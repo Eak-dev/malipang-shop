@@ -7,7 +7,7 @@ import type { CarrierLedgerRow } from './atomic-expense-ledger-template';
 import { nextCarrierLedgerRow, resolveCarrierLedgerTarget } from './atomic-expense-ledger-writer';
 import { batchUpdateSpreadsheetWithReply, getSpreadsheetSheetProperties } from './client';
 import { assertContinuousDailyActivated } from './continuous-daily-route';
-import { planScopedLedgerConfirmation, type ScopedLedgerGrid } from './scoped-ledger-preparation';
+import { planScopedLedgerConfirmation, releaseBDetailLedgerRequestDigest, type ScopedLedgerGrid } from './scoped-ledger-preparation';
 import { verifyInstalledReportFormulas } from './continuous-report-health';
 import { batchGetExactSheetValues } from './exact-range-read';
 import { createGoogleOAuthLease } from './google-auth';
@@ -177,8 +177,8 @@ export async function dispatchReleaseBDetailLedger(env:DetailEnv,job:SheetsSyncJ
     if (!stable()||!budget.reserveMutation()) return unverified;
     try {
       const prepareToken=crypto.randomUUID();
-      const requestHash=(body:string)=>hash(['MP348_B_DETAIL_LEDGER_POST_V1',book,roundId,operation,lease,
-        planDigest,pauseDigest,scoped.stage_index,scoped.item_id,':batchUpdate',body]);
+      const requestHash=(body:string)=>releaseBDetailLedgerRequestDigest(book,roundId,operation,lease,
+        planDigest,pauseDigest,scoped.stage_index,scoped.item_id,body);
       const requestDigest=await requestHash(plan.requestBody);
       const applied=`AND EXISTS(SELECT 1 FROM serial_pilot_release_b_detail_ledger_retained d
         WHERE d.operation_token=p.operation_token AND d.grant_digest=p.grant_digest AND d.ledger_prepare_token=? AND d.ledger_request_digest=?

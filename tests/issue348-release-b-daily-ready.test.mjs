@@ -1245,7 +1245,6 @@ async function setupRawProof(t,{workerd=false,drift,append=false,expired=false,d
   assert.ok(carrier);
   ledgerCarrierDisplay(carrier).forEach((value,index)=>{h.effective[target][index]=value});
   if(drift==='append formula') Object.assign(h.formula[target],ledgerCarrierFormulas('EXPENSE_RAW',target+1));
-  h.sql.exec(readFileSync(new URL('../migrations/0085_issue348_release_b_raw_proof.sql',import.meta.url),'utf8'));
   const {observeReleaseBRawProof,releaseBRawProofReaderDigest}=require('../dist/sheets/release-b-raw-proof.js');
   const db=workerd?await workerdFixture(t,h.sql):h.db;
   h.env.DB=db;
@@ -1385,6 +1384,7 @@ test('release B RAW positive proof excludes overlapping authority and resolves t
   assert.equal(h.rawReads(),readCount);
   const result=await h.read('SELECT * FROM serial_pilot_release_b_raw_proofs');
   h.sql.exec(readFileSync(new URL('../migrations/0085_issue348_release_b_raw_proof.sql',import.meta.url),'utf8'));
+  h.sql.exec(readFileSync(new URL('../migrations/0090_issue348_release_b_detail_proof.sql',import.meta.url),'utf8'));
   assert.deepEqual(await h.read('SELECT * FROM serial_pilot_release_b_raw_proofs'),result);
   assert.deepEqual(h.sql.prepare('PRAGMA foreign_key_check').all(),[]);
 });
@@ -2280,4 +2280,164 @@ test('release B DETAIL ledger leaves the spent attempt inert after revoked autho
     assert.equal(h.reads(),reads);
     assert.deepEqual(await h.state(),h.before);
   });
+});
+
+async function setupDetailProof(t,{workerd=false,append=false,expired=false}={}) {
+  const h=await setupDetailLedger(t,{workerd,append,mode:'LOST'});
+  assert.deepEqual(await h.dispatch(),{outcome:'RECONCILE'});
+  assert.equal(h.posts(),1);
+  const spent=await h.read(`SELECT d.*,s.dispatch_token FROM serial_pilot_release_b_detail_ledger_retained d
+    JOIN serial_pilot_release_b_detail_ledger_spends s ON s.operation_token=d.operation_token
+      AND s.prepare_token=d.ledger_prepare_token AND s.request_digest=d.ledger_request_digest`);
+  assert.ok(spent.dispatch_token);
+  h.sql.exec(readFileSync(new URL('../migrations/0090_issue348_release_b_detail_proof.sql',import.meta.url),'utf8'));
+  const {observeReleaseBDetailProof,readReleaseBDetailProof,releaseBDetailProofReaderDigest}=
+    require('../dist/sheets/release-b-detail-proof.js');
+  const db=h.db,grantDigest='3'.repeat(64),externalFenceDigest='4'.repeat(64);
+  const worker='75555555-5555-4555-8555-555555555555';
+  if(expired) {
+    const clock=new DatabaseSync(':memory:');
+    const future=new Date(Date.now()+25*60*1000).toISOString();
+    t.after(()=>clock.close());
+    h.sql.function('strftime',{varargs:true},(...values)=>clock.prepare(
+      `SELECT strftime(${values.map(()=>'?').join(',')}) AS value`).get(...values.map(value=>value==='now'?future:value)).value);
+  }
+  await db.prepare("UPDATE serial_pilot_release_b_detail_ledger_grants SET revoked_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')").run();
+  h.env.CF_VERSION_METADATA={id:worker};
+  h.env.ISSUE348_ROUND_B_DETAIL_PROOF_ENABLED='true';
+  const grant=async (digest=grantDigest,version=worker)=>db.prepare(`INSERT INTO serial_pilot_release_b_detail_proof_grants
+    (grant_digest,operation_token,round_id,owner_grant_digest,stage_index,lease_token,plan_digest,pause_digest,
+     prepare_token,dispatch_token,request_digest,worker_version,reader_digest,external_fence_digest,approved_at,expires_at)
+    SELECT ?,d.operation_token,d.round_id,d.owner_grant_digest,d.stage_index,d.lease_token,d.plan_digest,d.pause_digest,
+      d.ledger_prepare_token,s.dispatch_token,d.ledger_request_digest,?,?,?,
+      strftime('%Y-%m-%dT%H:%M:%fZ','now'),strftime('%Y-%m-%dT%H:%M:%fZ','now','+5 minutes')
+    FROM serial_pilot_release_b_detail_ledger_retained d JOIN serial_pilot_release_b_detail_ledger_spends s USING(operation_token)`)
+    .bind(digest,version,await releaseBDetailProofReaderDigest(email),externalFenceDigest).run();
+  await grant();
+
+  const index=spent.ledger_target_row-1;
+  let providerReads=0,proofPosts=0,reportRead=false,drift;
+  const originalPayload=h.effective[index][25];
+  globalThis.fetch.mock.mockImplementation(async (input,init)=>{
+    const url=new URL(input),ranges=url.searchParams.getAll('ranges');
+    assert.equal(url.origin,'https://sheets.googleapis.com');
+    assert.equal(new Headers(init.headers).get('authorization'),'Bearer synthetic-token');
+    if(init.method==='POST'){proofPosts++;throw Error('DETAIL OBSERVE cannot POST')}
+    providerReads++;
+    if(url.pathname==='/v4/spreadsheets/book/values:batchGet'){
+      const report=ranges[0]==="'report'!A1:A1";
+      const formula=url.searchParams.get('valueRenderOption')==='FORMULA';
+      if(report){
+        reportRead=true;
+        if(drift==='source') await db.prepare('UPDATE stable_source_revision SET revision=revision+1 WHERE singleton=1').run();
+        if(drift==='grant') await db.prepare("UPDATE serial_pilot_release_b_detail_proof_grants SET revoked_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')").run();
+      } else {
+        assert.equal(ranges[0],`'${h.env.CONTINUOUS_DETAIL_SHEET}'!A1:Z${h.formula.length}`);
+        if(reportRead&&drift==='row') h.effective[index][25]='late synthetic edit';
+      }
+      const values=report?[['=SUM(1,2)']]:formula?h.formula:h.effective;
+      return Response.json({spreadsheetId:'book',valueRanges:ranges.map(range=>({range,majorDimension:'ROWS',values}))});
+    }
+    const tabs=[h.env.SHEET_EXPENSE_DAILY,h.env.CONTINUOUS_DAILY_SHEET,h.env.CONTINUOUS_RAW_SHEET,
+      h.env.CONTINUOUS_DETAIL_SHEET,'report'].map((title,i)=>({properties:{title,sheetId:i+1,
+      gridProperties:{rowCount:i===2?spent.raw_rows:i===3?h.formula.length:20,columnCount:i>=2?26:29,frozenRowCount:2}}}));
+    if(append) tabs.push(...['legacy_detail','V52_PURCHASE_DETAIL_ALL'].map((title,i)=>({properties:{title,sheetId:i+6,
+      gridProperties:{rowCount:20+10*i,columnCount:26,frozenRowCount:1}}})));
+    if(!ranges.length&&reportRead&&drift==='target'&&url.searchParams.get('fields')?.includes('namedRanges')) tabs[3].properties.title='late DETAIL rename';
+    const stamp=ranges.length&&reportRead&&drift==='pair'?spent.ready_stamp:spent.pause_stamp;
+    const sheet={...tabs[0],data:[paused,stamp].map((value,i)=>({startColumn:i+1,
+      rowData:[{values:[{userEnteredValue:{stringValue:value}}]}]}))};
+    return Response.json({spreadsheetId:'book',sheets:ranges.length?[sheet]:tabs,namedRanges:['MLP_DAILY_STATUS','MLP_DAILY_STATUS_TIME']
+      .map((name,i)=>({name,namedRangeId:['pause-status','pause-time'][i],
+        range:{sheetId:1,startRowIndex:0,endRowIndex:1,startColumnIndex:i+1,endColumnIndex:i+2}}))});
+  });
+  const selection={...h.selection,grantDigest,externalFenceDigest,prepareToken:spent.ledger_prepare_token,
+    dispatchToken:spent.dispatch_token,requestDigest:spent.ledger_request_digest};
+  return {...h,spent,selection,grant,providerReads:()=>providerReads,proofPosts:()=>proofPosts,reportsRead:()=>reportRead,
+    observe:(change)=>{
+      drift=change;
+      reportRead=false;
+      h.effective[index][25]=drift==='partial'?null:originalPayload;
+      return observeReleaseBDetailProof(h.env,job,selection);
+    },
+    evidence:(servedVersion,key=selection)=>readReleaseBDetailProof(h.env,key,servedVersion)};
+}
+
+test('release B DETAIL positive proof atomically verifies the original accepted item without advancing it',async t=>{
+  const h=await setupDetailProof(t);
+  const {InvocationBindingBudget}=require('../dist/sheets/invocation-binding-budget.js');
+  const budget=new InvocationBindingBudget({d1:50,queue:1});
+  h.env.DB=budget.wrapD1(h.db);
+  const priorRaw=await h.read("SELECT * FROM stable_projection_writes WHERE projection='EXPENSE_RAW'");
+  assert.deepEqual(await h.observe(),{outcome:'PROOF_RECORDED',stage:'DETAIL',stageIndex:1,itemId:'item_z'});
+  const n=budget.snapshot().used.d1;
+  const proof=await h.read('SELECT * FROM serial_pilot_release_b_detail_proofs');
+  const preimage=await h.read("SELECT * FROM stable_expense_projection_preimages WHERE projection='DETAIL'");
+  assert.equal(proof.dispatch_token,h.spent.dispatch_token);
+  assert.equal(proof.stage_index,1);
+  assert.equal(proof.item_id,'item_z');
+  assert.equal(preimage.entity_id,'exp_b|item_z');
+  assert.equal(preimage.preimage_digest,proof.preimage_digest);
+  assert.equal((await h.read("SELECT state FROM stable_projection_writes WHERE projection='DETAIL'")).state,'VERIFIED');
+  assert.deepEqual(await h.read("SELECT * FROM stable_projection_writes WHERE projection='EXPENSE_RAW'"),priorRaw);
+  assert.deepEqual(await h.state(),h.before);
+  assert.equal(h.proofPosts(),0);
+  assert.equal(h.queue.length,0);
+  t.diagnostic('DETAIL READ/VERIFY D1 calls: '+n);
+});
+
+test('release B DETAIL positive proof excludes partial and late drift without sealing or resending',async t=>{
+  const h=await setupDetailProof(t);
+  for(const drift of ['partial','row','target','pair','source']) {
+    assert.deepEqual(await h.observe(drift),{outcome:'RECONCILE'},drift);
+    assert.equal(h.reportsRead(),drift!=='partial',drift);
+    assert.equal(await h.read('SELECT * FROM serial_pilot_release_b_detail_proofs'),null,drift);
+    assert.equal((await h.read("SELECT state FROM stable_projection_writes WHERE projection='DETAIL'")).state,'IN_FLIGHT',drift);
+    assert.equal(await h.read("SELECT preimage_digest FROM stable_expense_projection_preimages WHERE projection='DETAIL'"),null,drift);
+  }
+  assert.deepEqual(await h.state(),h.before);
+  assert.equal(h.proofPosts(),0);
+});
+
+test('release B DETAIL positive proof accepts the exact APPEND under an expired retained lease and serves historical readback',async t=>{
+  const h=await setupDetailProof(t,{append:true,expired:true});
+  assert.ok(await h.read("SELECT 1 AS expired FROM sync_jobs WHERE job_id=? AND lease_until<=strftime('%Y-%m-%dT%H:%M:%fZ','now')",jobId));
+  await assert.rejects(h.grant('5'.repeat(64),'76666666-6666-4666-8666-666666666666'),/DETAIL proof grant unverified/);
+  const prepare=h.db.prepare;
+  h.db.prepare=function(sql){
+    const statement=prepare.call(this,sql);
+    if(sql.startsWith('INSERT INTO serial_pilot_release_b_detail_proofs')){
+      const run=statement.run.bind(statement);
+      statement.run=async()=>{await run();throw Error('synthetic lost DETAIL proof D1 ACK')};
+    }
+    return statement;
+  };
+  const expected={outcome:'PROOF_RECORDED',stage:'DETAIL',stageIndex:1,itemId:'item_z'};
+  assert.deepEqual(await h.observe(),expected);
+  const providerCalls=h.providerReads();
+  assert.deepEqual(await h.observe(),expected);
+  assert.equal(h.providerReads(),providerCalls);
+  const proof=await h.read('SELECT * FROM serial_pilot_release_b_detail_proofs');
+  await h.db.prepare("UPDATE serial_pilot_release_b_detail_proof_grants SET revoked_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')").run();
+  const original=h.env.CF_VERSION_METADATA.id,replacement='76666666-6666-4666-8666-666666666666';
+  h.env.CF_VERSION_METADATA={id:replacement};
+  h.env.ISSUE348_ROUND_READ_ENABLED='true';
+  assert.deepEqual(await h.evidence(replacement),{...expected,proofDigest:proof.proof_digest,verifiedByVersion:original});
+  assert.deepEqual(await h.evidence(original),{outcome:'RECONCILE'});
+  assert.deepEqual(await h.evidence(replacement,{...h.selection,planDigest:'5'.repeat(64)}),{outcome:'RECONCILE'});
+  assert.equal(h.providerReads(),providerCalls);
+  assert.equal(h.proofPosts(),0);
+  assert.deepEqual(await h.state(),h.before);
+});
+
+test('release B DETAIL positive proof rolls back receipt and journal when the canonical preimage insertion fails',async t=>{
+  const h=await setupDetailProof(t);
+  h.sql.exec(`CREATE TRIGGER synthetic_detail_preimage_error BEFORE INSERT ON stable_expense_projection_preimages
+    WHEN NEW.projection='DETAIL' BEGIN SELECT RAISE(ABORT,'synthetic DETAIL preimage error'); END;`);
+  assert.deepEqual(await h.observe(),{outcome:'RECONCILE'});
+  assert.equal(h.reportsRead(),true);
+  assert.equal((await h.read("SELECT state FROM stable_projection_writes WHERE projection='DETAIL'")).state,'IN_FLIGHT');
+  assert.equal(await h.read('SELECT * FROM serial_pilot_release_b_detail_proofs'),null);
+  assert.equal(h.proofPosts(),0);
+  assert.deepEqual(await h.state(),h.before);
 });

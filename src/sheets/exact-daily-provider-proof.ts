@@ -21,7 +21,7 @@ type HistoricalDailyReadback=Readonly<{fingerprint:string;receipt:HistoricalDail
 /** Read-only formula/effective and scoped target-format proof, not full CellData.
  * Notes, validation, protection and comment anchors are outside this proof.
  * Caller authenticates source and notice; success never grants mutation authority. */
-export async function proveDailyProviderPostimage(env:Env,job:SheetsSyncJob,operationToken:string,row:Evidence,source:StableExpenseSource,target:{sheet:string;sheetId:number},policy:EvidenceRangeReadPolicy,stable:()=>boolean,readSource:()=>Promise<StableExpenseSource|null>,verifyNotice:()=>Promise<boolean>,allowExtraBlankTail:boolean|'either',mark:(stage:string)=>void,repeatFormatAndReports=false,historical?:HistoricalDailyReadback,scoped?:{legacySheetId:number}):Promise<{snapshot:{formula:unknown[][];effective:unknown[][]}}|null>{
+export async function proveDailyProviderPostimage(env:Env,job:SheetsSyncJob,operationToken:string,row:Evidence,source:StableExpenseSource,target:{sheet:string;sheetId:number},policy:EvidenceRangeReadPolicy,stable:()=>boolean,readSource:()=>Promise<StableExpenseSource|null>,verifyNotice:()=>Promise<boolean>,allowExtraBlankTail:boolean|'either',mark:(stage:string)=>void,repeatFormatAndReports=false,historical?:HistoricalDailyReadback,scoped?:{legacySheetId:number;verifyRequest?:(payload:string,growth:number)=>Promise<boolean>}):Promise<{snapshot:{formula:unknown[][];effective:unknown[][]}}|null>{
  const book=env.GOOGLE_SPREADSHEET_ID,db=env.DB,pin=env.EXACT_DAILY_HISTORICAL_RECEIPT_SHA256;
  const sameScope=historical?()=>stable()&&env.GOOGLE_SPREADSHEET_ID===book&&env.DB===db&&env.EXACT_DAILY_HISTORICAL_RECEIPT_SHA256===pin:stable;
  if(historical&&(!pin||allowExtraBlankTail!==true||
@@ -66,6 +66,7 @@ export async function proveDailyProviderPostimage(env:Env,job:SheetsSyncJob,oper
  if(extra&&[snapshot.formula[row.before_rows+1],snapshot.effective[row.before_rows+1]].some(r=>r!==undefined&&(!Array.isArray(r)||r.length>grid.columnCount||r.some(v=>!blank(v)))))return null;
  const insertSnapshot=extra?{formula:snapshot.formula.slice(0,row.before_rows+1),effective:snapshot.effective.slice(0,row.before_rows+1)}:snapshot;
  const payload=encodeAtomicDailyPayload({expenseId:job.entityKey,postingYear:payment.postingYear,postingMonth:payment.postingMonth,postingDay:payment.postingDay,description:record.description.trim(),amountColumn:payment.amountColumn,amountSatang:Number(source.expense.amount_satang),category:record.category.trim(),wallet:legacySourceWallet(record.paymentKey,record.sourceWallet),operationMarker:row.marker});
+ if(scoped?.verifyRequest&&!await scoped.verifyRequest(payload,growth))return null;
  mark('LEGACY');const legacy=await readLegacyDailyCoverage(env,payment.postingYear,payment.postingMonth,target.sheet,policy,captured);
  const legacyIdRange=`'${env.SHEET_EXPENSE_DAILY.replace(/'/g,"''")}'!X1:X${legacy.grid.rowCount}`;
  const readIds=(saved?:PublicationBatchSnapshot)=>readVerifiedLegacyDailyIds(env,legacyIdRange,legacy.grid.rowCount,job.entityKey,policy,

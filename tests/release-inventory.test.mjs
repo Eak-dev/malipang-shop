@@ -9,23 +9,25 @@ import {migrationFiles} from './helpers/migration-files.mjs';
 const historicalAudit='0068_issue296_historical_daily_audit.sql';
 const scopedRounds='0069_issue348_scoped_round_results.sql';
 const roundOpen='0070_issue348_scoped_round_open.sql';
+const legacyFence='0071_issue348_scoped_round_legacy_fence.sql';
 
-test('release inventory ends at the scoped round open migration and excludes all serial drafts',()=>{
+test('release inventory ends at the scoped round open fence and excludes all serial drafts',()=>{
   const local=localMigrations();
   const drafts=migrationFiles({draft:true}).filter(file=>file.url.pathname.includes('/migrations-draft/'));
-  assert.deepEqual(local.slice(-3),[historicalAudit,scopedRounds,roundOpen]);
+  assert.deepEqual(local.slice(-4),[historicalAudit,scopedRounds,roundOpen,legacyFence]);
   assert.ok(drafts.every(file=>!local.includes(file.name)));
   assert.ok(drafts.some(file=>file.name==='0068_serial_round_evidence.sql'));
   const config=readFileSync(new URL('../wrangler.jsonc',import.meta.url),'utf8');
   assert.match(config,/"migrations_dir":\s*"migrations"/,'wrangler applies migrations/ only');
 });
 
-test('the release ledger requires the historical audit and both scoped round migrations in order',()=>{
+test('the release ledger requires historical audit, scoped round results, open and fence in order',()=>{
   const local=localMigrations();
   assert.deepEqual(pendingMigrations(local.slice(),local),[]);
-  assert.deepEqual(pendingMigrations(local.slice(0,-1),local),[roundOpen]);
-  assert.deepEqual(pendingMigrations(local.slice(0,-2),local),[scopedRounds,roundOpen]);
-  assert.deepEqual(pendingMigrations(local.slice(0,-3),local),[historicalAudit,scopedRounds,roundOpen]);
+  assert.deepEqual(pendingMigrations(local.slice(0,-1),local),[legacyFence]);
+  assert.deepEqual(pendingMigrations(local.slice(0,-2),local),[roundOpen,legacyFence]);
+  assert.deepEqual(pendingMigrations(local.slice(0,-3),local),[scopedRounds,roundOpen,legacyFence]);
+  assert.deepEqual(pendingMigrations(local.slice(0,-4),local),[historicalAudit,scopedRounds,roundOpen,legacyFence]);
 });
 
 test('the default test schema applies canonical release files before the twelve serial drafts',()=>{

@@ -473,14 +473,14 @@ test('historical pilot accepts only the exact settled held source and two pilot 
 
 test('historical pilot accepts only the current reviewed #348 release schema when the entire ledger matches',async()=>{
  const local=localMigrations(),tail=['0068_issue296_historical_daily_audit.sql','0069_issue348_scoped_round_results.sql',
-  '0070_issue348_scoped_round_open.sql'];
- assert.deepEqual(local.slice(-3),tail);
+  '0070_issue348_scoped_round_open.sql','0071_issue348_scoped_round_legacy_fence.sql'];
+ assert.deepEqual(local.slice(-4),tail);
  const exact=pilotWorld({local,ledger:local});
  assert.equal(await exact.go('preflight',`PREFLIGHT ${S}`,pilotOptions),0,exact.text());
  assert.equal(await exact.go('deploy',pilotConfirmation,pilotOptions),0,exact.text());
 
  const notApplied=pilotWorld({local,ledger:local.slice(0,-1)});
- const unreviewed=[...local,'0071_unreviewed.sql'];
+ const unreviewed=[...local,'0072_unreviewed.sql'];
  const unknown=pilotWorld({local:unreviewed,ledger:unreviewed});
  const gap=local.filter(name=>name!==tail[1]);
  for(const w of [notApplied,unknown,pilotWorld({local:gap,ledger:gap})]){

@@ -217,7 +217,7 @@ function verifyHeldRawState(run,activation){
 
 function verifyActivationLedger(applied,local,activation){
   const approvedTail=['0068_issue296_historical_daily_audit.sql','0069_issue348_scoped_round_results.sql',
-    '0070_issue348_scoped_round_open.sql'];
+    '0070_issue348_scoped_round_open.sql','0071_issue348_scoped_round_legacy_fence.sql'];
   const start=local.indexOf(approvedTail[0]);
   const approvedHead=start>=0&&local.slice(start).every((name,i)=>name===approvedTail[i]);
   if(!approvedHead||applied.length!==local.length||

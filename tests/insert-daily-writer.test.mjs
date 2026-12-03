@@ -2050,6 +2050,26 @@ test('a new release round retains the exact held incident and ordered eligible j
  const first=await opened.json();
  assert.equal(first.outcome,'OPEN');
  assert.equal(first.selected,1);
+ const insertLegacyRoot=h.sqlite.prepare(`INSERT INTO admin_audit
+  (id,action,entity_key,reason,before_json,after_json,created_at) VALUES(?,?,?,?,?,?,'now')`);
+ const legacyRoot=({book='book',oldToken=h.claim,incidentJob=row.job_id,incident=request.fingerprint,action='ISSUE296_PAUSED_NOTICE_HANDOVER',scope}={})=>
+  insertLegacyRoot.run('issue296:parked:'+oldToken,action,jobId,incident,
+    JSON.stringify({book,oldToken,job:incidentJob}),JSON.stringify(scope?{roundId:scope}:{}));
+ assert.throws(()=>legacyRoot(),/release round owns original claim/);
+ assert.throws(()=>legacyRoot({scope:roundId}),/release round owns original claim/);
+ h.sqlite.exec('BEGIN');
+ try{
+  assert.doesNotThrow(()=>legacyRoot({oldToken:'another-token'}));
+  assert.doesNotThrow(()=>legacyRoot({book:'another-book'}), 'unrelated workbook');
+  h.sqlite.prepare('DELETE FROM admin_audit WHERE id=?').run('issue296:parked:'+h.claim);
+  h.sqlite.exec("UPDATE expense_events SET description='unrelated source revision change' WHERE expense_id='exp_prior_failure'");
+  const currentIncident=h.sqlite.prepare(DAILY_FAILED_INCIDENT_EVIDENCE_SQL).get('book');
+  const updatedFingerprint=await failedDailyIncidentFingerprint(currentIncident);
+  assert.notEqual(updatedFingerprint,request.fingerprint);
+  assert.equal(currentIncident.source_digest,refreshed.source_digest);
+  assert.throws(()=>legacyRoot({incident:updatedFingerprint}),/release round owns original claim/);
+  assert.doesNotThrow(()=>legacyRoot({action:'ISSUE296_HISTORICAL_DAILY_SETTLED'}),'separate historical audit action');
+ }finally{h.sqlite.exec('ROLLBACK');}
  const conflict='60606060-6060-4060-8060-606060606060';
  assert.equal((await call({...request,roundId:conflict})).status,409);
  h.sqlite.prepare("UPDATE sync_jobs SET next_attempt_at='2099-01-01T00:00:00.000Z' WHERE job_id=?").run(jobId);
@@ -2064,6 +2084,10 @@ test('a new release round retains the exact held incident and ordered eligible j
  assert.equal(h.sqlite.prepare('SELECT operation_token FROM stable_workbook_claims').get().operation_token,h.claim);
  assert.equal(h.sqlite.prepare("SELECT action FROM admin_audit WHERE id='previous-pilot'").get().action,'ISSUE296_PAUSED_NOTICE_HANDOVER');
  assert.equal(h.writes(),1);
+ const fence=h.sqlite.prepare("SELECT sql FROM sqlite_schema WHERE type='trigger' AND name='serial_pilot_release_open_legacy_root_fence'").get().sql;
+ h.sqlite.exec('DROP TRIGGER serial_pilot_release_open_legacy_root_fence');
+ assert.equal((await call()).status,409);
+ h.sqlite.exec(fence);
  h.sqlite.exec('DROP TRIGGER serial_pilot_release_open_receipt_no_update');
  assert.equal((await call()).status,409);
  assert.equal(h.sqlite.prepare('SELECT count(*) n FROM serial_pilot_release_round_open_receipts').get().n,1);

@@ -41,7 +41,7 @@ export async function handleReleaseRoundOpen(
       JOIN serial_pilot_release_round_scopes s ON s.round_id=o.round_id AND s.spreadsheet_id=o.spreadsheet_id
       JOIN serial_pilot_rounds r ON r.round_id=s.round_id
       WHERE r.round_id=? AND o.spreadsheet_id=? AND s.fingerprint=? AND o.preimage_digest=?
-        AND r.state IN ('OPEN','CLOSED') AND EXISTS(SELECT 1 FROM serial_pilot_release_round_open_integrity)`)
+        AND r.state IN ('OPEN','CLOSED') AND EXISTS(SELECT 1 FROM serial_pilot_release_round_open_fenced)`)
       .bind(roundId, workbook, fingerprint, preimageDigest).first<OpenRoundReceipt>();
     if (!stable() || !row || row.selected_count !== jobs.length || row.ordered_jobs !== orderedJobs) return null;
     return reply(200, { ok: true, outcome: row.state, roundId, selected: row.selected_count, openedAt: row.created_at });
@@ -52,7 +52,7 @@ export async function handleReleaseRoundOpen(
     const incident = await readFailedDailyIncidentEvidence(env, fingerprint);
     if (!stable() || !incident || incident.spreadsheet_id !== workbook || incident.projection_state !== 'VERIFIED') return unverified();
     const original = verifiedHeldDailyGuard(incident, preimageDigest);
-    const guard = db.prepare(`SELECT CASE WHEN ${original.sql} AND EXISTS(SELECT 1 FROM serial_pilot_release_round_open_integrity)
+    const guard = db.prepare(`SELECT CASE WHEN ${original.sql} AND EXISTS(SELECT 1 FROM serial_pilot_release_round_open_fenced)
       THEN 1 ELSE json_extract('invalid','$') END`).bind(...original.args);
     if (!stable()) return unverified();
     // The only write is the round identity and ordered snapshot. The existing

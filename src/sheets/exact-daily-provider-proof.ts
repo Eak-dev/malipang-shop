@@ -27,6 +27,7 @@ type ScopedDailyReadback={
  verifySnapshot?:(snapshot:PublicationBatchSnapshot)=>boolean;
  extraSnapshotSpecs?:(metadata:PublicationBatchSnapshot['metadata'])=>readonly PublicationSnapshotSpec[];
  reportExpectation?:ReportExpectation;
+ retainFinalSnapshot?:(snapshot:PublicationBatchSnapshot)=>void;
 };
 /** Read-only formula/effective and scoped target-format proof, not full CellData.
  * Notes, validation, protection and comment anchors are outside this proof.
@@ -128,5 +129,6 @@ export async function proveDailyProviderPostimage(env:Env,job:SheetsSyncJob,oper
  if(!postimageLast&&(repeatFormatAndReports||historical)&&!await recheckFormatAndReports())return null;
  if(historical)mark('FINAL_NOTICE');
  if((!noticeBeforeFinalPostimage&&!await verifyNotice())||!sameScope())return null;
+ if(finalCapture)scoped?.retainFinalSnapshot?.(finalCapture);
  return {snapshot};
 }

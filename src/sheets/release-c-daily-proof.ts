@@ -173,7 +173,8 @@ type PhysicalAuthority={
 /** Re-prove the original DAILY business mutation under the caller's current notice authority. */
 export async function proveReleaseCDailyPhysical(sheets:Env,job:SheetsSyncJob,p:ProofScope,source:StableExpenseSource,
   target:{sheet:string;sheetId:number},authority:PhysicalAuthority,
-  notice:{status:string;stamp:string;verifyNoticeBeforeFinalPostimage?:true;verifyRawAbsence?:true}) {
+  notice:{status:string;stamp:string;verifyNoticeBeforeFinalPostimage?:true;verifyRawAbsence?:true;
+    retainRawSnapshot?:(snapshot:PublicationBatchSnapshot)=>void}) {
   const {budget,oauth,authorize,stable,readSource}=authority,book=sheets.GOOGLE_SPREADSHEET_ID;
   const policy={kind:'continuous-expense',budget,oauthLease:oauth,authorizeRead:authorize,authorizeOnceWithOAuthLease:true,exactRanges:true} as const;
   const tabPins=[[p.notice_sheet_id,p.notice_sheet_name],[p.daily_sheet_id,p.daily_sheet_name],
@@ -198,7 +199,13 @@ export async function proveReleaseCDailyPhysical(sheets:Env,job:SheetsSyncJob,p:
     (['FORMULA','EFFECTIVE'] as const).every(render=>{
       const [pair]=publicationSnapshotRange(snapshot,p.notice_sheet_id,1,1,2,3,render);
       return pair?.[0]===notice.status&&pair[1]===notice.stamp;
-    })&&(!rawAbsence||rawAbsence(snapshot));
+    })&&(!rawAbsence||rawAbsence(snapshot))&&(!notice.retainRawSnapshot||rawViewAbsent(snapshot));
+  const rawViewAbsent=(snapshot:PublicationBatchSnapshot)=>{
+    const i=snapshot.specs.findIndex(spec=>spec.sheetName==='V52_EXPENSE_RAW_ALL');
+    const rows=snapshot.effective[i];
+    return snapshot.metadata.filter(tab=>tab.title==='V52_EXPENSE_RAW_ALL'||tab.sheetId===snapshot.specs[i]?.sheetId).length===1&&
+      rows?.[0]?.[0]==='Expense_ID'&&!rows.slice(1).some(row=>typeof row[0]==='string'&&row[0].trim()===job.entityKey);
+  };
   const rawAbsence=notice.verifyRawAbsence?(snapshot:PublicationBatchSnapshot)=>{
     const index=snapshot.specs.findIndex(spec=>spec.sheetId===p.raw_sheet_id);
     const spec=snapshot.specs[index];
@@ -218,10 +225,11 @@ export async function proveReleaseCDailyPhysical(sheets:Env,job:SheetsSyncJob,p:
     verifyNotice,'either',()=>{},false,undefined,{legacySheetId:p.notice_sheet_id,verifyRequest,verifyMetadata,verifySnapshot,
       recheckPostimageAfterReports:true,...(notice.verifyNoticeBeforeFinalPostimage?{verifyNoticeBeforeFinalPostimage:true}:{}),
       ...(rawAbsence?{
-        extraSnapshotSpecs:tabs=>tabs.filter(tab=>tab.sheetId===p.raw_sheet_id)
-          .map(tab=>({sheetId:tab.sheetId,sheetName:tab.title,rows:tab.rowCount,columns:tab.columnCount})),
+        extraSnapshotSpecs:tabs=>tabs.filter(tab=>tab.sheetId===p.raw_sheet_id||notice.retainRawSnapshot&&tab.title==='V52_EXPENSE_RAW_ALL')
+          .map(tab=>({sheetId:tab.sheetId,sheetName:tab.title,rows:tab.rowCount,columns:tab.columnCount,
+            ...(tab.title==='V52_EXPENSE_RAW_ALL'?{endColumn:1}:{})})),
         reportExpectation:{expenseId:job.entityKey,absentFromRaw:true},
-      }:{})});
+      }:{}),...(notice.retainRawSnapshot?{retainFinalSnapshot:notice.retainRawSnapshot}:{})});
   const row=proof?.snapshot.formula[p.target_row-1];
   return row&&stable()?stableExpensePreimageDigest(row,p.before_columns):null;
 }

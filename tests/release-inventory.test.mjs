@@ -54,10 +54,13 @@ const successorDetailReady='0112_issue348_release_c_detail_ready.sql';
 const successorDetailContinuation='0113_issue348_release_c_detail_continuation.sql';
 const successorDetailRecurringPause='0114_issue348_release_c_detail_recurring_pause.sql';
 const successorDetailRecurringLedger='0115_issue348_release_c_detail_recurring_ledger.sql';
+const successorFinalAdmission='0116_issue348_release_c_final_admission.sql';
+const successorFinalNotice='0117_issue348_release_c_final_notice.sql';
+const successorFinalClose='0118_issue348_release_c_final_close.sql';
 const expectedTail=[historicalAudit,scopedRounds,roundOpen,legacyFence,retirement,reservation,writerGrants,failureFence,
-  adoption,dailyIntent,parkedSuccessor,dailyProof,successorAdoption,dailyReady,rawAdmission,rawPause,rawLedger,rawProof,rawReady,detailAdmission,detailPause,detailLedger,detailProof,detailReady,detailContinuation,finalAdmission,finalPause,finalProof,finalClose,successorAfterCompletion,successorPause,successorAdoptionAfterB,successorDailyIntent,successorDailyProof,successorDailyReady,successorRawAdmission,successorRawPause,successorRawLedger,successorRawProof,successorRawReady,successorDetailAdmission,successorDetailPause,successorDetailLedger,successorDetailProof,successorDetailReady,successorDetailContinuation,successorDetailRecurringPause,successorDetailRecurringLedger];
+  adoption,dailyIntent,parkedSuccessor,dailyProof,successorAdoption,dailyReady,rawAdmission,rawPause,rawLedger,rawProof,rawReady,detailAdmission,detailPause,detailLedger,detailProof,detailReady,detailContinuation,finalAdmission,finalPause,finalProof,finalClose,successorAfterCompletion,successorPause,successorAdoptionAfterB,successorDailyIntent,successorDailyProof,successorDailyReady,successorRawAdmission,successorRawPause,successorRawLedger,successorRawProof,successorRawReady,successorDetailAdmission,successorDetailPause,successorDetailLedger,successorDetailProof,successorDetailReady,successorDetailContinuation,successorDetailRecurringPause,successorDetailRecurringLedger,successorFinalAdmission,successorFinalNotice,successorFinalClose];
 
-test('release inventory includes scoped recurring C DETAIL dispatch and proof and excludes all serial drafts',()=>{
+test('release inventory includes scoped C FINAL close and excludes all serial drafts',()=>{
   const local=localMigrations();
   const drafts=migrationFiles({draft:true}).filter(file=>file.url.pathname.includes('/migrations-draft/'));
   assert.deepEqual(local.slice(-expectedTail.length),expectedTail);

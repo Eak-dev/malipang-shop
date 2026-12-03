@@ -89,7 +89,7 @@ header{font:600 15px/1.4 -apple-system,'Thonburi',sans-serif;letter-spacing:.045
 </section>
 <section id="p3" class="page">
 <header><span>MaliPang Backend V5.2</span><span>30 พ.ย. 2569 &nbsp; / &nbsp; 03</span></header>
-<h1>ค่าใช้จ่ายหนึ่งรายการเดินทางอย่างไร</h1><p class="lead">คิว stable คืนงานเดิมทีละขั้นจนตรวจครบ · #348 ตรวจ FINAL และ trace ก่อน ACK ข้อความเดิมของ B</p>
+<h1>ค่าใช้จ่ายหนึ่งรายการเดินทางอย่างไร</h1><p class="lead">คิว stable คืนงานเดิมทีละขั้นจนตรวจครบ · #348 ตรวจ FINAL และ trace ก่อน ACK ข้อความเดิมของ B หรือ C</p>
 <div class="flow">
 <div class="row"><article class="node ">
 <h3>ผู้ใช้ยืนยันค่าใช้จ่าย</h3>
@@ -307,7 +307,7 @@ header{font:600 15px/1.4 -apple-system,'Thonburi',sans-serif;letter-spacing:.045
 <aside class="alert"><b>ถ้าพบหลักฐานใหม่ของ B ใน batch:</b> ย้อนทั้ง batch เก็บ claim เดิม คืน UNCERTAIN ให้หยุดจอง ตรวจหลักฐานเดิม และห้ามส่งซ้ำ</aside>
 <div class="notes"><div><h4>เมื่อคำตอบหายหรือตัวรันหยุด</h4><p>restart หรือ RECOVER พบ OPEN ให้ RECONCILE แม้ receipt ตรง; CLOSED อ่านผลเดิม ไม่ส่งซ้ำ claim ที่แสดงเป็นของทั้งไฟล์</p></div><div><h4>เดือนหรือ Worker เปลี่ยน</h4><p>READ_HISTORICAL และ READ_ROUND อ่านย้อนหลังเท่านั้น หาก snapshot ขาดหรือขัดกันให้ RECONCILE; ยังไม่ให้สิทธิ์ข้ามรุ่น</p></div></div>
 <aside class="alert"><b>UAT แยก</b> หลังตรวจ A และจอง B ให้ตรวจ FINAL หรือหลักฐานพักก่อนเขียนจึงจอง C ครั้งเดียว เมื่อพร้อมใช้ <code>CLOSE_ROUND</code> ทวนหลักฐาน D1 ในธุรกรรมและผนึกหนึ่งผลต่องานพร้อมกั้นการจองใหม่ หากหลักฐานเปลี่ยนคง OPEN และเก็บ claim เดิม หากคำตอบหายใช้ <code>READ_ROUND_EVIDENCE</code> อ่านผลของรอบเดิม</aside>
-<aside class="alert release-round-note"><b>Release schema</b> <code>OPEN_SCOPED_ROUND</code> คง claim ของ A และกั้นการส่งต่อเดิม ก่อนจองใช้ <code>RETIRE_SCOPED_ROUND</code> ผนึก <code>RECONCILE</code> โดยคง claim ของ A หาก A ยังยืนยันได้ใช้ <code>REOPEN_SCOPED_ROUND</code> เปิดรอบถัดไปหนึ่งรอบ <code>CLOSE_ROUND</code> ตรวจ claim ของสมุดและหลักฐานสมาชิก <code>READ_ROUND_RESULT</code> อ่านผลเดิม<br><b>ทดสอบจอง B</b> ทวน A สิทธิ์ และคำขอรายเดือนก่อนจอง ใช้ <code>READ_B_RESERVATION</code> อ่านใบรับเดิมพร้อมเหตุ <code>RECONCILE</code> คิวและ DLQ ทวนใบรับ FINAL และ trace ก่อน ACK B · ทดสอบส่ง DAILY และ RAW ครั้งเดียว ทวน FINAL และป้ายพร้อมเพื่อผนึกผล B จากนั้น C ส่ง DETAIL ถัดไปครั้งเดียวหลังทวน PAUSE และอ่านยืนยันแถวเดิม</aside>
+<aside class="alert release-round-note"><b>Release schema</b> <code>OPEN_SCOPED_ROUND</code> คง claim ของ A และกั้นการส่งต่อเดิม ก่อนจองใช้ <code>RETIRE_SCOPED_ROUND</code> ผนึก <code>RECONCILE</code> โดยคง claim ของ A หาก A ยังยืนยันได้ใช้ <code>REOPEN_SCOPED_ROUND</code> เปิดรอบถัดไปหนึ่งรอบ <code>CLOSE_ROUND</code> ตรวจ claim ของสมุดและหลักฐานสมาชิก <code>READ_ROUND_RESULT</code> อ่านผลเดิม<br><b>ทดสอบจอง B</b> ทวน A สิทธิ์ และคำขอรายเดือนก่อนจอง ใช้ <code>READ_B_RESERVATION</code> อ่านใบรับเดิมพร้อมเหตุ <code>RECONCILE</code> คิวและ DLQ ทวนใบรับ FINAL และ trace ก่อน ACK B/C · ทดสอบส่ง DAILY และ RAW ครั้งเดียว ทวน FINAL และป้ายพร้อมเพื่อผนึกผล B จากนั้น C ตรวจครบแล้วอ่านยืนยัน READY เพื่อปิดงานและคืน claim</aside>
 <footer><span>อ่านเงื่อนไขการทดสอบและหลักฐานใน <a href="https://github.com/Eak-dev/malipang-shop/blob/c1f31915188fba491ebccdca0a73b0112ab9511f/docs/ISSUE348_ACCEPTANCE_AUDIT_TH.md#ตรวจและบันทึกหลักฐานของ-a-สำหรับ-uat">acceptance audit</a></span><span>8 / 8</span></footer>
 </section>
 </main></html>

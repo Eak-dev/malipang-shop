@@ -8,7 +8,7 @@ import { processInbound } from "./router/process-event";
 import { missingRuntimeConfig } from "./shared/env";
 import { deletedExpenseOutboxAbsent,ensureSheetSyncOutbox,sheetSyncOutboxStatement,SHEET_SYNC_BUSY_RETRY_SECONDS,syncJob } from "./sheets/sync";
 import {dispatchStablePhase1,isStableWorkbookBusy,isStableWorkbookReview} from './sheets/stable-phase1-dispatch';
-import {isReleaseBEpoch,isReleaseBFailureFence,isReleaseBQueueFence,isReleaseBSource,readReleaseBTargets,readCompletedReleaseBDeliveries,releaseBDeliveryRequiresRetry,releaseBQueueChecksEnabled} from './sheets/release-b-queue';
+import {isReleaseBEpoch,isReleaseBFailureFence,isReleaseBQueueFence,isReleaseBSource,readReleaseBTargets,readCompletedReleaseBDeliveries,readCompletedReleaseCDeliveries,releaseBDeliveryRequiresRetry,releaseBQueueChecksEnabled} from './sheets/release-b-queue';
 import {CONTINUOUS_CANCEL_PRE_CUTOVER_HOLD_UNCERTAIN} from './sheets/continuous-pre-cutover-undo-review';
 import {withStableWorkbookClaim,STABLE_NOTICE_READ_DEFERRED} from './sheets/stable-workbook-claim';
 import {stableRecoveryGateBlocked,STABLE_RECOVERY_BLOCKED,recoveryGateConfigured,recoveryGateValid,activeStableRecoveryTarget,isRecoveryTarget,reserveArmedTargetRedelivery} from './sheets/stable-recovery-admission';
@@ -64,9 +64,8 @@ export default{
     const single=batch.queue==='malipang-jobs'&&batch.messages.length===1?batch.messages[0]?.body:undefined;
     let bindingBudget=env.CONTINUOUS_PUBLICATION_ENABLED==='true'&&single?.kind==='SHEETS_SYNC'&&single.entityType==='EXPENSE'?new InvocationBindingBudget({d1:850,queue:8}):undefined;
     if(bindingBudget){const scope=bindingBudget.invocationScope();env={...env,DB:bindingBudget.wrapD1(env.DB,scope),JOB_QUEUE:bindingBudget.wrapQueue(env.JOB_QUEUE,scope),...(env.NOTICE_QUEUE?{NOTICE_QUEUE:bindingBudget.wrapQueue(env.NOTICE_QUEUE,scope)}:{})};}
-    // Exclude scoped B before either queue can park, retry through a legacy
-    // writer, or write a terminal DLQ record. Only an exact completed
-    // delivery can ACK here. A missing receipt keeps the delivery for retry.
+    // Both scoped stages keep unresolved deliveries in the retry path. A
+    // terminal receipt and the original request trace allow ACK in either queue.
     const releaseBKeys = releaseBQueueChecksEnabled(env) ? scopedExpenseKeys(batch.messages) : [];
     let scopedReads = 0;
     if (releaseBKeys.length) {
@@ -75,6 +74,14 @@ export default{
       if (targets.size) {
         scopedReads++;
         const completed = await readCompletedReleaseBDeliveries(env, targets).catch(() => new Map<string,string>());
+        if (env.ISSUE348_ROUND_C_FINAL_NOTICE_ENABLED==='true') {
+          scopedReads++;
+          const successor = await readCompletedReleaseCDeliveries(env, targets).catch(() => new Map<string,string>());
+          for (const [key,trace] of successor) {
+            if (completed.has(key)) completed.delete(key);
+            else completed.set(key,trace);
+          }
+        }
         let pending = false;
         const remaining = batch.messages.filter(message => {
           const job = message.body;

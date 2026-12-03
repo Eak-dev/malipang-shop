@@ -58,6 +58,25 @@ export async function readCompletedReleaseBDeliveries(env: Env, keys: ReadonlySe
   return new Map(result.results.map(row=>[row.expense_id,row.trace_id]));
 }
 
+/** Only the original trace of a verified C FINAL disposition can ACK. */
+export async function readCompletedReleaseCDeliveries(env:Env,keys:ReadonlySet<string>){
+  const {DB:db,GOOGLE_SPREADSHEET_ID:book}=env;
+  const stable=()=>env.DB===db&&env.GOOGLE_SPREADSHEET_ID===book&&releaseBQueueChecksEnabled(env)&&
+    env.ISSUE348_ROUND_C_FINAL_NOTICE_ENABLED==='true';
+  if(!stable()||!book||!keys.size)return new Map<string,string>();
+  const result=await db.prepare(`WITH requested AS (SELECT value FROM json_each(?))
+    SELECT d.c_expense_id AS expense_id,d.c_trace_id AS trace_id FROM serial_pilot_release_c_final_closed d
+    WHERE d.spreadsheet_id=? AND d.c_expense_id IN (SELECT value FROM requested)
+      AND EXISTS(SELECT 1 FROM serial_pilot_release_c_final_close_integrity)
+      AND EXISTS(SELECT 1 FROM serial_pilot_release_c_final_notice_integrity)
+      AND EXISTS(SELECT 1 FROM serial_pilot_release_c_final_admission_integrity)`)
+    .bind(JSON.stringify([...keys]),book).all<{expense_id:string;trace_id:string}>();
+  const rows=result.results;
+  if(!stable()||!result.success||!Array.isArray(rows)||new Set(rows.map(row=>row.expense_id)).size!==rows.length||
+    rows.some(row=>!keys.has(row.expense_id)||!row.trace_id))throw Error('RELEASE_C_QUEUE_TARGET_UNVERIFIED');
+  return new Map(rows.map(row=>[row.expense_id,row.trace_id]));
+}
+
 /** Read the exact scope and its schema proof in one opt-in D1 snapshot.
  * An epoch or receipt excludes work regardless of delivery trace. Missing
  * or inconsistent scoped storage must retry, never look like an empty set. */

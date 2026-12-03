@@ -74,6 +74,9 @@ JOIN continuous_normal_recovery_admissions n ON n.epoch_id=e.epoch_id AND n.spre
   AND n.expense_id=e.target_key AND n.source_version=e.target_version
 WHERE g.revoked_at IS NULL AND g.approved_at<=strftime('%Y-%m-%dT%H:%M:%fZ','now')
   AND g.expires_at>strftime('%Y-%m-%dT%H:%M:%fZ','now')
+  AND (SELECT count(*) FROM serial_pilot_release_b_raw_grants active WHERE active.round_id=p.round_id
+    AND active.revoked_at IS NULL AND active.approved_at<=strftime('%Y-%m-%dT%H:%M:%fZ','now')
+    AND active.expires_at>strftime('%Y-%m-%dT%H:%M:%fZ','now'))=1
   AND p.source_version=1 AND p.posting_month=strftime('%Y-%m','now','+7 hours')
   AND NOT EXISTS(SELECT 1 FROM serial_pilot_release_c_park_reservations c WHERE c.round_id=p.round_id)
   AND NOT EXISTS(SELECT 1 FROM serial_pilot_release_round_closes WHERE round_id=p.round_id)
@@ -118,7 +121,10 @@ WHERE NOT EXISTS(SELECT 1 FROM serial_pilot_release_b_raw_admissions a WHERE a.r
 CREATE TRIGGER IF NOT EXISTS serial_pilot_release_b_raw_grant_insert
 BEFORE INSERT ON serial_pilot_release_b_raw_grants
 WHEN NEW.revoked_at IS NOT NULL OR NEW.approved_at>strftime('%Y-%m-%dT%H:%M:%fZ','now')
- OR EXISTS(SELECT 1 FROM serial_pilot_release_b_raw_grants WHERE rowid=NEW.rowid OR grant_digest=NEW.grant_digest)
+ OR NEW.expires_at<=strftime('%Y-%m-%dT%H:%M:%fZ','now')
+ OR EXISTS(SELECT 1 FROM serial_pilot_release_b_raw_grants g WHERE g.rowid=NEW.rowid OR g.grant_digest=NEW.grant_digest
+    OR (g.round_id=NEW.round_id AND g.revoked_at IS NULL AND g.approved_at<=strftime('%Y-%m-%dT%H:%M:%fZ','now')
+      AND g.expires_at>strftime('%Y-%m-%dT%H:%M:%fZ','now')))
  OR EXISTS(SELECT 1 FROM serial_pilot_release_b_raw_admissions WHERE round_id=NEW.round_id)
  OR NOT EXISTS(SELECT 1 FROM serial_pilot_release_b_raw_integrity)
  OR NOT EXISTS(SELECT 1 FROM serial_pilot_release_b_raw_predecessor p WHERE p.round_id=NEW.round_id
@@ -147,6 +153,9 @@ WHEN NEW.admitted_at<>strftime('%Y-%m-%dT%H:%M:%fZ','now')
  OR EXISTS(SELECT 1 FROM stable_recovery_operations WHERE operation_token IN (NEW.operation_token,NEW.lease_token))
  OR EXISTS(SELECT 1 FROM sync_jobs WHERE lease_token IN (NEW.operation_token,NEW.lease_token))
  OR NOT EXISTS(SELECT 1 FROM serial_pilot_release_b_raw_integrity)
+ OR (SELECT count(*) FROM serial_pilot_release_b_raw_grants g WHERE g.round_id=NEW.round_id
+   AND g.revoked_at IS NULL AND g.approved_at<=strftime('%Y-%m-%dT%H:%M:%fZ','now')
+   AND g.expires_at>strftime('%Y-%m-%dT%H:%M:%fZ','now'))<>1
  OR NOT EXISTS(SELECT 1 FROM serial_pilot_release_b_raw_pending p WHERE p.round_id=NEW.round_id
    AND p.grant_digest=NEW.grant_digest AND p.lease_token NOT IN (NEW.operation_token,NEW.lease_token)
    AND p.origin_claim_token NOT IN (NEW.operation_token,NEW.lease_token))
@@ -337,14 +346,61 @@ BEFORE INSERT ON continuous_publication_intents
 WHEN EXISTS(SELECT 1 FROM serial_pilot_release_b_raw_admissions WHERE operation_token=NEW.claim_token)
 BEGIN SELECT RAISE(ABORT,'release B RAW publication fenced'); END;
 
+-- The apply definition is checked byte for byte. In particular a same-name
+-- AFTER INSERT with no side effects must not satisfy the authority check.
 CREATE VIEW IF NOT EXISTS serial_pilot_release_b_raw_integrity AS
+WITH guards(name,subject) AS (VALUES
+  ('serial_pilot_release_b_raw_grant_insert','serial_pilot_release_b_raw_grants'),
+  ('serial_pilot_release_b_raw_grant_update','serial_pilot_release_b_raw_grants'),
+  ('serial_pilot_release_b_raw_grant_no_delete','serial_pilot_release_b_raw_grants'),
+  ('serial_pilot_release_b_raw_admission_guard','serial_pilot_release_b_raw_admissions'),
+  ('serial_pilot_release_b_raw_admission_no_update','serial_pilot_release_b_raw_admissions'),
+  ('serial_pilot_release_b_raw_admission_no_delete','serial_pilot_release_b_raw_admissions'),
+  ('serial_pilot_release_b_raw_claim_delete','stable_workbook_claims'),
+  ('serial_pilot_release_b_raw_claim_replace','stable_workbook_claims'),
+  ('serial_pilot_release_b_raw_no_projection','stable_projection_writes'),
+  ('serial_pilot_release_b_raw_no_marker','atomic_daily_marker_reservations'),
+  ('serial_pilot_release_b_raw_no_publication','continuous_publication_intents')
+), transitions(name,subject) AS (VALUES
+  ('serial_pilot_release_b_job_update','sync_jobs'),
+  ('serial_pilot_release_b_claim_update','stable_workbook_claims'),
+  ('serial_pilot_release_b_provider_fence','stable_recovery_operations')
+)
 SELECT verified FROM serial_pilot_release_b_daily_ready_integrity
 WHERE (SELECT count(*) FROM sqlite_schema WHERE type='view' AND name IN (
   'serial_pilot_release_b_raw_predecessor','serial_pilot_release_b_raw_scope','serial_pilot_release_b_raw_pending'))=3
- AND (SELECT count(*) FROM sqlite_schema WHERE type='trigger' AND name IN (
-  'serial_pilot_release_b_raw_grant_insert','serial_pilot_release_b_raw_grant_update','serial_pilot_release_b_raw_grant_no_delete',
-  'serial_pilot_release_b_raw_admission_guard','serial_pilot_release_b_raw_admission_apply','serial_pilot_release_b_raw_admission_no_update',
-  'serial_pilot_release_b_raw_admission_no_delete','serial_pilot_release_b_raw_claim_delete','serial_pilot_release_b_raw_claim_replace',
-  'serial_pilot_release_b_raw_no_projection','serial_pilot_release_b_raw_no_marker','serial_pilot_release_b_raw_no_publication'))=12
- AND (SELECT count(*) FROM sqlite_schema WHERE type='trigger' AND instr(sql,'serial_pilot_release_b_raw_admissions')>0
-   AND name IN ('serial_pilot_release_b_job_update','serial_pilot_release_b_claim_update','serial_pilot_release_b_provider_fence'))=3;
+ AND NOT EXISTS(SELECT 1 FROM guards g WHERE NOT EXISTS(SELECT 1 FROM sqlite_schema s
+   WHERE s.type='trigger' AND s.name=g.name AND s.tbl_name=g.subject))
+ AND NOT EXISTS(SELECT 1 FROM transitions t WHERE NOT EXISTS(SELECT 1 FROM sqlite_schema s
+   WHERE s.type='trigger' AND s.name=t.name AND s.tbl_name=t.subject AND instr(s.sql,'serial_pilot_release_b_raw_admissions')>0))
+ AND EXISTS(SELECT 1 FROM sqlite_schema WHERE type='trigger' AND tbl_name='serial_pilot_release_b_raw_admissions'
+   AND name='serial_pilot_release_b_raw_admission_apply' AND sql='CREATE TRIGGER serial_pilot_release_b_raw_admission_apply
+AFTER INSERT ON serial_pilot_release_b_raw_admissions
+BEGIN
+  -- Canonical workbook pacing: 52 units per new operation and a 75-second gap.
+  UPDATE stable_sheet_pacing
+    SET window_minute=CAST(unixepoch(NEW.admitted_at)/60 AS INTEGER),
+        reserved_units=CASE WHEN window_minute=CAST(unixepoch(NEW.admitted_at)/60 AS INTEGER) THEN reserved_units+52 ELSE 52 END,
+        last_admission_ms=CAST(round(unixepoch(NEW.admitted_at,''subsec'')*1000) AS INTEGER),
+        total_admissions=total_admissions+1
+    WHERE spreadsheet_id=(SELECT spreadsheet_id FROM serial_pilot_release_b_reservations WHERE round_id=NEW.round_id)
+      AND CAST(round(unixepoch(NEW.admitted_at,''subsec'')*1000) AS INTEGER)-last_admission_ms>=75000
+      AND (CASE WHEN window_minute=CAST(unixepoch(NEW.admitted_at)/60 AS INTEGER) THEN reserved_units ELSE 0 END)+52<=NEW.pacing_limit;
+  SELECT CASE WHEN changes()<>1 THEN RAISE(ABORT,''release B RAW pacing unapplied'') END;
+  UPDATE sync_jobs SET status=''PROCESSING'',attempt_count=2,last_error=NULL,next_attempt_at=NULL,
+    lease_token=NEW.lease_token,lease_until=NEW.lease_until,updated_at=NEW.admitted_at
+    WHERE job_id=(SELECT job_id FROM serial_pilot_release_b_reservations WHERE round_id=NEW.round_id)
+      AND status=''PENDING'' AND attempt_count=1 AND last_error=''ISSUE348_RELEASE_B_RAW_READY''
+      AND lease_token IS NULL AND lease_until IS NULL;
+  SELECT CASE WHEN changes()<>1 THEN RAISE(ABORT,''release B RAW lease unapplied'') END;
+  UPDATE stable_workbook_claims SET operation_token=NEW.operation_token,notice_stamp=NULL,notice_identity=NULL,updated_at=NEW.admitted_at
+    FROM serial_pilot_release_b_reservations b WHERE b.round_id=NEW.round_id
+      AND stable_workbook_claims.spreadsheet_id=b.spreadsheet_id AND stable_workbook_claims.operation_token=b.claim_token
+      AND stable_workbook_claims.state=''HELD'' AND stable_workbook_claims.phase=''SERIAL_PILOT_ADOPTED''
+      AND stable_workbook_claims.notice_stamp=b.origin_notice_stamp AND stable_workbook_claims.notice_identity=b.origin_notice_identity;
+  SELECT CASE WHEN changes()<>1 THEN RAISE(ABORT,''release B RAW claim unapplied'') END;
+  INSERT INTO stable_recovery_operations(operation_token,epoch_id,state,admitted_at)
+    SELECT NEW.operation_token,b.epoch_id,''ADMITTED'',NEW.admitted_at FROM serial_pilot_release_b_reservations b
+    WHERE b.round_id=NEW.round_id;
+  SELECT CASE WHEN changes()<>1 THEN RAISE(ABORT,''release B RAW operation unapplied'') END;
+END');

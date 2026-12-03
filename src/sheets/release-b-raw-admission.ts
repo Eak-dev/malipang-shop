@@ -45,6 +45,18 @@ const scopeKey = `s.spreadsheet_id=? AND s.raw_worker=? AND s.raw_reader=? AND s
   AND s.detail_sheet_id=? AND s.detail_sheet_name=? AND s.round_id=? AND s.incident_fingerprint=? AND s.job_id=?
   AND s.ready_digest=? AND s.grant_digest=? AND s.raw_fence=? AND ${integrity}`;
 const observed = `AND s.claim_token=? AND s.ready_status=? AND s.ready_stamp=? AND s.origin_notice_identity=? AND s.notice_style_digest=?`;
+const activeAdmission = `FROM serial_pilot_release_b_raw_admissions a
+  JOIN serial_pilot_release_b_raw_scope s ON s.round_id=a.round_id AND s.grant_digest=a.grant_digest
+  JOIN sync_jobs j ON j.job_id=s.job_id AND j.entity_type='EXPENSE' AND j.entity_key=s.expense_id AND j.entity_version=1
+    AND j.trace_id=s.trace_id AND j.status='PROCESSING' AND j.attempt_count=2 AND j.last_error IS NULL
+    AND j.lease_token=a.lease_token AND j.lease_until=a.lease_until AND j.updated_at=a.admitted_at
+  JOIN stable_workbook_claims c ON c.spreadsheet_id=s.spreadsheet_id AND c.operation_token=a.operation_token
+    AND c.state='HELD' AND c.phase='SERIAL_PILOT_ADOPTED' AND c.review_reason IS NULL AND c.notice_stamp IS NULL
+    AND c.notice_identity IS NULL AND c.updated_at=a.admitted_at
+  JOIN stable_recovery_operations o ON o.epoch_id=s.epoch_id AND o.operation_token=a.operation_token
+    AND o.state='ADMITTED' AND o.admitted_at=a.admitted_at
+  WHERE ${scopeKey} ${observed} AND a.stage_index=0 AND a.operation_token=? AND a.lease_token=?
+    AND a.lease_until>strftime('%Y-%m-%dT%H:%M:%fZ','now')`;
 
 function selectionKey(selection: Selection) {
   const {roundId,fingerprint,jobId,readyDigest,grantDigest,externalFenceDigest}=selection;
@@ -70,6 +82,13 @@ export async function readReleaseBRawAdmission(env: Env, selection: Selection) {
       JOIN serial_pilot_release_b_raw_predecessor p ON p.round_id=a.round_id
       JOIN serial_pilot_release_b_raw_grants g ON g.grant_digest=a.grant_digest AND g.round_id=a.round_id
         AND g.job_id=p.job_id AND g.ready_digest=p.ready_digest
+        AND p.ready_verified_at<=g.approved_at AND g.approved_at<=a.admitted_at AND a.admitted_at<g.expires_at
+        AND (g.revoked_at IS NULL OR a.admitted_at<=g.revoked_at)
+      JOIN stable_recovery_operations applied ON applied.operation_token=a.operation_token AND applied.epoch_id=p.epoch_id
+        AND applied.admitted_at=a.admitted_at
+        AND ((applied.state='ADMITTED' AND applied.verified_at IS NULL)
+          OR (applied.state='VERIFIED' AND strftime('%Y-%m-%dT%H:%M:%fZ',applied.verified_at)=applied.verified_at
+            AND applied.verified_at>=applied.admitted_at))
       WHERE p.spreadsheet_id=? AND a.round_id=? AND p.incident_fingerprint=? AND p.job_id=?
         AND p.ready_digest=? AND a.grant_digest=? AND g.external_fence_digest=? AND a.stage_index=0 AND ${integrity}`)
       .bind(book,...key).first<Receipt>();
@@ -112,44 +131,42 @@ export async function admitReleaseBRaw(env: RawEnv, job: SheetsSyncJob, selectio
     const budget=new ReviewRequestBudget(16,'invocation');
     const oauth=await createGoogleOAuthLease(env,budget,60000);
     const policy={kind:'continuous-expense',budget,oauthLease:oauth,authorizeRead:allow,authorizeOnceWithOAuthLease:true,exactRanges:true} as const;
+    const tabs=[
+      {sheetId:row.notice_sheet_id,title:row.notice_sheet_name},
+      {sheetId:row.daily_sheet_id,title:row.daily_sheet_name},
+      {sheetId:row.raw_sheet_id,title:row.raw_sheet_name,ledger:true},
+      {sheetId:row.detail_sheet_id,title:row.detail_sheet_name,ledger:true},
+    ] as const;
     const ready=()=>stableNoticeStyleFingerprint(env,row.origin_notice_identity,row.ready_status,row.ready_stamp,
-      budget,true,row.notice_sheet_id,allow,oauth);
+      budget,true,row.notice_sheet_id,allow,oauth,tabs);
     if (await ready()!==row.notice_style_digest) return unverified;
     const properties=await withProviderReadAuthority(env,policy,approved=>getSpreadsheetSheetProperties(env,approved));
-    const tabs=[
-      [row.notice_sheet_id,row.notice_sheet_name],[row.daily_sheet_id,row.daily_sheet_name],
-      [row.raw_sheet_id,row.raw_sheet_name],[row.detail_sheet_id,row.detail_sheet_name],
-    ] as const;
-    if (!stable() || !tabs.every(([id,title],index)=>properties.filter(sheet=>sheet.sheetId===id || sheet.title===title).length===1 &&
-      properties.some(sheet=>sheet.sheetId===id && sheet.title===title && (index<2 || sheet.columnCount===26 &&
-        sheet.rowCount>=2 && sheet.rowCount<=5000)))) return unverified;
+    if (!stable() || !tabs.every(({sheetId,title})=>properties.filter(sheet=>sheet.sheetId===sheetId || sheet.title===title).length===1 &&
+      properties.some(sheet=>sheet.sheetId===sheetId && sheet.title===title))) return unverified;
     await verifyInstalledReportFormulas(env,properties,policy);
     if (await ready()!==row.notice_style_digest || !stable()) return unverified;
     oauth.tokenFor(env);
 
     const operation=crypto.randomUUID(),lease=crypto.randomUUID(),pacingLimit=Number(env.STABLE_SHEETS_READ_BUDGET_PER_MINUTE??55);
     if (!stable()) return unverified;
+    const owned=[...pins,operation,lease];
     try {
-      await db.prepare(`INSERT INTO serial_pilot_release_b_raw_admissions
-        (round_id,grant_digest,stage_index,operation_token,lease_token,pacing_limit,admitted_at,lease_until)
-        SELECT s.round_id,s.grant_digest,0,?,?,?,strftime('%Y-%m-%dT%H:%M:%fZ','now'),
-          strftime('%Y-%m-%dT%H:%M:%fZ','now','+15 minutes') ${pending} ${observed}`)
-        .bind(operation,lease,pacingLimit,...pins).run();
+      await db.batch([
+        db.prepare(`INSERT INTO serial_pilot_release_b_raw_admissions
+          (round_id,grant_digest,stage_index,operation_token,lease_token,pacing_limit,admitted_at,lease_until)
+          SELECT s.round_id,s.grant_digest,0,?,?,?,strftime('%Y-%m-%dT%H:%M:%fZ','now'),
+            strftime('%Y-%m-%dT%H:%M:%fZ','now','+15 minutes') ${pending} ${observed}`)
+          .bind(operation,lease,pacingLimit,...pins),
+        db.prepare(`SELECT CASE WHEN EXISTS(SELECT 1 ${activeAdmission}
+          AND EXISTS(SELECT 1 FROM stable_sheet_pacing pace WHERE pace.spreadsheet_id=s.spreadsheet_id
+            AND pace.last_admission_ms=CAST(round(unixepoch(a.admitted_at,'subsec')*1000) AS INTEGER)
+            AND pace.window_minute=CAST(unixepoch(a.admitted_at)/60 AS INTEGER)
+            AND pace.total_admissions>0 AND pace.reserved_units>=52))
+          THEN 1 ELSE json_extract('invalid-json','$') END AS ok`).bind(...owned),
+      ]);
     } catch { /* only this invocation's minted lease and operation may be recovered */ }
     if (!stable()) return unverified;
-    const saved=await db.prepare(`SELECT a.round_id FROM serial_pilot_release_b_raw_admissions a
-      JOIN serial_pilot_release_b_raw_scope s ON s.round_id=a.round_id AND s.grant_digest=a.grant_digest
-      JOIN sync_jobs j ON j.job_id=s.job_id AND j.entity_type='EXPENSE' AND j.entity_key=s.expense_id AND j.entity_version=1
-        AND j.trace_id=s.trace_id AND j.status='PROCESSING' AND j.attempt_count=2 AND j.last_error IS NULL
-        AND j.lease_token=a.lease_token AND j.lease_until=a.lease_until AND j.updated_at=a.admitted_at
-      JOIN stable_workbook_claims c ON c.spreadsheet_id=s.spreadsheet_id AND c.operation_token=a.operation_token
-        AND c.state='HELD' AND c.phase='SERIAL_PILOT_ADOPTED' AND c.review_reason IS NULL AND c.notice_stamp IS NULL
-        AND c.notice_identity IS NULL AND c.updated_at=a.admitted_at
-      JOIN stable_recovery_operations o ON o.epoch_id=s.epoch_id AND o.operation_token=a.operation_token
-        AND o.state='ADMITTED' AND o.admitted_at=a.admitted_at
-      WHERE ${scopeKey} ${observed} AND a.stage_index=0 AND a.operation_token=? AND a.lease_token=?
-        AND a.lease_until>strftime('%Y-%m-%dT%H:%M:%fZ','now')`)
-      .bind(...pins,operation,lease).first<{round_id:string}>();
+    const saved=await db.prepare(`SELECT a.round_id ${activeAdmission}`).bind(...owned).first<{round_id:string}>();
     return saved && stable()
       ? {outcome:'ADMITTED',stage:'EXPENSE_RAW',roundId:saved.round_id,operationToken:operation,leaseToken:lease} as const : unverified;
   } catch {

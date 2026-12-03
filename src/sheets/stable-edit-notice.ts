@@ -30,6 +30,7 @@ async function get(env:Env,path:string,budget?:ReviewRequestBudget,oauthLease?:G
  try{return JSON.parse(new TextDecoder().decode(await readSheetsBody(res,deadline-Date.now(),'Stable notice read'))) as unknown;}catch(error){if(error instanceof TypeError)throw new SheetsReadNetworkError();throw error;}
 }
 type Structure={spreadsheetId?:unknown;namedRanges?:Array<{namedRangeId?:unknown;name?:unknown;range?:Record<string,unknown>}>;sheets?:Array<{properties?:{sheetId?:unknown;title?:unknown;gridProperties?:{rowCount?:unknown;columnCount?:unknown;frozenRowCount?:unknown}};merges?:Array<Record<string,unknown>>;protectedRanges?:Array<{range?:Record<string,unknown>;unprotectedRanges?:unknown}>;data?:Array<{startRow?:unknown;startColumn?:unknown;rowData?:Array<{values?:Array<Record<string,unknown>>}>}>}>};
+type NoticeSheetTarget={sheetId:number;title:string;ledger?:boolean};
 const structureFields='spreadsheetId,namedRanges(namedRangeId,name,range),sheets(properties(sheetId,title,gridProperties(rowCount,columnCount,frozenRowCount)),merges,protectedRanges)';
 function parseStructure(env:Env,x:Structure):[Range,Range]{
  if(x.spreadsheetId!==env.GOOGLE_SPREADSHEET_ID||!Array.isArray(x.sheets)||!Array.isArray(x.namedRanges))throw Error('STABLE_NOTICE_STRUCTURE');
@@ -40,12 +41,23 @@ function parseStructure(env:Env,x:Structure):[Range,Range]{
  for(const a of ranges){for(const r of sheet.merges||[])if(r.sheetId!==undefined&&r.sheetId!==p.sheetId||overlaps(a,r))throw Error('STABLE_NOTICE_STRUCTURE');for(const pRange of sheet.protectedRanges||[])if(!pRange.range||pRange.unprotectedRanges!==undefined||pRange.range.sheetId!==undefined&&pRange.range.sheetId!==p.sheetId||overlaps(a,pRange.range))throw Error('STABLE_NOTICE_STRUCTURE');}
  return ranges;
 }
-async function structure(env:Env,budget?:ReviewRequestBudget,oauthLease?:GoogleOAuthLease,authorizeRead?:()=>Promise<boolean>):Promise<[Range,Range]>{
+async function structure(env:Env,budget?:ReviewRequestBudget,oauthLease?:GoogleOAuthLease,authorizeRead?:()=>Promise<boolean>,
+ targets?:readonly NoticeSheetTarget[]):Promise<[Range,Range]>{
  const query=new URLSearchParams({fields:structureFields});
- return parseStructure(env,await get(env,`?${query}`,budget,oauthLease,authorizeRead) as Structure);
+ const snapshot=await get(env,`?${query}`,budget,oauthLease,authorizeRead) as Structure;
+ const ranges=parseStructure(env,snapshot);
+ for(const target of targets??[]){
+  const matching=snapshot.sheets!.filter(({properties})=>properties?.sheetId===target.sheetId||properties?.title===target.title);
+  const properties=matching[0]?.properties,grid=properties?.gridProperties;
+  if(matching.length!==1||properties?.sheetId!==target.sheetId||properties.title!==target.title||
+    target.ledger&&(!integer(grid?.rowCount)||grid.rowCount<2||grid.rowCount>5000||grid.columnCount!==26))
+   throw Error('STABLE_NOTICE_TARGET_CHANGED');
+ }
+ return ranges;
 }
-async function snapshot(env:Env,budget?:ReviewRequestBudget,oauthLease?:GoogleOAuthLease,authorizeRead?:()=>Promise<boolean>):Promise<Snapshot>{
- const ranges=await structure(env,budget,oauthLease,authorizeRead),query=new URLSearchParams({fields:'spreadsheetId,namedRanges(namedRangeId,name,range),sheets(properties(sheetId,title,gridProperties(rowCount,columnCount,frozenRowCount)),merges,protectedRanges,data(startRow,startColumn,rowData(values(userEnteredValue,userEnteredFormat,note,dataValidation,textFormatRuns,chipRuns))))'});for(const name of names)query.append('ranges',name);
+async function snapshot(env:Env,budget?:ReviewRequestBudget,oauthLease?:GoogleOAuthLease,authorizeRead?:()=>Promise<boolean>,
+ targets?:readonly NoticeSheetTarget[]):Promise<Snapshot>{
+ const ranges=await structure(env,budget,oauthLease,authorizeRead,targets),query=new URLSearchParams({fields:'spreadsheetId,namedRanges(namedRangeId,name,range),sheets(properties(sheetId,title,gridProperties(rowCount,columnCount,frozenRowCount)),merges,protectedRanges,data(startRow,startColumn,rowData(values(userEnteredValue,userEnteredFormat,note,dataValidation,textFormatRuns,chipRuns))))'});for(const name of names)query.append('ranges',name);
  const x=await get(env,`?${query}`,budget,oauthLease,authorizeRead) as Structure;
  const sheets=(x.sheets||[]).filter(s=>s.properties?.sheetId===ranges[0].sheetId&&s.properties.title===env.SHEET_EXPENSE_DAILY);if(x.spreadsheetId!==env.GOOGLE_SPREADSHEET_ID||sheets.length!==1||!Array.isArray(sheets[0]!.data))throw Error('STABLE_NOTICE_READ');
  const cells=ranges.map(range=>{const found=sheets[0]!.data!.filter(d=>(d.startRow??0)===range.row&&(d.startColumn??0)===range.column);if(found.length!==1||found[0]!.rowData&&found[0]!.rowData!.length>1||found[0]!.rowData?.[0]?.values&&found[0]!.rowData![0]!.values!.length>1)throw Error('STABLE_NOTICE_READ');const c=found[0]!.rowData?.[0]?.values?.[0]??{};return{value:c.userEnteredValue??null,note:c.note??null,validation:c.dataValidation??null,format:c.userEnteredFormat??null,textRuns:c.textFormatRuns??null,chips:c.chipRuns??null};}) as [Cell,Cell];
@@ -101,9 +113,10 @@ export async function readOriginalPauseInWindow(env:Env,earliest:string,latest:s
 }
 
 /** Sanitized read-only G6b evidence. Never returns sheet values or identifiers. */
-export async function stableNoticeStyleFingerprint(env:Env,identityValue:string,expectedStatus:string,expectedTime:string,budget?:ReviewRequestBudget,strict=false,noticeSheetId?:number,authorizeRead?:()=>Promise<boolean>,oauthLease?:GoogleOAuthLease):Promise<string|null>{
+export async function stableNoticeStyleFingerprint(env:Env,identityValue:string,expectedStatus:string,expectedTime:string,budget?:ReviewRequestBudget,strict=false,noticeSheetId?:number,authorizeRead?:()=>Promise<boolean>,oauthLease?:GoogleOAuthLease,
+ targets?:readonly NoticeSheetTarget[]):Promise<string|null>{
  try{
-  const db=env.DB,initial=scope(env),x=await snapshot(env,budget,oauthLease,authorizeRead);
+  const db=env.DB,initial=scope(env),x=await snapshot(env,budget,oauthLease,authorizeRead,targets);
   // The G6b operator writes the existing รายวัน B1:C1 explicitly.  A named
   // range may move while retaining its ID; do not attest a different location.
   if(env.DB!==db||scope(env)!==initial||identity(x)!==identityValue||!originalNoticeCells(x,noticeSheetId)||text(x.cells[0])!==expectedStatus||text(x.cells[1])!==expectedTime)return null;

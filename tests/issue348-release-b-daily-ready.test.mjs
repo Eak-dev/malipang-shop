@@ -482,7 +482,7 @@ test('READY rejects notice changes during the final DAILY values read',async t=>
 
 const rawGrant='6'.repeat(64),rawFence='7'.repeat(64),rawWorker='78888888-8888-4888-8888-888888888888';
 
-async function setupRawAdmission(t,{workerd=false,label,clock,physical,namedRangeDrift=false,reportsDrift=false,grantExpiry='+5 minutes',lateRead}={}) {
+async function setupRawAdmission(t,{workerd=false,label,clock,physical,namedRangeDrift=false,latePhysicalDrift=false,reportsDrift=false,grantExpiry='+5 minutes',lateRead}={}) {
   const {admitReleaseBRaw,readReleaseBRawAdmission,releaseBRawReaderDigest}=require('../dist/sheets/release-b-raw-admission.js');
   const formula='=SUM(1,2)';
   const report={sheetId:5,sheetName:'report',row:1,column:1,after:createHash('sha256').update(formula).digest('hex')};
@@ -506,7 +506,7 @@ async function setupRawAdmission(t,{workerd=false,label,clock,physical,namedRang
     .run(rawGrant,round,jobId,readyDigest,rawWorker,reader,rawFence,ready.verified_at,grantExpiry);
   const db=workerd?await workerdFixture(t,h.sql):h.DB;
   h.env.DB=db;
-  let reads=0,pairs=0;
+  let reads=0,pairs=0,renames=0;
   t.mock.method(globalThis,'fetch',async (input,init)=>{
     const url=new URL(input);
     assert.equal(url.origin,'https://sheets.googleapis.com');
@@ -521,19 +521,25 @@ async function setupRawAdmission(t,{workerd=false,label,clock,physical,namedRang
     }
     assert.equal(url.pathname,'/v4/spreadsheets/book');
     const ranged=url.searchParams.has('ranges');
-    const changed=ranged?await lateRead?.(h,++pairs):undefined;
+    if(ranged)pairs++;
+    const changed=ranged?await lateRead?.(h,pairs):undefined;
     const pair=changed??[label??ready.ready_status,clock??ready.ready_stamp];
-    const tabs=['old','draft','raw_new','detail_new','report'].map((title,index)=>({
+    const tabTitles=[h.env.SHEET_EXPENSE_DAILY,h.env.CONTINUOUS_DAILY_SHEET,
+      h.env.CONTINUOUS_RAW_SHEET,h.env.CONTINUOUS_DETAIL_SHEET,'report'];
+    const tabs=tabTitles.map((title,index)=>({
       properties:{title,sheetId:index+1,gridProperties:{rowCount:20,columnCount:index>=2?26:29,frozenRowCount:2}},
     }));
-    if(physical)tabs[2].properties.title='wrong';
+    if (physical || latePhysicalDrift&&pairs===1&&!ranged&&reads>=5) {
+      tabs[2].properties.title='wrong';
+      renames++;
+    }
     const sheet={...tabs[0],data:pair.map((value,index)=>({startColumn:index+1,rowData:[{values:[{userEnteredValue:{stringValue:value}}]}]}))};
     return Response.json({spreadsheetId:'book',sheets:ranged?[sheet]:tabs,namedRanges:['MLP_DAILY_STATUS','MLP_DAILY_STATUS_TIME']
       .map((name,index)=>({name,namedRangeId:[namedRangeDrift?'different-status-id':'pause-status','pause-time'][index],
         range:{sheetId:1,startRowIndex:0,endRowIndex:1,startColumnIndex:index+1,endColumnIndex:index+2}}))});
   });
   return {...h,db,ready,selection,admitReleaseBRaw,readReleaseBRawAdmission,reads:()=>reads,
-    admit:(env=h.env,key=selection)=>admitReleaseBRaw(env,job,key)};
+    renames:()=>renames,admit:(env=h.env,key=selection)=>admitReleaseBRaw(env,job,key)};
 }
 
 test('release B RAW admission advances the exact READY once with no Google write',async t=>{
@@ -602,17 +608,10 @@ test('release B RAW admission recovers one Workerd D1 ACK without a replay or pr
   let lost=0;
   const lostAck=new Proxy(h.db,{get(target,member){
     const value=Reflect.get(target,member);
-    if(member==='prepare')return query=>{
-      const statement=target.prepare(query);
-      if(!query.startsWith('INSERT INTO serial_pilot_release_b_raw_admissions'))return statement;
-      return {bind(...args){
-        const bound=statement.bind(...args);
-        return {run:async()=>{
-          const result=await bound.run();
-          if(result.meta.changes>0)lost++;
-          throw Error('synthetic committed D1 ACK lost');
-        }};
-      }};
+    if(member==='batch')return async statements=>{
+      await target.batch(statements);
+      lost++;
+      throw Error('synthetic committed D1 ACK lost');
     };
     return typeof value==='function'?value.bind(target):value;
   }});
@@ -667,17 +666,11 @@ test('release B RAW admission retains immutable evidence on migration rerun',asy
 
 test('release B RAW admission withholds tokens if its grant is revoked while its D1 ACK is lost',async t=>{
   const h=await setupRawAdmission(t);
-  const prepare=h.DB.prepare;
-  h.DB.prepare=function(sql){
-    const statement=prepare.call(this,sql);
-    if(!sql.startsWith('INSERT INTO serial_pilot_release_b_raw_admissions'))return statement;
-    const run=statement.run;
-    statement.run=async()=>{
-      await run.call(statement);
-      h.sql.exec("UPDATE serial_pilot_release_b_raw_grants SET revoked_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')");
-      throw Error('synthetic ACK lost after grant revocation');
-    };
-    return statement;
+  const batch=h.DB.batch;
+  h.DB.batch=async function(statements){
+    await batch.call(this,statements);
+    h.sql.exec("UPDATE serial_pilot_release_b_raw_grants SET revoked_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')");
+    throw Error('synthetic ACK lost after grant revocation');
   };
   assert.deepEqual(await h.admit(),{outcome:'UNVERIFIED'});
   const row=h.sql.prepare('SELECT * FROM serial_pilot_release_b_raw_admissions').get();
@@ -686,4 +679,97 @@ test('release B RAW admission withholds tokens if its grant is revoked while its
   assert.equal((await h.readReleaseBRawAdmission(h.env,h.selection)).outcome,'ADMISSION_RECORDED');
   assert.deepEqual(h.sql.prepare('SELECT * FROM serial_pilot_release_b_raw_admissions').get(),row);
   assert.equal(h.posts(),1);
+});
+
+test('release B RAW admits one live grant and rejects the replaced Worker',async t=>{
+  const h=await setupRawAdmission(t);
+  const replacement='79999999-9999-4999-8999-999999999999';
+  const grantDigest='8'.repeat(64);
+  const insert=()=>h.sql.prepare(`INSERT INTO serial_pilot_release_b_raw_grants
+    SELECT ?,round_id,job_id,ready_digest,?,reader_digest,external_fence_digest,
+      strftime('%Y-%m-%dT%H:%M:%fZ','now'),expires_at,NULL
+    FROM serial_pilot_release_b_raw_grants WHERE grant_digest=?`).run(grantDigest,replacement,rawGrant);
+  assert.throws(insert,/release B RAW grant unverified/);
+  h.sql.exec("UPDATE serial_pilot_release_b_raw_grants SET revoked_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')");
+  insert();
+  assert.deepEqual(await h.admit(),{outcome:'UNVERIFIED'});
+  assert.equal(h.reads(),0);
+  assert.equal((await h.admit({...h.env,CF_VERSION_METADATA:{id:replacement}},{...h.selection,grantDigest})).outcome,'ADMITTED');
+});
+
+test('release B RAW rejects overlapping grants retained before the guard was repaired',async t=>{
+  const h=await setupRawAdmission(t);
+  const guard=h.sql.prepare("SELECT sql FROM sqlite_schema WHERE name='serial_pilot_release_b_raw_grant_insert'").get().sql;
+  h.sql.exec('DROP TRIGGER serial_pilot_release_b_raw_grant_insert');
+  h.sql.prepare(`INSERT INTO serial_pilot_release_b_raw_grants
+    SELECT ?,round_id,job_id,ready_digest,?,reader_digest,external_fence_digest,approved_at,expires_at,NULL
+    FROM serial_pilot_release_b_raw_grants WHERE grant_digest=?`).run('8'.repeat(64),'79999999-9999-4999-8999-999999999999',rawGrant);
+  h.sql.exec(guard);
+  assert.deepEqual(await h.admit(),{outcome:'UNVERIFIED'});
+  assert.equal(h.reads(),0);
+  assert.equal(h.sql.prepare('SELECT count(*) AS n FROM serial_pilot_release_b_raw_admissions').get().n,0);
+});
+
+test('release B RAW rejects a wrong-table or no-op apply trigger',async t=>{
+  const name='serial_pilot_release_b_raw_admission_apply';
+  for(const table of ['stable_sheet_pacing','serial_pilot_release_b_raw_admissions'])await t.test(table,async sub=>{
+    const h=await setupRawAdmission(sub);
+    h.sql.exec(`DROP TRIGGER ${name}; CREATE TRIGGER ${name} AFTER INSERT ON ${table} BEGIN SELECT 1; END;`);
+    assert.deepEqual(await h.admit(),{outcome:'UNVERIFIED'});
+    assert.equal(h.reads(),0);
+    assert.equal(h.sql.prepare('SELECT count(*) AS n FROM serial_pilot_release_b_raw_admissions').get().n,0);
+  });
+});
+
+test('release B RAW history rejects an orphan even after canonical schema is restored',async t=>{
+  const h=await setupRawAdmission(t);
+  const names=['serial_pilot_release_b_raw_admission_guard','serial_pilot_release_b_raw_admission_apply'];
+  const ddl=names.map(name=>h.sql.prepare('SELECT sql FROM sqlite_schema WHERE name=?').get(name).sql);
+  h.sql.exec(names.map(name=>`DROP TRIGGER ${name};`).join(''));
+  h.sql.prepare(`INSERT INTO serial_pilot_release_b_raw_admissions
+    VALUES(?,?,0,?,?,55,strftime('%Y-%m-%dT%H:%M:%fZ','now'),strftime('%Y-%m-%dT%H:%M:%fZ','now','+15 minutes'))`)
+    .run(round,rawGrant,'88888888-8888-4888-8888-888888888888','99999999-9999-4999-8999-999999999999');
+  h.sql.exec(ddl.join(';'));
+  assert.deepEqual(await h.readReleaseBRawAdmission(h.env,h.selection),{outcome:'UNVERIFIED'});
+});
+
+test('release B RAW history retains the exact operation after a later verified transition',async t=>{
+  const h=await setupRawAdmission(t);
+  const result=await h.admit();
+  assert.equal(result.outcome,'ADMITTED');
+  const historical=await h.readReleaseBRawAdmission(h.env,h.selection);
+  const name='serial_pilot_release_b_adoption_no_operation_update';
+  const guard=h.sql.prepare('SELECT sql FROM sqlite_schema WHERE name=?').get(name).sql;
+  h.sql.exec(`DROP TRIGGER ${name};`);
+  h.sql.prepare("UPDATE stable_recovery_operations SET state='VERIFIED',verified_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE operation_token=?")
+    .run(result.operationToken);
+  h.sql.exec(guard);
+  assert.deepEqual(await h.readReleaseBRawAdmission(h.env,h.selection),historical);
+  assert.deepEqual(await h.admit(),{outcome:'UNVERIFIED'});
+});
+
+test('release B RAW rejects a target rename in the final READY structure read',async t=>{
+  const h=await setupRawAdmission(t,{latePhysicalDrift:true});
+  const before=rawAdmissionState(h.sql);
+  assert.deepEqual(await h.admit(),{outcome:'UNVERIFIED'});
+  assert.equal(h.reads(),5);
+  assert.equal(h.renames(),1);
+  assert.deepEqual(rawAdmissionState(h.sql),before);
+});
+
+test('release B RAW rejects a corrupted grant overlap introduced during the last provider read',async t=>{
+  const h=await setupRawAdmission(t,{lateRead:(fixture,pair)=>{
+    if(pair!==2)return;
+    const guard='serial_pilot_release_b_raw_grant_insert';
+    const ddl=fixture.sql.prepare('SELECT sql FROM sqlite_schema WHERE name=?').get(guard).sql;
+    fixture.sql.exec(`DROP TRIGGER ${guard};`);
+    fixture.sql.prepare(`INSERT INTO serial_pilot_release_b_raw_grants
+      SELECT ?,round_id,job_id,ready_digest,?,reader_digest,external_fence_digest,approved_at,expires_at,NULL
+      FROM serial_pilot_release_b_raw_grants WHERE grant_digest=?`).run('8'.repeat(64),'79999999-9999-4999-8999-999999999999',rawGrant);
+    fixture.sql.exec(ddl);
+  }});
+  const before=rawAdmissionState(h.sql);
+  assert.deepEqual(await h.admit(),{outcome:'UNVERIFIED'});
+  assert.equal(h.reads(),6);
+  assert.deepEqual(rawAdmissionState(h.sql),before);
 });

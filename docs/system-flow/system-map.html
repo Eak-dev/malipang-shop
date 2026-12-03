@@ -52,7 +52,7 @@ header{font:600 15px/1.4 -apple-system,'Thonburi',sans-serif;letter-spacing:.045
 <footer><span>หลักฐาน &nbsp; <a href="https://github.com/Eak-dev/malipang-shop/blob/05fd3ebd3a0b04ab62e2eee85cfa8f4179315537/src/index.ts">ทางเข้าของ Worker</a> · <a href="https://github.com/Eak-dev/malipang-shop/blob/05fd3ebd3a0b04ab62e2eee85cfa8f4179315537/src/webhook/handler.ts">Webhook</a> · <a href="https://github.com/Eak-dev/malipang-shop/blob/05fd3ebd3a0b04ab62e2eee85cfa8f4179315537/wrangler.jsonc">Cloudflare bindings</a></span><span>1 / 8</span></footer>
 </section>
 <section id="p2" class="page">
-<header><span>MaliPang Backend V5.2</span><span>1 ธ.ค. 2569 &nbsp; / &nbsp; 02</span></header>
+<header><span>MaliPang Backend V5.2</span><span>3 ธ.ค. 2569 &nbsp; / &nbsp; 02</span></header>
 <h1>งานแต่ละส่วนใช้ข้อมูลอะไร</h1><p class="lead">Worker ตัวเดียวแยกงานตามสิทธิ์และชนิดเหตุการณ์ แต่ละสายมีข้อมูลต้นทางและผลลัพธ์ของตัวเอง</p>
 <div class="lanetop"><b>สายงาน</b><b>ประมวลผล</b><b>ผลที่ระบบเก็บหรือส่งต่อ</b></div>
 <div class="lane "><strong>ลงทะเบียน / สิทธิ์</strong><span class="tinyarr">→</span>
@@ -65,7 +65,7 @@ header{font:600 15px/1.4 -apple-system,'Thonburi',sans-serif;letter-spacing:.045
 <div>ตรวจเวลาและ GPS ที่พิมพ์บนรูป วันเวลาต้องอ่านได้จากข้อความ overlay และตรงกับที่ตัวอ่านรายงาน ไม่ใช้เวลานาฬิการ้าน จากนั้น AttendanceCoordinator จัดลำดับตามพนักงานและวัน</div><span class="tinyarr">→</span>
 <div>D1 เก็บเวลาเข้า–ออก เมื่อมีการลงเวลาใหม่และเปิดซิงก์ จะส่งงานลงเวลา ค่าแรงรายวันและรายสัปดาห์</div></div>
 <div class="lane "><strong>ค่าแรง / OT / กะ</strong><span class="tinyarr">→</span>
-<div>ใช้ประวัติลงเวลา อัตราค่าจ้าง กะ และ OT ที่อนุมัติ มีงานตรวจกรณีขาดการลงเวลา</div><span class="tinyarr">→</span>
+<div>ใช้ประวัติลงเวลา อัตราค่าจ้าง กะ และ OT ที่อนุมัติ ตรวจกรณีขาดลงเวลา รายงาน Admin <a href="https://github.com/Eak-dev/malipang-shop/issues/427">#427</a> ตรวจสิทธิ์แล้วอ่านเวลาและยอดจาก D1 เพื่อส่ง JSON หรือ CSV</div><span class="tinyarr">→</span>
 <div>D1 เก็บผลรายวันและรายสัปดาห์ ก่อนส่ง Payroll ให้ตรวจคีย์และสูตร แถวคีย์ตรงหรือว่างและยังไม่มีคีย์จึงเขียน คีย์ขัดกันพักเฉพาะงาน อ่านสะดุดชั่วคราวรอลองใหม่</div></div>
 <div class="lane focus"><strong>ค่าใช้จ่าย / เอกสาร</strong><span class="tinyarr">→</span>
 <div>รับข้อความ ใบเสร็จ สลิป หรือเอกสารซื้อ ตรวจข้อมูลซ้ำและความครบถ้วนก่อนยืนยัน</div><span class="tinyarr">→</span>

@@ -5,6 +5,7 @@ import {readFileSync} from 'node:fs';
 import {DatabaseSync} from 'node:sqlite';
 import test from 'node:test';
 import {releaseBFixture,claim,email,epoch,identity,job,jobId,round,stamp,worker,workerdFixture} from './helpers/issue348-release-b-fixture.mjs';
+import {migrationFiles} from './helpers/migration-files.mjs';
 
 const require=createRequire(import.meta.url);
 const digest=value=>createHash('sha256').update(JSON.stringify(value)).digest('hex');
@@ -323,8 +324,11 @@ test('release B DAILY READY and its RAW successor rerun without changing ready h
   const schema=h.sql.prepare("SELECT name,sql FROM sqlite_schema WHERE sql IS NOT NULL ORDER BY name");
   const oldSchema=schema.all();
   const proof=await h.read('SELECT * FROM serial_pilot_release_b_daily_ready_results');
-  h.sql.exec(readFileSync(new URL('../migrations/0081_issue348_release_b_daily_ready.sql',import.meta.url),'utf8'));
-  h.sql.exec(readFileSync(new URL('../migrations/0082_issue348_release_b_raw_admission.sql',import.meta.url),'utf8'));
+  const release=migrationFiles({draft:false});
+  const first=release.findIndex(file=>file.name==='0081_issue348_release_b_daily_ready.sql');
+  assert.ok(first>=0);
+  // Later release migrations extend the same guards. Replay the ordered suffix as one chain.
+  for(const file of release.slice(first)) h.sql.exec(readFileSync(file.url,'utf8'));
   assert.deepEqual(schema.all(),oldSchema);
   assert.deepEqual(await h.read('SELECT * FROM serial_pilot_release_b_daily_ready_results'),proof);
   completed(h);

@@ -165,7 +165,10 @@ test('the scoped round migrations are additive and retry-safe on existing releas
   assert.deepEqual(grants.filter(entry=>reservation.some(before=>before.name===entry.name)),reservation);
   db.exec(read(ROUND_B_FAILURE_FENCE_MIGRATION));
   const final=schema(db);
-  assert.deepEqual(final.filter(entry=>grants.some(before=>before.name===entry.name)),grants);
+  const strengthened='serial_pilot_release_b_job_insert';
+  const unchangedGrants=grants.filter(entry=>entry.name!==strengthened);
+  assert.deepEqual(final.filter(entry=>unchangedGrants.some(before=>before.name===entry.name)),unchangedGrants);
+  assert.match(final.find(entry=>entry.name===strengthened).sql,/RELEASE_B_QUEUE_FENCED/);
   assert.equal(db.prepare('SELECT verified FROM serial_pilot_release_b_queue_integrity').get().verified,1);
   assert.equal(db.prepare('SELECT verified FROM serial_pilot_release_b_grant_integrity').get().verified,1);
   db.exec(read(SCOPED_ROUND_MIGRATION));

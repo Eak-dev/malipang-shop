@@ -3,6 +3,18 @@ import type {Env, SheetsSyncJob} from '../types';
 
 export const RELEASE_B_FAILURE_FENCED = 'RELEASE_B_FAILURE_FENCED';
 
+export function isReleaseBQueueFence(error: unknown): boolean {
+  return error instanceof Error &&
+    (error.message.includes('RELEASE_B_QUEUE_FENCED') || error.message.includes('release B job mutation fenced'));
+}
+
+/** Reservations and their typed first leases share the same exact opt-in.
+ * With it off, D1 still fences existing scoped outbox and failure writes. */
+export const releaseBQueueChecksEnabled = (env: Env): boolean => env.ISSUE348_ROUND_B_RESERVATION_ENABLED === 'true';
+export const releaseBQueueIntegrity = `EXISTS(SELECT 1 FROM serial_pilot_release_b_queue_integrity)
+  AND EXISTS(SELECT 1 FROM sqlite_schema WHERE type='trigger' AND tbl_name='sync_jobs'
+    AND name='serial_pilot_release_b_job_insert' AND instr(sql,'RELEASE_B_QUEUE_FENCED')>0)`;
+
 export function isReleaseBFailureFence(error: unknown): boolean {
   return error instanceof Error && error.message.includes(RELEASE_B_FAILURE_FENCED);
 }
@@ -16,7 +28,7 @@ export const isReleaseBSource = (job: SheetsSyncJob): boolean =>
 /** Classify from durable records, independent of the delivery trace and Worker
  * settings. A receipt or its scoped epoch suffices to exclude a job from
  * ordinary handling. The epoch also covers a missing receipt table. */
-export async function readReleaseBTargets(db: D1Database, keys: readonly string[]): Promise<Set<string>> {
+export async function readReleaseBTargets(db: D1Database, keys: readonly string[], requireScopedSchema = false): Promise<Set<string>> {
   if (keys.length === 0) return new Set();
   const schema = await db.prepare(`SELECT
     EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='serial_pilot_release_b_reservations') AS receipts,
@@ -24,7 +36,8 @@ export async function readReleaseBTargets(db: D1Database, keys: readonly string[
     EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='serial_pilot_release_b_writer_grants') AS grants`)
     .first<{receipts: number; epochs: number; grants: number}>();
   if (!schema || ![schema.receipts, schema.epochs, schema.grants].every(value => value === 0 || value === 1) ||
-    (!schema.epochs && (schema.receipts || schema.grants))) throw Error('RELEASE_B_QUEUE_SCHEMA_UNVERIFIED');
+    (!schema.epochs && (schema.receipts || schema.grants)) ||
+    (requireScopedSchema && (!schema.epochs || (!schema.receipts && !schema.grants)))) throw Error('RELEASE_B_QUEUE_SCHEMA_UNVERIFIED');
   if (!schema.epochs) return new Set();
 
   // A surviving grant can still identify an affected job if the receipt
@@ -45,9 +58,9 @@ export async function readReleaseBTargets(db: D1Database, keys: readonly string[
 }
 
 export async function releaseBDeliveryRequiresRetry(env: Env, job: SheetsSyncJob): Promise<boolean> {
-  if (!isReleaseBSource(job)) return false;
+  if (!releaseBQueueChecksEnabled(env) || !isReleaseBSource(job)) return false;
   try {
-    return (await readReleaseBTargets(env.DB, [job.entityKey])).has(job.entityKey);
+    return (await readReleaseBTargets(env.DB, [job.entityKey], true)).has(job.entityKey);
   } catch {
     return true;
   }
@@ -63,7 +76,7 @@ function leaseBinding(env: Env) {
     env.SHEET_EXPENSE_DAILY, env.CONTINUOUS_DAILY_SHEET_ID, env.CONTINUOUS_DAILY_SHEET, env.CONTINUOUS_RAW_SHEET_ID,
     env.CONTINUOUS_RAW_SHEET, env.CONTINUOUS_DETAIL_SHEET_ID, env.CONTINUOUS_DETAIL_SHEET,
     env.SHEETS_SYNC_ENABLED, env.STABLE_PHASE1_ENABLED, env.STABLE_SHEETS_PACING_ENABLED,
-    env.STABLE_RECOVERY_GATE_ENABLED, env.CONTINUOUS_DAILY_ENABLED] as const;
+    env.STABLE_RECOVERY_GATE_ENABLED, env.CONTINUOUS_DAILY_ENABLED, env.ISSUE348_ROUND_B_RESERVATION_ENABLED] as const;
 }
 
 const leaseAuthority = `FROM serial_pilot_release_b_reservations b
@@ -97,7 +110,7 @@ const exactLeaseScope = `b.spreadsheet_id=? AND b.worker_version=? AND b.writer_
   AND g.expires_at>strftime('%Y-%m-%dT%H:%M:%fZ','now')
   AND NOT EXISTS(SELECT 1 FROM failed_jobs f WHERE f.queue_name='malipang-jobs'
     AND f.job_key IN ('EXPENSE:'||b.expense_id||':1','EXPENSE:'||b.expense_id||':2'))
-  AND EXISTS(SELECT 1 FROM serial_pilot_release_b_queue_integrity)`;
+  AND ${releaseBQueueIntegrity}`;
 
 /** Local integration only until the typed abort/hold and provider-stage
  * authorization are ready. This token is private to one invocation. A lost

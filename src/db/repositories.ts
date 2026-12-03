@@ -2,7 +2,7 @@ import { getStaffActorByLineId } from "../access/repository";
 import type { Employee, Env, LineEvent, SheetsSyncJob } from "../types";
 import { stableWorkbookInReview } from "../sheets/stable-workbook-claim";
 import {recoveryGateConfigured,activeStableRecoveryTarget} from '../sheets/stable-recovery-admission';
-import {isReleaseBEpoch,readReleaseBTargets} from '../sheets/release-b-queue';
+import {isReleaseBEpoch,isReleaseBQueueFence,readReleaseBTargets,releaseBQueueChecksEnabled} from '../sheets/release-b-queue';
 import {stablePacingConfigured,stablePacingValid} from '../sheets/stable-sheet-pacing';
 
 export type InboundClaim="CLAIMED"|"BUSY"|"TERMINAL";
@@ -222,23 +222,25 @@ export async function recoverPendingSheetJobs(env:Env,staleAfterSeconds=300,incl
   const seconds=Math.min(3600,Math.max(0,Math.floor(staleAfterSeconds))),nowMs=Date.now(),now=new Date(nowMs).toISOString(),stale=new Date(nowMs-seconds*1000).toISOString(),terminalDlqAllowed=includeTerminalDlq&&!stable?1:0;
   const rows=await env.DB.prepare(`SELECT s.entity_type,s.entity_key,s.entity_version,s.trace_id,s.status,s.updated_at,s.next_attempt_at,s.lease_until,EXISTS(SELECT 1 FROM failed_jobs f WHERE f.queue_name='malipang-jobs' AND f.job_key=s.entity_type || ':' || s.entity_key || ':' || s.entity_version AND f.status='OPEN' AND f.error='DEAD_LETTER_MAX_RETRIES') AS terminal_dlq_open FROM sync_jobs s WHERE s.status IN ('PENDING','FAILED','PROCESSING') AND (?=1 OR NOT EXISTS(SELECT 1 FROM failed_jobs f WHERE f.queue_name='malipang-jobs' AND f.job_key=s.entity_type || ':' || s.entity_key || ':' || s.entity_version AND f.status='OPEN' AND f.error='DEAD_LETTER_MAX_RETRIES')) ORDER BY s.updated_at LIMIT 200`).bind(terminalDlqAllowed).all<RecoverableSheetJobRow>();
   const candidates=(rows.results||[]).filter(row=>(terminalDlqAllowed===1||Number(row.terminal_dlq_open||0)!==1)&&isRecoverableSheetJob(row,now,stale));
-  const scopedKeys=candidates.filter(row=>row.entity_type==='EXPENSE'&&Number(row.entity_version)===1).map(row=>String(row.entity_key));
-  const scoped=await readReleaseBTargets(env.DB,scopedKeys).catch(()=>new Set(scopedKeys));
+  const scopedKeys=releaseBQueueChecksEnabled(env)?candidates.filter(row=>row.entity_type==='EXPENSE'&&Number(row.entity_version)===1).map(row=>String(row.entity_key)):[];
+  const scoped=await readReleaseBTargets(env.DB,scopedKeys,true).catch(()=>new Set(scopedKeys));
   const recoverable=candidates.filter(row=>row.entity_type!=='EXPENSE'||Number(row.entity_version)!==1||!scoped.has(String(row.entity_key)));
   if(stable){
     for(const row of recoverable.filter(r=>r.status==='FAILED'||r.status==='PROCESSING')){
       // No projection writer for these historical states records enough
       // evidence to establish a no-write result. Keep the old error and stop
       // automatic retries, even if the provider failure was actually benign.
-      await env.DB.prepare(`UPDATE sync_jobs SET status='REVIEW',last_error=COALESCE(last_error,'STABLE_REDRIVE_UNCERTAIN'),updated_at=?,next_attempt_at=NULL,lease_until=NULL,lease_token=NULL WHERE entity_type=? AND entity_key=? AND entity_version=? AND NOT EXISTS(SELECT 1 FROM failed_jobs f WHERE f.queue_name='malipang-jobs' AND f.job_key=sync_jobs.entity_type||':'||sync_jobs.entity_key||':'||sync_jobs.entity_version AND f.status='OPEN' AND f.error='DEAD_LETTER_MAX_RETRIES') AND ((status='FAILED' AND updated_at<? AND (next_attempt_at IS NULL OR next_attempt_at<=?)) OR (status='PROCESSING' AND lease_until IS NOT NULL AND lease_until<=?))`).bind(now,row.entity_type,row.entity_key,row.entity_version,stale,now,now).run();
+      await env.DB.prepare(`UPDATE sync_jobs SET status='REVIEW',last_error=COALESCE(last_error,'STABLE_REDRIVE_UNCERTAIN'),updated_at=?,next_attempt_at=NULL,lease_until=NULL,lease_token=NULL WHERE entity_type=? AND entity_key=? AND entity_version=? AND NOT EXISTS(SELECT 1 FROM failed_jobs f WHERE f.queue_name='malipang-jobs' AND f.job_key=sync_jobs.entity_type||':'||sync_jobs.entity_key||':'||sync_jobs.entity_version AND f.status='OPEN' AND f.error='DEAD_LETTER_MAX_RETRIES') AND ((status='FAILED' AND updated_at<? AND (next_attempt_at IS NULL OR next_attempt_at<=?)) OR (status='PROCESSING' AND lease_until IS NOT NULL AND lease_until<=?))`).bind(now,row.entity_type,row.entity_key,row.entity_version,stale,now,now).run()
+        .catch(error=>{if(!isReleaseBQueueFence(error))throw error;});
     }
   }
   const jobs:SheetsSyncJob[]=recoverable.filter(row=>!stable||row.status==='PENDING').slice(0,stablePacingConfigured(env)?4:50).map(r=>({kind:"SHEETS_SYNC",entityType:String(r.entity_type) as SheetsSyncJob["entityType"],entityKey:String(r.entity_key),entityVersion:Number(r.entity_version),traceId:String(r.trace_id)}));
   const scheduled=scheduleSheetJobs(jobs,true,nowMs,stablePacingConfigured(env)),claimed:ScheduledSheetJob[]=[];
   for(const item of scheduled){
     const recoverableCas=stable?"(status='PENDING' AND updated_at<? AND (next_attempt_at IS NULL OR next_attempt_at<=?) AND ? IS NOT NULL)":"(((status='PENDING' OR status='FAILED') AND updated_at<? AND (next_attempt_at IS NULL OR next_attempt_at<=?)) OR (status='PROCESSING' AND lease_until IS NOT NULL AND lease_until<=?))";
-    const job=item.body,result=await env.DB.prepare(`UPDATE sync_jobs SET status='PENDING',trace_id=?,last_error=NULL,updated_at=?,next_attempt_at=?,lease_until=NULL,lease_token=NULL WHERE entity_type=? AND entity_key=? AND entity_version=? AND (?=1 OR NOT EXISTS(SELECT 1 FROM failed_jobs f WHERE f.queue_name='malipang-jobs' AND f.job_key=sync_jobs.entity_type || ':' || sync_jobs.entity_key || ':' || sync_jobs.entity_version AND f.status='OPEN' AND f.error='DEAD_LETTER_MAX_RETRIES')) AND ${recoverableCas}`).bind(job.traceId,now,item.nextAttemptAt,job.entityType,job.entityKey,job.entityVersion,terminalDlqAllowed,stale,now,now).run();
-    if(Number(result.meta.changes||0)===1)claimed.push(item);
+    const job=item.body,result=await env.DB.prepare(`UPDATE sync_jobs SET status='PENDING',trace_id=?,last_error=NULL,updated_at=?,next_attempt_at=?,lease_until=NULL,lease_token=NULL WHERE entity_type=? AND entity_key=? AND entity_version=? AND (?=1 OR NOT EXISTS(SELECT 1 FROM failed_jobs f WHERE f.queue_name='malipang-jobs' AND f.job_key=sync_jobs.entity_type || ':' || sync_jobs.entity_key || ':' || sync_jobs.entity_version AND f.status='OPEN' AND f.error='DEAD_LETTER_MAX_RETRIES')) AND ${recoverableCas}`).bind(job.traceId,now,item.nextAttemptAt,job.entityType,job.entityKey,job.entityVersion,terminalDlqAllowed,stale,now,now).run()
+      .catch(error=>{if(!isReleaseBQueueFence(error))throw error;});
+    if(Number(result?.meta.changes||0)===1)claimed.push(item);
   }
   if(claimed.length)await sendScheduledSheetJobs(env,claimed);
   return claimed.length;

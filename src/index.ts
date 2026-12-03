@@ -8,7 +8,7 @@ import { processInbound } from "./router/process-event";
 import { missingRuntimeConfig } from "./shared/env";
 import { deletedExpenseOutboxAbsent,ensureSheetSyncOutbox,sheetSyncOutboxStatement,SHEET_SYNC_BUSY_RETRY_SECONDS,syncJob } from "./sheets/sync";
 import {dispatchStablePhase1,isStableWorkbookBusy,isStableWorkbookReview} from './sheets/stable-phase1-dispatch';
-import {isReleaseBFailureFence,isReleaseBSource,readReleaseBTargets,releaseBDeliveryRequiresRetry} from './sheets/release-b-queue';
+import {isReleaseBEpoch,isReleaseBFailureFence,isReleaseBQueueFence,isReleaseBSource,readReleaseBTargets,releaseBDeliveryRequiresRetry,releaseBQueueChecksEnabled} from './sheets/release-b-queue';
 import {CONTINUOUS_CANCEL_PRE_CUTOVER_HOLD_UNCERTAIN} from './sheets/continuous-pre-cutover-undo-review';
 import {withStableWorkbookClaim,STABLE_NOTICE_READ_DEFERRED} from './sheets/stable-workbook-claim';
 import {stableRecoveryGateBlocked,STABLE_RECOVERY_BLOCKED,recoveryGateConfigured,recoveryGateValid,activeStableRecoveryTarget,isRecoveryTarget,reserveArmedTargetRedelivery} from './sheets/stable-recovery-admission';
@@ -27,6 +27,10 @@ function queueMessageAttempt(message:Message<QueueJob>):number{
 }
 type WorkbookQueueJob=QueueJob|StaffConfigSyncJob;
 const isWorkbookQueueJob=(job:WorkbookQueueJob):job is SheetsSyncJob|StaffConfigSyncJob=>job.kind==='SHEETS_SYNC'||job.kind==='STAFF_CONFIG_SYNC';
+function scopedExpenseKeys(messages: readonly Message<QueueJob>[]): string[] {
+  return [...new Set(messages.flatMap(({body}) =>
+    body.kind === 'SHEETS_SYNC' && isReleaseBSource(body) ? [body.entityKey] : []))];
+}
 async function retryScopedReleaseB(env: Env, message: Message<QueueJob>): Promise<boolean> {
   const job = message.body;
   if (job.kind !== 'SHEETS_SYNC' || !await releaseBDeliveryRequiresRetry(env, job)) return false;
@@ -34,7 +38,7 @@ async function retryScopedReleaseB(env: Env, message: Message<QueueJob>): Promis
   return true;
 }
 function retryDlqFailure(message: Message<QueueJob>, error: unknown): void {
-  if (isReleaseBFailureFence(error)) console.warn('RELEASE_B_QUEUE_RECONCILIATION_REQUIRED');
+  if (isReleaseBFailureFence(error)||isReleaseBQueueFence(error)) console.warn('RELEASE_B_QUEUE_RECONCILIATION_REQUIRED');
   else console.error('dlq-log', error);
   message.retry();
 }
@@ -63,10 +67,9 @@ export default{
     // Exclude scoped B before either queue can park, retry through a legacy
     // writer, or write a terminal DLQ record. An unreadable lookup is kept
     // for retry too. A later slice must handle the typed state explicitly.
-    const releaseBKeys = [...new Set(batch.messages.flatMap(({body}) =>
-      body.kind === 'SHEETS_SYNC' && isReleaseBSource(body) ? [body.entityKey] : []))];
+    const releaseBKeys = releaseBQueueChecksEnabled(env) ? scopedExpenseKeys(batch.messages) : [];
     if (releaseBKeys.length) {
-      const held = await readReleaseBTargets(env.DB, releaseBKeys).catch(() => new Set(releaseBKeys));
+      const held = await readReleaseBTargets(env.DB, releaseBKeys, true).catch(() => new Set(releaseBKeys));
       if (held.size) {
         const remaining = batch.messages.filter(message => {
           const job = message.body;
@@ -117,6 +120,16 @@ export default{
     if(stablePacingConfigured(env)&&!stablePacingValid(env))console.error('stable-sheets-pacing-invalid-config');
     const includesLine=batch.messages.some(m=>{const j=m.body as WorkbookQueueJob;return j.kind==='LINE_EVENT'||j.kind==='LINE_NOTIFICATION'||j.kind==='SYNC_ALERT_SWEEP';});
     const canaryTarget=recoveryGateConfigured(env)?await activeStableRecoveryTarget(env):null;
+    if(canaryTarget&&isReleaseBEpoch(canaryTarget.epochId)){
+      const remaining=batch.messages.filter(message=>{
+        const job=message.body as WorkbookQueueJob;
+        if(!isWorkbookQueueJob(job)||!isRecoveryTarget(job,canaryTarget))return true;
+        message.retry({delaySeconds:SHEET_SYNC_BUSY_RETRY_SECONDS});
+        return false;
+      });
+      if(!remaining.length)return;
+      batch={queue:batch.queue,messages:remaining};
+    }
     let chosenSheet:Message<QueueJob>|null=null;
     if(paceBatch&&!includesLine){
       const eligible=batch.messages.filter(m=>{const j=m.body as WorkbookQueueJob;return isWorkbookQueueJob(j)&&(!recoveryGateConfigured(env)||isRecoveryTarget(j,canaryTarget));});
@@ -156,7 +169,10 @@ export default{
       bindingBudget=new InvocationBindingBudget({d1:850,queue:8});for(let i=0;i<(releaseBKeys.length?5:3);i++)bindingBudget.consume('d1');const scope=bindingBudget.invocationScope();
       env={...env,DB:bindingBudget.wrapD1(env.DB,scope),JOB_QUEUE:bindingBudget.wrapQueue(env.JOB_QUEUE,scope),...(env.NOTICE_QUEUE?{NOTICE_QUEUE:bindingBudget.wrapQueue(env.NOTICE_QUEUE,scope)}:{})};
     }
-    try{await Promise.all(batch.messages.map(async message=>{const job=message.body as QueueJob|StaffConfigSyncJob,attempt=queueMessageAttempt(message),invocationBudget=job.kind==='SHEETS_SYNC'&&job.entityType==='EXPENSE'&&env.CONTINUOUS_PUBLICATION_ENABLED==='true'?new ReviewRequestBudget(48,'invocation',bindingBudget):undefined;
+    try{
+    const parkedKeys=releaseBQueueChecksEnabled(env)&&!parkedBatchFailed?scopedExpenseKeys(parked):[];
+    const lateScoped=await readReleaseBTargets(env.DB,parkedKeys,true).catch(()=>new Set(parkedKeys));
+    await Promise.all(batch.messages.map(async message=>{const job=message.body as QueueJob|StaffConfigSyncJob,attempt=queueMessageAttempt(message),invocationBudget=job.kind==='SHEETS_SYNC'&&job.entityType==='EXPENSE'&&env.CONTINUOUS_PUBLICATION_ENABLED==='true'?new ReviewRequestBudget(48,'invocation',bindingBudget):undefined;
       // If parked outbox persistence failed, do not spend an expense writer's
       // budget alongside individual HR fallback checks in this invocation.
       if(parkedBatchFailed&&message===chosenSheet&&job.kind==='SHEETS_SYNC'&&job.entityType==='EXPENSE'){
@@ -181,7 +197,10 @@ export default{
             if(await reserveArmedTargetRedelivery(env,job,90))
               await (env.JOB_QUEUE as unknown as Queue<WorkbookQueueJob>).send(job,{delaySeconds:90});
           }
-          if(!await retryScopedReleaseB(env,message))message.ack();
+          if(job.kind==='SHEETS_SYNC'&&isReleaseBSource(job)&&lateScoped.has(job.entityKey)){
+            message.retry({delaySeconds:SHEET_SYNC_BUSY_RETRY_SECONDS});return;
+          }
+          message.ack();
         }catch{message.retry({delaySeconds:90});}
         return;
       }if(job.kind==="LINE_NOTIFICATION"){await processLineNotificationMessage(env,batch.queue,message,attempt);return;}
@@ -196,7 +215,7 @@ export default{
   }else await processStaffConfigSyncJob(env,job);}else{const outcome=env.STABLE_PHASE1_ENABLED==='true'?await dispatchStablePhase1(env,job,attempt,invocationBudget):await syncJob(env,job,attempt);if(outcome==='SCOPED_B_RETRY'){
  message.retry({delaySeconds:SHEET_SYNC_BUSY_RETRY_SECONDS});return;}if((outcome==='BLOCKED'||outcome==='IGNORED')&&await retryScopedReleaseB(env,message))return;if(outcome==="BUSY"||outcome==='CONTINUE'){
  const delay=outcome==='CONTINUE'?90:await operationalBusyDelay(env,job);
- invocationBudget?.consumeQueue();await env.JOB_QUEUE.send(job,{delaySeconds:delay});message.ack();return;}if(outcome==='REVIEW'||outcome==='DEFERRED'){await wakeSyncFailureAlerts(env,invocationBudget);message.ack();return;}if(outcome==='BLOCKED'){message.ack();return;}}await resolveFailedJobs(env,batch.queue,job.traceId,job);message.ack();}catch(error){if(isReleaseBFailureFence(error)){
+ invocationBudget?.consumeQueue();await env.JOB_QUEUE.send(job,{delaySeconds:delay});message.ack();return;}if(outcome==='REVIEW'||outcome==='DEFERRED'){await wakeSyncFailureAlerts(env,invocationBudget);message.ack();return;}if(outcome==='BLOCKED'){message.ack();return;}}await resolveFailedJobs(env,batch.queue,job.traceId,job);message.ack();}catch(error){if(isReleaseBFailureFence(error)||isReleaseBQueueFence(error)){
  message.retry({delaySeconds:SHEET_SYNC_BUSY_RETRY_SECONDS});return;
  }if(await retryScopedReleaseB(env,message))return;
  if(error instanceof Error&&error.message==='CONTINUOUS_NOTICE_ACTIVATION_BLOCKED'&&job.kind==='SHEETS_SYNC'&&job.entityType==='EXPENSE'){

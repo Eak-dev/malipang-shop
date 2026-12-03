@@ -5986,6 +5986,30 @@ async function assertCDetailProved(h,result){
   assert.equal(h.queue.length,0);
 }
 
+for(const withDetail of [false,true]) test(`release C FINAL manifest reads all sealed journals (${withDetail?'one DETAIL':'empty DETAIL'})`,async t=>{
+  const {readReleaseCFinalManifest}=require('../dist/sheets/release-c-final-manifest.js');
+  const h=withDetail?await setupCDetailProof(t,{items:[successorDetailItems[1]]}):await setupCDetailAdmission(t);
+  if(!withDetail) await assertCDetailAdmission(h,await h.run(),[]);
+  const scope=await h.read(`SELECT p.round_id,p.spreadsheet_id,p.c_job_id,p.c_expense_id,p.c_source_revision,p.c_source_digest,
+    p.receipt_digest,p.plan_digest,p.plan_json,c.continuous_sheet_id AS daily_sheet_id,c.continuous_sheet_name AS daily_sheet_name,
+    c.raw_sheet_id,c.raw_sheet_name,c.detail_sheet_id,c.detail_sheet_name
+    FROM serial_pilot_release_c_detail_transition p JOIN continuous_daily_cutovers c ON c.spreadsheet_id=p.spreadsheet_id
+    WHERE p.round_id=?`,round);
+  const before=h.posts();
+  if(withDetail){
+    assert.equal(await readReleaseCFinalManifest(h.db,scope),null);
+    await assertCDetailProved(h,await h.runProof());
+  }
+  const result=await readReleaseCFinalManifest(h.db,scope);
+  const entities=['exp_c','exp_c'];
+  if(withDetail) entities.push('exp_c|item_c_z');
+  assert.deepEqual(result?.projections.map(row=>row.entity_id),entities);
+  assert.deepEqual(result.projections.map(row=>row.ordinal),withDetail?[0,1,2]:[0,1]);
+  assert.equal(result.detailRows===null,!withDetail);
+  assert.equal(await readReleaseCFinalManifest(h.db,{...scope,receipt_digest:'0'.repeat(64)}),null);
+  assert.equal(h.posts(),before);
+});
+
 test('release C DETAIL proof verifies the first applied row, with no POST even if the exact D1 reply is lost',async t=>{
   const h=await setupCDetailProof(t),posts=h.posts();
   await assert.rejects(h.issueProof('5b'.repeat(32),h.replacement),/DETAIL proof grant unverified/);

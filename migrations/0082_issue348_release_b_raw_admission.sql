@@ -161,10 +161,11 @@ WHEN NEW.admitted_at<>strftime('%Y-%m-%dT%H:%M:%fZ','now')
    AND p.origin_claim_token NOT IN (NEW.operation_token,NEW.lease_token))
 BEGIN SELECT RAISE(ABORT,'release B RAW admission unverified'); END;
 
+-- Canonical workbook pacing: 52 units per new operation and a 75-second gap.
+-- Keep comments outside the trigger because Wrangler strips them before SQLite stores the definition.
 CREATE TRIGGER IF NOT EXISTS serial_pilot_release_b_raw_admission_apply
 AFTER INSERT ON serial_pilot_release_b_raw_admissions
 BEGIN
-  -- Canonical workbook pacing: 52 units per new operation and a 75-second gap.
   UPDATE stable_sheet_pacing
     SET window_minute=CAST(unixepoch(NEW.admitted_at)/60 AS INTEGER),
         reserved_units=CASE WHEN window_minute=CAST(unixepoch(NEW.admitted_at)/60 AS INTEGER) THEN reserved_units+52 ELSE 52 END,
@@ -377,7 +378,6 @@ WHERE (SELECT count(*) FROM sqlite_schema WHERE type='view' AND name IN (
    AND name='serial_pilot_release_b_raw_admission_apply' AND sql='CREATE TRIGGER serial_pilot_release_b_raw_admission_apply
 AFTER INSERT ON serial_pilot_release_b_raw_admissions
 BEGIN
-  -- Canonical workbook pacing: 52 units per new operation and a 75-second gap.
   UPDATE stable_sheet_pacing
     SET window_minute=CAST(unixepoch(NEW.admitted_at)/60 AS INTEGER),
         reserved_units=CASE WHEN window_minute=CAST(unixepoch(NEW.admitted_at)/60 AS INTEGER) THEN reserved_units+52 ELSE 52 END,

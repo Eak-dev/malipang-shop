@@ -244,3 +244,20 @@ test('the scoped round migrations are additive and retry-safe on existing releas
   assert.deepEqual(db.prepare('PRAGMA foreign_key_check').all(),[]);
  }finally{db.close();}
 });
+
+test('the Wrangler-installed RAW admission recognizes only the exact apply trigger', async ()=>{
+  const {default:wrangler}=await import('wrangler');
+  const db=new DatabaseSync(':memory:');
+  try {
+    for(const {name} of migrationFiles({draft:false})){
+      for(const statement of wrangler.unstable_splitSqlQuery(read(name)))db.exec(statement);
+      if(name===ROUND_B_RAW_ADMISSION_MIGRATION)break;
+    }
+    const integrity=db.prepare('SELECT verified FROM serial_pilot_release_b_raw_integrity');
+    assert.equal(integrity.get()?.verified,1);
+    db.exec(`DROP TRIGGER serial_pilot_release_b_raw_admission_apply;
+      CREATE TRIGGER serial_pilot_release_b_raw_admission_apply
+      AFTER INSERT ON serial_pilot_release_b_raw_admissions BEGIN SELECT 1; END;`);
+    assert.equal(integrity.get(),undefined);
+  }finally{db.close();}
+});

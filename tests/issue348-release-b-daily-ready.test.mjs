@@ -3417,7 +3417,8 @@ async function setupFinalProof(t,{workerd=false,detail,pausedFinal}={}) {
         matrix['V52_PURCHASE_DETAIL_ALL'].effective.push([carrier.itemId,carrier.expenseId]);
         throw new TypeError('synthetic committed C DETAIL ledger reply lost');
       }
-      const tables=closeTransport.stage==='C_DETAIL_PAUSE'?'serial_pilot_release_c_detail_pause':
+      const tables=closeTransport.stage==='C_DETAIL_READY'?'serial_pilot_release_c_detail_ready':
+        closeTransport.stage==='C_DETAIL_PAUSE'?'serial_pilot_release_c_detail_pause':
         closeTransport.stage==='C_RAW_READY'?'serial_pilot_release_c_raw_ready':
         closeTransport.stage==='C_RAW_PAUSE'?'serial_pilot_release_c_raw_pause':
         closeTransport.stage==='C_READY'?'serial_pilot_release_c_daily_ready':
@@ -6022,4 +6023,179 @@ test('release C DETAIL proof holds the original journal after late carrier or re
   assert.deepEqual(await h.runProof(),{outcome:'RECONCILE'});
   assert.equal(rejected,true);
   await state();
+});
+
+test('release C DETAIL READY installs an independently checked release schema',t=>{
+  const h=releaseBFixture(t);
+  assert.equal(h.sqlite.prepare('SELECT verified FROM serial_pilot_release_c_detail_ready_integrity').get()?.verified,1);
+  assert.equal(h.sqlite.prepare('SELECT count(*) AS n FROM serial_pilot_release_c_detail_ready_positive').get().n,0);
+});
+
+async function setupCDetailReady(t,{partial=false,...options}={}){
+  const {transitionReleaseCDetailReady,readReleaseCDetailReady,releaseCDetailReadyReaderDigest}=require('../dist/sheets/release-c-detail-ready.js');
+  const {InvocationBindingBudget}=require('../dist/sheets/invocation-binding-budget.js');
+  const h=await setupCDetailProof(t,options);
+  const proof=await h.runProof();
+  await assertCDetailProved(h,proof);
+  await h.revokeProof();
+  const a=h.attached;
+  const writer='88883377-4444-4444-8444-444444444444',observer='88883377-5555-4555-8555-555555555555';
+  const writerGrant='5c'.repeat(32),readerGrant='5d'.repeat(32),fence='fa'.repeat(32);
+  const now="strftime('%Y-%m-%dT%H:%M:%fZ','now')";
+  const {stableNoticeTimestamp}=require('../dist/sheets/stable-edit-notice.js');
+  if(options.workerd){
+    if(stableNoticeTimestamp()===a.detail_pause_stamp)await new Promise(resolve=>setTimeout(resolve,1050-Date.now()%1000));
+  }else{
+    const at=await h.read(`SELECT ${now} AS now`),clock=new DatabaseSync(':memory:');
+    const following=new Date(Date.parse(at.now)+1000).toISOString();
+    t.after(()=>clock.close());
+    h.sql.function('strftime',{varargs:true},(...args)=>clock.prepare(
+      `SELECT strftime(${args.map(()=>'?').join(',')}) AS value`).get(...args.map(value=>value==='now'?following:value)).value);
+    h.setFinalNoticeClock((await h.read("SELECT strftime('%Y-%m-%d %H:%M:%S','now','+7 hours') AS stamp")).stamp);
+  }
+  h.env.CF_VERSION_METADATA={id:writer};
+  h.env.ISSUE348_ROUND_C_DETAIL_READY_ENABLED='true';
+  const issue=async(mode,grant,version,attempt=null,item=a.first_item_id)=>h.db.prepare(`INSERT INTO serial_pilot_release_c_detail_ready_grants
+    (grant_digest,round_id,operation_token,lease_token,stage_index,item_id,receipt_digest,plan_digest,pause_digest,proof_digest,
+      worker_version,reader_digest,external_fence_digest,mode,observer_attempt_token,approved_at,expires_at)
+    VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,${now},strftime('%Y-%m-%dT%H:%M:%fZ','now','+3 minutes'))`)
+    .bind(grant,round,a.operation_token,a.lease_token,1,item,a.receipt_digest,a.plan_digest,a.detail_pause_digest,proof.proofDigest,
+      version,await releaseCDetailReadyReaderDigest(email,mode),fence,mode,attempt).run();
+  await assert.rejects(issue('DISPATCH',writerGrant,writer,null,orderedSuccessorDetailIds[1]),/DETAIL READY grant unverified/);
+  await issue('DISPATCH',writerGrant,writer);
+  const revoke=(grant=writerGrant)=>h.db.prepare(`UPDATE serial_pilot_release_c_detail_ready_grants
+    SET revoked_at=${now} WHERE grant_digest=?`).bind(grant).run();
+  const chooseObserver=async()=>{
+    const original=await h.read('SELECT attempt_token FROM serial_pilot_release_c_detail_ready_spent');
+    assert.ok(original);
+    await assert.rejects(issue('OBSERVE',readerGrant,observer,original.attempt_token),/DETAIL READY grant unverified/);
+    await revoke();
+    h.env.CF_VERSION_METADATA={id:observer};
+    await issue('OBSERVE',readerGrant,observer,original.attempt_token);
+  };
+  h.configureClose({stage:'C_DETAIL_READY',partial});
+  const cJob={kind:'SHEETS_SYNC',entityType:'EXPENSE',entityKey:'exp_c',entityVersion:1,traceId:'trace-c'};
+  const select={roundId:round,cJobId:successorJobId,receiptDigest:a.receipt_digest,planDigest:a.plan_digest,
+    pauseDigest:a.detail_pause_digest,proofDigest:proof.proofDigest,operationToken:a.operation_token,leaseToken:a.lease_token,
+    stageIndex:1,itemId:a.first_item_id,externalFenceDigest:fence};
+  const run=(mode,overrides={},env=h.env)=>transitionReleaseCDetailReady(env,cJob,
+    {...select,grantDigest:mode==='DISPATCH'?writerGrant:readerGrant,...overrides},mode);
+  const metered=async mode=>{
+    const budget=new InvocationBindingBudget({d1:50,queue:1});
+    const result=await run(mode,{},{...h.env,DB:budget.wrapD1(h.env.DB)});
+    return {result,budget:budget.snapshot()};
+  };
+  return {...h,detailProof:proof,writerGrant,readerGrant,revoke,chooseObserver,runReady:run,meterReady:metered,
+    readyHistory:(grantDigest=readerGrant)=>readReleaseCDetailReady(h.env,{...select,grantDigest},h.env.CF_VERSION_METADATA.id)};
+}
+
+async function assertCDetailReadyRecorded(h,result){
+  assert.equal(result.outcome,'C_DETAIL_READY_RECORDED');
+  assert.equal(result.stage,'DETAIL');
+  assert.equal(result.stageIndex,1);
+  assert.equal(result.itemId,orderedSuccessorDetailIds[0]);
+  assert.equal('nextStage' in result,false);
+  const retained=await h.read(`SELECT detail_ready_digest,detail_proof_digest,operation_token,lease_token,stage_index,first_item_id
+    FROM serial_pilot_release_c_detail_ready_positive`);
+  assert.equal(retained?.detail_ready_digest,result.readyDigest);
+  assert.equal(retained?.detail_proof_digest,h.detailProof.proofDigest);
+  assert.equal(retained?.operation_token,h.attached.operation_token);
+  assert.equal(retained?.lease_token,h.attached.lease_token);
+  assert.equal(retained?.stage_index,1);
+  assert.equal(retained?.first_item_id,orderedSuccessorDetailIds[0]);
+  assert.deepEqual(await h.state(),h.beforeDetailLedger);
+  assert.deepEqual(await h.pacing(),h.paceBeforeDetailLedger);
+  assert.equal((await h.read('SELECT state FROM stable_projection_writes WHERE rowid=?',h.spent.ledger_journal_rowid)).state,'VERIFIED');
+  assert.equal(h.queue.length,0);
+}
+
+test('release C DETAIL READY sends one pair and recovers the independently recorded original receipt',async t=>{
+  const h=await setupCDetailReady(t),posts=h.posts(),reads=h.reads();
+  assert.deepEqual(await h.runReady('DISPATCH',{itemId:orderedSuccessorDetailIds[1]}),{outcome:'RECONCILE'});
+  assert.equal(h.reads(),reads);
+  const sent=await h.meterReady('DISPATCH');
+  assert.deepEqual(sent.result,{outcome:'RECONCILE'});
+  assert.equal(h.posts(),posts+1);
+  assert.deepEqual(await h.runReady('DISPATCH'),{outcome:'RECONCILE'});
+  assert.equal(h.posts(),posts+1);
+  await h.chooseObserver();
+  let recorded=false;
+  h.env.DB=interceptCDetailLedger(h.db,'results',async apply=>{
+    assert.ok(await apply());
+    recorded=true;
+    throw Error('synthetic committed C DETAIL READY receipt acknowledgement lost');
+  },'serial_pilot_release_c_detail_ready_');
+  const observed=await h.meterReady('OBSERVE');
+  assert.equal(recorded,true);
+  await assertCDetailReadyRecorded(h,observed.result);
+  h.env.DB=h.db;
+  await h.revoke(h.readerGrant);
+  h.env.CF_VERSION_METADATA={id:h.replacement};
+  h.env.ISSUE348_ROUND_READ_ENABLED='true';
+  const after=h.reads();
+  assert.equal((await h.readyHistory()).readyDigest,observed.result.readyDigest);
+  assert.equal((await h.readyHistory(h.writerGrant)).readyDigest,observed.result.readyDigest);
+  assert.equal((await h.proofHistory()).proofDigest,h.detailProof.proofDigest);
+  assert.equal(h.reads(),after);
+  assert.equal(h.posts(),posts+1);
+  t.diagnostic('C DETAIL READY D1 '+sent.budget.used.d1+'/'+observed.budget.used.d1);
+});
+
+async function assertCDetailReadyHeld(h) {
+  assert.equal((await h.read('SELECT count(*) AS n FROM serial_pilot_release_c_detail_ready_results')).n,0);
+  assert.equal((await h.read('SELECT state FROM stable_projection_writes WHERE rowid=?',h.spent.ledger_journal_rowid)).state,'VERIFIED');
+  assert.deepEqual(await h.state(),h.beforeDetailLedger);
+  assert.deepEqual(await h.pacing(),h.paceBeforeDetailLedger);
+  assert.equal(h.queue.length,0);
+}
+
+test('release C DETAIL READY rejects a partial pair and late grouped DETAIL or report drift',async t=>{
+  const h=await setupCDetailReady(t,{partial:true}),posts=h.posts();
+  assert.deepEqual(await h.runReady('DISPATCH'),{outcome:'RECONCILE'});
+  assert.equal(h.posts(),posts+1);
+  const attempt=await h.read('SELECT ready_stamp FROM serial_pilot_release_c_detail_ready_spent');
+  await h.chooseObserver();
+  assert.deepEqual(await h.runReady('OBSERVE'),{outcome:'RECONCILE'});
+  await assertCDetailReadyHeld(h);
+  h.changeNoticeStamp(attempt.ready_stamp);
+  for(const kind of ['header','carrier']){
+    const target=h.spent.ledger_target_row-1;
+    let restore;
+    h.atFinalCNotice(()=>{
+      if(kind==='header'){
+        h.changeCombinedDetailHeader('late incorrect header');
+        restore=()=>h.changeCombinedDetailHeader('Expense_ID');
+      }else{
+        const before=h.detailGrid.formula[target][25];
+        h.detailGrid.formula[target][25]='late changed DETAIL marker';
+        restore=()=>{h.detailGrid.formula[target][25]=before;};
+      }
+    });
+    assert.deepEqual(await h.runReady('OBSERVE'),{outcome:'RECONCILE'},kind);
+    assert.equal(typeof restore,'function');
+    restore();
+    await assertCDetailReadyHeld(h);
+  }
+  assert.equal(h.posts(),posts+1);
+  assert.deepEqual(await h.runReady('DISPATCH'),{outcome:'RECONCILE'});
+  assert.equal(h.posts(),posts+1);
+});
+
+test('release C DETAIL READY retains a lost D1 spend without granting a POST or replay',async t=>{
+  const h=await setupCDetailReady(t),posts=h.posts();
+  let committed=false;
+  h.env.DB=interceptCDetailLedger(h.db,'spends',async apply=>{
+    assert.ok(await apply());
+    committed=true;
+    throw Error('synthetic committed C DETAIL READY spend acknowledgement lost');
+  },'serial_pilot_release_c_detail_ready_');
+  assert.deepEqual(await h.runReady('DISPATCH'),{outcome:'RECONCILE'});
+  assert.equal(committed,true);
+  h.env.DB=h.db;
+  assert.deepEqual(await h.runReady('DISPATCH'),{outcome:'RECONCILE'});
+  assert.equal(h.posts(),posts);
+  await h.chooseObserver();
+  assert.deepEqual(await h.runReady('OBSERVE'),{outcome:'RECONCILE'});
+  await assertCDetailReadyHeld(h);
+  assert.equal(h.posts(),posts);
 });

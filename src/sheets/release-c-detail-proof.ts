@@ -96,6 +96,67 @@ export async function verifyReleaseCDetailProofEvidence(book:string,request:Sele
     await proofDigest(book,request,p,p.detail_preimage_digest)===p.detail_proof_digest;
 }
 
+export type ReleaseCDetailProofPins=Pick<Selection,'roundId'|'cJobId'|'receiptDigest'|'planDigest'|'pauseDigest'|
+  'operationToken'|'leaseToken'|'stageIndex'|'itemId'>&{proofDigest:string};
+
+function physicalKey(request:Omit<ReleaseCDetailProofPins,'proofDigest'>) {
+  return [request.roundId,request.cJobId,request.receiptDigest,request.planDigest,request.pauseDigest,
+    request.operationToken,request.leaseToken,request.stageIndex,request.itemId] as const;
+}
+
+export async function loadSealedReleaseCDetailProof(db:D1Database,book:string,request:ReleaseCDetailProofPins) {
+  const p=await db.prepare(`SELECT ${scopeFields},a.detail_proof_grant_digest,a.detail_proof_fence,
+    a.detail_preimage_digest,a.detail_proof_digest,a.detail_proof_verified_at FROM serial_pilot_release_c_detail_proof_positive a
+    WHERE a.spreadsheet_id=? AND ${pauseKey} AND a.detail_proof_digest=? AND ${integrity}`)
+    .bind(book,...physicalKey(request),request.proofDigest).first<ReleaseCDetailProofEvidence>();
+  return p&&await verifyReleaseCDetailProofEvidence(book,{...request,prepareToken:p.ledger_prepare_token,
+    dispatchToken:p.ledger_dispatch_token,requestDigest:p.ledger_request_digest,grantDigest:p.detail_proof_grant_digest,
+    externalFenceDigest:p.detail_proof_fence},p)?p:null;
+}
+
+export async function loadReleaseCDetailPhysical(sheets:Env,request:Pick<Selection,'roundId'|'cJobId'|'receiptDigest'|'planDigest'|
+  'pauseDigest'|'operationToken'|'leaseToken'|'stageIndex'|'itemId'>,p:Scope,stable:()=>boolean) {
+  const {DB:db,GOOGLE_SPREADSHEET_ID:book}=sheets;
+  const pause=await db.prepare(`SELECT a.* FROM serial_pilot_release_c_detail_pause_attached a WHERE a.spreadsheet_id=? AND ${pauseKey}
+    AND a.c_source_revision=? AND a.c_source_digest=? AND a.detail_pause_stamp=? AND a.admitted_at=? AND ${integrity}`)
+    .bind(book,...physicalKey(request),p.c_source_revision,p.c_source_digest,p.detail_pause_stamp,p.admitted_at)
+    .first<ReleaseCDetailPauseEvidence>();
+  if(!pause||!stable())return null;
+  const ready=await loadReleaseCDetailReady(db,book,{roundId:p.round_id,cJobId:p.c_job_id,readyDigest:p.ready_digest,
+    rawOperationToken:pause.raw_operation_token,rawLeaseToken:pause.raw_lease_token});
+  if(!ready||!await verifyReleaseCDetailPauseEvidence(book,{...request,grantDigest:pause.detail_pause_observer_grant_digest,
+    externalFenceDigest:pause.detail_pause_observer_fence},pause,ready)||!stable())return null;
+  const parent=await loadReleaseCRawProofPause(db,book,ready,true),daily=await assertContinuousDailyActivated(sheets);
+  const raw=resolveCarrierLedgerTarget(sheets,'EXPENSE_RAW'),detail=resolveCarrierLedgerTarget(sheets,'DETAIL');
+  if(!parent||daily?.sheetId!==ready.daily_sheet_id||daily.sheet!==ready.daily_sheet_name||ready.notice_sheet_name!=='รายวัน'||
+    raw.sheetId!==ready.raw_sheet_id||raw.sheet!==ready.raw_sheet_name||detail.sheetId!==p.detail_sheet_id||
+    detail.sheet!==p.detail_sheet_name||!stable())return null;
+  return {ready,parent,daily,detail};
+}
+
+/** Prove the original first DETAIL write together with earlier business rows and current paired notice. */
+export async function proveReleaseCDetailPhysical(sheets:Env,job:SheetsSyncJob,p:Scope,
+  context:NonNullable<Awaited<ReturnType<typeof loadReleaseCDetailPhysical>>>,
+  authority:Parameters<typeof proveReleaseCRawPhysical>[6],notice:{status:string;stamp:string}) {
+  const {ready,parent,daily,detail}=context,{stable,readSource}=authority;
+  const source=await readSource();
+  if(!source||source.revision!==p.c_source_revision||source.digest!==p.c_source_digest||!stable())return null;
+  const details=planStableExpenseProjections(source).details,ordered=details.map(item=>item.itemId),item=details[0];
+  if(!item||item.itemId!==p.first_item_id||JSON.stringify(ordered)!==p.plan_json||p.ledger_entity_id!==`${job.entityKey}|${item.itemId}`)return null;
+  const ledger={...p,expense_id:job.entityKey,item_id:item.itemId},plan=releaseDetailLedgerPostimagePlan(ledger,item.values);
+  if(plan.body!==p.request_body||await releaseCDetailLedgerRequestDigest(sheets.GOOGLE_SPREADSHEET_ID,p,plan.body)!==p.ledger_request_digest||
+    !stable()||!p.operation_token)return null;
+  const captured:{snapshot?:PublicationBatchSnapshot}={};
+  const rawProof=await proveReleaseCRawPhysical(sheets,job,ready,parent,source,daily,authority,
+    notice,ordered,snapshot=>{captured.snapshot=snapshot;},item.itemId);
+  if(rawProof!==ready.raw_preimage_digest||!captured.snapshot||!stable())return null;
+  const snapshot=captured.snapshot,i=snapshot.specs.findIndex(spec=>spec.sheetId===detail.sheetId),grid=snapshot.specs[i];
+  if(!grid||grid.rows!==plan.rowCount||grid.columns!==26)return null;
+  const preimage=await verifyDetailLedgerPostimage(sheets,ledger,p.operation_token,
+    {formula:snapshot.formula[i]!,effective:snapshot.effective[i]!},plan);
+  return stable()?preimage:null;
+}
+
 function receipt(p:ReleaseCDetailProofEvidence) {
   return {outcome:'C_DETAIL_VERIFIED',stage:'DETAIL',successorJobId:p.c_job_id,stageIndex:p.stage_index,itemId:p.first_item_id,
     proofDigest:p.detail_proof_digest,verifiedAt:p.detail_proof_verified_at} as const;
@@ -138,40 +199,17 @@ export async function observeReleaseCDetailProof(env:ProofEnv,job:SheetsSyncJob,
     const pins=[book,version,reader,...physical,...key];
     const p=await db.prepare(`SELECT ${scopeFields} ${authority}`).bind(...pins).first<Scope>();
     if(!p||!stable())return reconcile;
-    const pause=await db.prepare(`SELECT a.* FROM serial_pilot_release_c_detail_pause_attached a WHERE a.spreadsheet_id=? AND ${pauseKey}
-      AND a.c_source_revision=? AND a.c_source_digest=? AND a.detail_pause_stamp=? AND a.admitted_at=? AND ${integrity}`)
-      .bind(book,...key.slice(0,9),p.c_source_revision,p.c_source_digest,p.detail_pause_stamp,p.admitted_at).first<ReleaseCDetailPauseEvidence>();
-    if(!pause||!stable())return reconcile;
-    const ready=await loadReleaseCDetailReady(db,book,{roundId:p.round_id,cJobId:p.c_job_id,readyDigest:p.ready_digest,
-      rawOperationToken:pause.raw_operation_token,rawLeaseToken:pause.raw_lease_token});
-    if(!ready||!await verifyReleaseCDetailPauseEvidence(book,{...request,grantDigest:pause.detail_pause_observer_grant_digest,
-      externalFenceDigest:pause.detail_pause_observer_fence},pause,ready)||!stable())return reconcile;
-    const parent=await loadReleaseCRawProofPause(db,book,ready,true),daily=await assertContinuousDailyActivated(sheets);
-    const raw=resolveCarrierLedgerTarget(sheets,'EXPENSE_RAW'),detail=resolveCarrierLedgerTarget(sheets,'DETAIL');
-    if(!parent||daily?.sheetId!==ready.daily_sheet_id||daily.sheet!==ready.daily_sheet_name||ready.notice_sheet_name!=='รายวัน'||
-      raw.sheetId!==ready.raw_sheet_id||raw.sheet!==ready.raw_sheet_name||detail.sheetId!==p.detail_sheet_id||
-      detail.sheet!==p.detail_sheet_name||!stable())return reconcile;
+    const context=await loadReleaseCDetailPhysical(sheets,request,p,stable);
+    if(!context||!stable())return reconcile;
     const args=[...pins,p.c_epoch_id,p.c_source_revision,p.c_source_digest,p.ready_digest,p.raw_proof_digest,
       p.detail_pause_stamp,p.admitted_at,p.pacing_total_admissions,p.plan_json,p.ledger_marker_rowid,p.ledger_evidence_rowid,
       p.ledger_journal_rowid,p.grid_digest,p.ledger_before_digest,p.ledger_payload_digest];
     const authorize=async()=>stable()&&(await db.prepare(`SELECT 1 AS ok ${authority} ${witness}`)
       .bind(...args).first<{ok:number}>())?.ok===1&&stable();
     const readSource=()=>readReleaseCDetailProofSource(sheets,job,request.operationToken,{...request,worker:version,reader});
-    const source=await readSource();
-    if(!source||source.revision!==p.c_source_revision||source.digest!==p.c_source_digest||!stable())return reconcile;
-    const details=planStableExpenseProjections(source).details,ordered=details.map(item=>item.itemId),item=details[0];
-    if(item?.itemId!==request.itemId||JSON.stringify(ordered)!==p.plan_json||p.ledger_entity_id!==`${job.entityKey}|${item.itemId}`)return reconcile;
-    const ledger={...p,expense_id:job.entityKey,item_id:item.itemId},plan=releaseDetailLedgerPostimagePlan(ledger,item.values);
-    if(plan.body!==p.request_body||await releaseCDetailLedgerRequestDigest(book,p,plan.body)!==request.requestDigest||!stable())return reconcile;
     const budget=new ReviewRequestBudget(38,'invocation'),oauth=await createGoogleOAuthLease(sheets,budget,60_000);
-    const captured:{snapshot?:PublicationBatchSnapshot}={};
-    const rawProof=await proveReleaseCRawPhysical(sheets,job,ready,parent,source,daily,{budget,oauth,authorize,stable,readSource},
-      {status:paused,stamp:p.detail_pause_stamp},ordered,snapshot=>{captured.snapshot=snapshot;},request.itemId);
-    if(rawProof!==ready.raw_preimage_digest||!captured.snapshot||!stable())return reconcile;
-    const snapshot=captured.snapshot,i=snapshot.specs.findIndex(spec=>spec.sheetId===detail.sheetId),grid=snapshot.specs[i];
-    if(!grid||grid.rows!==plan.rowCount||grid.columns!==26)return reconcile;
-    const preimage=await verifyDetailLedgerPostimage(sheets,ledger,request.operationToken,
-      {formula:snapshot.formula[i]!,effective:snapshot.effective[i]!},plan);
+    const preimage=await proveReleaseCDetailPhysical(sheets,job,p,context,{budget,oauth,authorize,stable,readSource},
+      {status:paused,stamp:p.detail_pause_stamp});
     if(!preimage||!stable())return reconcile;
     const sealed=await proofDigest(book,request,p,preimage);
     oauth.tokenFor(sheets);

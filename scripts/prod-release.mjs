@@ -225,7 +225,7 @@ function verifyActivationLedger(applied,local,activation){
     '0081_issue348_release_b_daily_ready.sql','0082_issue348_release_b_raw_admission.sql',
     '0083_issue348_release_b_raw_pause.sql','0084_issue348_release_b_raw_ledger.sql','0085_issue348_release_b_raw_proof.sql',
     '0086_issue348_release_b_raw_ready.sql','0087_issue348_release_b_detail_admission.sql',
-    '0088_issue348_release_b_detail_pause.sql'];
+    '0088_issue348_release_b_detail_pause.sql','0089_issue348_release_b_detail_ledger.sql'];
   const start=local.indexOf(approvedTail[0]);
   const approvedHead=start>=0&&local.slice(start).every((name,i)=>name===approvedTail[i]);
   if(!approvedHead||applied.length!==local.length||

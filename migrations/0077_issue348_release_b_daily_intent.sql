@@ -214,6 +214,8 @@ CREATE TRIGGER IF NOT EXISTS serial_pilot_release_b_daily_dispatch_no_delete
 BEFORE DELETE ON serial_pilot_release_b_daily_dispatches
 BEGIN SELECT RAISE(ABORT,'release B DAILY dispatch retained'); END;
 
+-- Keep all of the canonical writer's transaction guards and the original
+-- recovery retention dependencies present at both scoped DAILY writes.
 CREATE VIEW IF NOT EXISTS serial_pilot_release_b_daily_integrity AS
 SELECT verified FROM serial_pilot_release_b_adoption_integrity
 WHERE EXISTS(SELECT 1 FROM sqlite_schema WHERE type='view' AND name='serial_pilot_release_b_adopted_daily_scope')
@@ -223,10 +225,7 @@ WHERE EXISTS(SELECT 1 FROM sqlite_schema WHERE type='view' AND name='serial_pilo
     'serial_pilot_release_b_adoption_no_projection','serial_pilot_release_b_daily_no_projection_update',
     'serial_pilot_release_b_daily_marker_fence','serial_pilot_release_b_daily_evidence_fence',
     'serial_pilot_release_b_daily_dispatch_guard','serial_pilot_release_b_daily_dispatch_no_update',
-    'serial_pilot_release_b_daily_dispatch_no_delete',
-    'atomic_daily_marker_no_delete','atomic_daily_marker_no_update','atomic_daily_marker_no_replace',
-    'stable_projection_no_delete','stable_projection_no_replace','stable_projection_transition','continuous_daily_evidence_source',
-    'continuous_daily_evidence_no_delete','continuous_daily_evidence_no_update','continuous_daily_evidence_no_replace'))=21
+    'serial_pilot_release_b_daily_dispatch_no_delete'))=11
   AND (SELECT count(*) FROM sqlite_schema WHERE type='trigger' AND name IN (
     'stable_source_revision_no_delete','stable_source_revision_no_replace','stable_source_revision_monotonic',
     'stable_source_revision_expense_events_insert','stable_source_revision_expense_events_update','stable_source_revision_expense_events_delete',
@@ -235,4 +234,30 @@ WHERE EXISTS(SELECT 1 FROM sqlite_schema WHERE type='view' AND name='serial_pilo
     'stable_source_revision_expense_document_links_delete','stable_source_revision_expense_document_items_insert',
     'stable_source_revision_expense_document_items_update','stable_source_revision_expense_document_items_delete',
     'stable_source_revision_owner_personal_transactions_insert','stable_source_revision_owner_personal_transactions_update',
-    'stable_source_revision_owner_personal_transactions_delete'))=18;
+    'stable_source_revision_owner_personal_transactions_delete',
+    'stable_pre_cutover_no_delete','stable_pre_cutover_no_update','stable_pre_cutover_no_replace',
+    'stable_cutover_no_delete','stable_cutover_no_replace','stable_cutover_transition',
+    'stable_projection_no_delete','stable_projection_no_replace','stable_projection_transition'))=27
+  AND (SELECT count(*) FROM sqlite_schema WHERE type='trigger' AND name IN (
+    'continuous_daily_cutover_prepared','continuous_daily_cutover_no_delete','continuous_daily_cutover_no_replace',
+    'continuous_daily_cutover_transition','continuous_daily_snapshot_prepared','continuous_daily_snapshot_no_delete',
+    'continuous_daily_snapshot_no_update','continuous_daily_snapshot_no_replace','continuous_daily_record_post_cutover',
+    'continuous_daily_post_no_delete','continuous_daily_post_no_update','continuous_daily_post_no_replace',
+    'continuous_expense_projection_target_fence','continuous_expense_cutover_no_processing',
+    'continuous_report_attempt_insert','continuous_report_attempt_transition','continuous_report_attempt_no_delete',
+    'continuous_report_attempt_no_replace','continuous_daily_admission_insert','continuous_daily_admission_no_delete',
+    'continuous_daily_admission_no_update','continuous_daily_admission_no_replace'))=22
+  AND (SELECT count(*) FROM sqlite_schema WHERE type='trigger' AND (
+    (tbl_name='atomic_daily_marker_reservations' AND name IN
+      ('atomic_daily_marker_no_delete','atomic_daily_marker_no_update','atomic_daily_marker_no_replace')) OR
+    (tbl_name='stable_expense_projection_preimages' AND name IN
+      ('stable_expense_preimage_verified_source','stable_expense_preimage_no_update',
+       'stable_expense_preimage_no_delete','stable_expense_preimage_no_replace')) OR
+    (tbl_name='continuous_daily_write_evidence' AND name IN
+      ('continuous_daily_evidence_source','continuous_daily_evidence_no_delete',
+       'continuous_daily_evidence_no_update','continuous_daily_evidence_no_replace'))))=11
+  AND (SELECT count(*) FROM sqlite_schema WHERE type='trigger' AND name IN (
+    'stable_recovery_epoch_no_delete','stable_recovery_epoch_transition',
+    'stable_recovery_operation_no_delete','stable_recovery_operation_transition'))=4
+  AND (SELECT count(*) FROM sqlite_schema WHERE type='index' AND name IN (
+    'stable_recovery_one_active_epoch','stable_recovery_one_unverified_operation'))=2;

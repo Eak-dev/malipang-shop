@@ -544,3 +544,42 @@ test('release B DAILY dispatch rejects provider body, snapshot, profile, authori
     assert.equal(provider.fetch.mock.callCount(),reads);
   });
 });
+
+test('release B DAILY rejects disappearance of canonical retention guards in either D1 write window', async t => {
+  for (const trigger of [
+    'continuous_report_attempt_no_delete','continuous_expense_projection_target_fence',
+    'stable_recovery_operation_no_delete','stable_recovery_epoch_no_delete',
+  ]) {
+    for (const interrupted of ['preparations','dispatches']) await t.test(trigger+' at '+interrupted,async t => {
+      const h=fixture(t);
+      const provider=mockPause(t);
+      const {adoptReleaseB}=require('../dist/sheets/release-b-adoption.js');
+      const {prepareReleaseBDailyIntent}=require('../dist/sheets/release-b-daily-intent.js');
+      let removed=0;
+      h.env.DB=interceptDailyInsert(h.DB,async (stage,run) => {
+        if (stage===interrupted) {
+          h.sqlite.exec(`DROP TRIGGER ${trigger}`);
+          removed++;
+        }
+        return run();
+      });
+      const adopted=await adoptReleaseB(h.env,job);
+      assert.equal(adopted.outcome,'ADOPTED');
+      const reads=provider.fetch.mock.callCount();
+      const input=dailyInput();
+      const intent=await prepareReleaseBDailyIntent(h.env,job,adopted,input);
+      if (interrupted==='preparations') assert.deepEqual(intent,{outcome:'UNVERIFIED'});
+      else {
+        assert.equal(intent.outcome,'PREPARED');
+        assert.equal(await intent.authorizeDispatch(intent.requestBody,input),false);
+      }
+      assert.equal(removed,1);
+      assert.equal(h.sqlite.prepare("SELECT count(*) AS n FROM stable_projection_writes WHERE entity_id='exp_b'").get().n,
+        Number(interrupted==='dispatches'));
+      assert.equal(h.sqlite.prepare('SELECT count(*) AS n FROM serial_pilot_release_b_daily_dispatches').get().n,0);
+      assert.equal(h.sqlite.prepare('SELECT state FROM stable_recovery_operations WHERE operation_token=?').get(claim).state,'ADMITTED');
+      assert.equal(h.sqlite.prepare('SELECT notice_stamp FROM stable_workbook_claims WHERE operation_token=?').get(claim).notice_stamp,stamp);
+      assert.equal(provider.fetch.mock.callCount(),reads);
+    });
+  }
+});

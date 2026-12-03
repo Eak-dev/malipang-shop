@@ -488,7 +488,7 @@ test('historical pilot accepts only the current reviewed #348 release schema whe
      '0097_issue348_release_c_after_b.sql','0098_issue348_release_c_pause.sql',
      '0099_issue348_release_c_after_b_adoption.sql','0100_issue348_release_c_daily_intent.sql',
      '0101_issue348_release_c_daily_proof.sql','0102_issue348_release_c_daily_ready.sql',
-     '0103_issue348_release_c_raw_admission.sql','0104_issue348_release_c_raw_pause.sql','0105_issue348_release_c_raw_ledger.sql','0106_issue348_release_c_raw_proof.sql','0107_issue348_release_c_raw_ready.sql','0108_issue348_release_c_detail_admission.sql','0109_issue348_release_c_detail_pause.sql','0110_issue348_release_c_detail_ledger.sql','0111_issue348_release_c_detail_proof.sql'];
+     '0103_issue348_release_c_raw_admission.sql','0104_issue348_release_c_raw_pause.sql','0105_issue348_release_c_raw_ledger.sql','0106_issue348_release_c_raw_proof.sql','0107_issue348_release_c_raw_ready.sql','0108_issue348_release_c_detail_admission.sql','0109_issue348_release_c_detail_pause.sql','0110_issue348_release_c_detail_ledger.sql','0111_issue348_release_c_detail_proof.sql','0112_issue348_release_c_detail_ready.sql'];
  assert.deepEqual(local.slice(-tail.length),tail);
  const exact=pilotWorld({local,ledger:local});
  assert.equal(await exact.go('preflight',`PREFLIGHT ${S}`,pilotOptions),0,exact.text());

@@ -1,0 +1,35 @@
+name: Issue 348 Workerd ledger diagnostics
+on:
+  push:
+    branches: [codex/test-issue348-c-detail-ci]
+permissions:
+  contents: read
+jobs:
+  workerd:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: [singleton, two-detail, three-detail]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with: { node-version: 22, cache: npm }
+      - run: npm ci
+      - run: npm run build:test
+      - name: Trace the generated ledger dispatcher for synthetic tests
+        run: node scripts/trace-issue348-ci-ledger.mjs
+      - name: Run the original failing case
+        env:
+          TEST_CASE: ${{ matrix.suite }}
+        run: |
+          case "$TEST_CASE" in
+            singleton) pattern='release C FINAL admission independently verifies singleton DETAIL \(Workerd\)' ;;
+            two-detail) pattern='release C FINAL independently proves two ordered DETAIL rows \(Workerd\)' ;;
+            three-detail) pattern='release C FINAL notice independently closes after paired PAUSE and READY \(three DETAIL / Workerd\)' ;;
+            *) exit 1 ;;
+          esac
+          node --test --test-name-pattern="$pattern" tests/issue348-release-b-daily-ready.test.mjs

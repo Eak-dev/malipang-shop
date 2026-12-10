@@ -216,7 +216,26 @@ function verifyHeldRawState(run,activation){
 }
 
 function verifyActivationLedger(applied,local,activation){
-  if(local.at(-1)!=='0068_issue296_historical_daily_audit.sql'||applied.length!==local.length||
+  const approvedTail=['0068_issue296_historical_daily_audit.sql','0069_issue348_scoped_round_results.sql',
+    '0070_issue348_scoped_round_open.sql','0071_issue348_scoped_round_legacy_fence.sql',
+    '0072_issue348_scoped_round_retirement.sql','0073_issue348_release_b_reservation.sql',
+    '0074_issue348_release_b_writer_grants.sql','0075_issue348_release_b_failure_fence.sql','0076_issue348_release_b_adoption.sql',
+    '0077_issue348_release_b_daily_intent.sql','0078_issue348_release_c_park.sql',
+    '0079_issue348_release_b_daily_proof.sql','0080_issue348_release_c_adoption.sql',
+    '0081_issue348_release_b_daily_ready.sql','0082_issue348_release_b_raw_admission.sql',
+    '0083_issue348_release_b_raw_pause.sql','0084_issue348_release_b_raw_ledger.sql','0085_issue348_release_b_raw_proof.sql',
+    '0086_issue348_release_b_raw_ready.sql','0087_issue348_release_b_detail_admission.sql',
+    '0088_issue348_release_b_detail_pause.sql','0089_issue348_release_b_detail_ledger.sql',
+    '0090_issue348_release_b_detail_proof.sql','0091_issue348_release_b_detail_ready.sql',
+    '0092_issue348_release_b_detail_continuation.sql','0093_issue348_release_b_final_admission.sql',
+    '0094_issue348_release_b_final_pause.sql','0095_issue348_release_b_final_proof.sql','0096_issue348_release_b_final_close.sql',
+     '0097_issue348_release_c_after_b.sql','0098_issue348_release_c_pause.sql',
+     '0099_issue348_release_c_after_b_adoption.sql','0100_issue348_release_c_daily_intent.sql',
+     '0101_issue348_release_c_daily_proof.sql','0102_issue348_release_c_daily_ready.sql',
+     '0103_issue348_release_c_raw_admission.sql','0104_issue348_release_c_raw_pause.sql','0105_issue348_release_c_raw_ledger.sql','0106_issue348_release_c_raw_proof.sql','0107_issue348_release_c_raw_ready.sql','0108_issue348_release_c_detail_admission.sql','0109_issue348_release_c_detail_pause.sql','0110_issue348_release_c_detail_ledger.sql','0111_issue348_release_c_detail_proof.sql','0112_issue348_release_c_detail_ready.sql','0113_issue348_release_c_detail_continuation.sql','0114_issue348_release_c_detail_recurring_pause.sql','0115_issue348_release_c_detail_recurring_ledger.sql','0116_issue348_release_c_final_admission.sql','0117_issue348_release_c_final_notice.sql','0118_issue348_release_c_final_close.sql','0119_issue348_release_c_detail_recurring_ready.sql','0120_issue348_release_round_mixed_close.sql','0121_issue348_release_c_park_bridge.sql','0122_issue348_release_c_park_execution.sql','0123_issue348_release_c_detail_recurring_continuation.sql','0124_issue348_release_c_final_recurring.sql'];
+  const start=local.indexOf(approvedTail[0]);
+  const approvedHead=start>=0&&local.slice(start).every((name,i)=>name===approvedTail[i]);
+  if(!approvedHead||applied.length!==local.length||
      applied.some((name,i)=>name!==local[i]))stop(activationError(activation,'LEDGER_MISMATCH'));
 }
 

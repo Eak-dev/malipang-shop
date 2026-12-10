@@ -66,6 +66,9 @@ test('reports accept only provider-normalized quotes around known ASCII-only tab
  assert.equal(viewFormulaEquivalent('=V52_EXPENSE_RAW!A2',"='V52_EXPENSE_RAW'!A2"),true);
  assert.equal(viewFormulaEquivalent('=V52_EXPENSE_RAW_ALL!A2',"='V52_EXPENSE_RAW_ALL'!A2"),true);
  assert.equal(viewFormulaEquivalent('=V52_PURCHASE_DETAIL_ALL!A2',"='V52_PURCHASE_DETAIL_ALL'!A2"),true);
+ assert.equal(viewFormulaEquivalent('=RAW!A2+DETAIL!B4',"='RAW'!A2+'DETAIL'!B4"),true);
+ assert.equal(viewFormulaEquivalent(`=IF(A1="RAW!",1,0)`,`=IF(A1="'RAW'!",1,0)`),false);
+ assert.equal(viewFormulaEquivalent(`=IF(A1="V52_EXPENSE_RAW!",1,0)`,`=IF(A1="'V52_EXPENSE_RAW'!",1,0)`),false);
  assert.equal(viewFormulaEquivalent("='รายวัน'!A2","='รายวัน'!A2"),true);
  assert.equal(viewFormulaEquivalent('=V52_EXPENSE_RAW_ALL!A3',"='V52_EXPENSE_RAW_ALL'!A2"),false);
  assert.equal(viewFormulaEquivalent('=OTHER_SHEET!A2',"='OTHER_SHEET'!A2"),false);

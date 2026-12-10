@@ -89,15 +89,14 @@ export async function stableRecoveryGateBlocked(env:Env,job?:RecoveryIdentity):P
     row.target_key!==target.entityKey||row.target_version!==target.entityVersion;
 }
 
-/** Authoritative atomic admission after our HELD claim, but BEFORE any Sheets
- * request or notice mutation. No in-memory lock; cross-invocation D1 constraint. */
-export async function admitStableRecovery(env:Env,job:RecoveryIdentity|undefined,operationToken:string):Promise<boolean>{
-  if(!recoveryGateConfigured(env))return true;
-  if(!recoveryGateValid(env))return false;
+/** Authoritative atomic admission after our HELD claim and before a Sheets
+ * mutation. No in-memory lock; cross-invocation D1 constraint. */
+export function stableRecoveryAdmissionStatement(env:Env,job:RecoveryIdentity|undefined,operationToken:string):D1PreparedStatement|null{
+  if(!recoveryGateValid(env))return null;
   const target=identityOf(job);
-  if(!target||!operationToken)return false;
+  if(!target||!operationToken)return null;
   const terminalFence=target.entityType==='EXPENSE'?"AND NOT EXISTS(SELECT 1 FROM failed_jobs f WHERE f.queue_name='malipang-jobs' AND f.job_key=? AND f.status='OPEN' AND f.error='DEAD_LETTER_MAX_RETRIES')":'';
-  const result=await env.DB.prepare(`INSERT INTO stable_recovery_operations
+  return env.DB.prepare(`INSERT INTO stable_recovery_operations
    (operation_token,epoch_id,state,admitted_at)
    SELECT ?, e.epoch_id,'ADMITTED',strftime('%Y-%m-%dT%H:%M:%fZ','now')
    FROM stable_recovery_epochs e
@@ -105,7 +104,14 @@ export async function admitStableRecovery(env:Env,job:RecoveryIdentity|undefined
    e.target_type=? AND e.target_key=? AND e.target_version=?
    AND EXISTS(SELECT 1 FROM stable_workbook_claims c WHERE c.spreadsheet_id=e.spreadsheet_id AND c.operation_token=? AND c.state='HELD' AND c.notice_stamp IS NULL)
    AND NOT EXISTS(SELECT 1 FROM stable_recovery_operations old WHERE old.epoch_id=e.epoch_id AND old.state='ADMITTED') ${terminalFence}`)
-   .bind(operationToken,env.GOOGLE_SPREADSHEET_ID,target.entityType,target.entityKey,target.entityVersion,operationToken,...(terminalFence?[`${target.entityType}:${target.entityKey}:${target.entityVersion}`]:[])).run();
+   .bind(operationToken,env.GOOGLE_SPREADSHEET_ID,target.entityType,target.entityKey,target.entityVersion,operationToken,...(terminalFence?[`${target.entityType}:${target.entityKey}:${target.entityVersion}`]:[]));
+}
+
+export async function admitStableRecovery(env:Env,job:RecoveryIdentity|undefined,operationToken:string):Promise<boolean>{
+  if(!recoveryGateConfigured(env))return true;
+  const statement=stableRecoveryAdmissionStatement(env,job,operationToken);
+  if(!statement)return false;
+  const result=await statement.run();
   if(result.success!==true||!Number.isSafeInteger(result.meta?.changes))throw Error('STABLE_RECOVERY_ADMISSION_UNKNOWN');
   return result.meta.changes===1;
 }

@@ -471,6 +471,40 @@ test('historical pilot accepts only the exact settled held source and two pilot 
   evidence.receipt.incidentFingerprint,'admin-test-only',V0,V1])assert.ok(!w.text().includes(privateValue));
 });
 
+test('historical pilot accepts only the current reviewed #348 release schema when the entire ledger matches',async()=>{
+ const local=localMigrations(),tail=['0068_issue296_historical_daily_audit.sql','0069_issue348_scoped_round_results.sql',
+  '0070_issue348_scoped_round_open.sql','0071_issue348_scoped_round_legacy_fence.sql',
+  '0072_issue348_scoped_round_retirement.sql','0073_issue348_release_b_reservation.sql',
+    '0074_issue348_release_b_writer_grants.sql','0075_issue348_release_b_failure_fence.sql','0076_issue348_release_b_adoption.sql',
+    '0077_issue348_release_b_daily_intent.sql','0078_issue348_release_c_park.sql',
+    '0079_issue348_release_b_daily_proof.sql','0080_issue348_release_c_adoption.sql',
+    '0081_issue348_release_b_daily_ready.sql','0082_issue348_release_b_raw_admission.sql',
+    '0083_issue348_release_b_raw_pause.sql','0084_issue348_release_b_raw_ledger.sql','0085_issue348_release_b_raw_proof.sql',
+    '0086_issue348_release_b_raw_ready.sql','0087_issue348_release_b_detail_admission.sql',
+    '0088_issue348_release_b_detail_pause.sql','0089_issue348_release_b_detail_ledger.sql',
+    '0090_issue348_release_b_detail_proof.sql','0091_issue348_release_b_detail_ready.sql',
+    '0092_issue348_release_b_detail_continuation.sql','0093_issue348_release_b_final_admission.sql',
+    '0094_issue348_release_b_final_pause.sql','0095_issue348_release_b_final_proof.sql','0096_issue348_release_b_final_close.sql',
+     '0097_issue348_release_c_after_b.sql','0098_issue348_release_c_pause.sql',
+     '0099_issue348_release_c_after_b_adoption.sql','0100_issue348_release_c_daily_intent.sql',
+     '0101_issue348_release_c_daily_proof.sql','0102_issue348_release_c_daily_ready.sql',
+     '0103_issue348_release_c_raw_admission.sql','0104_issue348_release_c_raw_pause.sql','0105_issue348_release_c_raw_ledger.sql','0106_issue348_release_c_raw_proof.sql','0107_issue348_release_c_raw_ready.sql','0108_issue348_release_c_detail_admission.sql','0109_issue348_release_c_detail_pause.sql','0110_issue348_release_c_detail_ledger.sql','0111_issue348_release_c_detail_proof.sql','0112_issue348_release_c_detail_ready.sql','0113_issue348_release_c_detail_continuation.sql','0114_issue348_release_c_detail_recurring_pause.sql','0115_issue348_release_c_detail_recurring_ledger.sql','0116_issue348_release_c_final_admission.sql','0117_issue348_release_c_final_notice.sql','0118_issue348_release_c_final_close.sql','0119_issue348_release_c_detail_recurring_ready.sql','0120_issue348_release_round_mixed_close.sql','0121_issue348_release_c_park_bridge.sql','0122_issue348_release_c_park_execution.sql','0123_issue348_release_c_detail_recurring_continuation.sql','0124_issue348_release_c_final_recurring.sql'];
+ assert.deepEqual(local.slice(-tail.length),tail);
+ const exact=pilotWorld({local,ledger:local});
+ assert.equal(await exact.go('preflight',`PREFLIGHT ${S}`,pilotOptions),0,exact.text());
+ assert.equal(await exact.go('deploy',pilotConfirmation,pilotOptions),0,exact.text());
+
+ const notApplied=pilotWorld({local,ledger:local.slice(0,-1)});
+ const unreviewed=[...local,'0074_unreviewed.sql'];
+ const unknown=pilotWorld({local:unreviewed,ledger:unreviewed});
+ const gap=local.filter(name=>name!==tail[1]);
+ for(const w of [notApplied,unknown,pilotWorld({local:gap,ledger:gap})]){
+  assert.equal(await w.go('preflight',`PREFLIGHT ${S}`,pilotOptions),1,w.text());
+  assert.match(w.text(),/HISTORICAL_PILOT_LEDGER_MISMATCH/);
+  assert.deepEqual(w.writes(),[]);
+ }
+});
+
 test('historical pilot stops before writes on drift, missing audit/hold, malformed counts or backup',async()=>{
  const invalidState=Object.entries({guards:2,held_daily:0,claims:2,epochs:1,processing:1,owner_ops:1,audits:0,handoffs:1})
   .map(([key,value])=>[{pilotState:{...eligiblePilotState,[key]:value}},pilotOptions,'STATE_UNVERIFIED']);

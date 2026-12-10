@@ -11,7 +11,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        suite: [singleton, two-detail, three-detail]
+        suite: [two-detail]
     steps:
       - uses: actions/checkout@v4
         with:

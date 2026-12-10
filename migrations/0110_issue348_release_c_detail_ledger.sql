@@ -259,7 +259,9 @@ WHEN NEW.prepared_at<>strftime('%Y-%m-%dT%H:%M:%fZ','now')
  OR NOT EXISTS(SELECT 1 FROM serial_pilot_release_c_detail_ledger_integrity)
  OR NOT EXISTS(
    WITH live AS MATERIALIZED (
-     SELECT * FROM serial_pilot_release_c_detail_ledger_authority WHERE operation_token=NEW.operation_token
+     SELECT round_id,ledger_grant_digest,ledger_prepare_token,spreadsheet_id,c_expense_id,c_source_digest,
+       lease_token,stage_index,first_item_id,detail_sheet_id,detail_sheet_name
+     FROM serial_pilot_release_c_detail_ledger_authority WHERE operation_token=NEW.operation_token
    )
    SELECT 1 FROM live p CROSS JOIN (SELECT CASE WHEN NEW.write_mode='REPLACE' THEN json_extract(NEW.request_body,'$.requests[0].findReplace.replacement')
      ELSE json_extract(NEW.request_body,'$.requests[0].appendCells.rows[0].values[25].userEnteredValue.stringValue') END AS payload) body
@@ -2095,7 +2097,9 @@ WHEN NEW.prepared_at<>strftime(''%Y-%m-%dT%H:%M:%fZ'',''now'')
  OR NOT EXISTS(SELECT 1 FROM serial_pilot_release_c_detail_ledger_integrity)
  OR NOT EXISTS(
    WITH live AS MATERIALIZED (
-     SELECT * FROM serial_pilot_release_c_detail_ledger_authority WHERE operation_token=NEW.operation_token
+     SELECT round_id,ledger_grant_digest,ledger_prepare_token,spreadsheet_id,c_expense_id,c_source_digest,
+       lease_token,stage_index,first_item_id,detail_sheet_id,detail_sheet_name
+     FROM serial_pilot_release_c_detail_ledger_authority WHERE operation_token=NEW.operation_token
    )
    SELECT 1 FROM live p CROSS JOIN (SELECT CASE WHEN NEW.write_mode=''REPLACE'' THEN json_extract(NEW.request_body,''$.requests[0].findReplace.replacement'')
      ELSE json_extract(NEW.request_body,''$.requests[0].appendCells.rows[0].values[25].userEnteredValue.stringValue'') END AS payload) body

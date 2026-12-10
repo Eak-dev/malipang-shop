@@ -2,7 +2,7 @@
 
 -- Store exact definitions as rows so guard statements do not compile the full SQL catalogue.
 CREATE TABLE IF NOT EXISTS serial_pilot_release_c_detail_ledger_catalogue (
-  revision INTEGER NOT NULL CHECK(revision IN (110,115,122)),
+  revision INTEGER NOT NULL CHECK(revision IN (110,115,122,1221,1231,1232)),
   kind TEXT NOT NULL CHECK(kind IN ('table','view','trigger')),
   name TEXT NOT NULL,
   subject TEXT NOT NULL,

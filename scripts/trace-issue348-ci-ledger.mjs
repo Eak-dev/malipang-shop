@@ -36,7 +36,7 @@ const tail = original.slice(entryIndex).split('\n').flatMap((line, index) => {
   if (statement === 'catch {') {
     return [indent + 'catch (error) {',
       indent + '    const message = [error?.message, error?.cause?.message, error?.cause?.cause?.message].filter(Boolean).join(" | ");',
-      indent + '    const tag = message.match(/release C DETAIL [a-z ]+(?:unverified|unapplied|retained)|too many (?:columns|terms|SQL variables|levels of trigger recursion)|string or blob too big|malformed JSON|JSON cannot hold BLOB values|CHECK constraint failed|FOREIGN KEY constraint failed|UNIQUE constraint failed|not authorized|interrupted|GOOGLE_OAUTH_[A-Z_]+|C_DETAIL_LEDGER_[A-Z_]+|SQLITE_[A-Z_]+|D1_ERROR|BINDING_BUDGET_[A-Z_]+/)?.[0] ?? "OTHER";',
+      indent + '    const tag = message.match(/release C DETAIL [a-z ]+(?:unverified|unapplied|retained)|too many (?:columns|terms|SQL variables|levels of trigger recursion)|string or blob too big|malformed JSON|JSON cannot hold BLOB values|CHECK constraint failed|FOREIGN KEY constraint failed|UNIQUE constraint failed|not authorized|interrupted|GOOGLE_OAUTH_[A-Z_]+|C_DETAIL_LEDGER_[A-Z_]+|SQLITE_[A-Z_]+|D1_ERROR|BINDING_BUDGET_[A-Z_]+/g)?.join("+") ?? "OTHER";',
       indent + '    trace("exception-" + tag);'];
   }
   return [line];

@@ -3125,9 +3125,8 @@ WHERE NOT EXISTS(SELECT 1 FROM expected t WHERE NOT EXISTS(SELECT 1 FROM sqlite_
   WHERE s.type=t.kind AND s.name=t.name AND s.tbl_name=t.subject AND s.sql=t.ddl));
 
 DROP VIEW IF EXISTS serial_pilot_release_c_detail_ledger_integrity;
-CREATE VIEW serial_pilot_release_c_detail_ledger_integrity AS
-WITH expected(kind,name,subject,ddl) AS (VALUES
- ('table','serial_pilot_release_c_detail_ledger_grants','serial_pilot_release_c_detail_ledger_grants',
+INSERT INTO serial_pilot_release_c_detail_ledger_catalogue(revision,kind,name,subject,ddl) VALUES
+ (122,'table','serial_pilot_release_c_detail_ledger_grants','serial_pilot_release_c_detail_ledger_grants',
   'CREATE TABLE serial_pilot_release_c_detail_ledger_grants (
   grant_digest TEXT PRIMARY KEY CHECK(length(grant_digest)=64 AND grant_digest NOT GLOB ''*[^a-f0-9]*''),
   round_id TEXT NOT NULL REFERENCES serial_pilot_release_c_detail_plans(round_id),
@@ -3146,7 +3145,7 @@ WITH expected(kind,name,subject,ddl) AS (VALUES
     AND unixepoch(expires_at)-unixepoch(approved_at)<=900),
   revoked_at TEXT CHECK(revoked_at IS NULL OR (strftime(''%Y-%m-%dT%H:%M:%fZ'',revoked_at) IS revoked_at AND revoked_at>=approved_at))
 ) STRICT'),
- ('table','serial_pilot_release_c_detail_ledger_preparations','serial_pilot_release_c_detail_ledger_preparations',
+ (122,'table','serial_pilot_release_c_detail_ledger_preparations','serial_pilot_release_c_detail_ledger_preparations',
   'CREATE TABLE serial_pilot_release_c_detail_ledger_preparations (
   operation_token TEXT PRIMARY KEY REFERENCES serial_pilot_release_c_detail_pause_results(operation_token),
   round_id TEXT NOT NULL REFERENCES serial_pilot_release_c_detail_plans(round_id),
@@ -3180,7 +3179,7 @@ WITH expected(kind,name,subject,ddl) AS (VALUES
   prepared_at TEXT NOT NULL CHECK(strftime(''%Y-%m-%dT%H:%M:%fZ'',prepared_at) IS prepared_at),
   UNIQUE(round_id,stage_index)
 ) STRICT'),
- ('table','serial_pilot_release_c_detail_ledger_spends','serial_pilot_release_c_detail_ledger_spends',
+ (122,'table','serial_pilot_release_c_detail_ledger_spends','serial_pilot_release_c_detail_ledger_spends',
   'CREATE TABLE serial_pilot_release_c_detail_ledger_spends (
   operation_token TEXT PRIMARY KEY REFERENCES serial_pilot_release_c_detail_ledger_preparations(operation_token),
   prepare_token TEXT NOT NULL UNIQUE REFERENCES serial_pilot_release_c_detail_ledger_preparations(prepare_token),
@@ -3188,7 +3187,7 @@ WITH expected(kind,name,subject,ddl) AS (VALUES
   request_digest TEXT NOT NULL CHECK(length(request_digest)=64 AND request_digest NOT GLOB ''*[^a-f0-9]*''),
   started_at TEXT NOT NULL CHECK(strftime(''%Y-%m-%dT%H:%M:%fZ'',started_at) IS started_at)
 ) STRICT'),
- ('view','serial_pilot_release_c_detail_ledger_prepared_rows','serial_pilot_release_c_detail_ledger_prepared_rows',
+ (122,'view','serial_pilot_release_c_detail_ledger_prepared_rows','serial_pilot_release_c_detail_ledger_prepared_rows',
   'CREATE VIEW serial_pilot_release_c_detail_ledger_prepared_rows AS
 SELECT d.*,m.rowid AS ledger_marker_rowid,j.rowid AS ledger_journal_rowid,e.rowid AS ledger_evidence_rowid,
   j.state AS ledger_state,j.updated_at AS ledger_journal_updated_at
@@ -3205,7 +3204,7 @@ JOIN continuous_ledger_write_evidence e ON e.spreadsheet_id=d.spreadsheet_id AND
   AND e.source_version=1 AND e.operation_token=d.operation_token AND e.marker=d.marker AND e.target_row=d.target_row
   AND e.before_rows=d.before_rows AND e.write_mode=d.write_mode AND e.before_digest=d.before_digest
   AND e.payload_digest=d.payload_digest AND e.created_at=d.prepared_at'),
- ('view','serial_pilot_release_c_detail_ledger_lineage','serial_pilot_release_c_detail_ledger_lineage',
+ (122,'view','serial_pilot_release_c_detail_ledger_lineage','serial_pilot_release_c_detail_ledger_lineage',
   'CREATE VIEW serial_pilot_release_c_detail_ledger_lineage AS
 SELECT p.*,r.pause_digest AS detail_pause_digest,r.verified_at AS detail_pause_verified_at,t.pause_stamp AS detail_pause_stamp
 FROM serial_pilot_release_c_detail_pause_lineage p
@@ -3219,7 +3218,7 @@ JOIN serial_pilot_release_c_detail_pause_grants observer ON observer.grant_diges
   AND observer.item_id=p.first_item_id AND observer.mode=''OBSERVE'' AND observer.observer_attempt_token=t.attempt_token
   AND s.started_at<=observer.approved_at AND observer.approved_at<=r.verified_at AND r.verified_at<observer.expires_at
   AND (observer.revoked_at IS NULL OR r.verified_at<=observer.revoked_at)'),
- ('view','serial_pilot_release_c_detail_ledger_retained','serial_pilot_release_c_detail_ledger_retained',
+ (122,'view','serial_pilot_release_c_detail_ledger_retained','serial_pilot_release_c_detail_ledger_retained',
   'CREATE VIEW serial_pilot_release_c_detail_ledger_retained AS
 SELECT p.*,d.entity_id AS ledger_entity_id,d.grant_digest AS ledger_grant_digest,g.external_fence_digest AS ledger_fence,
   g.expires_at AS ledger_grant_expires_at,g.revoked_at AS ledger_grant_revoked_at,
@@ -3238,14 +3237,14 @@ JOIN serial_pilot_release_c_detail_ledger_grants g ON g.grant_digest=d.grant_dig
   AND g.operation_token=p.operation_token AND g.lease_token=p.lease_token AND g.stage_index=p.stage_index AND g.item_id=p.first_item_id
   AND p.detail_pause_verified_at<=g.approved_at AND g.approved_at<=d.prepared_at AND d.prepared_at<g.expires_at AND g.expires_at<=p.lease_until
   AND (g.revoked_at IS NULL OR d.prepared_at<=g.revoked_at)'),
- ('view','serial_pilot_release_c_detail_ledger_spent','serial_pilot_release_c_detail_ledger_spent',
+ (122,'view','serial_pilot_release_c_detail_ledger_spent','serial_pilot_release_c_detail_ledger_spent',
   'CREATE VIEW serial_pilot_release_c_detail_ledger_spent AS
 SELECT p.*,s.dispatch_token AS ledger_dispatch_token,s.started_at AS ledger_started_at
 FROM serial_pilot_release_c_detail_ledger_retained p
 JOIN serial_pilot_release_c_detail_ledger_spends s ON s.operation_token=p.operation_token AND s.prepare_token=p.ledger_prepare_token
   AND s.request_digest=p.ledger_request_digest AND p.ledger_prepared_at<=s.started_at
 WHERE s.started_at<p.ledger_grant_expires_at AND (p.ledger_grant_revoked_at IS NULL OR s.started_at<=p.ledger_grant_revoked_at)'),
- ('view','serial_pilot_release_c_detail_ledger_scope','serial_pilot_release_c_detail_ledger_scope',
+ (122,'view','serial_pilot_release_c_detail_ledger_scope','serial_pilot_release_c_detail_ledger_scope',
   'CREATE VIEW serial_pilot_release_c_detail_ledger_scope AS
 SELECT p.*,d.prepare_token AS ledger_prepare_token,d.grant_digest AS prepared_grant_digest
 FROM serial_pilot_release_c_detail_ledger_lineage p
@@ -3337,7 +3336,7 @@ WHERE (p.posting_month=strftime(''%Y-%m'',''now'',''+7 hours'')
     AND q.stage IN (''VIEWS'',''DAILY_J'',''REPORTS'') AND q.state=''VERIFIED'')=3)
   AND (d.prepare_token IS NOT NULL OR NOT EXISTS(SELECT 1 FROM serial_pilot_release_c_detail_ledger_preparations x
     WHERE x.operation_token=p.operation_token))'),
- ('view','serial_pilot_release_c_detail_ledger_authority','serial_pilot_release_c_detail_ledger_authority',
+ (122,'view','serial_pilot_release_c_detail_ledger_authority','serial_pilot_release_c_detail_ledger_authority',
   'CREATE VIEW serial_pilot_release_c_detail_ledger_authority AS
 SELECT p.*,g.grant_digest AS ledger_grant_digest,g.worker_version AS ledger_worker,g.writer_digest AS ledger_writer,
   g.external_fence_digest AS ledger_fence
@@ -3350,7 +3349,7 @@ WHERE g.revoked_at IS NULL AND g.approved_at<=strftime(''%Y-%m-%dT%H:%M:%fZ'',''
   AND (p.prepared_grant_digest IS NULL OR p.prepared_grant_digest=g.grant_digest)
   AND NOT EXISTS(SELECT 1 FROM serial_pilot_release_c_detail_ledger_grants other WHERE other.operation_token=g.operation_token
     AND other.grant_digest<>g.grant_digest AND other.revoked_at IS NULL AND other.expires_at>strftime(''%Y-%m-%dT%H:%M:%fZ'',''now''))'),
- ('trigger','serial_pilot_release_c_detail_ledger_grant_guard','serial_pilot_release_c_detail_ledger_grants',
+ (122,'trigger','serial_pilot_release_c_detail_ledger_grant_guard','serial_pilot_release_c_detail_ledger_grants',
   'CREATE TRIGGER serial_pilot_release_c_detail_ledger_grant_guard
 BEFORE INSERT ON serial_pilot_release_c_detail_ledger_grants
 WHEN NEW.revoked_at IS NOT NULL OR NEW.approved_at>strftime(''%Y-%m-%dT%H:%M:%fZ'',''now'')
@@ -3364,7 +3363,7 @@ WHEN NEW.revoked_at IS NOT NULL OR NEW.approved_at>strftime(''%Y-%m-%dT%H:%M:%fZ
    AND p.first_item_id=NEW.item_id AND p.detail_pause_verified_at<=NEW.approved_at AND NEW.expires_at<=p.lease_until
    AND p.ledger_prepare_token IS NULL)
 BEGIN SELECT RAISE(ABORT,''release C DETAIL ledger grant unverified''); END'),
- ('trigger','serial_pilot_release_c_detail_ledger_grant_update','serial_pilot_release_c_detail_ledger_grants',
+ (122,'trigger','serial_pilot_release_c_detail_ledger_grant_update','serial_pilot_release_c_detail_ledger_grants',
   'CREATE TRIGGER serial_pilot_release_c_detail_ledger_grant_update
 BEFORE UPDATE ON serial_pilot_release_c_detail_ledger_grants
 WHEN OLD.rowid<>NEW.rowid OR OLD.grant_digest<>NEW.grant_digest OR OLD.round_id<>NEW.round_id OR OLD.receipt_digest<>NEW.receipt_digest
@@ -3374,11 +3373,11 @@ WHEN OLD.rowid<>NEW.rowid OR OLD.grant_digest<>NEW.grant_digest OR OLD.round_id<
  OR OLD.approved_at<>NEW.approved_at OR OLD.expires_at<>NEW.expires_at OR OLD.revoked_at IS NOT NULL
  OR NEW.revoked_at IS NULL OR NEW.revoked_at<>strftime(''%Y-%m-%dT%H:%M:%fZ'',''now'')
 BEGIN SELECT RAISE(ABORT,''release C DETAIL ledger grant retained''); END'),
- ('trigger','serial_pilot_release_c_detail_ledger_grant_no_delete','serial_pilot_release_c_detail_ledger_grants',
+ (122,'trigger','serial_pilot_release_c_detail_ledger_grant_no_delete','serial_pilot_release_c_detail_ledger_grants',
   'CREATE TRIGGER serial_pilot_release_c_detail_ledger_grant_no_delete
 BEFORE DELETE ON serial_pilot_release_c_detail_ledger_grants
 BEGIN SELECT RAISE(ABORT,''release C DETAIL ledger grant retained''); END'),
- ('trigger','serial_pilot_release_c_detail_ledger_prepare_guard','serial_pilot_release_c_detail_ledger_preparations',
+ (122,'trigger','serial_pilot_release_c_detail_ledger_prepare_guard','serial_pilot_release_c_detail_ledger_preparations',
   'CREATE TRIGGER serial_pilot_release_c_detail_ledger_prepare_guard
 BEFORE INSERT ON serial_pilot_release_c_detail_ledger_preparations
 WHEN NEW.prepared_at<>strftime(''%Y-%m-%dT%H:%M:%fZ'',''now'')
@@ -3388,7 +3387,9 @@ WHEN NEW.prepared_at<>strftime(''%Y-%m-%dT%H:%M:%fZ'',''now'')
  OR NOT EXISTS(SELECT 1 FROM serial_pilot_release_c_detail_ledger_integrity)
  OR NOT EXISTS(
    WITH live AS MATERIALIZED (
-     SELECT * FROM serial_pilot_release_c_detail_ledger_authority WHERE operation_token=NEW.operation_token
+     SELECT round_id,ledger_grant_digest,ledger_prepare_token,spreadsheet_id,c_expense_id,c_source_digest,
+       lease_token,stage_index,first_item_id,detail_sheet_id,detail_sheet_name
+     FROM serial_pilot_release_c_detail_ledger_authority WHERE operation_token=NEW.operation_token
    )
    SELECT 1 FROM live p CROSS JOIN (SELECT CASE WHEN NEW.write_mode=''REPLACE'' THEN json_extract(NEW.request_body,''$.requests[0].findReplace.replacement'')
      ELSE json_extract(NEW.request_body,''$.requests[0].appendCells.rows[0].values[25].userEnteredValue.stringValue'') END AS payload) body
@@ -3406,7 +3407,7 @@ WHEN NEW.prepared_at<>strftime(''%Y-%m-%dT%H:%M:%fZ'',''now'')
        OR (NEW.write_mode=''APPEND'' AND NEW.request_body=json_set(''{"requests":[{"appendCells":{"sheetId":0,"rows":[{"values":[{"userEnteredValue":{"formulaValue":"=IF(LEFT(INDEX($Z:$Z,ROW()),5)=\"MPL1␟\",IFERROR(IF(LEFT(INDEX(SPLIT(INDEX($Z:$Z,ROW()),\"␟\",FALSE,FALSE),1,9),2)=\"s:\",MID(INDEX(SPLIT(INDEX($Z:$Z,ROW()),\"␟\",FALSE,FALSE),1,9),3,9999),\"\"),\"\"),\"\")"}},{"userEnteredValue":{"formulaValue":"=IF(LEFT(INDEX($Z:$Z,ROW()),5)=\"MPL1␟\",IFERROR(IF(LEFT(INDEX(SPLIT(INDEX($Z:$Z,ROW()),\"␟\",FALSE,FALSE),1,10),2)=\"s:\",MID(INDEX(SPLIT(INDEX($Z:$Z,ROW()),\"␟\",FALSE,FALSE),1,10),3,9999),\"\"),\"\"),\"\")"}},{"userEnteredValue":{"formulaValue":"=IF(LEFT(INDEX($Z:$Z,ROW()),5)=\"MPL1␟\",IFERROR(IF(LEFT(INDEX(SPLIT(INDEX($Z:$Z,ROW()),\"␟\",FALSE,FALSE),1,11),2)=\"s:\",MID(INDEX(SPLIT(INDEX($Z:$Z,ROW()),\"␟\",FALSE,FALSE),1,11),3,9999),\"\"),\"\"),\"\")"}},{"userEnteredValue":{"formulaValue":"=IF(LEFT(INDEX($Z:$Z,ROW()),5)=\"MPL1␟\",IFERROR(IF(LEFT(INDEX(SPLIT(INDEX($Z:$Z,ROW()),\"␟\",FALSE,FALSE),1,12),2)=\"s:\",MID(INDEX(SPLIT(INDEX($Z:$Z,ROW()),\"␟\",FALSE,FALSE),1,12),3,9999),\"\"),\"\"),\"\")"}},{"userEnteredValue":{"formulaValue":"=IF(LEFT(INDEX($Z:$Z,ROW()),5)=\"MPL1␟\",IFERROR(IF(LEFT(INDEX(SPLIT(INDEX($Z:$Z,ROW()),\"␟\",FALSE,FALSE),1,13),2)=\"s:\",MID(INDEX(SPLIT(INDEX($Z:$Z,ROW()),\"␟\",FALSE,FALSE),1,13),3,9999),\"\"),\"\"),\"\")"}},{"userEnteredValue":{"formulaValue":"=IF(LEFT(INDEX($Z:$Z,ROW()),5)=\"MPL1␟\",IFERROR(IF(LEFT(INDEX(SPLIT(INDEX($Z:$Z,ROW()),\"␟\",FALSE,FALSE),1,14),2)=\"s:\",MID(INDEX(SPLIT(INDEX($Z:$Z,ROW()),\"␟\",FALSE,FALSE),1,14),3,9999),\"\"),\"\"),\"\")"}},{"userEnteredValue":{"formulaValue":"=IF(LEFT(INDEX($Z:$Z,ROW()),5)=\"MPL1␟\",IFERROR(IF(LEFT(INDEX(SPLIT(INDEX($Z:$Z,ROW()),\"␟\",FALSE,FALSE),1,15),2)=\"s:\",MID(INDEX(SPLIT(INDEX($Z:$Z,ROW()),\"␟\",FALSE,FALSE),1,15),3,9999),\"\"),\"\"),\"\")"}},{"userEnteredValue":{"formulaValue":"=IF(LEFT(INDEX($Z:$Z,ROW()),5)=\"MPL1␟\",IFERROR(IF(LEFT(INDEX(SPLIT(INDEX($Z:$Z,ROW()),\"␟\",FALSE,FALSE),1,16),2)=\"n:\",VALUE(MID(INDEX(SPLIT(INDEX($Z:$Z,ROW()),\"␟\",FALSE,FALSE),1,16),3,9999)),\"\"),\"\"),\"\")"}},{"userEnteredValue":{"formulaValue":"=IF(LEFT(INDEX($Z:$Z,ROW()),5)=\"MPL1␟\",IFERROR(IF(LEFT(INDEX(SPLIT(INDEX($Z:$Z,ROW()),\"␟\",FALSE,FALSE),1,17),2)=\"s:\",MID(INDEX(SPLIT(INDEX($Z:$Z,ROW()),\"␟\",FALSE,FALSE),1,17),3,9999),\"\"),\"\"),\"\")"}},{"userEnteredValue":{"formulaValue":"=IF(LEFT(INDEX($Z:$Z,ROW()),5)=\"MPL1␟\",IFERROR(IF(LEFT(INDEX(SPLIT(INDEX($Z:$Z,ROW()),\"␟\",FALSE,FALSE),1,18),2)=\"n:\",VALUE(MID(INDEX(SPLIT(INDEX($Z:$Z,ROW()),\"␟\",FALSE,FALSE),1,18),3,9999)),\"\"),\"\"),\"\")"}},{"userEnteredValue":{"formulaValue":"=IF(LEFT(INDEX($Z:$Z,ROW()),5)=\"MPL1␟\",IFERROR(IF(LEFT(INDEX(SPLIT(INDEX($Z:$Z,ROW()),\"␟\",FALSE,FALSE),1,19),2)=\"n:\",VALUE(MID(INDEX(SPLIT(INDEX($Z:$Z,ROW()),\"␟\",FALSE,FALSE),1,19),3,9999)),\"\"),\"\"),\"\")"}},{"userEnteredValue":{"formulaValue":"=IF(LEFT(INDEX($Z:$Z,ROW()),5)=\"MPL1␟\",IFERROR(IF(LEFT(INDEX(SPLIT(INDEX($Z:$Z,ROW()),\"␟\",FALSE,FALSE),1,20),2)=\"n:\",VALUE(MID(INDEX(SPLIT(INDEX($Z:$Z,ROW()),\"␟\",FALSE,FALSE),1,20),3,9999)),\"\"),\"\"),\"\")"}},{"userEnteredValue":{"formulaValue":"=IF(LEFT(INDEX($Z:$Z,ROW()),5)=\"MPL1␟\",IFERROR(IF(LEFT(INDEX(SPLIT(INDEX($Z:$Z,ROW()),\"␟\",FALSE,FALSE),1,21),2)=\"n:\",VALUE(MID(INDEX(SPLIT(INDEX($Z:$Z,ROW()),\"␟\",FALSE,FALSE),1,21),3,9999)),\"\"),\"\"),\"\")"}},{"userEnteredValue":{"formulaValue":"=IF(LEFT(INDEX($Z:$Z,ROW()),5)=\"MPL1␟\",IFERROR(IF(LEFT(INDEX(SPLIT(INDEX($Z:$Z,ROW()),\"␟\",FALSE,FALSE),1,22),2)=\"n:\",VALUE(MID(INDEX(SPLIT(INDEX($Z:$Z,ROW()),\"␟\",FALSE,FALSE),1,22),3,9999)),\"\"),\"\"),\"\")"}},{"userEnteredValue":{"formulaValue":"=IF(LEFT(INDEX($Z:$Z,ROW()),5)=\"MPL1␟\",IFERROR(IF(LEFT(INDEX(SPLIT(INDEX($Z:$Z,ROW()),\"␟\",FALSE,FALSE),1,23),2)=\"s:\",MID(INDEX(SPLIT(INDEX($Z:$Z,ROW()),\"␟\",FALSE,FALSE),1,23),3,9999),\"\"),\"\"),\"\")"}},{"userEnteredValue":{"formulaValue":"=IF(LEFT(INDEX($Z:$Z,ROW()),5)=\"MPL1␟\",IFERROR(IF(LEFT(INDEX(SPLIT(INDEX($Z:$Z,ROW()),\"␟\",FALSE,FALSE),1,24),2)=\"s:\",MID(INDEX(SPLIT(INDEX($Z:$Z,ROW()),\"␟\",FALSE,FALSE),1,24),3,9999),\"\"),\"\"),\"\")"}},{"userEnteredValue":{"formulaValue":"=IF(LEFT(INDEX($Z:$Z,ROW()),5)=\"MPL1␟\",IFERROR(INDEX(SPLIT(INDEX($Z:$Z,ROW()),\"␟\",FALSE,FALSE),1,6),\"\"),\"\")"}},{"userEnteredValue":{"formulaValue":"=IF(LEFT(INDEX($Z:$Z,ROW()),5)=\"MPL1␟\",IFERROR(IF(LEFT(INDEX(SPLIT(INDEX($Z:$Z,ROW()),\"␟\",FALSE,FALSE),1,26),2)=\"s:\",MID(INDEX(SPLIT(INDEX($Z:$Z,ROW()),\"␟\",FALSE,FALSE),1,26),3,9999),\"\"),\"\"),\"\")"}},{"userEnteredValue":{"formulaValue":"=IF(LEFT(INDEX($Z:$Z,ROW()),5)=\"MPL1␟\",IFERROR(IF(LEFT(INDEX(SPLIT(INDEX($Z:$Z,ROW()),\"␟\",FALSE,FALSE),1,27),2)=\"s:\",MID(INDEX(SPLIT(INDEX($Z:$Z,ROW()),\"␟\",FALSE,FALSE),1,27),3,9999),\"\"),\"\"),\"\")"}},{"userEnteredValue":{"formulaValue":"=IF(LEFT(INDEX($Z:$Z,ROW()),5)=\"MPL1␟\",IFERROR(IF(INDEX(SPLIT(INDEX($Z:$Z,ROW()),\"␟\",FALSE,FALSE),1,6)=\"CANCELLED\",INDEX(SPLIT(INDEX($Z:$Z,ROW()),\"␟\",FALSE,FALSE),1,8),IF(LEFT(INDEX(SPLIT(INDEX($Z:$Z,ROW()),\"␟\",FALSE,FALSE),1,28),2)=\"s:\",MID(INDEX(SPLIT(INDEX($Z:$Z,ROW()),\"␟\",FALSE,FALSE),1,28),3,9999),\"\")),\"\"),\"\")"}},{},{},{},{},{},{"userEnteredValue":{"stringValue":""}}]}],"fields":"userEnteredValue"}}]}'',
          ''$.requests[0].appendCells.sheetId'',p.detail_sheet_id,''$.requests[0].appendCells.rows[0].values[25].userEnteredValue.stringValue'',body.payload))))
 BEGIN SELECT RAISE(ABORT,''release C DETAIL ledger preparation unverified''); END'),
- ('trigger','serial_pilot_release_c_detail_ledger_prepare_apply','serial_pilot_release_c_detail_ledger_preparations',
+ (122,'trigger','serial_pilot_release_c_detail_ledger_prepare_apply','serial_pilot_release_c_detail_ledger_preparations',
   'CREATE TRIGGER serial_pilot_release_c_detail_ledger_prepare_apply
 AFTER INSERT ON serial_pilot_release_c_detail_ledger_preparations
 BEGIN
@@ -3424,7 +3425,7 @@ BEGIN
       NEW.marker,NEW.target_row,NEW.before_rows,NEW.write_mode,NEW.before_digest,NEW.payload_digest,NEW.prepared_at);
   SELECT CASE WHEN changes()<>1 THEN RAISE(ABORT,''release C DETAIL evidence unapplied'') END;
 END'),
- ('trigger','serial_pilot_release_c_detail_ledger_spend_guard','serial_pilot_release_c_detail_ledger_spends',
+ (122,'trigger','serial_pilot_release_c_detail_ledger_spend_guard','serial_pilot_release_c_detail_ledger_spends',
   'CREATE TRIGGER serial_pilot_release_c_detail_ledger_spend_guard
 BEFORE INSERT ON serial_pilot_release_c_detail_ledger_spends
 WHEN NEW.started_at<>strftime(''%Y-%m-%dT%H:%M:%fZ'',''now'')
@@ -3440,23 +3441,23 @@ WHEN NEW.started_at<>strftime(''%Y-%m-%dT%H:%M:%fZ'',''now'')
    WHERE d.prepare_token=NEW.prepare_token AND d.request_digest=NEW.request_digest AND d.ledger_state=''IN_FLIGHT''
      AND d.prepared_at<=NEW.started_at)
 BEGIN SELECT RAISE(ABORT,''release C DETAIL ledger spend unverified''); END'),
- ('trigger','serial_pilot_release_c_detail_ledger_prepare_no_update','serial_pilot_release_c_detail_ledger_preparations',
+ (122,'trigger','serial_pilot_release_c_detail_ledger_prepare_no_update','serial_pilot_release_c_detail_ledger_preparations',
   'CREATE TRIGGER serial_pilot_release_c_detail_ledger_prepare_no_update
 BEFORE UPDATE ON serial_pilot_release_c_detail_ledger_preparations
 BEGIN SELECT RAISE(ABORT,''release C DETAIL ledger retained''); END'),
- ('trigger','serial_pilot_release_c_detail_ledger_prepare_no_delete','serial_pilot_release_c_detail_ledger_preparations',
+ (122,'trigger','serial_pilot_release_c_detail_ledger_prepare_no_delete','serial_pilot_release_c_detail_ledger_preparations',
   'CREATE TRIGGER serial_pilot_release_c_detail_ledger_prepare_no_delete
 BEFORE DELETE ON serial_pilot_release_c_detail_ledger_preparations
 BEGIN SELECT RAISE(ABORT,''release C DETAIL ledger retained''); END'),
- ('trigger','serial_pilot_release_c_detail_ledger_spend_no_update','serial_pilot_release_c_detail_ledger_spends',
+ (122,'trigger','serial_pilot_release_c_detail_ledger_spend_no_update','serial_pilot_release_c_detail_ledger_spends',
   'CREATE TRIGGER serial_pilot_release_c_detail_ledger_spend_no_update
 BEFORE UPDATE ON serial_pilot_release_c_detail_ledger_spends
 BEGIN SELECT RAISE(ABORT,''release C DETAIL ledger retained''); END'),
- ('trigger','serial_pilot_release_c_detail_ledger_spend_no_delete','serial_pilot_release_c_detail_ledger_spends',
+ (122,'trigger','serial_pilot_release_c_detail_ledger_spend_no_delete','serial_pilot_release_c_detail_ledger_spends',
   'CREATE TRIGGER serial_pilot_release_c_detail_ledger_spend_no_delete
 BEFORE DELETE ON serial_pilot_release_c_detail_ledger_spends
 BEGIN SELECT RAISE(ABORT,''release C DETAIL ledger retained''); END'),
- ('trigger','serial_pilot_release_c_detail_ledger_marker_insert_fence','atomic_daily_marker_reservations',
+ (122,'trigger','serial_pilot_release_c_detail_ledger_marker_insert_fence','atomic_daily_marker_reservations',
   'CREATE TRIGGER serial_pilot_release_c_detail_ledger_marker_insert_fence
 BEFORE INSERT ON atomic_daily_marker_reservations
 WHEN (EXISTS(SELECT 1 FROM serial_pilot_release_c_detail_plans plan WHERE plan.operation_token=NEW.operation_token
@@ -3473,7 +3474,7 @@ WHEN (EXISTS(SELECT 1 FROM serial_pilot_release_c_detail_plans plan WHERE plan.o
      AND NEW.entity_id=d.entity_id AND NEW.source_version=1 AND NEW.operation_token=d.operation_token
      AND NEW.created_at=d.prepared_at))
 BEGIN SELECT RAISE(ABORT,''release C DETAIL ledger marker fenced''); END'),
- ('trigger','serial_pilot_release_c_detail_ledger_projection_insert_fence','stable_projection_writes',
+ (122,'trigger','serial_pilot_release_c_detail_ledger_projection_insert_fence','stable_projection_writes',
   'CREATE TRIGGER serial_pilot_release_c_detail_ledger_projection_insert_fence
 BEFORE INSERT ON stable_projection_writes
 WHEN (EXISTS(SELECT 1 FROM serial_pilot_release_c_detail_plans plan WHERE plan.operation_token=NEW.operation_token
@@ -3489,7 +3490,7 @@ WHEN (EXISTS(SELECT 1 FROM serial_pilot_release_c_detail_plans plan WHERE plan.o
      AND NEW.source_version=1 AND NEW.source_digest=d.c_source_digest AND NEW.operation_token=d.operation_token
      AND NEW.state=''IN_FLIGHT'' AND NEW.updated_at=d.prepared_at))
 BEGIN SELECT RAISE(ABORT,''release C DETAIL ledger projection fenced''); END'),
- ('trigger','serial_pilot_release_c_detail_ledger_evidence_insert_fence','continuous_ledger_write_evidence',
+ (122,'trigger','serial_pilot_release_c_detail_ledger_evidence_insert_fence','continuous_ledger_write_evidence',
   'CREATE TRIGGER serial_pilot_release_c_detail_ledger_evidence_insert_fence
 BEFORE INSERT ON continuous_ledger_write_evidence
 WHEN (EXISTS(SELECT 1 FROM serial_pilot_release_c_detail_plans plan WHERE plan.operation_token=NEW.operation_token
@@ -3506,7 +3507,7 @@ WHEN (EXISTS(SELECT 1 FROM serial_pilot_release_c_detail_plans plan WHERE plan.o
      AND NEW.before_rows=d.before_rows AND NEW.write_mode=d.write_mode AND NEW.before_digest=d.before_digest
      AND NEW.payload_digest=d.payload_digest AND NEW.created_at=d.prepared_at))
 BEGIN SELECT RAISE(ABORT,''release C DETAIL ledger evidence fenced''); END'),
- ('trigger','serial_pilot_release_c_after_b_no_projection','stable_projection_writes',
+ (122,'trigger','serial_pilot_release_c_after_b_no_projection','stable_projection_writes',
   'CREATE TRIGGER serial_pilot_release_c_after_b_no_projection
 BEFORE INSERT ON stable_projection_writes
 WHEN EXISTS(SELECT 1 FROM serial_pilot_release_c_after_b_reservations p WHERE p.c_claim_token=NEW.operation_token
@@ -3546,7 +3547,7 @@ WHEN EXISTS(SELECT 1 FROM serial_pilot_release_c_after_b_reservations p WHERE p.
      AND NEW.source_version=1 AND NEW.source_digest=d.c_source_digest AND NEW.operation_token=d.operation_token
      AND NEW.state=''IN_FLIGHT'' AND NEW.updated_at=d.prepared_at)
 BEGIN SELECT RAISE(ABORT,''release C provider projection fenced''); END'),
- ('trigger','serial_pilot_release_c_after_b_no_ledger_evidence','continuous_ledger_write_evidence',
+ (122,'trigger','serial_pilot_release_c_after_b_no_ledger_evidence','continuous_ledger_write_evidence',
   'CREATE TRIGGER serial_pilot_release_c_after_b_no_ledger_evidence
 BEFORE INSERT ON continuous_ledger_write_evidence
 WHEN EXISTS(SELECT 1 FROM serial_pilot_release_c_after_b_reservations p
@@ -3578,11 +3579,14 @@ WHEN EXISTS(SELECT 1 FROM serial_pilot_release_c_after_b_reservations p
      AND NEW.source_version=1 AND NEW.operation_token=d.operation_token AND NEW.marker=d.marker AND NEW.target_row=d.target_row
      AND NEW.before_rows=d.before_rows AND NEW.write_mode=d.write_mode AND NEW.before_digest=d.before_digest
      AND NEW.payload_digest=d.payload_digest AND NEW.created_at=d.prepared_at)
-BEGIN SELECT RAISE(ABORT,''release C provider evidence fenced''); END')
-)
+BEGIN SELECT RAISE(ABORT,''release C provider evidence fenced''); END');
+
+CREATE VIEW serial_pilot_release_c_detail_ledger_integrity AS
 SELECT verified FROM serial_pilot_release_c_detail_pause_integrity
-WHERE NOT EXISTS(SELECT 1 FROM expected e WHERE NOT EXISTS(SELECT 1 FROM sqlite_schema actual
-  WHERE actual.type=e.kind AND actual.name=e.name AND actual.tbl_name=e.subject AND actual.sql=e.ddl));
+WHERE (SELECT COUNT(*) FROM serial_pilot_release_c_detail_ledger_catalogue WHERE revision=122)=24
+  AND NOT EXISTS(SELECT 1 FROM serial_pilot_release_c_detail_ledger_catalogue e WHERE e.revision=122 AND NOT EXISTS(
+    SELECT 1 FROM sqlite_schema actual
+    WHERE actual.type=e.kind AND actual.name=e.name AND actual.tbl_name=e.subject AND actual.sql=e.ddl));
 
 DROP VIEW IF EXISTS serial_pilot_release_c_detail_pause_integrity;
 CREATE VIEW serial_pilot_release_c_detail_pause_integrity AS
@@ -6393,9 +6397,8 @@ SELECT 1 AS verified WHERE NOT EXISTS(SELECT 1 FROM expected e WHERE NOT EXISTS(
   WHERE actual.type=e.kind AND actual.name=e.name AND actual.tbl_name=e.subject AND actual.sql=e.ddl));
 
 DROP VIEW IF EXISTS serial_pilot_release_c_raw_ready_integrity;
-CREATE VIEW serial_pilot_release_c_raw_ready_integrity AS
-WITH expected(kind,name,subject,ddl) AS (VALUES
- ('table','serial_pilot_release_c_raw_ready_grants','serial_pilot_release_c_raw_ready_grants',
+INSERT INTO serial_pilot_release_c_detail_ledger_catalogue(revision,kind,name,subject,ddl) VALUES
+ (1221,'table','serial_pilot_release_c_raw_ready_grants','serial_pilot_release_c_raw_ready_grants',
   'CREATE TABLE serial_pilot_release_c_raw_ready_grants (
   grant_digest TEXT PRIMARY KEY CHECK(length(grant_digest)=64 AND grant_digest NOT GLOB ''*[^a-f0-9]*''),
   round_id TEXT NOT NULL REFERENCES serial_pilot_release_c_raw_proofs(round_id),
@@ -6413,7 +6416,7 @@ WITH expected(kind,name,subject,ddl) AS (VALUES
   revoked_at TEXT CHECK(revoked_at IS NULL OR (strftime(''%Y-%m-%dT%H:%M:%fZ'',revoked_at) IS revoked_at AND revoked_at>=approved_at)),
   CHECK((mode=''OBSERVE'')=(observer_attempt_token IS NOT NULL))
 ) STRICT'),
- ('table','serial_pilot_release_c_raw_ready_attempts','serial_pilot_release_c_raw_ready_attempts',
+ (1221,'table','serial_pilot_release_c_raw_ready_attempts','serial_pilot_release_c_raw_ready_attempts',
   'CREATE TABLE serial_pilot_release_c_raw_ready_attempts (
   round_id TEXT PRIMARY KEY REFERENCES serial_pilot_release_c_raw_proofs(round_id),
   grant_digest TEXT NOT NULL UNIQUE REFERENCES serial_pilot_release_c_raw_ready_grants(grant_digest),
@@ -6424,7 +6427,7 @@ WITH expected(kind,name,subject,ddl) AS (VALUES
   request_digest TEXT NOT NULL CHECK(length(request_digest)=64 AND request_digest NOT GLOB ''*[^a-f0-9]*''),
   prepared_at TEXT NOT NULL CHECK(strftime(''%Y-%m-%dT%H:%M:%fZ'',prepared_at) IS prepared_at)
 ) STRICT'),
- ('table','serial_pilot_release_c_raw_ready_spends','serial_pilot_release_c_raw_ready_spends',
+ (1221,'table','serial_pilot_release_c_raw_ready_spends','serial_pilot_release_c_raw_ready_spends',
   'CREATE TABLE serial_pilot_release_c_raw_ready_spends (
   round_id TEXT PRIMARY KEY REFERENCES serial_pilot_release_c_raw_ready_attempts(round_id),
   attempt_token TEXT NOT NULL UNIQUE REFERENCES serial_pilot_release_c_raw_ready_attempts(attempt_token),
@@ -6432,7 +6435,7 @@ WITH expected(kind,name,subject,ddl) AS (VALUES
   request_digest TEXT NOT NULL CHECK(length(request_digest)=64 AND request_digest NOT GLOB ''*[^a-f0-9]*''),
   started_at TEXT NOT NULL CHECK(strftime(''%Y-%m-%dT%H:%M:%fZ'',started_at) IS started_at)
 ) STRICT'),
- ('table','serial_pilot_release_c_raw_ready_results','serial_pilot_release_c_raw_ready_results',
+ (1221,'table','serial_pilot_release_c_raw_ready_results','serial_pilot_release_c_raw_ready_results',
   'CREATE TABLE serial_pilot_release_c_raw_ready_results (
   round_id TEXT PRIMARY KEY REFERENCES serial_pilot_release_c_raw_ready_spends(round_id),
   attempt_token TEXT NOT NULL UNIQUE REFERENCES serial_pilot_release_c_raw_ready_attempts(attempt_token),
@@ -6442,7 +6445,7 @@ WITH expected(kind,name,subject,ddl) AS (VALUES
   next_stage TEXT NOT NULL CHECK(next_stage=''DETAIL''),
   verified_at TEXT NOT NULL CHECK(strftime(''%Y-%m-%dT%H:%M:%fZ'',verified_at) IS verified_at)
 ) STRICT'),
- ('view','serial_pilot_release_c_raw_ready_hold','serial_pilot_release_c_raw_ready_hold',
+ (1221,'view','serial_pilot_release_c_raw_ready_hold','serial_pilot_release_c_raw_ready_hold',
   'CREATE VIEW serial_pilot_release_c_raw_ready_hold AS
 SELECT h.round_id,h.spreadsheet_id,h.c_job_id,h.c_expense_id,h.c_trace_id,h.c_epoch_id,h.c_source_revision,h.c_source_digest,
   h.incident_fingerprint,h.posting_month,h.notice_sheet_id,h.notice_sheet_name,h.daily_sheet_id,h.daily_sheet_name,
@@ -6500,7 +6503,7 @@ WHERE EXISTS(SELECT 1 FROM serial_pilot_release_round_scopes q WHERE q.round_id=
     OR (q.spreadsheet_id=h.spreadsheet_id AND q.state IN (''IN_FLIGHT'',''REVIEW'')))
   AND (SELECT count(*) FROM continuous_report_cutover_attempts q WHERE q.spreadsheet_id=h.spreadsheet_id
     AND q.stage IN (''VIEWS'',''DAILY_J'',''REPORTS'') AND q.state=''VERIFIED'')=3'),
- ('view','serial_pilot_release_c_raw_ready_authority','serial_pilot_release_c_raw_ready_authority',
+ (1221,'view','serial_pilot_release_c_raw_ready_authority','serial_pilot_release_c_raw_ready_authority',
   'CREATE VIEW serial_pilot_release_c_raw_ready_authority AS
 SELECT p.*,g.grant_digest AS ready_grant_digest,g.worker_version AS ready_worker,g.reader_digest AS ready_reader,
   g.external_fence_digest AS ready_fence,g.mode,g.observer_attempt_token
@@ -6512,7 +6515,7 @@ WHERE g.revoked_at IS NULL AND g.approved_at<=strftime(''%Y-%m-%dT%H:%M:%fZ'',''
   AND NOT EXISTS(SELECT 1 FROM serial_pilot_release_c_raw_ready_results r WHERE r.round_id=p.round_id)
   AND NOT EXISTS(SELECT 1 FROM serial_pilot_release_c_raw_ready_grants other WHERE other.round_id=g.round_id
     AND other.grant_digest<>g.grant_digest AND other.revoked_at IS NULL AND other.expires_at>strftime(''%Y-%m-%dT%H:%M:%fZ'',''now''))'),
- ('view','serial_pilot_release_c_raw_ready_spent','serial_pilot_release_c_raw_ready_spent',
+ (1221,'view','serial_pilot_release_c_raw_ready_spent','serial_pilot_release_c_raw_ready_spent',
   'CREATE VIEW serial_pilot_release_c_raw_ready_spent AS
 SELECT t.round_id,t.attempt_token,t.ready_status,t.ready_stamp,t.request_body,t.request_digest,t.prepared_at,
   s.dispatch_token,s.started_at,g.grant_digest AS dispatch_grant_digest,g.external_fence_digest AS dispatch_fence,
@@ -6522,7 +6525,7 @@ JOIN serial_pilot_release_c_raw_ready_spends s ON s.round_id=t.round_id AND s.at
   AND s.request_digest=t.request_digest AND s.started_at>=t.prepared_at
 JOIN serial_pilot_release_c_raw_ready_grants g ON g.grant_digest=t.grant_digest AND g.round_id=t.round_id AND g.mode=''DISPATCH''
   AND g.approved_at<=t.prepared_at AND s.started_at<g.expires_at AND (g.revoked_at IS NULL OR s.started_at<=g.revoked_at)'),
- ('view','serial_pilot_release_c_raw_ready_positive','serial_pilot_release_c_raw_ready_positive',
+ (1221,'view','serial_pilot_release_c_raw_ready_positive','serial_pilot_release_c_raw_ready_positive',
   'CREATE VIEW serial_pilot_release_c_raw_ready_positive AS
 SELECT p.*,r.ready_digest AS raw_ready_digest,r.verified_at AS raw_ready_verified_at,r.next_stage AS raw_ready_next_stage,
   s.attempt_token AS raw_ready_attempt_token,s.dispatch_token AS raw_ready_dispatch_token,s.ready_status AS raw_ready_status,
@@ -6542,7 +6545,7 @@ JOIN serial_pilot_release_c_raw_ready_grants g ON g.grant_digest=r.observation_g
   AND g.operation_token=s.operation_token AND g.lease_token=s.lease_token AND s.started_at<=g.approved_at
   AND (s.dispatch_revoked_at<=g.approved_at OR s.dispatch_expires_at<=g.approved_at)
   AND g.approved_at<=r.verified_at AND r.verified_at<g.expires_at AND (g.revoked_at IS NULL OR r.verified_at<=g.revoked_at)'),
- ('view','serial_pilot_release_c_raw_ready_cursor','serial_pilot_release_c_raw_ready_cursor',
+ (1221,'view','serial_pilot_release_c_raw_ready_cursor','serial_pilot_release_c_raw_ready_cursor',
   'CREATE VIEW serial_pilot_release_c_raw_ready_cursor AS
 SELECT p.*
 FROM serial_pilot_release_c_raw_ready_positive p
@@ -6550,7 +6553,7 @@ WHERE EXISTS(SELECT 1 FROM serial_pilot_release_c_raw_ready_hold h WHERE h.round
   AND h.raw_proof_digest=p.raw_proof_digest AND h.raw_operation_token=p.raw_operation_token AND h.raw_lease_token=p.raw_lease_token
   AND h.raw_pause_stamp=p.raw_pause_stamp AND h.raw_pacing_admitted_ms=p.raw_pacing_admitted_ms
   AND h.raw_pacing_total_admissions=p.raw_pacing_total_admissions)'),
- ('trigger','serial_pilot_release_c_raw_ready_grant_guard','serial_pilot_release_c_raw_ready_grants',
+ (1221,'trigger','serial_pilot_release_c_raw_ready_grant_guard','serial_pilot_release_c_raw_ready_grants',
   'CREATE TRIGGER serial_pilot_release_c_raw_ready_grant_guard
 BEFORE INSERT ON serial_pilot_release_c_raw_ready_grants
 WHEN NEW.revoked_at IS NOT NULL OR NEW.approved_at>strftime(''%Y-%m-%dT%H:%M:%fZ'',''now'')
@@ -6567,7 +6570,7 @@ WHEN NEW.revoked_at IS NOT NULL OR NEW.approved_at>strftime(''%Y-%m-%dT%H:%M:%fZ
        WHERE s.round_id=p.round_id AND s.attempt_token=NEW.observer_attempt_token AND s.started_at<=NEW.approved_at
          AND (s.dispatch_revoked_at<=NEW.approved_at OR s.dispatch_expires_at<=NEW.approved_at)))))
 BEGIN SELECT RAISE(ABORT,''release C RAW READY grant unverified''); END'),
- ('trigger','serial_pilot_release_c_raw_ready_grant_update','serial_pilot_release_c_raw_ready_grants',
+ (1221,'trigger','serial_pilot_release_c_raw_ready_grant_update','serial_pilot_release_c_raw_ready_grants',
   'CREATE TRIGGER serial_pilot_release_c_raw_ready_grant_update
 BEFORE UPDATE ON serial_pilot_release_c_raw_ready_grants
 WHEN OLD.rowid<>NEW.rowid OR OLD.grant_digest<>NEW.grant_digest OR OLD.round_id<>NEW.round_id OR OLD.proof_digest<>NEW.proof_digest
@@ -6576,11 +6579,11 @@ WHEN OLD.rowid<>NEW.rowid OR OLD.grant_digest<>NEW.grant_digest OR OLD.round_id<
  OR OLD.observer_attempt_token IS NOT NEW.observer_attempt_token OR OLD.approved_at<>NEW.approved_at OR OLD.expires_at<>NEW.expires_at
  OR OLD.revoked_at IS NOT NULL OR NEW.revoked_at IS NULL OR NEW.revoked_at<>strftime(''%Y-%m-%dT%H:%M:%fZ'',''now'')
 BEGIN SELECT RAISE(ABORT,''release C RAW READY grant retained''); END'),
- ('trigger','serial_pilot_release_c_raw_ready_grant_no_delete','serial_pilot_release_c_raw_ready_grants',
+ (1221,'trigger','serial_pilot_release_c_raw_ready_grant_no_delete','serial_pilot_release_c_raw_ready_grants',
   'CREATE TRIGGER serial_pilot_release_c_raw_ready_grant_no_delete
 BEFORE DELETE ON serial_pilot_release_c_raw_ready_grants
 BEGIN SELECT RAISE(ABORT,''release C RAW READY grant retained''); END'),
- ('trigger','serial_pilot_release_c_raw_ready_attempt_guard','serial_pilot_release_c_raw_ready_attempts',
+ (1221,'trigger','serial_pilot_release_c_raw_ready_attempt_guard','serial_pilot_release_c_raw_ready_attempts',
   'CREATE TRIGGER serial_pilot_release_c_raw_ready_attempt_guard
 BEFORE INSERT ON serial_pilot_release_c_raw_ready_attempts
 WHEN NEW.prepared_at<>strftime(''%Y-%m-%dT%H:%M:%fZ'',''now'')
@@ -6598,7 +6601,7 @@ WHEN NEW.prepared_at<>strftime(''%Y-%m-%dT%H:%M:%fZ'',''now'')
        ''startColumnIndex'',2,''endColumnIndex'',3),''find'',p.raw_pause_stamp,''replacement'',NEW.ready_stamp,''matchCase'',json(''true''),
        ''matchEntireCell'',json(''true''),''searchByRegex'',json(''false''),''includeFormulas'',json(''false''))))))
 BEGIN SELECT RAISE(ABORT,''release C RAW READY attempt unverified''); END'),
- ('trigger','serial_pilot_release_c_raw_ready_spend_guard','serial_pilot_release_c_raw_ready_spends',
+ (1221,'trigger','serial_pilot_release_c_raw_ready_spend_guard','serial_pilot_release_c_raw_ready_spends',
   'CREATE TRIGGER serial_pilot_release_c_raw_ready_spend_guard
 BEFORE INSERT ON serial_pilot_release_c_raw_ready_spends
 WHEN NEW.started_at<>strftime(''%Y-%m-%dT%H:%M:%fZ'',''now'')
@@ -6611,7 +6614,7 @@ WHEN NEW.started_at<>strftime(''%Y-%m-%dT%H:%M:%fZ'',''now'')
    WHERE p.round_id=NEW.round_id AND p.mode=''DISPATCH'' AND a.attempt_token=NEW.attempt_token
      AND a.request_digest=NEW.request_digest AND a.prepared_at<=NEW.started_at)
 BEGIN SELECT RAISE(ABORT,''release C RAW READY spend unverified''); END'),
- ('trigger','serial_pilot_release_c_raw_ready_result_guard','serial_pilot_release_c_raw_ready_results',
+ (1221,'trigger','serial_pilot_release_c_raw_ready_result_guard','serial_pilot_release_c_raw_ready_results',
   'CREATE TRIGGER serial_pilot_release_c_raw_ready_result_guard
 BEFORE INSERT ON serial_pilot_release_c_raw_ready_results
 WHEN NEW.verified_at<>strftime(''%Y-%m-%dT%H:%M:%fZ'',''now'')
@@ -6627,34 +6630,37 @@ WHEN NEW.verified_at<>strftime(''%Y-%m-%dT%H:%M:%fZ'',''now'')
      AND s.attempt_token=NEW.attempt_token AND s.dispatch_token=NEW.dispatch_token AND s.started_at<=NEW.verified_at
      AND (s.dispatch_revoked_at<=NEW.verified_at OR s.dispatch_expires_at<=NEW.verified_at))
 BEGIN SELECT RAISE(ABORT,''release C RAW READY result unverified''); END'),
- ('trigger','serial_pilot_release_c_raw_ready_attempt_no_update','serial_pilot_release_c_raw_ready_attempts',
+ (1221,'trigger','serial_pilot_release_c_raw_ready_attempt_no_update','serial_pilot_release_c_raw_ready_attempts',
   'CREATE TRIGGER serial_pilot_release_c_raw_ready_attempt_no_update
 BEFORE UPDATE ON serial_pilot_release_c_raw_ready_attempts
 BEGIN SELECT RAISE(ABORT,''release C RAW READY evidence retained''); END'),
- ('trigger','serial_pilot_release_c_raw_ready_attempt_no_delete','serial_pilot_release_c_raw_ready_attempts',
+ (1221,'trigger','serial_pilot_release_c_raw_ready_attempt_no_delete','serial_pilot_release_c_raw_ready_attempts',
   'CREATE TRIGGER serial_pilot_release_c_raw_ready_attempt_no_delete
 BEFORE DELETE ON serial_pilot_release_c_raw_ready_attempts
 BEGIN SELECT RAISE(ABORT,''release C RAW READY evidence retained''); END'),
- ('trigger','serial_pilot_release_c_raw_ready_spend_no_update','serial_pilot_release_c_raw_ready_spends',
+ (1221,'trigger','serial_pilot_release_c_raw_ready_spend_no_update','serial_pilot_release_c_raw_ready_spends',
   'CREATE TRIGGER serial_pilot_release_c_raw_ready_spend_no_update
 BEFORE UPDATE ON serial_pilot_release_c_raw_ready_spends
 BEGIN SELECT RAISE(ABORT,''release C RAW READY evidence retained''); END'),
- ('trigger','serial_pilot_release_c_raw_ready_spend_no_delete','serial_pilot_release_c_raw_ready_spends',
+ (1221,'trigger','serial_pilot_release_c_raw_ready_spend_no_delete','serial_pilot_release_c_raw_ready_spends',
   'CREATE TRIGGER serial_pilot_release_c_raw_ready_spend_no_delete
 BEFORE DELETE ON serial_pilot_release_c_raw_ready_spends
 BEGIN SELECT RAISE(ABORT,''release C RAW READY evidence retained''); END'),
- ('trigger','serial_pilot_release_c_raw_ready_result_no_update','serial_pilot_release_c_raw_ready_results',
+ (1221,'trigger','serial_pilot_release_c_raw_ready_result_no_update','serial_pilot_release_c_raw_ready_results',
   'CREATE TRIGGER serial_pilot_release_c_raw_ready_result_no_update
 BEFORE UPDATE ON serial_pilot_release_c_raw_ready_results
 BEGIN SELECT RAISE(ABORT,''release C RAW READY evidence retained''); END'),
- ('trigger','serial_pilot_release_c_raw_ready_result_no_delete','serial_pilot_release_c_raw_ready_results',
+ (1221,'trigger','serial_pilot_release_c_raw_ready_result_no_delete','serial_pilot_release_c_raw_ready_results',
   'CREATE TRIGGER serial_pilot_release_c_raw_ready_result_no_delete
 BEFORE DELETE ON serial_pilot_release_c_raw_ready_results
-BEGIN SELECT RAISE(ABORT,''release C RAW READY evidence retained''); END')
-)
+BEGIN SELECT RAISE(ABORT,''release C RAW READY evidence retained''); END');
+
+CREATE VIEW serial_pilot_release_c_raw_ready_integrity AS
 SELECT verified FROM serial_pilot_release_c_raw_proof_integrity
-WHERE NOT EXISTS(SELECT 1 FROM expected e WHERE NOT EXISTS(SELECT 1 FROM sqlite_schema actual
-  WHERE actual.type=e.kind AND actual.name=e.name AND actual.tbl_name=e.subject AND actual.sql=e.ddl));
+WHERE (SELECT COUNT(*) FROM serial_pilot_release_c_detail_ledger_catalogue WHERE revision=1221)=21
+  AND NOT EXISTS(SELECT 1 FROM serial_pilot_release_c_detail_ledger_catalogue e WHERE e.revision=1221 AND NOT EXISTS(
+    SELECT 1 FROM sqlite_schema actual
+    WHERE actual.type=e.kind AND actual.name=e.name AND actual.tbl_name=e.subject AND actual.sql=e.ddl));
 
 CREATE VIEW IF NOT EXISTS serial_pilot_release_c_park_bridge_integration_schema_1 AS
 WITH expected(type,name,tbl_name,sql) AS (VALUES

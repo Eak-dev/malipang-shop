@@ -5679,3 +5679,245 @@ test('production scoped stage authenticates the exact round member and recovers 
  assert.deepEqual(await repeat.json(),first);
  assert.equal(h.writes(),writes);
 });
+
+// #348 pre-OPEN scoped origin settlement: production profile, local D1, synthetic provider.
+async function scopedOriginFixture(t){
+ const daily='รายวันต่อเนื่อง_แบบร่าง',version='aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee',token='a'.repeat(40);
+ const h=await failedDailyProbeFixture(daily),writer='writer@synthetic.iam.gserviceaccount.com',fence='f'.repeat(64);
+ const writes=client.batchUpdateSpreadsheetWithReply;
+ let local,provider=0;
+ t.after(async()=>{client.batchUpdateSpreadsheetWithReply=writes;await local?.close();h.close();});
+ t.mock.method(notice,'stableNoticeStyleFingerprint',async(_env,_identity,_status,_stamp,budget,_strict,_sheet,authorize,lease)=>{
+  assert.ok(lease);
+  for(let read=0;read<2;read++){
+   if(!await authorize())return null;
+   budget.consumeRead();
+   provider++;
+  }
+  return 'a'.repeat(64);
+ });
+ const oauth=t.mock.method(googleAuth,'createGoogleOAuthLease',async()=>({tokenFor:()=> 'synthetic-sheets-token'}));
+ client.batchUpdateSpreadsheetWithReply=async()=>{throw Error('unexpected provider mutation');};
+ const metadata=client.getSpreadsheetSheetProperties;
+ t.mock.method(client,'getSpreadsheetSheetProperties',async(env,policy)=>{
+  provider++;
+  policy?.budget?.consumeRead();
+  return [...(await metadata(env,policy)).filter(sheet=>sheet.sheetId!==1&&sheet.sheetId!==2),
+   {sheetId:1,title:'รายวัน',rowCount:10,columnCount:25},
+   {sheetId:2,title:daily,rowCount:h.formula().length,columnCount:29},
+  ];
+ });
+ const exact=require('../dist/sheets/exact-range-read.js');
+ const readRanges=async(env,ranges,mode,policy)=>{
+  provider++;
+  policy?.budget?.consumeRead();
+  const read=mode==='FORMULA'?client.batchGetSheetFormulaValues:client.batchGetSheetEffectiveSerialValues;
+  return await Promise.all(ranges.map(async range=>range.startsWith("'รายวัน'!")?[]:(await read(env,[range],policy))[0]));
+ };
+ t.mock.method(exact,'readEvidenceRange',readRanges);
+ t.mock.method(exact,'batchGetExactSheetValues',readRanges);
+ Object.assign(h.env,{ADMIN_TOKEN:token,CF_VERSION_METADATA:{id:version},APP_ENV:'production',RUNTIME_MODE:'production',
+  ISSUE348_ROUND_ORIGIN_ENABLED:'true',STABLE_RECOVERY_GATE_ENABLED:'false',MONTHLY_REPORT_OPERATOR_ENABLED:'true',
+  STABLE_SHEETS_PACING_ENABLED:'true',GOOGLE_SERVICE_ACCOUNT_EMAIL:writer});
+ const e=await readFailedDailyIncidentEvidence(h.env);assert.ok(e);
+ const fingerprint=await failedDailyIncidentFingerprint(e);
+ const row=h.formula()[e.target_row-1];
+ const preimageDigest=createHash('sha256').update(JSON.stringify(Array.from({length:e.before_columns},(_,i)=>row[i]===undefined||row[i]===''?null:row[i]))).digest('hex');
+ const cutover=h.sqlite.prepare("SELECT * FROM continuous_daily_cutovers WHERE state='ACTIVE'").get();
+ local=await miniflareDailyFixture(h.sqlite);h.env.DB=local.db;
+ const grant=async(changes={})=>{
+  const g={grant_id:'11111111-2222-3333-4444-555555555555',spreadsheet_id:'book',worker_version:version,
+   writer_sha256:createHash('sha256').update(writer).digest('hex'),external_fence_sha256:fence,
+   notice_sheet_id:cutover.legacy_sheet_id,daily_sheet_id:e.sheet_id,daily_sheet_name:e.sheet_name,fingerprint,job_id:e.job_id,
+   expense_id:e.entity_id,source_revision:e.source_revision,source_digest:e.source_digest,preimage_digest:preimageDigest,
+   expires_at:new Date(Date.now()+600000).toISOString(),...changes};
+  await local.db.prepare(`INSERT INTO issue348_round_origin_grants(${Object.keys(g)}) VALUES(${Object.keys(g).map(()=>'?')})`).bind(...Object.values(g)).run();
+ };
+ const settle={action:'SETTLE_SCOPED_ORIGIN',grantId:'11111111-2222-3333-4444-555555555555',fingerprint,jobId:e.job_id,preimageDigest,
+  externalFenceDigest:fence,externalWritersFenced:true,ownerSupervising:true};
+ const read={action:'READ_SCOPED_ORIGIN',grantId:settle.grantId,fingerprint};
+ const {handleAdmin}=require('../dist/admin/handler.js');
+ const call=async(body,headers={})=>{
+  const res=await handleAdmin(new Request('https://example.test/admin/stable-sync/serial-round-recovery',{method:'POST',
+   headers:{authorization:'Bearer '+token,'x-malipang-expected-worker-version':version,...headers},body:JSON.stringify(body)}),h.env,{});
+  return {status:res.status,...(res.status===401?{}:await res.json())};
+ };
+ const state=async()=>({...await local.db.prepare(`SELECT (SELECT state FROM stable_projection_writes WHERE projection='DAILY') journal,
+  (SELECT count(*) FROM stable_expense_projection_preimages WHERE projection='DAILY') preimages,
+  (SELECT count(*) FROM issue348_round_origin_receipts) receipts,(SELECT state FROM stable_workbook_claims) claim,
+  (SELECT status FROM sync_jobs WHERE job_id='job') job,(SELECT count(*) FROM failed_jobs WHERE status='OPEN') failed`).first()});
+ const held={journal:'IN_FLIGHT',preimages:0,receipts:0,claim:'REVIEW',job:'REVIEW',failed:1};
+ return {h,db:()=>local.db,grant,settle,read,call,state,held,oauth,provider:()=>provider,version};
+}
+const revokeScopedOrigin="UPDATE issue348_round_origin_grants SET revoked_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE revoked_at IS NULL";
+
+function interceptOriginSettlementBatch(db,intercept) {
+ const inserts=new WeakSet();
+ return {
+  prepare(sql) {
+   const statement=db.prepare(sql);
+   if(!sql.startsWith('INSERT INTO issue348_round_origin_receipts('))return statement;
+   return {
+    bind(...args) {
+     const bound=statement.bind(...args);
+     inserts.add(bound);
+     return bound;
+    },
+   };
+  },
+  batch(statements) {
+   return statements.some(statement=>inserts.has(statement))?intercept(statements):db.batch(statements);
+  },
+ };
+}
+
+test('scoped origin is default off, version-pinned, authenticated and strict',async t=>{
+ const f=await scopedOriginFixture(t);await f.grant();
+ for(const value of [undefined,'false','TRUE']){
+  f.h.env.ISSUE348_ROUND_ORIGIN_ENABLED=value;
+  for(const body of [f.settle,f.read])assert.equal((await f.call(body)).outcome,'DISABLED');
+ }
+ f.h.env.ISSUE348_ROUND_ORIGIN_ENABLED='true';
+ assert.equal((await f.call(f.settle,{authorization:'Bearer wrong'})).status,401);
+ assert.equal((await f.call(f.settle,{'x-malipang-expected-worker-version':'bbbbbbbb-bbbb-cccc-dddd-eeeeeeeeeeee'})).status,409);
+ for(const body of [{...f.settle,extra:1},{...f.settle,ownerSupervising:false},{...f.read,jobId:'job'}])assert.equal((await f.call(body)).status,400);
+ assert.equal((await f.call(f.read)).outcome,'NOT_FOUND');
+ assert.equal(f.provider(),0);assert.deepEqual(await f.state(),f.held);
+});
+
+test('scoped origin refuses absent, wrong, expired and revoked grants and profile drift before the provider',async t=>{
+ const f=await scopedOriginFixture(t);
+ assert.equal((await f.call(f.settle)).outcome,'HELD');
+ const wrong={spreadsheet_id:'other',worker_version:'bbbbbbbb-bbbb-cccc-dddd-eeeeeeeeeeee',writer_sha256:'1'.repeat(64),
+  external_fence_sha256:'1'.repeat(64),notice_sheet_id:999,daily_sheet_id:999,daily_sheet_name:'other',fingerprint:'1'.repeat(64),
+  job_id:'other',expense_id:'other',source_revision:999,source_digest:'1'.repeat(64),preimage_digest:'1'.repeat(64)};
+ let n=0;
+ for(const [key,value] of Object.entries(wrong)){
+  const grantId=`00000000-0000-0000-0000-${String(++n).padStart(12,'0')}`;await f.grant({grant_id:grantId,[key]:value});
+  assert.equal((await f.call({...f.settle,grantId})).outcome,'HELD',key);
+ }
+ assert.equal(f.provider(),0);
+ await assert.rejects(f.grant({expires_at:'2000-01-01T00:00:00.000Z'}));
+ await f.grant();await f.db().prepare(revokeScopedOrigin).run();
+ assert.equal((await f.call(f.settle)).outcome,'HELD');
+ await assert.rejects(f.db().prepare('UPDATE issue348_round_origin_grants SET revoked_at=NULL').run());
+ await assert.rejects(f.db().prepare('DELETE FROM issue348_round_origin_grants').run());
+ const live={...f.settle,grantId:'99999999-2222-3333-4444-555555555555'};await f.grant({grant_id:live.grantId});
+ for(const [key,value] of [['STABLE_RECOVERY_GATE_ENABLED','true'],['MONTHLY_REPORT_OPERATOR_ENABLED','false'],
+  ['CONTINUOUS_NORMAL_EXPENSE_RECOVERY_ENABLED','true'],['APP_ENV','uat']]){
+  const old=f.h.env[key];f.h.env[key]=value;assert.equal((await f.call(live)).outcome,'HELD',key);f.h.env[key]=old;
+ }
+ assert.equal(f.provider(),0);assert.equal(f.oauth.mock.callCount(),0);assert.deepEqual(await f.state(),f.held);
+});
+
+test('scoped origin settles once on D1, keeps A held and returns the original receipt after a lost ACK',async t=>{
+ const f=await scopedOriginFixture(t);await f.grant();
+ const db=f.db();
+ f.h.env.DB=interceptOriginSettlementBatch(db,async statements=>{await db.batch(statements);throw Error('lost ack');});
+ const lost=await f.call(f.settle);assert.equal(lost.outcome,'UNCERTAIN',JSON.stringify(lost));
+ const settled={...f.held,journal:'VERIFIED',preimages:1,receipts:1};
+ assert.deepEqual(await f.state(),settled);
+ const calls=f.provider();assert.ok(calls>0);
+ f.h.env.DB=db;
+ const read=await f.call(f.read);assert.equal(read.outcome,'SETTLED');
+ assert.equal(read.receipt.preimageDigest,f.settle.preimageDigest);assert.equal(read.receipt.workerVersion,f.version);
+ await db.prepare(revokeScopedOrigin).run();
+ assert.deepEqual((await f.call(f.settle)).receipt,read.receipt);
+ assert.equal((await f.call({...f.settle,preimageDigest:'1'.repeat(64)})).outcome,'HELD');
+ assert.equal(f.provider(),calls);assert.equal(f.h.writes(),1);assert.deepEqual(await f.state(),settled);
+ for(const sql of ["UPDATE issue348_round_origin_receipts SET job_id='x'",'DELETE FROM issue348_round_origin_receipts',
+  'INSERT OR REPLACE INTO issue348_round_origin_receipts SELECT * FROM issue348_round_origin_receipts'])await assert.rejects(db.prepare(sql).run());
+});
+
+test('scoped origin rolls back when the grant is revoked or D1 drifts at the transaction',async t=>{
+ for(const sql of [revokeScopedOrigin,"UPDATE sync_jobs SET lease_token='other',lease_until='2099-01-01T00:00:00.000Z' WHERE job_id='job'"]){
+  await t.test(sql.slice(0,40),async t=>{
+   const f=await scopedOriginFixture(t);await f.grant();
+   const db=f.db();
+   f.h.env.DB=interceptOriginSettlementBatch(db,async statements=>{await db.prepare(sql).run();return db.batch(statements);});
+   assert.equal((await f.call(f.settle)).outcome,'UNCERTAIN');
+   assert.deepEqual(await f.state(),f.held);
+  });
+ }
+});
+
+test('scoped origin never settles a historical #296 DAILY',async t=>{
+ const f=await scopedOriginFixture(t);await f.grant();
+ await f.db().prepare(`INSERT INTO admin_audit(id,action,entity_key,reason,after_json,created_at)
+  VALUES('old','ISSUE296_HISTORICAL_DAILY_SETTLED','exp_test','synthetic','[]','now')`).run();
+ assert.equal((await f.call(f.settle)).outcome,'HELD');
+ assert.equal(f.provider(),0);assert.deepEqual(await f.state(),f.held);
+});
+
+test('scoped origin rejects in-flight and completed monthly writes during the proof',async t=>{
+ for(const complete of [false,true]){
+  await t.test(complete?'completed':'in flight',async t=>{
+   const f=await scopedOriginFixture(t);
+   await f.grant();
+   const db=f.db(),run='a'.repeat(32),op='b'.repeat(32),marker='MRP1_'+'c'.repeat(32),digest='d'.repeat(64);
+   let attempted=false;
+   f.h.env.DB=interceptOriginSettlementBatch(db,async statements=>{
+    attempted=true;
+    await db.prepare("INSERT INTO monthly_report_runs SELECT ?, 'book',2,?,substr(transaction_date,1,7),10,29,?,?,?,'OPEN','now','now' FROM expense_events WHERE expense_id='exp_test'")
+      .bind(run,f.h.env.CONTINUOUS_DAILY_SHEET,digest,f.settle.fingerprint,digest).run();
+    await db.prepare("INSERT INTO monthly_report_intents VALUES(?,?,'exp_test',1,?,?,10,11,'IN_FLIGHT','now','now')")
+      .bind(op,run,digest,marker).run();
+    if(complete){
+     await db.prepare("UPDATE monthly_report_intents SET state='RECEIPT_IN_FLIGHT'").run();
+     await db.prepare("INSERT INTO monthly_report_receipts VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'now')")
+       .bind(op,run,marker,11,...Array(12).fill(digest)).run();
+     await db.prepare("UPDATE monthly_report_intents SET state='VERIFIED'").run();
+    }
+    return db.batch(statements);
+   });
+   const result=await f.call(f.settle);
+   assert.equal(attempted,true);
+   assert.equal(result.outcome,'UNCERTAIN',JSON.stringify(result));
+   assert.equal((await db.prepare('SELECT state FROM monthly_report_intents').first()).state,complete?'VERIFIED':'IN_FLIGHT');
+   assert.deepEqual(await f.state(),f.held);
+  });
+ }
+});
+
+function insertScopedOriginReceiptDirect(db){
+ return db.prepare("INSERT INTO issue348_round_origin_receipts SELECT g.grant_id,g.spreadsheet_id,g.fingerprint,g.job_id,g.expense_id,w.operation_token,g.source_revision,g.source_digest,g.preimage_digest,g.external_fence_sha256,g.worker_version,strftime('%Y-%m-%dT%H:%M:%fZ','now') FROM issue348_round_origin_grants g JOIN stable_projection_writes w ON w.spreadsheet_id=g.spreadsheet_id AND w.entity_id=g.expense_id AND w.projection='DAILY'").run();
+}
+
+test('scoped origin refuses a receipt fabricated from an already verified projection',async t=>{
+ const f=await scopedOriginFixture(t);
+ await f.grant();
+ const db=f.db();
+ await db.prepare("UPDATE stable_projection_writes SET state='VERIFIED' WHERE projection='DAILY'").run();
+ await db.prepare("INSERT INTO stable_expense_projection_preimages SELECT spreadsheet_id,entity_type,entity_id,projection,sheet_id,sheet_name,source_version,source_digest,29,?,'now' FROM stable_projection_writes WHERE projection='DAILY'")
+  .bind(f.settle.preimageDigest).run();
+ const before=await f.state();
+ await assert.rejects(insertScopedOriginReceiptDirect(db),/round origin receipt invalid/);
+ assert.deepEqual(await f.state(),before);
+ assert.equal((await f.call(f.read)).outcome,'NOT_FOUND');
+});
+
+test('scoped origin returns a verified settlement within the 50-call D1 budget',async t=>{
+ const f=await scopedOriginFixture(t);
+ await f.grant();
+ const result=await f.call(f.settle);
+ assert.equal(result.outcome,'SETTLED',JSON.stringify(result));
+ assert.equal(result.receipt.preimageDigest,f.settle.preimageDigest);
+ assert.deepEqual((await f.call(f.read)).receipt,result.receipt);
+ assert.deepEqual(await f.state(),{...f.held,journal:'VERIFIED',preimages:1,receipts:1});
+ assert.equal(f.oauth.mock.callCount(),1);
+ assert.equal(f.h.writes(),1);
+});
+
+
+test('scoped origin refuses a direct receipt after the reviewed failure resolves',async t=>{
+ const f=await scopedOriginFixture(t);
+ await f.grant();
+ const db=f.db();
+ await db.prepare("UPDATE failed_jobs SET status='RESOLVED',resolved_at='now' WHERE status='OPEN'").run();
+ const before=await f.state();
+ assert.equal((await f.call(f.settle)).outcome,'HELD');
+ await assert.rejects(insertScopedOriginReceiptDirect(db),/round origin receipt invalid/);
+ assert.deepEqual(await f.state(),before);
+ assert.equal((await f.call(f.read)).outcome,'NOT_FOUND');
+ assert.equal(f.provider(),0);
+});

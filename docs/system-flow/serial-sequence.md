@@ -236,6 +236,30 @@ sequenceDiagram
 
 `RECONCILE` คง claim ที่ยืนยันว่าตรง epoch ของงานที่จองและเก็บ journal สำหรับกู้เฉพาะขั้น คำสั่งปิดรอบไม่มีคำขอไปยัง Sheets ผู้ตรวจเทียบผลที่เก็บกับแถวจริงในชีต UAT แยก [คู่มือปิดรอบ](../ISSUE348_ACCEPTANCE_AUDIT_TH.md#ปิดผลทั้งรอบใน-d1-uat)
 
+### ยืนยัน A ที่พักอยู่ก่อนเปิดรอบ
+
+เส้นทาง release นี้เริ่มจาก A เดิมที่ยังถือ claim ใน REVIEW หลัง Google รับการเขียน DAILY ผู้ดูแลใช้ grant ที่ผูกกับ A, Worker, สมุด, fingerprint และ preimage ตามขั้นตอน Production ที่ได้รับอนุมัติ หากไม่มี A ที่เข้าข่ายให้คงสถานะรอ
+
+```mermaid
+sequenceDiagram
+    participant O as ผู้ดูแล
+    participant W as Worker
+    participant D as D1
+    participant S as Google Sheets
+    O->>W: SETTLE_SCOPED_ORIGIN พร้อม grant ของ A
+    W->>D: ตรวจ claim, journal, งานรายเดือน และสิทธิ์
+    W->>S: อ่าน DAILY เดิมกับป้ายพัก
+    S-->>W: แถวและ marker เดิม
+    W->>D: ทวนหลักฐานและผนึก VERIFIED, preimage, ใบรับ
+    D-->>O: SETTLED พร้อมคง claim และงาน A
+    opt คำตอบหาย
+        O->>W: READ_SCOPED_ORIGIN ด้วยหลักฐานเดิม
+        W->>D: อ่านใบรับเดิม
+    end
+```
+
+ถ้าสิทธิ์หมดอายุ งานกลับเข้าคิว ผลจาก Sheets ขัดกัน หรืองานรายเดือนเปลี่ยนก่อน commit ให้คง A เดิมและหยุดก่อนเปิดรอบ ขั้นนี้อ่าน Sheets อย่างเดียว
+
 ### อ่านและปิดผลที่ต้องกระทบยอดใน release schema
 
 การเปิด เก็บรอบเดิม และเปิดรอบถัดไปในขั้นนี้ใช้ฐานข้อมูลที่ติดตั้งเฉพาะ release schema

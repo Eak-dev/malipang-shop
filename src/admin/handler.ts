@@ -11,6 +11,7 @@ import {closeUnverifiedSerialRound,findOpenSerialRounds,findRecentSerialRounds,o
 import {handleReleaseRoundResult} from './serial-round-result';
 import {handleReleaseRoundStage} from './serial-round-stage';
 import {handleReleaseRoundOpen} from './serial-round-open';
+import {handleReleaseRoundOrigin} from './serial-round-origin';
 import {handleReleaseBReservationStatus} from './serial-round-b-reservation';
 import {parseParkedPilot,operateParkedPilot} from './parked-expense-handover';
 import { recoverPendingSheetJobs } from "../db/repositories";
@@ -157,6 +158,8 @@ export async function handleAdmin(request:Request,env:Env,_ctx:ExecutionContext)
     }
     if(request.method==='POST'&&url.pathname==='/admin/stable-sync/serial-round-recovery'){
       const body=await request.clone().json().catch(()=>null) as Record<string,unknown>|null;
+      if(body?.action==='SETTLE_SCOPED_ORIGIN'||body?.action==='READ_SCOPED_ORIGIN')
+        return handleReleaseRoundOrigin(env,body,served);
       if(body?.action==='RUN_SCOPED_STAGE')return handleReleaseRoundStage(env,body,served);
       if(body?.action==='RESERVE_SCOPED_B'||body?.action==='READ_B_RESERVATION')
         return handleReleaseBReservationStatus(env,body,served);

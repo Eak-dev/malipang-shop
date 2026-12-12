@@ -121,7 +121,7 @@ function exactEvidenceGuard(e:FailedDailyIncidentEvidence){
  };
 }
 
-function exactPendingDaily(e:FailedDailyIncidentEvidence){
+export function exactPendingDaily(e:FailedDailyIncidentEvidence){
  const guard=exactEvidenceGuard(e);
  return {
   sql:`spreadsheet_id=? AND entity_type='EXPENSE' AND projection='DAILY' AND entity_id=? AND operation_token=?

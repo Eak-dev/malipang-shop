@@ -93,6 +93,8 @@ UAT แยก #348 รับช่วง C จากใบรับปิด B �
 - ระบบ Legacy: [สถานะ Apps Script](06_LEGACY_APPS_SCRIPT_STATUS_TH.md), [แผนปิดตามขั้นตอน](17_LEGACY_APPS_SCRIPT_STAGED_SHUTDOWN_TH.md)
 - เว็บหลังบ้าน: [Epic #175](https://github.com/Eak-dev/malipang-shop/issues/175) และงานย่อยที่เชื่อมโยง
 
+การเตรียม Production #348 มีทางยืนยัน DAILY ที่ Google รับแล้วสำหรับ A เดิมก่อนเปิดรอบ คำสั่งจำกัดสิทธิ์อ่านและเก็บใบรับ D1 โดยคง claim ไว้ พร้อมตรวจว่างานรายเดือนยังตรงกับหลักฐานก่อนบันทึก ดู [ลำดับก่อนเปิดรอบ](system-flow/serial-sequence.md#ยืนยัน-a-ที่พักอยู่ก่อนเปิดรอบ)
+
 ## ดูสถานะและประวัติปัจจุบัน
 
 - [Issues ที่เปิด](https://github.com/Eak-dev/malipang-shop/issues?q=is%3Aissue+is%3Aopen): งานค้าง ขอบเขต และการตัดสินใจ ดูวันที่และสถานะจริงของแต่ละเรื่อง

@@ -79,6 +79,16 @@ export async function handleReleaseRoundOrigin(env: Env, body: Record<string, un
     Response.json({ok: status === 200, outcome, ...extra, servedVersion: served},
       {status, headers: {'cache-control': 'no-store'}});
   if (env.ISSUE348_ROUND_ORIGIN_ENABLED !== 'true') return reply(409, 'DISABLED');
+  if (body.action === 'READ_SCOPED_ORIGIN_SCOPE') {
+    if (Object.keys(body).length !== 1) return reply(400, 'INVALID');
+    if (!served || env.CF_VERSION_METADATA?.id !== served || !productionProfile(env) ||
+        !env.GOOGLE_SPREADSHEET_ID || !env.GOOGLE_SERVICE_ACCOUNT_EMAIL) return reply(409, 'HELD');
+    const [workbookSha256, writerSha256] = await Promise.all([
+      dailyFailedPayloadDigest(env.GOOGLE_SPREADSHEET_ID),
+      dailyFailedPayloadDigest(env.GOOGLE_SERVICE_ACCOUNT_EMAIL),
+    ]);
+    return reply(200, 'SCOPE_VERIFIED', {workbookSha256, writerSha256});
+  }
   const operation = parse(body);
   if (!operation) return reply(400, 'INVALID');
   const originalDb = env.DB, book = env.GOOGLE_SPREADSHEET_ID;

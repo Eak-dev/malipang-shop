@@ -158,7 +158,7 @@ export async function handleAdmin(request:Request,env:Env,_ctx:ExecutionContext)
     }
     if(request.method==='POST'&&url.pathname==='/admin/stable-sync/serial-round-recovery'){
       const body=await request.clone().json().catch(()=>null) as Record<string,unknown>|null;
-      if(body?.action==='SETTLE_SCOPED_ORIGIN'||body?.action==='READ_SCOPED_ORIGIN')
+      if(body?.action==='SETTLE_SCOPED_ORIGIN'||body?.action==='READ_SCOPED_ORIGIN'||body?.action==='READ_SCOPED_ORIGIN_SCOPE')
         return handleReleaseRoundOrigin(env,body,served);
       if(body?.action==='RUN_SCOPED_STAGE')return handleReleaseRoundStage(env,body,served);
       if(body?.action==='RESERVE_SCOPED_B'||body?.action==='READ_B_RESERVATION')

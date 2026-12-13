@@ -1,0 +1,111 @@
+name: "MaliPang #348 original DAILY settlement"
+on:
+  workflow_dispatch:
+    inputs:
+      phase:
+        description: INSPECT, PREPARE and READBACK are read-only. SETTLE can issue one grant and settle the existing DAILY.
+        type: choice
+        options: [INSPECT, PREPARE, SETTLE, READBACK]
+        required: true
+      expected_sha:
+        description: Exact reviewed canonical main SHA
+        type: string
+        required: true
+      expected_worker_version_sha256:
+        description: SHA-256 of the current 100-percent Worker version UUID
+        type: string
+        required: true
+      production_change:
+        description: Open Production Change issue number covering #348 and this SHA. PREPARE and SETTLE.
+        type: string
+        required: false
+      deploy_run_id:
+        description: Successful exact-SHA deploy run ID for the pinned Worker. PREPARE and SETTLE.
+        type: string
+        required: false
+      backup_run_id:
+        description: Verified private backup and restore run ID for this SHA. PREPARE and SETTLE.
+        type: string
+        required: false
+      confirmation:
+        description: "SETTLE only. Type OWNER APPROVES #348 SETTLE <sha7>."
+        type: string
+        required: false
+      fingerprint:
+        description: SHA-256 of the approved existing A, for PREPARE, SETTLE or READBACK
+        type: string
+        required: false
+      preimage_sha256:
+        description: SHA-256 of the approved original DAILY row preimage. PREPARE and SETTLE.
+        type: string
+        required: false
+      fence_sha256:
+        description: SHA-256 of the approved external writer exclusion evidence. PREPARE and SETTLE.
+        type: string
+        required: false
+      writer_sha256:
+        description: SHA-256 of the Worker Google writer identity. PREPARE and SETTLE.
+        type: string
+        required: false
+      external_writers_fenced:
+        description: External and manual writers are currently fenced for this operation
+        type: boolean
+        default: false
+      owner_supervising:
+        description: The owner has approved this exact current operation
+        type: boolean
+        default: false
+permissions:
+  contents: read
+  actions: read
+  issues: read
+concurrency:
+  group: malipang-release-control
+  cancel-in-progress: false
+jobs:
+  origin:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment: production
+    steps:
+      - name: Pin the approved code revision
+        env:
+          EXPECTED_SHA: ${{ inputs.expected_sha }}
+        run: |
+          test "$GITHUB_REF" = refs/heads/main
+          test "$GITHUB_RUN_ATTEMPT" = 1
+          [[ "$EXPECTED_SHA" =~ ^[a-f0-9]{40}$ ]]
+          test "$EXPECTED_SHA" = "$GITHUB_SHA"
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ inputs.expected_sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3d6820020 # v4.4.0
+        with: {node-version: 22, cache: npm}
+      - name: Verify workflow guards against synthetic fixtures
+        run: |
+          npm ci --ignore-scripts
+          npm run build:test
+          node --test tests/prod-issue348-origin.test.mjs
+      - name: Process only the selected origin operation
+        env:
+          EXPECTED_SHA: ${{ inputs.expected_sha }}
+          EXPECTED_WORKER_VERSION_SHA256: ${{ inputs.expected_worker_version_sha256 }}
+          ORIGIN_PHASE: ${{ inputs.phase }}
+          PRODUCTION_CHANGE: ${{ inputs.production_change }}
+          DEPLOY_RUN_ID: ${{ inputs.deploy_run_id }}
+          BACKUP_RUN_ID: ${{ inputs.backup_run_id }}
+          ORIGIN_CONFIRMATION: ${{ inputs.confirmation }}
+          ORIGIN_FINGERPRINT: ${{ inputs.fingerprint }}
+          ORIGIN_PREIMAGE_SHA256: ${{ inputs.preimage_sha256 }}
+          ORIGIN_FENCE_SHA256: ${{ inputs.fence_sha256 }}
+          ORIGIN_WRITER_SHA256: ${{ inputs.writer_sha256 }}
+          EXTERNAL_WRITERS_FENCED: ${{ inputs.external_writers_fenced }}
+          OWNER_SUPERVISING: ${{ inputs.owner_supervising }}
+          GITHUB_TOKEN: ${{ github.token }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          MALIPANG_ADMIN_TOKEN: ${{ secrets.MALIPANG_ADMIN_TOKEN }}
+          MALIPANG_WORKER_URL: ${{ vars.MALIPANG_WORKER_URL }}
+        run: node scripts/prod-issue348-origin.mjs

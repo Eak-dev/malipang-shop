@@ -5921,3 +5921,19 @@ test('scoped origin refuses a direct receipt after the reviewed failure resolves
  assert.equal((await f.call(f.read)).outcome,'NOT_FOUND');
  assert.equal(f.provider(),0);
 });
+
+test('scoped origin binds the live workbook and writer to the authenticated Worker without reads from Sheets',async t=>{
+ const f=await scopedOriginFixture(t);
+ const action='READ_SCOPED_ORIGIN_SCOPE';
+ const result=await f.call({action});
+ assert.deepEqual(result,{status:200,ok:true,outcome:'SCOPE_VERIFIED',servedVersion:f.version,
+  workbookSha256:createHash('sha256').update(f.h.env.GOOGLE_SPREADSHEET_ID).digest('hex'),
+  writerSha256:createHash('sha256').update(f.h.env.GOOGLE_SERVICE_ACCOUNT_EMAIL).digest('hex')});
+ assert.equal((await f.call({action},{authorization:'Bearer wrong'})).status,401);
+ assert.equal((await f.call({action},{'x-malipang-expected-worker-version':'11111111-2222-4333-8444-555555555555'})).status,409);
+ assert.equal((await f.call({action,unexpected:true})).outcome,'INVALID');
+ f.h.env.MONTHLY_REPORT_OPERATOR_ENABLED='false';
+ assert.equal((await f.call({action})).outcome,'HELD');
+ assert.equal(f.provider(),0);
+ assert.deepEqual(await f.state(),f.held);
+});

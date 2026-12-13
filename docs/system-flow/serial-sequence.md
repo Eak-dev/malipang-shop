@@ -240,6 +240,8 @@ sequenceDiagram
 
 เส้นทาง release นี้เริ่มจาก A เดิมที่ยังถือ claim ใน REVIEW หลัง Google รับการเขียน DAILY ผู้ดูแลใช้ grant ที่ผูกกับ A, Worker, สมุด, fingerprint และ preimage ตามขั้นตอน Production ที่ได้รับอนุมัติ หากไม่มี A ที่เข้าข่ายให้คงสถานะรอ
 
+[workflow Production ของ A](../../.github/workflows/prod-issue348-origin.yml) ใช้ PREPARE อ่านหลักฐาน SHA และรุ่น Worker จากผล deploy ตรวจ D1, สมุด, ผู้เขียน และ backup แล้วคืน digest สำหรับบันทึกอนุมัติใน Production Change ขั้น SETTLE ใช้ digest เดิมก่อนออก grant หนึ่งใบ ส่วน READBACK อ่านใบรับของ grant เดิมจาก canonical D1 โดยตรงเมื่อผลไม่ชัด
+
 ```mermaid
 sequenceDiagram
     participant O as ผู้ดูแล

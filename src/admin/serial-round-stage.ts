@@ -14,7 +14,7 @@ import { dispatchReleaseCDaily } from '../sheets/release-c-daily-provider';
 import { observeReleaseCDailyProof, readReleaseCDailyProof } from '../sheets/release-c-daily-proof';
 import { readReleaseCDailyReady, transitionReleaseCDailyReady } from '../sheets/release-c-daily-ready';
 import { readReleaseCPause, transitionReleaseCPause } from '../sheets/release-c-pause';
-import { reserveReleaseRoundB } from './serial-round-b-reservation';
+import { prepareReleaseBReservation, reserveReleaseRoundB } from './serial-round-b-reservation';
 import { readReleaseCAfterB, reserveReleaseCAfterB } from './serial-round-c-after-b';
 import { readOriginalReleaseCPark, recordReleaseCPark } from './serial-round-c-reservation';
 import { admitReleaseBRaw, readReleaseBRawAdmission } from '../sheets/release-b-raw-admission';
@@ -81,6 +81,9 @@ const cDaily={roundId:'uuid',cJobId:'job',adoptionDigest:'sha',leaseToken:'uuid'
 const cRecurring={roundId:'uuid',cJobId:'job',receiptDigest:'sha',planDigest:'sha',continuationDigest:'sha',
   operationToken:'uuid',leaseToken:'uuid',stageIndex:'recurringOrdinal',itemId:'item',grantDigest:'sha',externalFenceDigest:'sha'} as const;
 const stages:Record<string,Stage>={
+  B_RESERVE_PREPARE:stage<Parameters<typeof prepareReleaseBReservation>[1]>(0,
+    {roundId:'uuid',fingerprint:'sha',jobId:'job',externalFenceDigest:'sha'},
+    {OBSERVE:(env,_job,selection,version)=>prepareReleaseBReservation(env,selection,version)}),
   B_RESERVE:stage<Parameters<typeof reserveReleaseRoundB>[1]>(0,
     {roundId:'uuid',fingerprint:'sha',jobId:'job',grantDigest:'sha',proofDigest:'sha'},
     {RUN:(env,_job,selection,version)=>reserveReleaseRoundB(env,selection,version)}),
@@ -303,7 +306,10 @@ export async function handleReleaseRoundStage(env:Env,body:Record<string,unknown
   const reply=(status:number,details:object)=>Response.json({...details,servedVersion:version},{status,headers:{'cache-control':'no-store'}});
   const unavailable=()=>reply(409,{ok:false,outcome:'RECONCILE'});
   const allowedStage=()=>env.ISSUE348_ROUND_TYPED_STAGES_ENABLED==='true';
-  const stable=()=>allowedStage()&&env.DB===db&&env.GOOGLE_SPREADSHEET_ID===book&&env.CF_VERSION_METADATA?.id===version;
+  const isProduction=()=>env.APP_ENV==='production'||env.RUNTIME_MODE==='production';
+  const production=isProduction();
+  const stable=()=>allowedStage()&&env.DB===db&&env.GOOGLE_SPREADSHEET_ID===book&&env.CF_VERSION_METADATA?.id===version&&
+    isProduction()===production;
   if(!allowedStage())return reply(404,{ok:false});
   const {stage,mode,jobId,selection}=body;
   if(Object.keys(body).length!==5||typeof stage!=='string'||!Object.hasOwn(stages,stage)||
@@ -315,6 +321,8 @@ export async function handleReleaseRoundStage(env:Env,body:Record<string,unknown
   if(!run||Object.keys(selection).length!==fields.length||
     !fields.every(([name,rule])=>Object.hasOwn(selection,name)&&allowed[rule](selection[name]))||
     (targetJob!==undefined&&targetJob!==jobId))return reply(400,{ok:false});
+  // Later Production write stages need protected continuation authority.
+  if(production&&mode!=='READ'&&stage!=='B_RESERVE_PREPARE'&&stage!=='B_RESERVE')return unavailable();
   if(!book||!version||!pilotUuid.test(version)||!stable())return unavailable();
   try{
     const budget=new InvocationBindingBudget({d1:50,queue:1});

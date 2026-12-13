@@ -4715,6 +4715,110 @@ test('release B public action is unavailable after authentication and Worker pin
  p.assertOriginal();
 });
 
+test('B reservation preview reads the original notice and returns the exact scoped proof without reserving',async t=>{
+ const p=await releaseBAuthorityFixture(t);
+ const {prepareReleaseBReservation,releaseBWriterDigest}=require('../dist/admin/serial-round-b-reservation.js');
+ const {roundId,fingerprint,jobId,proofDigest}=p.input;
+ const input={roundId,fingerprint,jobId,externalFenceDigest:'c'.repeat(64)};
+ Object.assign(p.h.env,{STABLE_RECOVERY_GATE_ENABLED:'false',MONTHLY_REPORT_OPERATOR_ENABLED:'true'});
+ const count=()=>p.sql.prepare('SELECT total_changes() AS n').get().n;
+ const before=count();
+ assert.equal((await prepareReleaseBReservation(p.h.env,{...input,jobId:'sync_69999999-9999-4999-8999-999999999999'},p.worker)).outcome,'HELD');
+ assert.equal(p.oauth.mock.callCount(),0);
+ p.sql.exec('SAVEPOINT queue_fence; DROP VIEW serial_pilot_release_b_queue_integrity');
+ assert.equal((await prepareReleaseBReservation(p.h.env,input,p.worker)).outcome,'HELD');
+ assert.equal(p.oauth.mock.callCount(),0);
+ p.sql.exec('ROLLBACK TO queue_fence; RELEASE queue_fence');
+ const ready=await prepareReleaseBReservation(p.h.env,input,p.worker);
+ assert.deepEqual(ready,{ok:true,outcome:'PREPARED',proofDigest,noticeStyleDigest:'d'.repeat(64),
+  writerDigest:await releaseBWriterDigest(p.h.env.GOOGLE_SERVICE_ACCOUNT_EMAIL)});
+ assert.equal(count(),before);
+ assert.ok(p.noticeReads()>0);
+ const {handleAdmin}=require('../dist/admin/handler.js');
+ p.h.env.ISSUE348_ROUND_TYPED_STAGES_ENABLED='true';
+ const call=mode=>handleAdmin(new Request('https://example.invalid/admin/stable-sync/serial-round-recovery',{
+  method:'POST',headers:{authorization:'Bearer '+p.h.env.ADMIN_TOKEN,'x-malipang-expected-worker-version':p.worker},
+  body:JSON.stringify({action:'RUN_SCOPED_STAGE',stage:'B_RESERVE_PREPARE',mode,jobId,selection:input}),
+ }),p.h.env,{});
+ assert.equal((await call('RUN')).status,400);
+ const preview=await call('OBSERVE');
+ assert.equal(preview.status,200);
+ assert.deepEqual(await preview.json(),{...ready,servedVersion:p.worker});
+ assert.equal(count(),before);
+ p.assertOriginal();
+});
+
+for(const mode of ['SQLite','Workerd D1'])test(`protected B operator issues the precise 0074 grant and reads one reservation after a lost reply (${mode})`,async t=>{
+ const p=await releaseBAuthorityFixture(t);
+ const local=mode==='Workerd D1'?await miniflareDailyFixture(p.sql):null;
+ if(local){
+  p.h.env.DB=local.db;
+  t.after(()=>local.close());
+ }
+ const {runBReservation}=await import('../scripts/prod-issue348-b-reservation.mjs');
+ const {handleAdmin}=require('../dist/admin/handler.js');
+ const {roundId,fingerprint,jobId,proofDigest}=p.input;
+ const hash=value=>createHash('sha256').update(value).digest('hex');
+ const writerSha256=hash(p.h.env.GOOGLE_SERVICE_ACCOUNT_EMAIL);
+ Object.assign(p.h.env,{APP_ENV:'production',RUNTIME_MODE:'production',STABLE_RECOVERY_GATE_ENABLED:'false',
+  MONTHLY_REPORT_OPERATOR_ENABLED:'true',ISSUE348_ROUND_TYPED_STAGES_ENABLED:'true'});
+ const scope={round_id:roundId,spreadsheet_id:'book'},actions=[];
+ let approval;
+ const common={sha:'a'.repeat(40),version:p.worker,databaseId:'d1-stub',backupCreatedAt:Date.now(),
+  env:{ORIGIN_FINGERPRINT:fingerprint,ROUND_ID_SHA256:hash(roundId),ROUND_B_PROOF_SHA256:proofDigest,
+   ORIGIN_WRITER_SHA256:writerSha256,ORIGIN_FENCE_SHA256:'c'.repeat(64),EXPECTED_WORKER_VERSION_SHA256:hash(p.worker),
+   PRODUCTION_CHANGE:'123',DEPLOY_RUN_ID:'456',BACKUP_RUN_ID:'789'},
+  d1:async(sql,params=[])=>{
+   const bound=params.map(String);
+   if(!local)return p.sql.prepare(sql).all(...bound);
+   const result=await local.db.prepare(sql).bind(...bound).all();
+   assert.equal(result.success,true);
+   return result.results;
+  },
+  verifyProfile:async(version,flags)=>{
+   assert.equal(version,p.worker);
+   assert.equal(flags.ISSUE348_ROUND_B_RESERVATION_ENABLED,'true');
+  },
+  getScope:async()=>({workbookSha256:hash('book'),writerSha256}),
+  requireOwnerApproval:async(value)=>assert.equal(value,'Approved #348 B reservation SHA-256: '+approval),
+  preflightWrite:async()=>{},
+  admin:async(body)=>{
+   actions.push(body.stage);
+   const reply=await handleAdmin(new Request('https://example.invalid/admin/stable-sync/serial-round-recovery',{
+    method:'POST',headers:{authorization:'Bearer '+p.h.env.ADMIN_TOKEN,'x-malipang-expected-worker-version':p.worker},
+    body:JSON.stringify(body),
+   }),p.h.env,{});
+   if(body.stage==='B_RESERVE')throw Error('synthetic lost response');
+   return {ok:reply.ok,body:await reply.json()};
+  },
+ };
+ const ready=await runBReservation({...common,phase:'B_PREPARE_RESERVATION'},scope);
+ assert.equal(ready.status,'B_RESERVATION_READY');
+ assert.equal(ready.bProofSha256,proofDigest);
+ assert.equal(ready.jobSha256,hash(jobId));
+ approval=ready.approvalSha256;
+ p.assertOriginal();
+ await assert.rejects(runBReservation({...common,phase:'B_RESERVE'},scope),/ISSUE348_B_READBACK_REQUIRED/);
+ assert.deepEqual(actions,['B_RESERVE_PREPARE','B_RESERVE_PREPARE','B_RESERVE']);
+ const read=await runBReservation({...common,phase:'B_RESERVATION_READ'},scope);
+ assert.deepEqual(read,{status:'B_RESERVED',bProofSha256:proofDigest,jobSha256:hash(jobId)});
+ assert.deepEqual(await runBReservation({...common,phase:'B_RESERVE'},scope),read);
+ assert.deepEqual(actions,['B_RESERVE_PREPARE','B_RESERVE_PREPARE','B_RESERVE']);
+ assert.equal((await common.d1('SELECT count(*) AS n FROM serial_pilot_release_b_reservations'))[0].n,1);
+ assert.equal((await common.d1('SELECT grant_digest FROM serial_pilot_release_b_writer_grants'))[0].grant_digest,approval);
+ const reads=p.oauth.mock.callCount();
+ const adopt=await common.admin({action:'RUN_SCOPED_STAGE',stage:'B_ADOPT',mode:'RUN',jobId,selection:{roundId}});
+ assert.equal(adopt.ok,false);
+ assert.equal(adopt.body.outcome,'RECONCILE');
+ const send=await common.admin({action:'RUN_SCOPED_STAGE',stage:'B_DAILY_SEND',mode:'RUN',jobId,
+  selection:{roundId,leaseToken:'55555555-5555-4555-8555-555555555555'}});
+ assert.equal(send.ok,false);
+ assert.equal(send.body.outcome,'RECONCILE');
+ assert.equal(p.oauth.mock.callCount(),reads);
+ assert.equal(p.h.writes(),1);
+ assert.equal(p.h.queue.length,0);
+});
+
 test('release B uses the scoped reservation under the normal production flags',async t=>{
  const p=await releaseBAuthorityFixture(t);
  p.insert();

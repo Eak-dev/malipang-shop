@@ -3,9 +3,9 @@ on:
   workflow_dispatch:
     inputs:
       phase:
-        description: Only SETTLE, ROUND_OPEN and ROUND_CLOSE may write.
+        description: Only SETTLE, ROUND_OPEN, ROUND_CLOSE and B_RESERVE may write.
         type: choice
-        options: [INSPECT, PREPARE, SETTLE, READBACK, ROUND_READ, ROUND_PREPARE_CLOSE, ROUND_CLOSE, ROUND_OPEN_READ, ROUND_PREPARE_OPEN, ROUND_OPEN]
+        options: [INSPECT, PREPARE, SETTLE, READBACK, ROUND_READ, ROUND_PREPARE_CLOSE, ROUND_CLOSE, ROUND_OPEN_READ, ROUND_PREPARE_OPEN, ROUND_OPEN, B_RESERVATION_READ, B_PREPARE_RESERVATION, B_RESERVE]
         required: true
       expected_sha:
         description: Exact reviewed canonical main SHA
@@ -40,15 +40,15 @@ on:
         type: string
         required: false
       fence_sha256:
-        description: SHA-256 of the approved external writer exclusion evidence. PREPARE and SETTLE.
+        description: SHA-256 of the approved external writer exclusion evidence. Required for A settlement and B reservation prepare or write.
         type: string
         required: false
       writer_sha256:
-        description: SHA-256 of the Worker Google writer identity. PREPARE and SETTLE.
+        description: SHA-256 of the Worker Google writer identity. Required for A settlement and B reservation prepare or write.
         type: string
         required: false
       round_id_sha256:
-        description: SHA-256 of the exact round UUID. Required for round close and result phases.
+        description: SHA-256 of the exact round UUID. Required for round close, result and B reservation phases.
         type: string
         required: false
       round_result_sha256:
@@ -57,6 +57,10 @@ on:
         required: false
       round_selection_sha256:
         description: SHA-256 from ROUND_PREPARE_OPEN. Required for ROUND_OPEN.
+        type: string
+        required: false
+      b_proof_sha256:
+        description: SHA-256 from B_PREPARE_RESERVATION. Required for B_RESERVE.
         type: string
         required: false
       external_writers_fenced:
@@ -116,6 +120,7 @@ jobs:
           ROUND_ID_SHA256: ${{ inputs.round_id_sha256 }}
           ROUND_RESULT_SHA256: ${{ inputs.round_result_sha256 }}
           ROUND_SELECTION_SHA256: ${{ inputs.round_selection_sha256 }}
+          ROUND_B_PROOF_SHA256: ${{ inputs.b_proof_sha256 }}
           EXTERNAL_WRITERS_FENCED: ${{ inputs.external_writers_fenced }}
           OWNER_SUPERVISING: ${{ inputs.owner_supervising }}
           GITHUB_TOKEN: ${{ github.token }}

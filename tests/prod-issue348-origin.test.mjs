@@ -498,6 +498,17 @@ test('open readback reports a retained grant and explicit renewal pins an expire
   assert.deepEqual(expired.writes,['open-grant','round-open']);
 });
 
+test('protected B reserve requires the round, exact proof, writer and external fence pins',()=>{
+  const b={...env,ORIGIN_PHASE:'B_RESERVE',ROUND_ID_SHA256:roundRef,ROUND_B_PROOF_SHA256:roundResult,
+    ORIGIN_CONFIRMATION:'OWNER APPROVES #348 B_RESERVE '+sha.slice(0,7)};
+  assert.equal(validateOriginInputs(b).phase,'B_RESERVE');
+  for(const invalid of [{ROUND_ID_SHA256:''},{ROUND_B_PROOF_SHA256:''},{ORIGIN_WRITER_SHA256:''},
+    {ORIGIN_FENCE_SHA256:''},{EXTERNAL_WRITERS_FENCED:'false'},{ORIGIN_CONFIRMATION:''}]){
+    assert.throws(()=>validateOriginInputs({...b,...invalid}),/ISSUE348_/);
+  }
+  assert.equal(validateOriginInputs({...b,ORIGIN_PHASE:'B_RESERVATION_READ',MALIPANG_ADMIN_TOKEN:''}).phase,'B_RESERVATION_READ');
+});
+
 test('workflow guards main and serializes with the protected production operations',()=>{
   const workflow=readFileSync(new URL('../.github/workflows/prod-issue348-origin.yml',import.meta.url),'utf8');
   assert.match(workflow,/environment: production/);

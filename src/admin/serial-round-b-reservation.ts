@@ -4,6 +4,7 @@ import { getSpreadsheetSheetProperties } from '../sheets/client';
 import { assertContinuousDailyActivated } from '../sheets/continuous-daily-route';
 import { proveDailyProviderPostimage } from '../sheets/exact-daily-provider-proof';
 import { createGoogleOAuthLease } from '../sheets/google-auth';
+import { normalExpenseNoPriorWorkSql, unwrittenExpenseSql } from '../sheets/normal-expense-admission-sql';
 import { captureReleaseBOperatorProfile } from '../sheets/release-b-adoption';
 import { releaseBQueueIntegrity, releaseBWriterDigest, releaseMonthlyWriterIdle } from '../sheets/release-b-queue';
 import type { ParkedPilotEnv } from '../sheets/parked-notice-adoption';
@@ -30,8 +31,38 @@ type LiveGrant = {
   raw_sheet_id: number; raw_sheet_name: string; detail_sheet_id: number; detail_sheet_name: string;
 };
 const hash = /^[a-f0-9]{64}$/;
+
+type Preparation = { roundId: string; fingerprint: string; jobId: string; externalFenceDigest: string };
+type ReservationCandidate = Omit<LiveGrant,'external_fence_digest'|'notice_style_digest'>;
+
+export const prepareReleaseBReservationSql = `SELECT a.incident_job_id AS origin_job_id,a.incident_token AS origin_claim_token,
+  a.preimage_digest,a.revision AS source_revision,e.expense_id,e.version AS source_version,j.trace_id,
+  substr(e.transaction_date,1,7) AS posting_month,c.legacy_sheet_id AS notice_sheet_id,c.legacy_sheet_name AS notice_sheet_name,
+  c.continuous_sheet_id AS daily_sheet_id,c.continuous_sheet_name AS daily_sheet_name,
+  c.raw_sheet_id,c.raw_sheet_name,c.detail_sheet_id,c.detail_sheet_name
+FROM serial_pilot_release_round_held_origin a
+JOIN serial_pilot_release_round_scopes s ON s.round_id=a.round_id AND s.source_revision=a.revision
+JOIN stable_workbook_claims claim ON claim.spreadsheet_id=a.spreadsheet_id AND claim.operation_token=a.incident_token
+  AND claim.review_reason='INSERT_DAILY_SNAPSHOT_UNVERIFIED'
+JOIN serial_pilot_round_items i ON i.round_id=a.round_id AND i.ordinal=0
+JOIN sync_jobs j ON j.job_id=i.job_id AND j.entity_type='EXPENSE' AND j.entity_version=1
+  AND j.status='PENDING' AND j.attempt_count=0 AND j.last_error IS NULL AND j.lease_token IS NULL AND j.lease_until IS NULL
+  AND (j.next_attempt_at IS NULL OR j.next_attempt_at<=strftime('%Y-%m-%dT%H:%M:%fZ','now'))
+JOIN expense_events e ON e.expense_id=j.entity_key AND e.version=1 AND e.status='CONFIRMED'
+  AND length(e.transaction_date)=10 AND date(e.transaction_date,'+0 days')=e.transaction_date
+  AND substr(e.transaction_date,1,7)=strftime('%Y-%m','now','+7 hours')
+JOIN continuous_daily_post_cutover_expenses p ON p.spreadsheet_id=a.spreadsheet_id AND p.expense_id=e.expense_id
+JOIN continuous_daily_cutovers c ON c.spreadsheet_id=p.spreadsheet_id AND c.state='ACTIVE'
+WHERE a.round_id=? AND a.spreadsheet_id=? AND a.fingerprint=? AND i.job_id=? AND a.state='OPEN' AND a.incident_expense_id<>e.expense_id
+  AND NOT EXISTS(SELECT 1 FROM sync_jobs other WHERE other.entity_type='EXPENSE' AND other.entity_key=e.expense_id AND other.entity_version<>1)
+  AND NOT EXISTS(SELECT 1 FROM serial_pilot_release_b_reservations b WHERE b.round_id=a.round_id)
+  AND NOT EXISTS(SELECT 1 FROM stable_recovery_epochs old WHERE old.spreadsheet_id=a.spreadsheet_id AND old.state IN ('ARMED','REVIEW'))
+  AND NOT EXISTS(SELECT 1 FROM stable_recovery_operations op JOIN stable_recovery_epochs old ON old.epoch_id=op.epoch_id
+    WHERE old.spreadsheet_id=a.spreadsheet_id AND op.state='ADMITTED')
+  AND ${normalExpenseNoPriorWorkSql} AND ${unwrittenExpenseSql} AND ${releaseMonthlyWriterIdle('a.spreadsheet_id')}
+  AND EXISTS(SELECT 1 FROM serial_pilot_release_b_grant_integrity) AND ${releaseBQueueIntegrity}`;
 const receiptKey = 'b.round_id=? AND b.spreadsheet_id=? AND b.incident_fingerprint=? AND b.job_id=? AND b.owner_grant_digest=? AND b.provider_proof_digest=?';
-const retainedWriterGrant = `g.grant_digest=b.owner_grant_digest AND g.round_id=b.round_id AND g.spreadsheet_id=b.spreadsheet_id
+export const retainedWriterGrant = `g.grant_digest=b.owner_grant_digest AND g.round_id=b.round_id AND g.spreadsheet_id=b.spreadsheet_id
   AND g.incident_fingerprint=b.incident_fingerprint AND g.origin_job_id=b.origin_job_id AND g.origin_claim_token=b.origin_claim_token
   AND g.preimage_digest=b.preimage_digest AND g.source_revision=b.source_revision AND g.job_id=b.job_id
   AND g.expense_id=b.expense_id AND g.source_version=b.source_version AND g.trace_id=b.trace_id AND g.posting_month=b.posting_month
@@ -168,6 +199,58 @@ export async function handleReleaseBReservationStatus(env: Env, body: Record<str
     }
   } catch { /* An unavailable receipt is never evidence of an absent commit. */ }
   return reply(409, { ok: false, outcome: 'UNVERIFIED' });
+}
+
+export async function prepareReleaseBReservation(env: ParkedPilotEnv, input: Preparation, version: string) {
+  const held = {ok:false,outcome:'HELD'} as const;
+  const { DB: db, GOOGLE_SPREADSHEET_ID: book, GOOGLE_SERVICE_ACCOUNT_EMAIL: email } = env;
+  const profile = captureReleaseBOperatorProfile(env);
+  const scope = dailyIncidentScope(env);
+  const { roundId, fingerprint, jobId, externalFenceDigest } = input;
+  if (!profile || !book || !pilotUuid.test(version) || !pilotUuid.test(roundId) || !isPilotJobId(jobId,false) ||
+    !hash.test(fingerprint) || !hash.test(externalFenceDigest) ||
+    !email || !/^[a-z0-9-]+@[a-z0-9-]+\.iam\.gserviceaccount\.com$/.test(email) || !env.GOOGLE_PRIVATE_KEY_BASE64) return held;
+  const stable = () => env.DB === db && env.CF_VERSION_METADATA?.id === version &&
+    dailyIncidentScope(env) === scope && profile();
+  if (!stable()) return held;
+  try {
+    const readCandidate = () => db.prepare(prepareReleaseBReservationSql)
+      .bind(roundId,book,fingerprint,jobId).first<ReservationCandidate>();
+    const candidate = await readCandidate();
+    if (!candidate || !stable()) return held;
+    const origin = await readFailedDailyIncidentEvidence(env,fingerprint);
+    if (!origin || origin.projection_state!=='VERIFIED' || origin.job_id!==candidate.origin_job_id ||
+      origin.claim_token!==candidate.origin_claim_token || origin.source_revision!==candidate.source_revision || !stable()) return held;
+    const preimage = candidate.preimage_digest;
+    const original = verifiedHeldDailyGuard(origin,preimage);
+    const unchanged = JSON.stringify(candidate);
+    const authorize = async () => stable() && JSON.stringify(await readCandidate()) === unchanged &&
+      (await db.prepare(`SELECT 1 AS ok WHERE ${original.sql}`).bind(...original.args).first<{ok:number}>())?.ok===1 && stable();
+    const target = await assertContinuousDailyActivated(env);
+    const tabs:readonly Tab[] = [[candidate.notice_sheet_id,candidate.notice_sheet_name],
+      [candidate.daily_sheet_id,candidate.daily_sheet_name],[candidate.raw_sheet_id,candidate.raw_sheet_name],
+      [candidate.detail_sheet_id,candidate.detail_sheet_name]];
+    if (!target || env.SHEET_EXPENSE_DAILY!==candidate.notice_sheet_name ||
+      target.sheetId!==candidate.daily_sheet_id || target.sheet!==candidate.daily_sheet_name ||
+      Number(env.CONTINUOUS_RAW_SHEET_ID)!==candidate.raw_sheet_id || env.CONTINUOUS_RAW_SHEET!==candidate.raw_sheet_name ||
+      Number(env.CONTINUOUS_DETAIL_SHEET_ID)!==candidate.detail_sheet_id || env.CONTINUOUS_DETAIL_SHEET!==candidate.detail_sheet_name ||
+      !await authorize()) return held;
+    const budget = new ReviewRequestBudget(15,'invocation');
+    const oauthLease = await createGoogleOAuthLease(env,budget,60000);
+    const policy = {kind:'continuous-expense' as const,budget,oauthLease,authorizeRead:authorize,authorizeOnceWithOAuthLease:true as const};
+    const current = await withProviderReadAuthority(env,policy,checked=>getSpreadsheetSheetProperties(env,checked));
+    if (!tabs.every(([id,name])=>current.some(tab=>tab.title===name&&tab.sheetId===id))) return held;
+    const style = await stableNoticeStyleFingerprint(env,origin.notice_identity,'พักแก้ไฟล์',origin.notice_stamp,
+      budget,true,candidate.notice_sheet_id,authorize,oauthLease);
+    if (!style || !hash.test(style) || !await authorize()) return held;
+    const writer = await releaseBWriterDigest(email);
+    const proofDigest = await releaseBProviderProofDigest({roundId,book,fingerprint,originClaim:origin.claim_token,preimage,
+      revision:candidate.source_revision,jobId,expenseId:candidate.expense_id,sourceVersion:candidate.source_version,
+      traceId:candidate.trace_id,postingMonth:candidate.posting_month,worker:version,writer,fenceDigest:externalFenceDigest,tabs,style});
+    return stable()?{ok:true,outcome:'PREPARED',proofDigest,noticeStyleDigest:style,writerDigest:writer} as const:held;
+  } catch {
+    return held;
+  }
 }
 
 /** Internal release stage. No Worker route invokes it until both the scoped

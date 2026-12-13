@@ -310,9 +310,15 @@ sequenceDiagram
 
 `ISSUE348_ROUND_OPEN_ENABLED`, `ISSUE348_ROUND_READ_ENABLED` และ `ISSUE348_ROUND_CLOSE_ENABLED` เริ่มต้นปิดและควบคุมคนละคำสั่ง ใบรับเปิดรอบคง claim ของ A ไว้ ขั้นปิดผลส่วนนี้บันทึก `RECONCILE` หรือปิดชุดว่าง งานที่มี claim หรือใบจองต้องผ่านการตรวจหลักฐานของเส้นทางนั้นก่อนปิดรอบ การอนุมัติปล่อยจริงอ้าง SHA และหลักฐานใน Production Change
 
+#### เปิดรอบ Production จากชุดงานที่อนุมัติ
+
+Workflow `ROUND_PREPARE_OPEN` ตรวจ SHA, Worker, D1, สมุดและ backup แล้วอ่าน A ที่ `VERIFIED` พร้อม digest ของลำดับงานที่เข้าเงื่อนไขในเดือนปัจจุบันตามเวลาไทย ผู้ดูแลบันทึก digest อนุมัติใน Production Change เมื่อใช้ `ROUND_OPEN` ตัวรันตรวจหลักฐานเดิมและออก grant ใน D1 หนึ่งใบ Worker ทวนสิทธิ์และลำดับงานในธุรกรรมเดียวกับการบันทึกรอบและใบรับ หากชุดงานเปลี่ยนหรือว่างให้คง A ไว้ เมื่อคำตอบขาดใช้ `ROUND_OPEN_READ` อ่านใบรับหรือสถานะ grant จาก D1 ขั้นนี้ไม่มีการส่งไปยัง Sheets
+
 #### ปิดผลสี่สถานะด้วยหลักฐานที่อนุมัติ
 
-Workflow ตรวจ SHA, Worker, D1, สมุดและ backup จากนั้นใช้ ROUND_PREPARE_CLOSE อ่าน digest ของชุดผลสี่สถานะที่ D1 พร้อมปิด ผู้ดูแลบันทึก digest อนุมัติของขั้นนี้ใน Production Change เมื่อใช้ ROUND_CLOSE ตัวรันออก grant ใน D1 หนึ่งใบ แล้วส่ง expectedResultDigest กับ closeGrantDigest ให้ Worker ทวนในธุรกรรมเดียว ถ้าค่าเปลี่ยนให้คงรอบเดิม เมื่อคำตอบหายใช้ ROUND_READ อ่านผลเดิมจาก canonical D1 ขั้นเหล่านี้ไม่ส่งข้อมูลไปยัง Sheets
+Workflow ตรวจ SHA, Worker, D1, สมุดและ backup จากนั้นใช้ ROUND_PREPARE_CLOSE อ่าน digest ของชุดผลสี่สถานะที่ D1 พร้อมปิด ผู้ดูแลบันทึก digest อนุมัติของขั้นนี้ใน Production Change เมื่อใช้ ROUND_CLOSE ตัวรันออก grant ใน D1 หนึ่งใบ แล้วส่ง expectedResultDigest กับ closeGrantDigest ให้ Worker ทวนในธุรกรรมเดียว ถ้าค่าเปลี่ยนให้คงรอบเดิม เมื่อคำตอบหายใช้ ROUND_READ อ่านผลเดิมหรือสถานะ grant จาก canonical D1 ขั้นเหล่านี้ใช้ D1 เท่านั้น
+
+grant ทั้งสองขั้นมีอายุสูงสุด 10 นาที และหมดอายุเมื่อหลักฐานสำรองหมดอายุหากเกิดก่อน หาก D1 ยืนยันว่า grant เดิมหมดอายุและยังไม่พบใบรับ ให้เตรียม digest ใหม่ที่ผูก grant เดิมและหลักฐานล่าสุด แล้วดำเนินการหลังอนุมัติ digest ใหม่
 
 #### ธุรกรรมจอง B ที่ทดสอบในเครื่อง
 

@@ -16,9 +16,8 @@ const code=/^[A-Z][A-Z0-9_]{0,127}$/;
 const maxItems=100;
 const categories=new Set(['VERIFIED','PARKED','RECONCILE','NOT_STARTED']);
 const guard=(db:Env['DB'])=>db.prepare("SELECT CASE WHEN changes()=1 THEN 1 ELSE json_extract('invalid','$') END AS ok");
-/** Guard the exact ordered candidate set at the transaction boundary. */
-function guardSelection(db:Env['DB'],book:string,jobs:string[],releaseEligibility:string){
- return db.prepare(`SELECT CASE WHEN (SELECT json_group_array(job_id) FROM (
+function serialSelectionSql(releaseEligibility:string,limit:string){
+ return `SELECT json_group_array(job_id) AS ordered_jobs FROM (
   SELECT j.job_id FROM sync_jobs j JOIN expense_events e ON j.entity_type='EXPENSE' AND j.entity_key=e.expense_id AND j.entity_version=e.version
   JOIN continuous_daily_post_cutover_expenses p ON p.expense_id=e.expense_id AND p.spreadsheet_id=?
   JOIN continuous_daily_cutovers c ON c.spreadsheet_id=p.spreadsheet_id AND c.state='ACTIVE'
@@ -27,15 +26,28 @@ function guardSelection(db:Env['DB'],book:string,jobs:string[],releaseEligibilit
    AND e.status='CONFIRMED' AND e.version=1 AND substr(e.transaction_date,1,7)=strftime('%Y-%m','now','+7 hours')
    AND length(e.transaction_date)=10 AND date(e.transaction_date,'+0 days')=e.transaction_date
    ${releaseEligibility}
-  ORDER BY j.updated_at,j.entity_key))=? THEN 1 ELSE json_extract('invalid','$') END AS ok`).bind(book,JSON.stringify(jobs));
+  ORDER BY j.updated_at,j.entity_key ${limit})`;
+}
+
+const releaseEligibility=`AND ${normalExpensePreparedWorkbookSql} AND ${normalExpenseNoPriorWorkSql} AND ${unwrittenExpenseSql}`;
+const releaseLimit=`LIMIT ${maxItems+1}`;
+const releaseSerialSelectionSql=serialSelectionSql(releaseEligibility,releaseLimit);
+export const protectedReleaseSerialSelectionSql=serialSelectionSql(`${releaseEligibility}
+  AND j.last_error IS NULL AND NOT EXISTS(SELECT 1 FROM sync_jobs other
+    WHERE other.entity_type=j.entity_type AND other.entity_key=j.entity_key AND other.entity_version<>j.entity_version)`,releaseLimit);
+
+/** Guard the exact ordered candidate set at the transaction boundary. */
+function guardSelection(db:Env['DB'],book:string,jobs:string[],selection:string){
+ return db.prepare(`SELECT CASE WHEN (${selection})=? THEN 1 ELSE json_extract('invalid','$') END AS ok`)
+  .bind(book,JSON.stringify(jobs));
 }
 
 export function serialSelectionGuard(db:Env['DB'],book:string,jobs:string[]){
- return guardSelection(db,book,jobs,'');
+ return guardSelection(db,book,jobs,serialSelectionSql('',''));
 }
 
-export function releaseSerialSelectionGuard(db:Env['DB'],book:string,jobs:string[]){
- return guardSelection(db,book,jobs,`AND ${normalExpensePreparedWorkbookSql} AND ${normalExpenseNoPriorWorkSql} AND ${unwrittenExpenseSql}`);
+export function releaseSerialSelectionGuard(db:Env['DB'],book:string,jobs:string[],protectedOpening=false){
+ return guardSelection(db,book,jobs,protectedOpening?protectedReleaseSerialSelectionSql:releaseSerialSelectionSql);
 }
 async function snapshot(db:Env['DB'],roundId:string){
  const [r,i,o,b,v]=await Promise.all([

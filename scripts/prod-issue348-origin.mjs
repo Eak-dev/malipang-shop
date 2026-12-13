@@ -4,6 +4,8 @@ import {pathToFileURL} from 'node:url';
 import evidence from '../dist/admin/exact-daily-proof-evidence.js';
 import settlement from '../dist/admin/exact-daily-settlement.js';
 import mixedRound from '../dist/admin/serial-round-mixed-result.js';
+import roundOpen from '../dist/admin/serial-round-open.js';
+import roundStore from '../dist/admin/serial-round-store.js';
 import {readProductionJobEvidence,requireVerifiedBackup} from './prod-monthly-report.mjs';
 import {HISTORICAL_BACKUP_MAX_AGE_MS,historicalBackupFresh} from './prod-historical-daily-probe.mjs';
 
@@ -17,7 +19,13 @@ const fail=code=>{throw new Error('ISSUE348_'+code);};
 const hash=value=>createHash('sha256').update(value).digest('hex');
 const originPhases=['PREPARE','SETTLE'];
 const roundPhases=['ROUND_READ','ROUND_PREPARE_CLOSE','ROUND_CLOSE'];
-const protectedPhases=[...originPhases,'ROUND_PREPARE_CLOSE','ROUND_CLOSE'];
+const openPhases=['ROUND_OPEN_READ','ROUND_PREPARE_OPEN','ROUND_OPEN'];
+const protectedPhases=[...originPhases,'ROUND_PREPARE_CLOSE','ROUND_CLOSE','ROUND_PREPARE_OPEN','ROUND_OPEN'];
+
+function scopedRoundId(workbook,fingerprint,preimage){
+  const bits=hash(JSON.stringify(['malipang-348-round-open-id-v1',workbook,fingerprint,preimage])).slice(0,32);
+  return [bits.slice(0,8),bits.slice(8,12),'4'+bits.slice(13,16),'8'+bits.slice(17,20),bits.slice(20)].join('-');
+}
 
 export function originApprovalDigest(env,databaseId,workbookSha256){
   return hash(JSON.stringify(['malipang-348-origin-approval-v1',env.EXPECTED_SHA,env.EXPECTED_WORKER_VERSION_SHA256,
@@ -27,16 +35,18 @@ export function originApprovalDigest(env,databaseId,workbookSha256){
 
 export function validateOriginInputs(env){
   const {ORIGIN_PHASE:phase,EXPECTED_SHA:sha}=env;
-  if(!['INSPECT','READBACK',...originPhases,...roundPhases].includes(phase)||!/^[a-f0-9]{40}$/.test(sha)||
+  if(!['INSPECT','READBACK',...originPhases,...roundPhases,...openPhases].includes(phase)||!/^[a-f0-9]{40}$/.test(sha)||
      sha!==env.GITHUB_SHA||env.GITHUB_REF!=='refs/heads/main'||env.GITHUB_REPOSITORY?.toLowerCase()!==repository||
      env.GITHUB_RUN_ATTEMPT!=='1'||!digest.test(env.EXPECTED_WORKER_VERSION_SHA256))fail('PIN_REQUIRED');
   if(phase!=='INSPECT'&&!digest.test(env.ORIGIN_FINGERPRINT))fail('FINGERPRINT_REQUIRED');
   if(roundPhases.includes(phase)&&!digest.test(env.ROUND_ID_SHA256))fail('ROUND_PIN_REQUIRED');
   if(protectedPhases.includes(phase)&&(!number.test(env.PRODUCTION_CHANGE)||!number.test(env.DEPLOY_RUN_ID)||
      !number.test(env.BACKUP_RUN_ID)||env.OWNER_SUPERVISING!=='true'))fail('APPROVAL_REQUIRED');
-  if(['SETTLE','ROUND_CLOSE'].includes(phase)&&
+  if(['SETTLE','ROUND_CLOSE','ROUND_OPEN'].includes(phase)&&
      env.ORIGIN_CONFIRMATION!=='OWNER APPROVES #348 '+phase+' '+sha.slice(0,7))fail('APPROVAL_REQUIRED');
   if(phase==='ROUND_CLOSE'&&!digest.test(env.ROUND_RESULT_SHA256))fail('ROUND_PROOF_PIN_REQUIRED');
+  if((openPhases.includes(phase)&&!digest.test(env.ORIGIN_PREIMAGE_SHA256))||
+     (phase==='ROUND_OPEN'&&!digest.test(env.ROUND_SELECTION_SHA256)))fail('ROUND_OPEN_PIN_REQUIRED');
   if(originPhases.includes(phase)&&(env.EXTERNAL_WRITERS_FENCED!=='true'||
      ![env.ORIGIN_PREIMAGE_SHA256,env.ORIGIN_FENCE_SHA256,env.ORIGIN_WRITER_SHA256].every(value=>digest.test(value))))fail('APPROVAL_REQUIRED');
   if(!/^[a-f0-9]{32}$/.test(env.CLOUDFLARE_ACCOUNT_ID)||!env.CLOUDFLARE_API_TOKEN||!env.GITHUB_TOKEN||
@@ -177,7 +187,22 @@ export async function runOrigin(env,send=fetch){
       if(phase==='ROUND_CLOSE'&&sealed.resultDigest!==env.ROUND_RESULT_SHA256)fail('ROUND_PROOF_DRIFT');
       return {status:'ROUND_CLOSED',resultDigest:sealed.resultDigest};
     }
-    if(phase==='ROUND_READ')return {status:'ROUND_RESULT_NOT_OBSERVED'};
+    const [previous]=await d1(`SELECT grant_digest,result_digest,
+      CASE WHEN expires_at>strftime('%Y-%m-%dT%H:%M:%fZ','now') THEN 'PENDING' ELSE 'EXPIRED' END state
+      FROM serial_pilot_release_round_close_grants WHERE round_id=? AND spreadsheet_id=? AND fingerprint=?
+        ORDER BY rowid DESC LIMIT 1`,scope);
+    if(previous&&(!digest.test(previous.grant_digest)||!digest.test(previous.result_digest)||
+      !['PENDING','EXPIRED'].includes(previous.state)))fail('ROUND_READBACK_REQUIRED');
+    if(phase==='ROUND_READ'||previous?.state==='PENDING'){
+      if(!previous)return {status:'ROUND_RESULT_NOT_OBSERVED'};
+      const observed=await mixedRound.readMixedReleaseRound(DB,scope);
+      if(observed){
+        if(phase==='ROUND_CLOSE'&&observed.resultDigest!==env.ROUND_RESULT_SHA256)fail('ROUND_PROOF_DRIFT');
+        return {status:'ROUND_CLOSED',resultDigest:observed.resultDigest};
+      }
+      return {status:'ROUND_CLOSE_GRANT_'+previous.state,resultDigest:previous.result_digest};
+    }
+    const priorDigest=previous?.grant_digest??'';
 
     await verifyProfile(version,{ISSUE348_ROUND_READ_ENABLED:'true',ISSUE348_ROUND_CLOSE_ENABLED:'true',
       ISSUE348_ROUND_MIXED_CLOSE_ENABLED:'true'});
@@ -190,26 +215,27 @@ export async function runOrigin(env,send=fetch){
        preview.body.outcome!=='READY'||!digest.test(resultDigest))fail('ROUND_NOT_READY');
     const pending=await mixedRound.readMixedCloseCandidate(DB,scope);
     if(!pending||pending.resultDigest!==resultDigest)fail('ROUND_PROOF_DRIFT');
-    const approvalSha256=hash(JSON.stringify(['malipang-348-round-close-approval-v1',sha,env.EXPECTED_WORKER_VERSION_SHA256,
+    const approvalSha256=hash(JSON.stringify(['malipang-348-round-close-approval-v2',sha,env.EXPECTED_WORKER_VERSION_SHA256,
       env.PRODUCTION_CHANGE,env.DEPLOY_RUN_ID,env.BACKUP_RUN_ID,database.database_id,workbook,fingerprint,
-      env.ROUND_ID_SHA256,resultDigest]));
+      env.ROUND_ID_SHA256,resultDigest,priorDigest]));
     if(phase==='ROUND_PREPARE_CLOSE')return {status:'ROUND_READY',resultDigest,approvalSha256};
     if(resultDigest!==env.ROUND_RESULT_SHA256)fail('ROUND_PROOF_DRIFT');
     await requireOwnerApproval('Approved #348 round close SHA-256: '+approvalSha256);
     await preflightWrite();
-    const grants=await d1('SELECT grant_digest FROM serial_pilot_release_round_close_grants WHERE round_id=?',[selected.round_id]);
-    if(grants.length!==0)fail('ROUND_READBACK_REQUIRED');
-    if(!historicalBackupFresh(backupCreatedAt))fail('BACKUP_EXPIRED');
     const backupExpiresAt=new Date(backupCreatedAt+HISTORICAL_BACKUP_MAX_AGE_MS).toISOString();
     try{
       const issued=await d1(`INSERT INTO serial_pilot_release_round_close_grants
         (grant_digest,round_id,spreadsheet_id,fingerprint,result_digest,worker_version,expires_at)
-        SELECT ?,m.round_id,m.spreadsheet_id,m.fingerprint,?,?,strftime('%Y-%m-%dT%H:%M:%fZ','now','+10 minutes')
+        SELECT ?,m.round_id,m.spreadsheet_id,m.fingerprint,?,?,min(strftime('%Y-%m-%dT%H:%M:%fZ','now','+10 minutes'),?)
         FROM serial_pilot_release_round_mixed_ready m WHERE m.round_id=? AND m.spreadsheet_id=? AND m.fingerprint=?
           AND m.revision=CAST(? AS INTEGER) AND m.member_evidence=?
-          AND strftime('%Y-%m-%dT%H:%M:%fZ','now')<=?
-          AND NOT EXISTS(SELECT 1 FROM serial_pilot_release_round_close_grants g WHERE g.round_id=m.round_id)
-        RETURNING grant_digest`,[approvalSha256,resultDigest,version,...scope,pending.revision,pending.member_evidence,backupExpiresAt]);
+          AND strftime('%Y-%m-%dT%H:%M:%fZ','now')<?
+          AND COALESCE((SELECT g.grant_digest FROM serial_pilot_release_round_close_grants g WHERE g.round_id=m.round_id
+            ORDER BY g.rowid DESC LIMIT 1),'')=?
+          AND NOT EXISTS(SELECT 1 FROM serial_pilot_release_round_close_grants g WHERE g.round_id=m.round_id
+            AND g.expires_at>strftime('%Y-%m-%dT%H:%M:%fZ','now'))
+        RETURNING grant_digest`,[approvalSha256,resultDigest,version,backupExpiresAt,...scope,
+          pending.revision,pending.member_evidence,backupExpiresAt,priorDigest]);
       if(issued.length!==1||issued[0].grant_digest!==approvalSha256)fail('ROUND_READBACK_REQUIRED');
       await preflightWrite();
       const reply=await admin({action:'CLOSE_ROUND',...command,expectedResultDigest:resultDigest,closeGrantDigest:approvalSha256});
@@ -219,6 +245,103 @@ export async function runOrigin(env,send=fetch){
       return {status:'ROUND_CLOSED',resultDigest};
     }catch{
       fail('ROUND_READBACK_REQUIRED');
+    }
+  }
+
+  if(openPhases.includes(phase)){
+    const preimage=env.ORIGIN_PREIMAGE_SHA256;
+    const readOpened=async()=>{
+      const records=await d1(`SELECT o.round_id,o.spreadsheet_id,r.state,r.selected_count,g.jobs_sha256,
+        (SELECT json_group_array(job_id) FROM (
+          SELECT job_id FROM serial_pilot_round_items WHERE round_id=r.round_id ORDER BY ordinal
+        )) AS ordered_jobs
+        FROM issue348_round_open_approval_uses u JOIN issue348_round_open_approvals g
+          ON g.round_id=u.round_id AND g.grant_digest=u.grant_digest
+        JOIN serial_pilot_release_round_open_receipts o ON o.round_id=u.round_id AND o.spreadsheet_id=g.spreadsheet_id
+          AND o.preimage_digest=g.preimage_digest AND o.opened_by_version=g.worker_version
+        JOIN serial_pilot_release_round_scopes s ON s.round_id=o.round_id AND s.spreadsheet_id=o.spreadsheet_id
+          AND s.source_revision=g.source_revision AND s.fingerprint=g.fingerprint
+        JOIN serial_pilot_round_bindings b ON b.round_id=s.round_id AND b.spreadsheet_id=s.spreadsheet_id AND b.fingerprint=s.fingerprint
+        JOIN serial_pilot_rounds r ON r.round_id=s.round_id AND r.state IN ('OPEN','CLOSED')
+        WHERE g.fingerprint=? AND g.preimage_digest=? AND EXISTS(SELECT 1 FROM serial_pilot_release_round_retirement_integrity)
+          AND EXISTS(SELECT 1 FROM issue348_round_open_approval_integrity)
+        LIMIT 2`,[fingerprint,preimage]);
+      if(records.length===0)return null;
+      if(records.length!==1)fail('ROUND_OPEN_READBACK_REQUIRED');
+      const row=records[0],jobs=JSON.parse(row.ordered_jobs);
+      if(!row.spreadsheet_id||row.round_id!==scopedRoundId(row.spreadsheet_id,fingerprint,preimage)||
+         !roundOpen.isReleaseRoundSelection(jobs)||!jobs.length||jobs.length!==row.selected_count||
+         row.jobs_sha256!==await roundOpen.releaseRoundSelectionDigest(jobs))fail('ROUND_OPEN_READBACK_REQUIRED');
+      if(phase==='ROUND_OPEN'&&row.jobs_sha256!==env.ROUND_SELECTION_SHA256)fail('ROUND_OPEN_PROOF_DRIFT');
+      return {status:'ROUND_'+row.state,roundIdSha256:hash(row.round_id),jobsSha256:row.jobs_sha256,selectedCount:jobs.length};
+    };
+
+    const existing=await readOpened();
+    if(existing)return existing;
+    const previousGrants=await d1(`SELECT g.grant_digest,g.round_id,g.spreadsheet_id,g.jobs_sha256,
+      CASE WHEN g.revoked_at IS NOT NULL THEN 'REVOKED'
+        WHEN g.expires_at<=strftime('%Y-%m-%dT%H:%M:%fZ','now') THEN 'EXPIRED' ELSE 'PENDING' END state
+      FROM issue348_round_open_approvals g WHERE g.fingerprint=? AND g.preimage_digest=?
+        AND g.rowid=(SELECT max(p.rowid) FROM issue348_round_open_approvals p WHERE p.round_id=g.round_id) LIMIT 2`,
+      [fingerprint,preimage]);
+    const previous=previousGrants[0];
+    if(previousGrants.length>1||previous&&(!digest.test(previous.grant_digest)||!digest.test(previous.jobs_sha256)||
+       !previous.spreadsheet_id||previous.round_id!==scopedRoundId(previous.spreadsheet_id,fingerprint,preimage)||
+       !['PENDING','EXPIRED','REVOKED'].includes(previous.state)))fail('ROUND_OPEN_READBACK_REQUIRED');
+    if(phase==='ROUND_OPEN_READ'||previous?.state==='PENDING'){
+      if(previous)return await readOpened()??{status:'ROUND_OPEN_GRANT_'+previous.state,
+        roundIdSha256:hash(previous.round_id),jobsSha256:previous.jobs_sha256};
+      return {status:'ROUND_OPEN_NOT_OBSERVED'};
+    }
+    await verifyProfile(version,{ISSUE348_ROUND_OPEN_ENABLED:'true'});
+    const cutovers=await d1("SELECT spreadsheet_id, legacy_sheet_id, continuous_sheet_id, continuous_sheet_name FROM continuous_daily_cutovers WHERE state='ACTIVE' LIMIT 2");
+    if(cutovers.length!==1||!cutovers[0].spreadsheet_id)fail('CUTOVER_UNVERIFIED');
+    const cutover=cutovers[0],book=cutover.spreadsheet_id,workbookSha256=hash(book);
+    if((await getScope()).workbookSha256!==workbookSha256)fail('SCOPE_DRIFT');
+    const roundId=scopedRoundId(book,fingerprint,preimage),roundIdSha256=hash(roundId);
+    if(previous&&previous.round_id!==roundId)fail('ROUND_OPEN_READBACK_REQUIRED');
+    const priorDigest=previous?.grant_digest??'';
+    const incident=await readFailedDailyIncidentEvidence({DB,GOOGLE_SPREADSHEET_ID:book},fingerprint);
+    if(!incident||incident.projection_state!=='VERIFIED'||incident.source_version!==1||
+       incident.sheet_id!==cutover.continuous_sheet_id||incident.sheet_name!==cutover.continuous_sheet_name)fail('ROUND_OPEN_ORIGIN_HELD');
+    const prepared=await admin({action:'PREPARE_SCOPED_ROUND_OPEN',fingerprint,preimageDigest:preimage});
+    const {jobs,jobsSha256,sourceRevision}=prepared.body;
+    if(!prepared.ok||prepared.body.ok!==true||prepared.body.outcome!=='PREPARED'||prepared.body.servedVersion!==version||
+       !roundOpen.isReleaseRoundSelection(jobs)||!jobs.length||jobsSha256!==await roundOpen.releaseRoundSelectionDigest(jobs)||
+       sourceRevision!==incident.source_revision)fail('ROUND_OPEN_NOT_READY');
+    const approvalSha256=hash(JSON.stringify(['malipang-348-round-open-approval-v2',sha,env.EXPECTED_WORKER_VERSION_SHA256,
+      env.PRODUCTION_CHANGE,env.DEPLOY_RUN_ID,env.BACKUP_RUN_ID,database.database_id,workbookSha256,fingerprint,preimage,
+      roundIdSha256,sourceRevision,jobsSha256,priorDigest]));
+    if(phase==='ROUND_PREPARE_OPEN')
+      return {status:'ROUND_OPEN_READY',roundIdSha256,jobsSha256,approvalSha256,selectedCount:jobs.length};
+    if(jobsSha256!==env.ROUND_SELECTION_SHA256)fail('ROUND_OPEN_PROOF_DRIFT');
+    await requireOwnerApproval('Approved #348 round open SHA-256: '+approvalSha256);
+    await preflightWrite();
+    const origin=settlement.verifiedHeldDailyGuard(incident,preimage);
+    if(!historicalBackupFresh(backupCreatedAt))fail('BACKUP_EXPIRED');
+    const backupExpiresAt=new Date(backupCreatedAt+HISTORICAL_BACKUP_MAX_AGE_MS).toISOString();
+    try{
+      const issued=await d1(`INSERT INTO issue348_round_open_approvals
+        (grant_digest,round_id,spreadsheet_id,fingerprint,preimage_digest,source_revision,jobs_sha256,worker_version,expires_at)
+        SELECT ?,?,?,?,?,CAST(? AS INTEGER),?,?,min(strftime('%Y-%m-%dT%H:%M:%fZ','now','+10 minutes'),?)
+        WHERE ${origin.sql} AND (${roundStore.protectedReleaseSerialSelectionSql})=?
+          AND ${roundOpen.releaseRoundOpenAvailableSql}
+          AND EXISTS(SELECT 1 FROM issue348_round_open_approval_integrity)
+          AND COALESCE((SELECT grant_digest FROM issue348_round_open_approvals WHERE round_id=? ORDER BY rowid DESC LIMIT 1),'')=?
+          AND NOT EXISTS(SELECT 1 FROM issue348_round_open_approvals WHERE round_id=? AND revoked_at IS NULL
+            AND expires_at>strftime('%Y-%m-%dT%H:%M:%fZ','now'))
+          AND strftime('%Y-%m-%dT%H:%M:%fZ','now')<?
+        RETURNING grant_digest`,[approvalSha256,roundId,book,fingerprint,preimage,sourceRevision,jobsSha256,version,backupExpiresAt,
+          ...origin.args,book,JSON.stringify(jobs),book,incident.claim_token,book,roundId,priorDigest,roundId,backupExpiresAt]);
+      if(issued.length!==1||issued[0].grant_digest!==approvalSha256)fail('ROUND_OPEN_READBACK_REQUIRED');
+      await preflightWrite();
+      const reply=await admin({action:'OPEN_SCOPED_ROUND',roundId,fingerprint,preimageDigest:preimage,jobs,grantDigest:approvalSha256});
+      const retained=await readOpened();
+      if(!reply.ok||reply.body.ok!==true||reply.body.servedVersion!==version||reply.body.roundId!==roundId||
+         reply.body.selected!==jobs.length||!retained||!['OPEN','CLOSED'].includes(reply.body.outcome))fail('ROUND_OPEN_READBACK_REQUIRED');
+      return retained;
+    }catch{
+      fail('ROUND_OPEN_READBACK_REQUIRED');
     }
   }
 
@@ -309,6 +432,9 @@ if(process.argv[1]&&pathToFileURL(process.argv[1]).href===import.meta.url){
     if(result.fingerprintSha256)console.log('Original A fingerprint: '+result.fingerprintSha256);
     if(result.preimageSha256)console.log('Verified original DAILY preimage SHA-256: '+result.preimageSha256);
     if(result.resultDigest)console.log('Round result SHA-256: '+result.resultDigest);
+    if(result.roundIdSha256)console.log('Round ID SHA-256: '+result.roundIdSha256);
+    if(result.jobsSha256)console.log('Ordered selection SHA-256: '+result.jobsSha256);
+    if(result.selectedCount!==undefined)console.log('Selected members: '+result.selectedCount);
   }catch(error){
     const code=/^(?:ISSUE348|MONTHLY)_[A-Z0-9_]+$/.test(error?.message||'')?error.message:'ISSUE348_UNVERIFIED';
     console.error(code);

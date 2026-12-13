@@ -1,11 +1,11 @@
-name: "MaliPang #348 protected origin and round close"
+name: "MaliPang #348 protected origin and round"
 on:
   workflow_dispatch:
     inputs:
       phase:
-        description: Only SETTLE and ROUND_CLOSE may write. The other phases read evidence.
+        description: Only SETTLE, ROUND_OPEN and ROUND_CLOSE may write.
         type: choice
-        options: [INSPECT, PREPARE, SETTLE, READBACK, ROUND_READ, ROUND_PREPARE_CLOSE, ROUND_CLOSE]
+        options: [INSPECT, PREPARE, SETTLE, READBACK, ROUND_READ, ROUND_PREPARE_CLOSE, ROUND_CLOSE, ROUND_OPEN_READ, ROUND_PREPARE_OPEN, ROUND_OPEN]
         required: true
       expected_sha:
         description: Exact reviewed canonical main SHA
@@ -36,7 +36,7 @@ on:
         type: string
         required: false
       preimage_sha256:
-        description: SHA-256 of the approved original DAILY row preimage. PREPARE and SETTLE.
+        description: SHA-256 of the approved original DAILY row preimage. Required for PREPARE, SETTLE and the round open phases.
         type: string
         required: false
       fence_sha256:
@@ -48,11 +48,15 @@ on:
         type: string
         required: false
       round_id_sha256:
-        description: SHA-256 of the exact round UUID. Required for round phases.
+        description: SHA-256 of the exact round UUID. Required for round close and result phases.
         type: string
         required: false
       round_result_sha256:
         description: SHA-256 from ROUND_PREPARE_CLOSE. Required for ROUND_CLOSE.
+        type: string
+        required: false
+      round_selection_sha256:
+        description: SHA-256 from ROUND_PREPARE_OPEN. Required for ROUND_OPEN.
         type: string
         required: false
       external_writers_fenced:
@@ -111,6 +115,7 @@ jobs:
           ORIGIN_WRITER_SHA256: ${{ inputs.writer_sha256 }}
           ROUND_ID_SHA256: ${{ inputs.round_id_sha256 }}
           ROUND_RESULT_SHA256: ${{ inputs.round_result_sha256 }}
+          ROUND_SELECTION_SHA256: ${{ inputs.round_selection_sha256 }}
           EXTERNAL_WRITERS_FENCED: ${{ inputs.external_writers_fenced }}
           OWNER_SUPERVISING: ${{ inputs.owner_supervising }}
           GITHUB_TOKEN: ${{ github.token }}

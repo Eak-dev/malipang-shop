@@ -2135,7 +2135,7 @@ test('release B reservation defeats the old lease CAS and keeps unrelated #296 w
  assert.deepEqual(sql.prepare('PRAGMA foreign_key_check').all(),[]);
 });
 
-test('a new release round retains the exact held incident and ordered eligible jobs after a lost open reply', async t => {
+async function heldDailyOpenFixture(t) {
  const jobId='sync_30303030-3030-4030-8030-303030303030';
  const roundId='40404040-4040-4040-8040-404040404040';
  const version='50505050-5050-4050-8050-505050505050';
@@ -2158,6 +2158,113 @@ test('a new release round retains the exact held incident and ordered eligible j
  const call=(body=request)=>handleAdmin(new Request('https://example.invalid/admin/stable-sync/serial-round-recovery',{
   method:'POST',headers:{authorization:'Bearer '+token,'x-malipang-expected-worker-version':h.env.CF_VERSION_METADATA.id},body:JSON.stringify(body),
  }),h.env,{});
+ return {jobId,roundId,version,h,row,preimageDigest,fingerprint,request,call};
+}
+
+test('Production round open needs an exact live approval and prepare is read-only', async t => {
+ const {jobId,roundId,version,h,preimageDigest,fingerprint,call}=await heldDailyOpenFixture(t);
+ const sql=h.sqlite,prepare={action:'PREPARE_SCOPED_ROUND_OPEN',fingerprint,preimageDigest};
+ Object.assign(h.env,{APP_ENV:'production',RUNTIME_MODE:'production'});
+ const writes=h.writes(),changes=()=>sql.prepare('SELECT total_changes() n').get().n,before=changes();
+ assert.equal((await call({...prepare,preimageDigest:'f'.repeat(64)})).status,409);
+ const response=await call(prepare);
+ assert.equal(response.status,200);
+ assert.equal(response.headers.get('cache-control'),'no-store');
+ const prepared=await response.json();
+ const jobsSha256=createHash('sha256').update('malipang:issue348:round-open-jobs:v1\n'+JSON.stringify([jobId])).digest('hex');
+ assert.deepEqual([prepared.outcome,prepared.jobs,prepared.jobsSha256],['PREPARED',[jobId],jobsSha256]);
+ assert.equal(changes(),before);
+ assert.equal(h.writes(),writes);
+ const grantDigest='9'.repeat(64),open={action:'OPEN_SCOPED_ROUND',roundId,fingerprint,preimageDigest,jobs:[jobId],grantDigest};
+ const rounds=()=>sql.prepare('SELECT count(*) n FROM serial_pilot_rounds').get().n;
+ assert.equal((await call(open)).status,409,'no approval');
+ const exact={grant_digest:grantDigest,round_id:roundId,spreadsheet_id:'book',fingerprint,preimage_digest:preimageDigest,
+  source_revision:prepared.sourceRevision,jobs_sha256:jobsSha256,worker_version:version,
+  expires_at:new Date(Date.now()+5*60*1000).toISOString()};
+ const approve=(changed={})=>{const row={...exact,...changed};sql.prepare(`INSERT INTO issue348_round_open_approvals
+  (${Object.keys(row).join(',')}) VALUES(${Object.keys(row).map(()=>'?').join(',')})`).run(...Object.values(row));};
+ assert.throws(()=>approve({expires_at:'2000-01-01T00:00:00.000Z'}),/approval invalid/);
+ for(const changed of [{round_id:'41414141-4141-4141-8141-414141414141'},{spreadsheet_id:'other'},
+   {fingerprint:'0'.repeat(64)},{preimage_digest:'0'.repeat(64)},{source_revision:prepared.sourceRevision+1},
+   {jobs_sha256:'0'.repeat(64)},{worker_version:'51515151-5151-4151-8151-515151515151'}]){
+  sql.exec('SAVEPOINT mismatch');
+  approve(changed);
+  assert.equal((await call(open)).status,409,Object.keys(changed)[0]);
+  sql.exec('ROLLBACK TO mismatch; RELEASE mismatch');
+ }
+ approve();
+ assert.throws(()=>approve(),/approval invalid/);
+ assert.throws(()=>sql.exec('UPDATE issue348_round_open_approvals SET worker_version=worker_version'),/approval retained/);
+ assert.throws(()=>sql.exec('DELETE FROM issue348_round_open_approvals'),/approval retained/);
+ assert.equal((await call({...open,grantDigest:'8'.repeat(64)})).status,409);
+ sql.exec('SAVEPOINT revoked');
+ sql.exec("UPDATE issue348_round_open_approvals SET revoked_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')");
+ assert.equal((await call(open)).status,409,'revoked');
+ sql.exec('ROLLBACK TO revoked; RELEASE revoked');
+ sql.prepare("UPDATE sync_jobs SET next_attempt_at='9999-01-01T00:00:00.000Z' WHERE job_id=?").run(jobId);
+ assert.equal((await call(open)).status,409,'eligibility drift');
+ assert.equal((await call(prepare)).status,409,'empty selection is held');
+ sql.prepare('UPDATE sync_jobs SET next_attempt_at=NULL WHERE job_id=?').run(jobId);
+ sql.exec('SAVEPOINT selection_conflict');
+ sql.prepare("UPDATE sync_jobs SET last_error='previous failure' WHERE job_id=?").run(jobId);
+ assert.equal((await call(prepare)).status,409,'B requires no prior error');
+ assert.equal((await call(open)).status,409);
+ sql.exec('ROLLBACK TO selection_conflict');
+ sql.prepare(`INSERT INTO sync_jobs(job_id,entity_type,entity_key,entity_version,trace_id,status,updated_at)
+  SELECT 'sync_61616161-6161-4161-8161-616161616161',entity_type,entity_key,2,'later','PENDING','now' FROM sync_jobs WHERE job_id=?`).run(jobId);
+ assert.equal((await call(prepare)).status,409,'a different source version cannot be in the B/C scope');
+ assert.equal((await call(open)).status,409);
+ sql.exec('ROLLBACK TO selection_conflict; RELEASE selection_conflict');
+ assert.equal(rounds(),0);
+ const opened=await call(open);
+ assert.equal(opened.status,200);
+ const receipt=await opened.json();
+ assert.deepEqual(await (await call(open)).json(),receipt);
+ assert.equal((await call(prepare)).status,409,'round already open');
+ assert.equal((await call({action:'REOPEN_SCOPED_ROUND',roundId:'42424242-4242-4242-8242-424242424242',
+  previousRoundId:roundId,fingerprint,preimageDigest,jobs:[jobId]})).status,409);
+ assert.equal(rounds(),1);
+ assert.equal(h.writes(),writes);
+});
+
+test('protected open prepares and keeps one D1 receipt when submitted concurrently (Workerd D1)', async t => {
+ const {jobId,roundId,version,h,preimageDigest,fingerprint,call}=await heldDailyOpenFixture(t);
+ const local=await miniflareDailyFixture(h.sqlite);
+ t.after(()=>local.close());
+ Object.assign(h.env,{APP_ENV:'production',RUNTIME_MODE:'production',DB:local.db});
+ const prepare={action:'PREPARE_SCOPED_ROUND_OPEN',fingerprint,preimageDigest};
+ const preview=await call(prepare);
+ assert.equal(preview.status,200);
+ const {jobs,jobsSha256,sourceRevision}=await preview.json();
+ assert.deepEqual(jobs,[jobId]);
+ const grantDigest='5'.repeat(64),priorGrant='7'.repeat(64);
+ const open={action:'OPEN_SCOPED_ROUND',roundId,fingerprint,preimageDigest,jobs,grantDigest};
+ const issue=digest=>local.db.prepare(`INSERT INTO issue348_round_open_approvals
+  (grant_digest,round_id,spreadsheet_id,fingerprint,preimage_digest,source_revision,jobs_sha256,worker_version,expires_at)
+  VALUES(?,?,?,?,?,?,?,?,strftime('%Y-%m-%dT%H:%M:%fZ','now','+10 minutes'))`)
+  .bind(digest,roundId,'book',fingerprint,preimageDigest,sourceRevision,jobsSha256,version).run();
+ assert.equal((await call(open)).status,409);
+ await issue(priorGrant);
+ await assert.rejects(issue(grantDigest),/round open approval invalid/);
+ await local.db.prepare("UPDATE issue348_round_open_approvals SET revoked_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE grant_digest=?")
+  .bind(priorGrant).run();
+ await issue(grantDigest);
+ assert.equal((await call({...open,grantDigest:priorGrant})).status,409);
+ const [a,b]=await Promise.all([call(open),call(open)]);
+ assert.deepEqual([a.status,b.status],[200,200]);
+ assert.deepEqual(await a.json(),await b.json());
+ const stored=await local.db.prepare(`SELECT
+  (SELECT count(*) FROM serial_pilot_release_round_open_receipts) receipts,
+  (SELECT count(*) FROM serial_pilot_round_items) items,
+  (SELECT count(*) FROM stable_workbook_claims WHERE state='REVIEW') original_hold,
+  (SELECT grant_digest FROM issue348_round_open_approval_uses) used_approval`).first();
+ assert.deepEqual(stored,{receipts:1,items:1,original_hold:1,used_approval:grantDigest});
+ await assert.rejects(issue('8'.repeat(64)),/round open approval invalid/);
+ assert.equal(h.writes(),1);
+});
+
+test('a new release round retains the exact held incident and ordered eligible jobs after a lost open reply', async t => {
+ const {jobId,roundId,version,h,row,preimageDigest,fingerprint,request,call}=await heldDailyOpenFixture(t);
  h.env.ISSUE348_ROUND_OPEN_ENABLED='false';
  assert.equal((await call()).status,404);
  h.env.ISSUE348_ROUND_OPEN_ENABLED='true';

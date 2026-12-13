@@ -3,7 +3,9 @@ import authority from '../dist/admin/serial-round-b-reservation.js';
 import identity from '../dist/admin/serial-pilot-identity.js';
 import {HISTORICAL_BACKUP_MAX_AGE_MS,historicalBackupFresh} from './prod-historical-daily-probe.mjs';
 
-export const bReservationPhases=['B_RESERVATION_READ','B_PREPARE_RESERVATION','B_RESERVE'];
+import {bAdoptionApprovalDigest,bAdoptionIntegritySql,runBAdoption} from './prod-issue348-b-adoption.mjs';
+
+export const bReservationPhases=['B_RESERVATION_READ','B_PREPARE_RESERVATION','B_RESERVE','B_RESERVE_ADOPT'];
 const hash=value=>createHash('sha256').update(value).digest('hex');
 const digest=/^[a-f0-9]{64}$/;
 const fail=code=>{throw new Error('ISSUE348_B_'+code);};
@@ -17,6 +19,11 @@ function candidatePins(c){
 export async function runBReservation(ctx,round){
   const {phase,sha,version,databaseId,env,d1,admin,verifyProfile,getScope,requireOwnerApproval,preflightWrite,backupCreatedAt}=ctx;
   const {round_id:roundId,spreadsheet_id:book}=round;
+  const startingBoth=phase==='B_RESERVE_ADOPT';
+  const adoptionReady=async()=>{
+    try{return (await d1(`SELECT 1 AS ok WHERE ${bAdoptionIntegritySql}`))[0]?.ok===1;}
+    catch{return false;}
+  };
   const fingerprint=env.ORIGIN_FINGERPRINT,scope=[roundId,book,fingerprint];
   const read=async()=>{
     const rows=await d1(`SELECT b.job_id,b.provider_proof_digest FROM serial_pilot_release_b_reservations b
@@ -26,7 +33,7 @@ export async function runBReservation(ctx,round){
     if(!rows.length)return null;
     const row=rows[0];
     if(rows.length!==1||!identity.isPilotJobId(row.job_id,false)||!digest.test(row.provider_proof_digest))fail('READBACK_REQUIRED');
-    if(phase==='B_RESERVE'&&row.provider_proof_digest!==env.ROUND_B_PROOF_SHA256)fail('PROOF_DRIFT');
+    if((phase==='B_RESERVE'||startingBoth)&&row.provider_proof_digest!==env.ROUND_B_PROOF_SHA256)fail('PROOF_DRIFT');
     return {status:'B_RESERVED',bProofSha256:row.provider_proof_digest,jobSha256:hash(row.job_id)};
   };
   const original=await read();
@@ -45,6 +52,7 @@ export async function runBReservation(ctx,round){
 
   await verifyProfile(version,{ISSUE348_ROUND_B_RESERVATION_ENABLED:'true',ISSUE348_ROUND_TYPED_STAGES_ENABLED:'true',
     ISSUE348_ROUND_READ_ENABLED:'true'});
+  if(startingBoth&&!await adoptionReady())fail('ADOPTION_NOT_READY');
   const workbookSha256=hash(book),attested=await getScope();
   if(attested.workbookSha256!==workbookSha256||attested.writerSha256!==env.ORIGIN_WRITER_SHA256)fail('SCOPE_DRIFT');
   const members=await d1('SELECT job_id FROM serial_pilot_round_items WHERE round_id=? AND ordinal=0',[roundId]);
@@ -70,12 +78,23 @@ export async function runBReservation(ctx,round){
   const approvalSha256=hash(JSON.stringify(['malipang-348-b-reservation-approval-v1',sha,env.EXPECTED_WORKER_VERSION_SHA256,
     env.PRODUCTION_CHANGE,env.DEPLOY_RUN_ID,env.BACKUP_RUN_ID,databaseId,workbookSha256,env.ORIGIN_WRITER_SHA256,
     fingerprint,env.ROUND_ID_SHA256,jobSha256,externalFenceDigest,proofDigest,priorDigest]));
-  if(phase==='B_PREPARE_RESERVATION')return {status:'B_RESERVATION_READY',bProofSha256:proofDigest,jobSha256,approvalSha256};
+  const adoptionCtx={...ctx,env:{...env,ROUND_B_PROOF_SHA256:proofDigest}};
+  const adoptionApprovalSha256=bAdoptionApprovalDigest(adoptionCtx,book,jobSha256,approvalSha256);
+  if(phase==='B_PREPARE_RESERVATION')return {
+    status:'B_RESERVATION_READY',bProofSha256:proofDigest,jobSha256,approvalSha256,
+    ...(await adoptionReady()?{adoptionApprovalSha256}:{}),
+  };
   if(proofDigest!==env.ROUND_B_PROOF_SHA256)fail('PROOF_DRIFT');
   await requireOwnerApproval('Approved #348 B reservation SHA-256: '+approvalSha256);
+  if(startingBoth){
+    if(env.ROUND_B_ADOPTION_APPROVAL_SHA256!==adoptionApprovalSha256)fail('APPROVAL_DRIFT');
+    await requireOwnerApproval('Approved #348 B adoption SHA-256: '+adoptionApprovalSha256);
+  }
   await preflightWrite();
   if(!historicalBackupFresh(backupCreatedAt))fail('BACKUP_EXPIRED');
-  const backupExpiresAt=new Date(backupCreatedAt+HISTORICAL_BACKUP_MAX_AGE_MS).toISOString();
+  const cutoff=backupCreatedAt+HISTORICAL_BACKUP_MAX_AGE_MS;
+  if(startingBoth&&cutoff-Date.now()<10*60*1000)fail('BACKUP_WINDOW_TOO_SHORT');
+  const backupExpiresAt=new Date(cutoff).toISOString();
   try{
     const issued=await d1(`INSERT INTO serial_pilot_release_b_writer_grants
       (grant_digest,round_id,spreadsheet_id,incident_fingerprint,origin_job_id,origin_claim_token,preimage_digest,source_revision,
@@ -95,8 +114,10 @@ export async function runBReservation(ctx,round){
         AND NOT EXISTS(SELECT 1 FROM serial_pilot_release_b_writer_grants g WHERE g.round_id=?
           AND g.revoked_at IS NULL AND g.expires_at>strftime('%Y-%m-%dT%H:%M:%fZ','now'))
         AND strftime('%Y-%m-%dT%H:%M:%fZ','now')<?
+        ${startingBoth?`AND ${bAdoptionIntegritySql} AND strftime('%Y-%m-%dT%H:%M:%fZ','now','+10 minutes')<=?`:''}
       RETURNING grant_digest`,[approvalSha256,...scope,jobId,version,writerDigest,externalFenceDigest,proofDigest,
-        noticeStyleDigest,backupExpiresAt,...scope,jobId,JSON.stringify(candidatePins(c)),roundId,priorDigest,roundId,backupExpiresAt]);
+        noticeStyleDigest,backupExpiresAt,...scope,jobId,JSON.stringify(candidatePins(c)),roundId,priorDigest,roundId,backupExpiresAt,
+        ...(startingBoth?[backupExpiresAt]:[])]);
     if(issued.length!==1||issued[0].grant_digest!==approvalSha256)fail('READBACK_REQUIRED');
     await preflightWrite();
     const reply=await admin({action:'RUN_SCOPED_STAGE',stage:'B_RESERVE',mode:'RUN',jobId,
@@ -109,4 +130,11 @@ export async function runBReservation(ctx,round){
   }catch{
     fail('READBACK_REQUIRED');
   }
+}
+
+
+export async function runBReserveAndAdopt(ctx,round){
+  const reserved=await runBReservation(ctx,round);
+  if(reserved.status!=='B_RESERVED')return reserved;
+  return runBAdoption({...ctx,phase:'B_ADOPT'},round);
 }

@@ -51,7 +51,7 @@ import { continueReleaseCRecurringDetail, readReleaseCRecurringDetailContinuatio
 import { isPilotJobId, pilotUuid } from './serial-pilot-identity';
 
 type Mode='RUN'|'DISPATCH'|'OBSERVE'|'READ';
-type Executor<S>=(env:Env,job:SheetsSyncJob,selection:S,version:string)=>Promise<object>;
+type Executor<S>=(env:Env,job:SheetsSyncJob,selection:S,version:string,approvalDigest?:string)=>Promise<object>;
 type Call=Record<Mode,Executor<never>|undefined>;
 type Rule='job'|'uuid'|'sha'|'cEpoch'|'predecessor'|'noticePhase'|'sourceStage'|'ordinal'|'recurringOrdinal'|'continuedOrdinal'|'item';
 type Stage={ordinal:0|1;fields:Record<string,Rule>;actions:Partial<Call>};
@@ -88,7 +88,7 @@ const stages:Record<string,Stage>={
     {roundId:'uuid',fingerprint:'sha',jobId:'job',grantDigest:'sha',proofDigest:'sha'},
     {RUN:(env,_job,selection,version)=>reserveReleaseRoundB(env,selection,version)}),
   B_ADOPT:stage<{roundId:string}>(0,{roundId:'uuid'},
-    {RUN:(env,job,selection)=>adoptReleaseB(env,job,selection.roundId),
+    {RUN:(env,job,selection,_version,approvalDigest)=>adoptReleaseB(env,job,selection.roundId,approvalDigest),
       READ:(env,job,selection,version)=>readReleaseBAdoption(env,job,selection.roundId,version)}),
   B_DAILY_SEND:stage<{roundId:string;leaseToken:string}>(0,{roundId:'uuid',leaseToken:'uuid'},
     {RUN:(env,job,selection)=>dispatchReleaseBDaily(env,job,{outcome:'ADOPTED',...selection})}),
@@ -311,8 +311,9 @@ export async function handleReleaseRoundStage(env:Env,body:Record<string,unknown
   const stable=()=>allowedStage()&&env.DB===db&&env.GOOGLE_SPREADSHEET_ID===book&&env.CF_VERSION_METADATA?.id===version&&
     isProduction()===production;
   if(!allowedStage())return reply(404,{ok:false});
-  const {stage,mode,jobId,selection}=body;
-  if(Object.keys(body).length!==5||typeof stage!=='string'||!Object.hasOwn(stages,stage)||
+  const {stage,mode,jobId,selection,approvalDigest}=body;
+  const approvedAdoption=stage==='B_ADOPT'&&mode==='RUN'&&typeof approvalDigest==='string'&&hash.test(approvalDigest);
+  if(Object.keys(body).length!==(approvedAdoption?6:5)||typeof stage!=='string'||!Object.hasOwn(stages,stage)||
     typeof mode!=='string'||!['RUN','DISPATCH','OBSERVE','READ'].includes(mode)||typeof jobId!=='string'||!isPilotJobId(jobId,false)||
     !object(selection))return reply(400,{ok:false});
   const definition=stages[stage]!,run=definition.actions[mode as Mode];
@@ -322,7 +323,7 @@ export async function handleReleaseRoundStage(env:Env,body:Record<string,unknown
     !fields.every(([name,rule])=>Object.hasOwn(selection,name)&&allowed[rule](selection[name]))||
     (targetJob!==undefined&&targetJob!==jobId))return reply(400,{ok:false});
   // Later Production write stages need protected continuation authority.
-  if(production&&mode!=='READ'&&stage!=='B_RESERVE_PREPARE'&&stage!=='B_RESERVE')return unavailable();
+  if(production&&mode!=='READ'&&stage!=='B_RESERVE_PREPARE'&&stage!=='B_RESERVE'&&!approvedAdoption)return unavailable();
   if(!book||!version||!pilotUuid.test(version)||!stable())return unavailable();
   try{
     const budget=new InvocationBindingBudget({d1:50,queue:1});
@@ -337,7 +338,7 @@ export async function handleReleaseRoundStage(env:Env,body:Record<string,unknown
       .first<{entity_key:string;trace_id:string}>();
     if(!scoped?.entity_key||!scoped.trace_id||!stable())return unavailable();
     const job:SheetsSyncJob={kind:'SHEETS_SYNC',entityType:'EXPENSE',entityKey:scoped.entity_key,entityVersion:1,traceId:scoped.trace_id};
-    const result=await run(invoked,job,selection as never,version);
+    const result=await run(invoked,job,selection as never,version,approvedAdoption?approvalDigest:undefined);
     return stable()?reply(200,result):unavailable();
   }catch{return unavailable();}
 }

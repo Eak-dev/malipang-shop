@@ -4819,6 +4819,179 @@ for(const mode of ['SQLite','Workerd D1'])test(`protected B operator issues the 
  assert.equal(p.h.queue.length,0);
 });
 
+test('Production adopts B only under the separate approval tied to the existing reservation',async t=>{
+ const p=await releaseBAuthorityFixture(t);
+ const {handleAdmin}=require('../dist/admin/handler.js');
+ const {roundId,jobId,grantDigest:reservationGrant}=p.input;
+ p.insert();
+ assert.equal((await p.reserve()).outcome,'RESERVED');
+ Object.assign(p.h.env,{APP_ENV:'production',RUNTIME_MODE:'production',STABLE_RECOVERY_GATE_ENABLED:'false',
+  MONTHLY_REPORT_OPERATOR_ENABLED:'true',ISSUE348_ROUND_TYPED_STAGES_ENABLED:'true'});
+ const approvalDigest='4'.repeat(64);
+ const call=async(mode,grant)=>{
+  const reply=await handleAdmin(new Request('https://example.invalid/admin/stable-sync/serial-round-recovery',{
+   method:'POST',headers:{authorization:'Bearer '+p.h.env.ADMIN_TOKEN,'x-malipang-expected-worker-version':p.worker},
+   body:JSON.stringify({action:'RUN_SCOPED_STAGE',stage:'B_ADOPT',mode,jobId,selection:{roundId},...(grant?{approvalDigest:grant}:{})}),
+  }),p.h.env,{});
+  return {status:reply.status,...await reply.json()};
+ };
+ const reads=p.oauth.mock.callCount();
+ assert.equal((await call('RUN')).status,409);
+ assert.equal((await call('RUN',approvalDigest)).outcome,'UNVERIFIED');
+ const issue=(duration,writer=p.worker)=>p.sql.prepare(`INSERT INTO issue348_b_adoption_approvals
+  (grant_digest,round_id,reservation_grant_digest,spreadsheet_id,job_id,worker_version,expires_at)
+  VALUES(?,?,?,'book',?,?,strftime('%Y-%m-%dT%H:%M:%fZ','now',?))`)
+  .run(approvalDigest,roundId,reservationGrant,jobId,writer,duration);
+ assert.throws(()=>issue('+6 minutes'),/approval invalid/);
+ assert.throws(()=>issue('+1 minute','55555555-5555-4555-8555-555555555555'),/approval invalid/);
+ issue('+1 minute');
+ assert.equal((await call('RUN','2'.repeat(64))).outcome,'UNVERIFIED');
+ assert.equal(p.oauth.mock.callCount(),reads);
+ const adopted=await call('RUN',approvalDigest);
+ assert.equal(adopted.outcome,'ADOPTED');
+ assert.match(adopted.leaseToken,/^[a-f0-9-]{36}$/);
+ assert.equal((await call('READ')).leaseToken,adopted.leaseToken);
+ assert.equal((await call('RUN',approvalDigest)).outcome,'UNVERIFIED');
+ assert.equal(p.sql.prepare('SELECT count(*) n FROM serial_pilot_release_b_adoptions').get().n,1);
+ assert.equal(p.h.writes(),1);
+});
+
+for(const mode of ['SQLite','Workerd D1']) test(`protected B adoption recovers the same D1 lease after a lost acknowledgement (${mode})`,async t=>{
+ const p=await releaseBAuthorityFixture(t);
+ const {runBAdoption}=await import('../scripts/prod-issue348-b-adoption.mjs');
+ const {handleAdmin}=require('../dist/admin/handler.js');
+ const {roundId,fingerprint,jobId,proofDigest}=p.input;
+ const hash=value=>createHash('sha256').update(value).digest('hex');
+ const writerSha256=hash(p.h.env.GOOGLE_SERVICE_ACCOUNT_EMAIL);
+ p.insert();
+ assert.equal((await p.reserve()).outcome,'RESERVED');
+ const local=mode==='Workerd D1'?await miniflareDailyFixture(p.sql):null;
+ if(local){
+  p.h.env.DB=local.db;
+  t.after(()=>local.close());
+ }
+ Object.assign(p.h.env,{APP_ENV:'production',RUNTIME_MODE:'production',STABLE_RECOVERY_GATE_ENABLED:'false',
+  MONTHLY_REPORT_OPERATOR_ENABLED:'true',ISSUE348_ROUND_TYPED_STAGES_ENABLED:'true'});
+ const scope={round_id:roundId,spreadsheet_id:'book'},actions=[];
+ let approval;
+ const common={sha:'a'.repeat(40),version:p.worker,databaseId:'d1-stub',backupCreatedAt:Date.now(),
+  env:{ORIGIN_FINGERPRINT:fingerprint,ROUND_ID_SHA256:hash(roundId),ROUND_B_PROOF_SHA256:proofDigest,
+   ORIGIN_WRITER_SHA256:writerSha256,ORIGIN_FENCE_SHA256:'c'.repeat(64),EXPECTED_WORKER_VERSION_SHA256:hash(p.worker),
+   PRODUCTION_CHANGE:'123',DEPLOY_RUN_ID:'456',BACKUP_RUN_ID:'789'},
+  d1:async(sql,params=[])=>{
+   const bound=params.map(String);
+   if(!local)return p.sql.prepare(sql).all(...bound);
+   const result=await local.db.prepare(sql).bind(...bound).all();
+   assert.equal(result.success,true);
+   return result.results;
+  },
+  verifyProfile:async(version,flags)=>{
+   assert.equal(version,p.worker);
+   assert.equal(flags.ISSUE348_ROUND_B_RESERVATION_ENABLED,'true');
+  },
+  getScope:async()=>({workbookSha256:hash('book'),writerSha256}),
+  requireOwnerApproval:async(value)=>assert.equal(value,'Approved #348 B adoption SHA-256: '+approval),
+  preflightWrite:async()=>{},
+  admin:async(body)=>{
+   actions.push(body.stage);
+   const reply=await handleAdmin(new Request('https://example.invalid/admin/stable-sync/serial-round-recovery',{
+    method:'POST',headers:{authorization:'Bearer '+p.h.env.ADMIN_TOKEN,'x-malipang-expected-worker-version':p.worker},
+    body:JSON.stringify(body),
+   }),p.h.env,{});
+   assert.equal((await reply.json()).outcome,'ADOPTED');
+   throw Error('synthetic lost response');
+  },
+ };
+ const ready=await runBAdoption({...common,phase:'B_PREPARE_ADOPTION'},scope);
+ assert.equal(ready.status,'B_ADOPTION_READY');
+ assert.equal(ready.jobSha256,hash(jobId));
+ assert.deepEqual(actions,[]);
+ approval=ready.approvalSha256;
+ await assert.rejects(runBAdoption({...common,phase:'B_ADOPT'},scope),/ISSUE348_B_ADOPTION_READBACK_REQUIRED/);
+ const read=await runBAdoption({...common,phase:'B_ADOPTION_READ'},scope);
+ assert.equal(read.status,'B_ADOPTED');
+ assert.equal(read.bLeaseSha256,hash((await common.d1('SELECT lease_token FROM serial_pilot_release_b_adoptions'))[0].lease_token));
+ assert.deepEqual(await runBAdoption({...common,phase:'B_ADOPT'},scope),read);
+ assert.deepEqual(await runBAdoption({...common,phase:'B_ADOPTION_READ',version:'88888888-8888-4888-8888-888888888888'},scope),
+  {...read,status:'B_ADOPTION_RECORDED'});
+ const shiftedD1=(sql,params)=>common.d1(sql.replace("strftime('%Y-%m','now','+7 hours')","'2099-01'"),params);
+ assert.deepEqual(await runBAdoption({...common,phase:'B_ADOPTION_READ',d1:shiftedD1},scope),
+  {...read,status:'B_ADOPTION_RECORDED'});
+ assert.deepEqual(actions,['B_ADOPT']);
+ assert.equal((await common.d1('SELECT count(*) n FROM serial_pilot_release_b_adoptions'))[0].n,1);
+ const used=(await common.d1('SELECT grant_digest,lease_token FROM issue348_b_adoption_approval_uses'))[0];
+ assert.equal(used.grant_digest,approval);
+ assert.equal(hash(used.lease_token),read.bLeaseSha256);
+ assert.equal(p.h.writes(),1);
+});
+
+test('paired B reservation and adoption approve both exact stages before reservation (Workerd D1)',async t=>{
+ const p=await releaseBAuthorityFixture(t);
+ const local=await miniflareDailyFixture(p.sql);
+ p.h.env.DB=local.db;
+ t.after(()=>local.close());
+ const {runBReservation,runBReserveAndAdopt}=await import('../scripts/prod-issue348-b-reservation.mjs');
+ const {handleAdmin}=require('../dist/admin/handler.js');
+ const {roundId,fingerprint,jobId,proofDigest}=p.input;
+ const hash=value=>createHash('sha256').update(value).digest('hex');
+ const writerSha256=hash(p.h.env.GOOGLE_SERVICE_ACCOUNT_EMAIL);
+ Object.assign(p.h.env,{APP_ENV:'production',RUNTIME_MODE:'production',STABLE_RECOVERY_GATE_ENABLED:'false',
+  MONTHLY_REPORT_OPERATOR_ENABLED:'true',ISSUE348_ROUND_TYPED_STAGES_ENABLED:'true'});
+ const scope={round_id:roundId,spreadsheet_id:'book'},stages=[];
+ let ready;
+ const common={sha:'a'.repeat(40),version:p.worker,databaseId:'d1-stub',backupCreatedAt:Date.now(),
+  env:{ORIGIN_FINGERPRINT:fingerprint,ROUND_ID_SHA256:hash(roundId),ROUND_B_PROOF_SHA256:proofDigest,
+    ORIGIN_WRITER_SHA256:writerSha256,ORIGIN_FENCE_SHA256:'c'.repeat(64),EXPECTED_WORKER_VERSION_SHA256:hash(p.worker),
+    PRODUCTION_CHANGE:'123',DEPLOY_RUN_ID:'456',BACKUP_RUN_ID:'789'},
+  d1:async(sql,params=[])=>{
+   const result=await local.db.prepare(sql).bind(...params.map(String)).all();
+   assert.equal(result.success,true);
+   return result.results;
+  },
+  verifyProfile:async()=>{},
+  getScope:async()=>({workbookSha256:hash('book'),writerSha256}),
+  requireOwnerApproval:async(value)=>{
+   assert.ok(['Approved #348 B reservation SHA-256: '+ready.approvalSha256,
+    'Approved #348 B adoption SHA-256: '+ready.adoptionApprovalSha256].includes(value));
+  },
+  preflightWrite:async()=>{},
+  admin:async(body)=>{
+   stages.push(body.stage);
+   const reply=await handleAdmin(new Request('https://example.invalid/admin/stable-sync/serial-round-recovery',{
+    method:'POST',headers:{authorization:'Bearer '+p.h.env.ADMIN_TOKEN,'x-malipang-expected-worker-version':p.worker},
+    body:JSON.stringify(body),
+   }),p.h.env,{});
+   return {ok:reply.ok,body:await reply.json()};
+  },
+ };
+ ready=await runBReservation({...common,phase:'B_PREPARE_RESERVATION'},scope);
+ assert.equal(ready.status,'B_RESERVATION_READY');
+ assert.equal(ready.jobSha256,hash(jobId));
+ assert.match(ready.adoptionApprovalSha256,/^[a-f0-9]{64}$/);
+ const paired={...common,phase:'B_RESERVE_ADOPT'};
+ await assert.rejects(runBReserveAndAdopt({...paired,env:{...common.env,ROUND_B_ADOPTION_APPROVAL_SHA256:'0'.repeat(64)}},scope),
+  /ISSUE348_B_APPROVAL_DRIFT/);
+ assert.equal((await common.d1('SELECT count(*) n FROM serial_pilot_release_b_writer_grants'))[0].n,0);
+ const verified={...paired,env:{...common.env,ROUND_B_ADOPTION_APPROVAL_SHA256:ready.adoptionApprovalSha256}};
+ const integritySql=p.sql.prepare("SELECT sql FROM sqlite_schema WHERE name='issue348_b_adoption_approval_integrity'").get().sql;
+ await local.db.prepare('DROP VIEW issue348_b_adoption_approval_integrity').run();
+ await assert.rejects(runBReserveAndAdopt(verified,scope),/ISSUE348_B_ADOPTION_NOT_READY/);
+ await local.db.prepare(integritySql).run();
+ await assert.rejects(runBReserveAndAdopt({...verified,backupCreatedAt:Date.now()-55*60*1000},scope),
+  /ISSUE348_B_BACKUP_WINDOW_TOO_SHORT/);
+ assert.equal((await common.d1('SELECT count(*) n FROM serial_pilot_release_b_writer_grants'))[0].n,0);
+ const result=await runBReserveAndAdopt(verified,scope);
+ assert.equal(result.status,'B_ADOPTED');
+ assert.match(result.bLeaseSha256,/^[a-f0-9]{64}$/);
+ assert.deepEqual(stages,['B_RESERVE_PREPARE','B_RESERVE_PREPARE','B_RESERVE_PREPARE','B_RESERVE_PREPARE','B_RESERVE','B_ADOPT']);
+ await assert.rejects(runBReserveAndAdopt({...verified,env:{...verified.env,ROUND_B_ADOPTION_APPROVAL_SHA256:'1'.repeat(64)}},scope),
+  /ISSUE348_B_ADOPTION_APPROVAL_DRIFT/);
+ assert.deepEqual(await runBReserveAndAdopt(verified,scope),result);
+ assert.equal(stages.length,6);
+ assert.equal((await common.d1('SELECT grant_digest FROM issue348_b_adoption_approval_uses'))[0].grant_digest,ready.adoptionApprovalSha256);
+ assert.equal(p.h.writes(),1);
+});
+
 test('release B uses the scoped reservation under the normal production flags',async t=>{
  const p=await releaseBAuthorityFixture(t);
  p.insert();

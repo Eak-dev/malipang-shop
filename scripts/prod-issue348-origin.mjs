@@ -6,7 +6,8 @@ import settlement from '../dist/admin/exact-daily-settlement.js';
 import mixedRound from '../dist/admin/serial-round-mixed-result.js';
 import roundOpen from '../dist/admin/serial-round-open.js';
 import roundStore from '../dist/admin/serial-round-store.js';
-import {bReservationPhases,runBReservation} from './prod-issue348-b-reservation.mjs';
+import {bReservationPhases,runBReservation,runBReserveAndAdopt} from './prod-issue348-b-reservation.mjs';
+import {bAdoptionPhases,runBAdoption} from './prod-issue348-b-adoption.mjs';
 import {readProductionJobEvidence,requireVerifiedBackup} from './prod-monthly-report.mjs';
 import {HISTORICAL_BACKUP_MAX_AGE_MS,historicalBackupFresh} from './prod-historical-daily-probe.mjs';
 
@@ -21,7 +22,8 @@ const hash=value=>createHash('sha256').update(value).digest('hex');
 const originPhases=['PREPARE','SETTLE'];
 const roundPhases=['ROUND_READ','ROUND_PREPARE_CLOSE','ROUND_CLOSE'];
 const openPhases=['ROUND_OPEN_READ','ROUND_PREPARE_OPEN','ROUND_OPEN'];
-const protectedB=['B_PREPARE_RESERVATION','B_RESERVE'];
+const bPhases=[...bReservationPhases,...bAdoptionPhases];
+const protectedB=['B_PREPARE_RESERVATION','B_RESERVE','B_RESERVE_ADOPT','B_PREPARE_ADOPTION','B_ADOPT'];
 const protectedPhases=[...originPhases,'ROUND_PREPARE_CLOSE','ROUND_CLOSE','ROUND_PREPARE_OPEN','ROUND_OPEN',...protectedB];
 
 function scopedRoundId(workbook,fingerprint,preimage){
@@ -37,19 +39,20 @@ export function originApprovalDigest(env,databaseId,workbookSha256){
 
 export function validateOriginInputs(env){
   const {ORIGIN_PHASE:phase,EXPECTED_SHA:sha}=env;
-  if(!['INSPECT','READBACK',...originPhases,...roundPhases,...openPhases,...bReservationPhases].includes(phase)||!/^[a-f0-9]{40}$/.test(sha)||
+  if(!['INSPECT','READBACK',...originPhases,...roundPhases,...openPhases,...bPhases].includes(phase)||!/^[a-f0-9]{40}$/.test(sha)||
      sha!==env.GITHUB_SHA||env.GITHUB_REF!=='refs/heads/main'||env.GITHUB_REPOSITORY?.toLowerCase()!==repository||
      env.GITHUB_RUN_ATTEMPT!=='1'||!digest.test(env.EXPECTED_WORKER_VERSION_SHA256))fail('PIN_REQUIRED');
   if(phase!=='INSPECT'&&!digest.test(env.ORIGIN_FINGERPRINT))fail('FINGERPRINT_REQUIRED');
-  if([...roundPhases,...bReservationPhases].includes(phase)&&!digest.test(env.ROUND_ID_SHA256))fail('ROUND_PIN_REQUIRED');
+  if([...roundPhases,...bPhases].includes(phase)&&!digest.test(env.ROUND_ID_SHA256))fail('ROUND_PIN_REQUIRED');
   if(protectedPhases.includes(phase)&&(!number.test(env.PRODUCTION_CHANGE)||!number.test(env.DEPLOY_RUN_ID)||
      !number.test(env.BACKUP_RUN_ID)||env.OWNER_SUPERVISING!=='true'))fail('APPROVAL_REQUIRED');
-  if(['SETTLE','ROUND_CLOSE','ROUND_OPEN','B_RESERVE'].includes(phase)&&
+  if(['SETTLE','ROUND_CLOSE','ROUND_OPEN','B_RESERVE','B_RESERVE_ADOPT','B_ADOPT'].includes(phase)&&
      env.ORIGIN_CONFIRMATION!=='OWNER APPROVES #348 '+phase+' '+sha.slice(0,7))fail('APPROVAL_REQUIRED');
   if(phase==='ROUND_CLOSE'&&!digest.test(env.ROUND_RESULT_SHA256))fail('ROUND_PROOF_PIN_REQUIRED');
   if((openPhases.includes(phase)&&!digest.test(env.ORIGIN_PREIMAGE_SHA256))||
      (phase==='ROUND_OPEN'&&!digest.test(env.ROUND_SELECTION_SHA256)))fail('ROUND_OPEN_PIN_REQUIRED');
-  if(phase==='B_RESERVE'&&!digest.test(env.ROUND_B_PROOF_SHA256))fail('B_PROOF_PIN_REQUIRED');
+  if(['B_RESERVE','B_RESERVE_ADOPT','B_PREPARE_ADOPTION','B_ADOPT'].includes(phase)&&!digest.test(env.ROUND_B_PROOF_SHA256))fail('B_PROOF_PIN_REQUIRED');
+  if(phase==='B_RESERVE_ADOPT'&&!digest.test(env.ROUND_B_ADOPTION_APPROVAL_SHA256))fail('B_ADOPTION_PIN_REQUIRED');
   if(protectedB.includes(phase)&&(env.EXTERNAL_WRITERS_FENCED!=='true'||
     ![env.ORIGIN_FENCE_SHA256,env.ORIGIN_WRITER_SHA256].every(value=>digest.test(value))))fail('APPROVAL_REQUIRED');
   if(originPhases.includes(phase)&&(env.EXTERNAL_WRITERS_FENCED!=='true'||
@@ -178,7 +181,7 @@ export async function runOrigin(env,send=fetch){
     if(!historicalBackupFresh(backupCreatedAt))fail('BACKUP_EXPIRED');
   };
 
-  if([...roundPhases,...bReservationPhases].includes(phase)){
+  if([...roundPhases,...bPhases].includes(phase)){
     const matches=await d1(`SELECT s.round_id, s.spreadsheet_id, r.state FROM serial_pilot_release_round_scopes s
       JOIN serial_pilot_rounds r ON r.round_id=s.round_id AND r.state IN ('OPEN','CLOSED')
       WHERE s.fingerprint=? ORDER BY s.round_id LIMIT 101`,[fingerprint]);
@@ -187,8 +190,11 @@ export async function runOrigin(env,send=fetch){
     if(matched.length===0)return {status:'ROUND_NOT_OBSERVED'};
     if(matched.length!==1||!matched[0].spreadsheet_id)fail('ROUND_UNVERIFIED');
     const selected=matched[0],scope=[selected.round_id,selected.spreadsheet_id,fingerprint];
-    if(bReservationPhases.includes(phase))return runBReservation({phase,sha,version,databaseId:database.database_id,env,d1,admin,
-      verifyProfile,getScope,requireOwnerApproval,preflightWrite,backupCreatedAt},selected);
+    if(bPhases.includes(phase)){
+      const run=phase==='B_RESERVE_ADOPT'?runBReserveAndAdopt:bReservationPhases.includes(phase)?runBReservation:runBAdoption;
+      return run({phase,sha,version,databaseId:database.database_id,env,d1,admin,
+        verifyProfile,getScope,requireOwnerApproval,preflightWrite,backupCreatedAt},selected);
+    }
     const sealed=await mixedRound.readMixedReleaseRound(DB,scope);
     if(sealed){
       if(phase==='ROUND_CLOSE'&&sealed.resultDigest!==env.ROUND_RESULT_SHA256)fail('ROUND_PROOF_DRIFT');
@@ -436,6 +442,7 @@ if(process.argv[1]&&pathToFileURL(process.argv[1]).href===import.meta.url){
     const result=await runOrigin(process.env);
     console.log('ISSUE348_'+result.status);
     if(result.approvalSha256)console.log('Approval SHA-256: '+result.approvalSha256);
+    if(result.adoptionApprovalSha256)console.log('B adoption approval SHA-256: '+result.adoptionApprovalSha256);
     if(result.fingerprintSha256)console.log('Original A fingerprint: '+result.fingerprintSha256);
     if(result.preimageSha256)console.log('Verified original DAILY preimage SHA-256: '+result.preimageSha256);
     if(result.resultDigest)console.log('Round result SHA-256: '+result.resultDigest);
@@ -443,6 +450,7 @@ if(process.argv[1]&&pathToFileURL(process.argv[1]).href===import.meta.url){
     if(result.jobsSha256)console.log('Ordered selection SHA-256: '+result.jobsSha256);
     if(result.jobSha256)console.log('B job SHA-256: '+result.jobSha256);
     if(result.bProofSha256)console.log('B reservation proof SHA-256: '+result.bProofSha256);
+    if(result.bLeaseSha256)console.log('B lease SHA-256: '+result.bLeaseSha256);
     if(result.selectedCount!==undefined)console.log('Selected members: '+result.selectedCount);
   }catch(error){
     const code=/^(?:ISSUE348|MONTHLY)_[A-Z0-9_]+$/.test(error?.message||'')?error.message:'ISSUE348_UNVERIFIED';

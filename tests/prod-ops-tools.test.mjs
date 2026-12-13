@@ -12,7 +12,7 @@ const digitsOutsideAllowed=text=>text
   .replace(/\b\d{4}_[a-z0-9_]+\.sql\b/g,'')
   .replace(/\| [A-Z][A-Z_]*_\d{3} \|/g,'| |')
   .replace(/\| (0|1-9|10\+) \|/g,'| |')
-  .replace(/^\| (?:d1_migrations|issue348_round_origin_(?:grants|receipts)|issue348_round_open_(?:approvals|approval_uses)) \|$/gm,'| |')
+  .replace(/^\| (?:d1_migrations|issue348_round_origin_(?:grants|receipts)|issue348_round_open_(?:approvals|approval_uses)|issue348_b_adoption_(?:approvals|approval_uses)) \|$/gm,'| |')
   .match(/\d/g);
 
 const reject=(query,rows,reason)=>assert.throws(()=>sanitizeRows(query,rows),e=>e instanceof SnapshotSanitizerError&&e.message===`SNAPSHOT_SANITIZER_${reason}`);

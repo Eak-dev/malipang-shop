@@ -27,6 +27,11 @@ const unadopted = `${releaseBLeaseAuthority}
       AND other.entity_key=j.entity_key AND other.entity_version<>1)`;
 
 const expectOne = "SELECT CASE WHEN changes()=1 THEN 1 ELSE json_extract('invalid-json','$') END AS ok";
+const scopedAdoptionGrant = `AND EXISTS(SELECT 1 FROM issue348_b_adoption_approvals approval
+  WHERE approval.grant_digest=? AND approval.round_id=b.round_id AND approval.reservation_grant_digest=b.owner_grant_digest
+    AND approval.spreadsheet_id=b.spreadsheet_id AND approval.job_id=b.job_id AND approval.worker_version=b.worker_version
+    AND approval.expires_at>strftime('%Y-%m-%dT%H:%M:%fZ','now'))
+  AND EXISTS(SELECT 1 FROM issue348_b_adoption_approval_integrity)`;
 
 // The lease binding pins the primary workbook, worker, writer, tabs and
 // stable-on flags. Adoption also needs the cutover preimage and a single mode.
@@ -67,26 +72,30 @@ export function captureReleaseBAdoptionProfile(env: AdoptionEnv): (() => boolean
 
 /** Internal, read-only Sheets adoption. No route or queue caller enables it.
  * An old reply can be observed only with the token minted by this invocation. */
-export async function adoptReleaseB(env: AdoptionEnv, job: SheetsSyncJob, roundId?:string) {
+export async function adoptReleaseB(env: AdoptionEnv, job: SheetsSyncJob, roundId?:string, approvalDigest?:string) {
   const unverified = { outcome:'UNVERIFIED' } as const;
   try {
+    const production = env.APP_ENV==='production'||env.RUNTIME_MODE==='production';
+    if ((production && !approvalDigest) || (approvalDigest!==undefined && !/^[a-f0-9]{64}$/.test(approvalDigest))) return unverified;
+    const authority = approvalDigest ? `${unadopted} ${scopedAdoptionGrant}` : unadopted;
     const profileUnchanged = captureReleaseBAdoptionProfile(env);
     if (!profileUnchanged) return unverified;
     const bound = await bindReleaseBLeaseScope(env,job);
     if (!bound) return unverified;
     const { db, args } = bound;
+    const authorityPins = approvalDigest ? [...args,approvalDigest] : args;
     const stable = () => bound.stable() && profileUnchanged();
     if (!stable()) return unverified;
     const target = await assertContinuousDailyActivated(env);
     if (!target || !stable()) return unverified;
     const row = await db.prepare(`SELECT b.round_id,b.claim_token,b.origin_notice_stamp,b.origin_notice_identity,b.notice_style_digest,
       g.notice_sheet_id,g.notice_sheet_name,g.daily_sheet_id,g.daily_sheet_name,g.raw_sheet_id,g.raw_sheet_name,
-      g.detail_sheet_id,g.detail_sheet_name ${unadopted}`).bind(...args).first<Candidate>();
+      g.detail_sheet_id,g.detail_sheet_name ${authority}`).bind(...authorityPins).first<Candidate>();
     if (!row || (roundId!==undefined&&row.round_id!==roundId) || !stable()) return unverified;
 
-    const pinned = `${unadopted} AND b.round_id=? AND b.claim_token=? AND b.origin_notice_stamp=?
+    const pinned = `${authority} AND b.round_id=? AND b.claim_token=? AND b.origin_notice_stamp=?
       AND b.origin_notice_identity=? AND b.notice_style_digest=?`;
-    const pins = [...args,row.round_id,row.claim_token,row.origin_notice_stamp,row.origin_notice_identity,row.notice_style_digest];
+    const pins = [...authorityPins,row.round_id,row.claim_token,row.origin_notice_stamp,row.origin_notice_identity,row.notice_style_digest];
     const authorize = async () => stable() &&
       (await db.prepare(`SELECT 1 AS ok ${pinned}`).bind(...pins).first<{ok:number}>())?.ok === 1 && stable();
     if (!await authorize()) return unverified;
@@ -114,6 +123,8 @@ export async function adoptReleaseB(env: AdoptionEnv, job: SheetsSyncJob, roundI
       db.prepare(`INSERT INTO serial_pilot_release_b_adoptions(round_id,lease_token,pause_style_digest,pacing_admitted_ms,adopted_at)
         SELECT b.round_id,?,b.notice_style_digest,?,strftime('%Y-%m-%dT%H:%M:%fZ','now') ${pinned}`).bind(token,now,...pins),
       db.prepare(expectOne),
+      ...(approvalDigest ? [db.prepare('INSERT INTO issue348_b_adoption_approval_uses(round_id,grant_digest,lease_token) VALUES(?,?,?)')
+        .bind(row.round_id,approvalDigest,token)] : []),
     ];
     if (!stable()) return unverified;
     try {
@@ -138,8 +149,10 @@ export async function adoptReleaseB(env: AdoptionEnv, job: SheetsSyncJob, roundI
       WHERE a.round_id=? AND a.lease_token=? AND a.pause_style_digest=b.notice_style_digest
         AND b.posting_month=strftime('%Y-%m','now','+7 hours')
         AND l.lease_until>strftime('%Y-%m-%dT%H:%M:%fZ','now')
-        AND EXISTS(SELECT 1 FROM serial_pilot_release_b_adoption_integrity)`)
-      .bind(row.round_id,token).first<{round_id:string}>();
+        AND EXISTS(SELECT 1 FROM serial_pilot_release_b_adoption_integrity)
+        ${approvalDigest ? `AND EXISTS(SELECT 1 FROM issue348_b_adoption_approval_uses used
+          WHERE used.round_id=a.round_id AND used.lease_token=a.lease_token AND used.grant_digest=?)` : ''}`)
+      .bind(row.round_id,token,...(approvalDigest?[approvalDigest]:[])).first<{round_id:string}>();
     return stable() && saved ? {outcome:'ADOPTED',roundId:saved.round_id,leaseToken:token} as const : unverified;
   } catch {
     return unverified;

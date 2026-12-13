@@ -507,6 +507,13 @@ test('protected B reserve requires the round, exact proof, writer and external f
     assert.throws(()=>validateOriginInputs({...b,...invalid}),/ISSUE348_/);
   }
   assert.equal(validateOriginInputs({...b,ORIGIN_PHASE:'B_RESERVATION_READ',MALIPANG_ADMIN_TOKEN:''}).phase,'B_RESERVATION_READ');
+  const adoption={...b,ORIGIN_PHASE:'B_ADOPT',ORIGIN_CONFIRMATION:'OWNER APPROVES #348 B_ADOPT '+sha.slice(0,7)};
+  assert.equal(validateOriginInputs(adoption).phase,'B_ADOPT');
+  assert.throws(()=>validateOriginInputs({...adoption,ROUND_B_PROOF_SHA256:''}),/ISSUE348_B_PROOF_PIN_REQUIRED/);
+  assert.equal(validateOriginInputs({...b,ORIGIN_PHASE:'B_ADOPTION_READ',MALIPANG_ADMIN_TOKEN:''}).phase,'B_ADOPTION_READ');
+  const pair={...b,ORIGIN_PHASE:'B_RESERVE_ADOPT',ORIGIN_CONFIRMATION:'OWNER APPROVES #348 B_RESERVE_ADOPT '+sha.slice(0,7)};
+  assert.throws(()=>validateOriginInputs(pair),/ISSUE348_B_ADOPTION_PIN_REQUIRED/);
+  assert.equal(validateOriginInputs({...pair,ROUND_B_ADOPTION_APPROVAL_SHA256:roundResult}).phase,'B_RESERVE_ADOPT');
 });
 
 test('workflow guards main and serializes with the protected production operations',()=>{

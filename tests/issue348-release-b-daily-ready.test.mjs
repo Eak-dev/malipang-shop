@@ -7140,16 +7140,38 @@ for(const [workerd,parked,withRecurring] of [[false,false,false],[true,false,fal
   h.env.ISSUE348_ROUND_MIXED_CLOSE_ENABLED='true';
   h.env.ADMIN_TOKEN='synthetic-scoped-close-token-only-for-test';
   const fingerprint=(await h.read('SELECT fingerprint FROM serial_pilot_release_round_scopes WHERE round_id=?',round)).fingerprint;
-  const call=async action=>handleAdmin(new Request('https://example.invalid/admin/stable-sync/serial-round-recovery',{
+  const call=async (action,extra={})=>handleAdmin(new Request('https://example.invalid/admin/stable-sync/serial-round-recovery',{
     method:'POST',
     headers:{authorization:'Bearer '+h.env.ADMIN_TOKEN,'x-malipang-expected-worker-version':h.env.CF_VERSION_METADATA.id},
-    body:JSON.stringify({action,roundId:round,fingerprint})
+    body:JSON.stringify({action,roundId:round,fingerprint,...extra})
   }),h.env,{});
-  const both=await Promise.all([call('CLOSE_ROUND'),call('CLOSE_ROUND')]);
+  const prepared=await call('PREPARE_ROUND_CLOSE');
+  assert.equal(prepared.status,200);
+  const preview=await prepared.json();
+  assert.equal(preview.outcome,'READY');
+  assert.match(preview.resultDigest,/^[a-f0-9]{64}$/);
+  h.env.APP_ENV='production';
+  h.env.RUNTIME_MODE='production';
+  assert.equal((await call('CLOSE_ROUND')).status,409);
+  assert.equal((await call('RETIRE_SCOPED_ROUND')).status,409);
+  const closeGrantDigest='5'.repeat(64);
+  const exactClose={expectedResultDigest:preview.resultDigest,closeGrantDigest};
+  assert.equal((await call('CLOSE_ROUND',{expectedResultDigest:preview.resultDigest})).status,409);
+  assert.equal((await call('CLOSE_ROUND',exactClose)).status,409);
+  await h.db.prepare("INSERT INTO serial_pilot_release_round_close_grants VALUES(?,?,?,?,?,?,strftime('%Y-%m-%dT%H:%M:%fZ','now','+10 minutes'))")
+    .bind(closeGrantDigest,round,'book',fingerprint,preview.resultDigest,h.env.CF_VERSION_METADATA.id).run();
+  assert.equal((await call('CLOSE_ROUND',{...exactClose,expectedResultDigest:'0'.repeat(64)})).status,409);
+  h.env.ISSUE348_ROUND_MIXED_CLOSE_ENABLED='false';
+  assert.equal((await call('CLOSE_ROUND',exactClose)).status,409);
+  h.env.ISSUE348_ROUND_MIXED_CLOSE_ENABLED='true';
+  assert.equal((await h.read('SELECT count(*) AS total FROM serial_pilot_release_round_mixed_closes WHERE round_id=?',round)).total,0);
+  const both=await Promise.all([call('CLOSE_ROUND',exactClose),call('CLOSE_ROUND',exactClose)]);
   assert.deepEqual(both.map(r=>r.status),[200,200]);
   const [first,second]=await Promise.all(both.map(r=>r.json()));
   assert.deepEqual(first,second);
   assert.equal(first.outcome,'CLOSED');
+  assert.equal(first.resultDigest,preview.resultDigest);
+  assert.equal((await call('CLOSE_ROUND',{...exactClose,expectedResultDigest:'0'.repeat(64)})).status,409);
   const expected = [
     [jobId,parked?'PARKED':'VERIFIED',successorJobId],
     [successorJobId,'VERIFIED',null],

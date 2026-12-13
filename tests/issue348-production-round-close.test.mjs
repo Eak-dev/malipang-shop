@@ -189,3 +189,15 @@ for (const trigger of ['serial_pilot_release_receipt_seal', 'serial_pilot_releas
     assert.equal(sql.prepare('SELECT count(*) AS n FROM serial_pilot_release_round_closes').get().n, 1);
   });
 }
+
+test('production does not fall back to legacy close or retire without an approved mixed-close grant',async t=>{
+  const {h,sql,call}=fixture(t);
+  Object.assign(h.env,{APP_ENV:'production',RUNTIME_MODE:'production',ISSUE348_ROUND_MIXED_CLOSE_ENABLED:'true'});
+  assert.equal((await call('PREPARE_ROUND_CLOSE')).status,409);
+  assert.equal((await call('CLOSE_ROUND')).status,409);
+  assert.equal((await call('RETIRE_SCOPED_ROUND')).status,409);
+  assert.equal(sql.prepare('SELECT state FROM serial_pilot_rounds WHERE round_id=?').get(roundId).state,'OPEN');
+  assert.equal(sql.prepare('SELECT count(*) AS n FROM serial_pilot_release_round_closes').get().n,0);
+  assert.equal(sql.prepare('SELECT count(*) AS n FROM serial_pilot_release_round_mixed_closes').get().n,0);
+  assert.equal((await call('READ_ROUND_RESULT')).status,200);
+});

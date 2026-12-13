@@ -1,11 +1,11 @@
-name: "MaliPang #348 original DAILY settlement"
+name: "MaliPang #348 protected origin and round close"
 on:
   workflow_dispatch:
     inputs:
       phase:
-        description: INSPECT, PREPARE and READBACK are read-only. SETTLE can issue one grant and settle the existing DAILY.
+        description: Only SETTLE and ROUND_CLOSE may write. The other phases read evidence.
         type: choice
-        options: [INSPECT, PREPARE, SETTLE, READBACK]
+        options: [INSPECT, PREPARE, SETTLE, READBACK, ROUND_READ, ROUND_PREPARE_CLOSE, ROUND_CLOSE]
         required: true
       expected_sha:
         description: Exact reviewed canonical main SHA
@@ -16,23 +16,23 @@ on:
         type: string
         required: true
       production_change:
-        description: Open Production Change issue number covering #348 and this SHA. PREPARE and SETTLE.
+        description: Open Production Change issue number covering #348 and this SHA. Prepare or write phases.
         type: string
         required: false
       deploy_run_id:
-        description: Successful exact-SHA deploy run ID for the pinned Worker. PREPARE and SETTLE.
+        description: Successful exact-SHA deploy run ID for the pinned Worker. Prepare or write phases.
         type: string
         required: false
       backup_run_id:
-        description: Verified private backup and restore run ID for this SHA. PREPARE and SETTLE.
+        description: Verified private backup and restore run ID for this SHA. Prepare or write phases.
         type: string
         required: false
       confirmation:
-        description: "SETTLE only. Type OWNER APPROVES #348 SETTLE <sha7>."
+        description: "Write phases only. Type OWNER APPROVES #348 <phase> <sha7>."
         type: string
         required: false
       fingerprint:
-        description: SHA-256 of the approved existing A, for PREPARE, SETTLE or READBACK
+        description: SHA-256 fingerprint of the original A. Required for all phases except INSPECT.
         type: string
         required: false
       preimage_sha256:
@@ -45,6 +45,14 @@ on:
         required: false
       writer_sha256:
         description: SHA-256 of the Worker Google writer identity. PREPARE and SETTLE.
+        type: string
+        required: false
+      round_id_sha256:
+        description: SHA-256 of the exact round UUID. Required for round phases.
+        type: string
+        required: false
+      round_result_sha256:
+        description: SHA-256 from ROUND_PREPARE_CLOSE. Required for ROUND_CLOSE.
         type: string
         required: false
       external_writers_fenced:
@@ -88,7 +96,7 @@ jobs:
           npm ci --ignore-scripts
           npm run build:test
           node --test tests/prod-issue348-origin.test.mjs
-      - name: Process only the selected origin operation
+      - name: Process only the selected #348 operation
         env:
           EXPECTED_SHA: ${{ inputs.expected_sha }}
           EXPECTED_WORKER_VERSION_SHA256: ${{ inputs.expected_worker_version_sha256 }}
@@ -101,6 +109,8 @@ jobs:
           ORIGIN_PREIMAGE_SHA256: ${{ inputs.preimage_sha256 }}
           ORIGIN_FENCE_SHA256: ${{ inputs.fence_sha256 }}
           ORIGIN_WRITER_SHA256: ${{ inputs.writer_sha256 }}
+          ROUND_ID_SHA256: ${{ inputs.round_id_sha256 }}
+          ROUND_RESULT_SHA256: ${{ inputs.round_result_sha256 }}
           EXTERNAL_WRITERS_FENCED: ${{ inputs.external_writers_fenced }}
           OWNER_SUPERVISING: ${{ inputs.owner_supervising }}
           GITHUB_TOKEN: ${{ github.token }}

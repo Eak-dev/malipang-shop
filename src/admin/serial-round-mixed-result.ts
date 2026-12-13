@@ -58,15 +58,34 @@ export async function readMixedReleaseRound(db:D1Database,scope:Scope){
   return {outcome:'CLOSED',selected:row.selected_count,closedAt:row.closed_at,reason:'MEMBER_EVIDENCE_SEALED',resultDigest:row.result_digest,results} as const;
 }
 
-export async function closeMixedReleaseRound(db:D1Database,scope:Scope,stable:()=>boolean){
-  if(!await mixedSchemaInstalled(db)||!stable())return;
-  const expected=await db.prepare(`SELECT revision,member_evidence FROM serial_pilot_release_round_mixed_ready
+export async function readMixedCloseCandidate(db:D1Database,scope:Scope){
+  if(!await mixedSchemaInstalled(db))return null;
+  const candidate=await db.prepare(`SELECT revision,member_evidence FROM serial_pilot_release_round_mixed_ready
     WHERE round_id=? AND spreadsheet_id=? AND fingerprint=?`).bind(...scope).first<Evidence>();
-  if(!expected||!stable())return;
-  const sealed=await resultDigest(scope,expected);
+  return candidate?{...candidate,resultDigest:await resultDigest(scope,candidate)}:null;
+}
+
+export async function prepareMixedReleaseRoundClose(db:D1Database,scope:Scope){
+  return (await readMixedCloseCandidate(db,scope))?.resultDigest??null;
+}
+
+export async function closeMixedReleaseRound(db:D1Database,scope:Scope,stable:()=>boolean,expectedDigest?:string,
+  approval?:{digest:string;workerVersion:string}){
   if(!stable())return;
+  const expected=await readMixedCloseCandidate(db,scope);
+  if(!expected||!stable()||expectedDigest!==undefined&&expected.resultDigest!==expectedDigest)return;
+  const sealed=expected.resultDigest;
+  const approvalSql=approval?`AND EXISTS(SELECT 1 FROM serial_pilot_release_round_close_grants g
+      WHERE g.round_id=ready.round_id AND g.spreadsheet_id=ready.spreadsheet_id AND g.fingerprint=ready.fingerprint
+        AND g.grant_digest=? AND g.worker_version=? AND g.result_digest=?
+        AND g.expires_at>strftime('%Y-%m-%dT%H:%M:%fZ','now')
+        AND (SELECT count(*) FROM sqlite_schema WHERE type='trigger' AND tbl_name='serial_pilot_release_round_close_grants'
+          AND name IN ('serial_pilot_release_round_close_grant_insert','serial_pilot_release_round_close_grant_no_update',
+            'serial_pilot_release_round_close_grant_no_delete'))=3)`:'';
+  const pins=approval?[approval.digest,approval.workerVersion,sealed]:[];
   await db.prepare(`INSERT INTO serial_pilot_release_round_mixed_closes(round_id,source_revision,result_digest,member_evidence,closed_at)
-    SELECT round_id,revision,?,member_evidence,strftime('%Y-%m-%dT%H:%M:%fZ','now')
-    FROM serial_pilot_release_round_mixed_ready WHERE round_id=? AND spreadsheet_id=? AND fingerprint=?
-      AND revision=? AND member_evidence=?`).bind(sealed,...scope,expected.revision,expected.member_evidence).run();
+    SELECT ready.round_id,ready.revision,?,ready.member_evidence,strftime('%Y-%m-%dT%H:%M:%fZ','now')
+    FROM serial_pilot_release_round_mixed_ready ready WHERE ready.round_id=? AND ready.spreadsheet_id=? AND ready.fingerprint=?
+      AND ready.revision=? AND ready.member_evidence=? ${approvalSql}`)
+    .bind(sealed,...scope,expected.revision,expected.member_evidence,...pins).run();
 }

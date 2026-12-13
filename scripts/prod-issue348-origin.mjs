@@ -3,6 +3,7 @@ import {readFileSync,readdirSync} from 'node:fs';
 import {pathToFileURL} from 'node:url';
 import evidence from '../dist/admin/exact-daily-proof-evidence.js';
 import settlement from '../dist/admin/exact-daily-settlement.js';
+import mixedRound from '../dist/admin/serial-round-mixed-result.js';
 import {readProductionJobEvidence,requireVerifiedBackup} from './prod-monthly-report.mjs';
 import {HISTORICAL_BACKUP_MAX_AGE_MS,historicalBackupFresh} from './prod-historical-daily-probe.mjs';
 
@@ -14,6 +15,9 @@ const number=/^[1-9][0-9]{0,19}$/;
 const {DAILY_FAILED_INCIDENT_EVIDENCE_SQL,readFailedDailyIncidentEvidence}=evidence;
 const fail=code=>{throw new Error('ISSUE348_'+code);};
 const hash=value=>createHash('sha256').update(value).digest('hex');
+const originPhases=['PREPARE','SETTLE'];
+const roundPhases=['ROUND_READ','ROUND_PREPARE_CLOSE','ROUND_CLOSE'];
+const protectedPhases=[...originPhases,'ROUND_PREPARE_CLOSE','ROUND_CLOSE'];
 
 export function originApprovalDigest(env,databaseId,workbookSha256){
   return hash(JSON.stringify(['malipang-348-origin-approval-v1',env.EXPECTED_SHA,env.EXPECTED_WORKER_VERSION_SHA256,
@@ -23,16 +27,20 @@ export function originApprovalDigest(env,databaseId,workbookSha256){
 
 export function validateOriginInputs(env){
   const {ORIGIN_PHASE:phase,EXPECTED_SHA:sha}=env;
-  if(!['INSPECT','PREPARE','SETTLE','READBACK'].includes(phase)||!/^[a-f0-9]{40}$/.test(sha)||
+  if(!['INSPECT','READBACK',...originPhases,...roundPhases].includes(phase)||!/^[a-f0-9]{40}$/.test(sha)||
      sha!==env.GITHUB_SHA||env.GITHUB_REF!=='refs/heads/main'||env.GITHUB_REPOSITORY?.toLowerCase()!==repository||
      env.GITHUB_RUN_ATTEMPT!=='1'||!digest.test(env.EXPECTED_WORKER_VERSION_SHA256))fail('PIN_REQUIRED');
   if(phase!=='INSPECT'&&!digest.test(env.ORIGIN_FINGERPRINT))fail('FINGERPRINT_REQUIRED');
-  if(['PREPARE','SETTLE'].includes(phase)&&(!number.test(env.PRODUCTION_CHANGE)||!number.test(env.DEPLOY_RUN_ID)||!number.test(env.BACKUP_RUN_ID)||
-     phase==='SETTLE'&&env.ORIGIN_CONFIRMATION!=='OWNER APPROVES #348 SETTLE '+sha.slice(0,7)||
-     env.EXTERNAL_WRITERS_FENCED!=='true'||env.OWNER_SUPERVISING!=='true'||
+  if(roundPhases.includes(phase)&&!digest.test(env.ROUND_ID_SHA256))fail('ROUND_PIN_REQUIRED');
+  if(protectedPhases.includes(phase)&&(!number.test(env.PRODUCTION_CHANGE)||!number.test(env.DEPLOY_RUN_ID)||
+     !number.test(env.BACKUP_RUN_ID)||env.OWNER_SUPERVISING!=='true'))fail('APPROVAL_REQUIRED');
+  if(['SETTLE','ROUND_CLOSE'].includes(phase)&&
+     env.ORIGIN_CONFIRMATION!=='OWNER APPROVES #348 '+phase+' '+sha.slice(0,7))fail('APPROVAL_REQUIRED');
+  if(phase==='ROUND_CLOSE'&&!digest.test(env.ROUND_RESULT_SHA256))fail('ROUND_PROOF_PIN_REQUIRED');
+  if(originPhases.includes(phase)&&(env.EXTERNAL_WRITERS_FENCED!=='true'||
      ![env.ORIGIN_PREIMAGE_SHA256,env.ORIGIN_FENCE_SHA256,env.ORIGIN_WRITER_SHA256].every(value=>digest.test(value))))fail('APPROVAL_REQUIRED');
   if(!/^[a-f0-9]{32}$/.test(env.CLOUDFLARE_ACCOUNT_ID)||!env.CLOUDFLARE_API_TOKEN||!env.GITHUB_TOKEN||
-     (['PREPARE','SETTLE'].includes(phase)&&!(env.MALIPANG_ADMIN_TOKEN?.length>=32)))fail('AUTH_UNAVAILABLE');
+     (protectedPhases.includes(phase)&&!(env.MALIPANG_ADMIN_TOKEN?.length>=32)))fail('AUTH_UNAVAILABLE');
   const url=URL.parse(env.MALIPANG_WORKER_URL||'');
   if(!url||url.protocol!=='https:'||url.username||url.password||url.pathname!=='/'||url.search||url.hash)fail('WORKER_URL_INVALID');
   return {phase,sha,base:url.origin};
@@ -80,11 +88,11 @@ export async function runOrigin(env,send=fetch){
        hash(id)!==env.EXPECTED_WORKER_VERSION_SHA256)fail('WORKER_DRIFT');
     return id;
   };
-  const verifyOriginProfile=async(version)=>{
+  const verifyProfile=async(version,extra={})=>{
     const data=await cf('/workers/scripts/'+config.name+'/versions/'+version);
     const bindings=data.result?.resources?.bindings;
     const expected={ISSUE348_ROUND_ORIGIN_ENABLED:'true',STABLE_RECOVERY_GATE_ENABLED:'false',
-      MONTHLY_REPORT_OPERATOR_ENABLED:'true',APP_ENV:'production',RUNTIME_MODE:'production'};
+      MONTHLY_REPORT_OPERATOR_ENABLED:'true',APP_ENV:'production',RUNTIME_MODE:'production',...extra};
     const db=Array.isArray(bindings)?bindings.filter(binding=>binding.name==='DB'):[];
     if(data.success!==true||data.result?.id!==version||!Array.isArray(bindings)||db?.length!==1||
        db[0].type!=='d1'||(db[0].database_id??db[0].id)!==database.database_id||
@@ -102,7 +110,7 @@ export async function runOrigin(env,send=fetch){
 
   await verifyMain();
   let backupCreatedAt;
-  if(['PREPARE','SETTLE'].includes(phase)){
+  if(protectedPhases.includes(phase)){
     const change=await gh('/issues/'+env.PRODUCTION_CHANGE);
     const approvedSha=new RegExp('^\\s*(?:[-*]\\s*)?(?:Commit SHA|Approved commit):\\s*'+sha+'\\s*$','im');
     if(change.state!=='open'||change.pull_request||change.user?.login?.toLowerCase()!=='eak-dev'||
@@ -125,6 +133,95 @@ export async function runOrigin(env,send=fetch){
   if(applied.length!==migrations.length||applied.some((name,index)=>name!==migrations[index]))fail('LEDGER_DRIFT');
 
   const fingerprint=env.ORIGIN_FINGERPRINT;
+  const DB={prepare:sql=>{
+    const rows=params=>d1(sql,params);
+    const statement=params=>({first:async()=>(await rows(params))[0]??null,
+      all:async()=>({success:true,results:await rows(params)})});
+    return {...statement([]),bind:(...params)=>statement(params)};
+  }};
+  const admin=async request=>{
+    const reply=await send(base+'/admin/stable-sync/serial-round-recovery',{
+      method:'POST',headers:{authorization:'Bearer '+env.MALIPANG_ADMIN_TOKEN,'content-type':'application/json',
+        'x-malipang-expected-worker-version':version},body:JSON.stringify(request),
+      redirect:'error',signal:AbortSignal.timeout(240000),
+    });
+    return {ok:reply.ok,body:await reply.json()};
+  };
+  const getScope=async()=>{
+    const scope=await admin({action:'READ_SCOPED_ORIGIN_SCOPE'});
+    if(!scope.ok||scope.body.ok!==true||scope.body.outcome!=='SCOPE_VERIFIED'||scope.body.servedVersion!==version)fail('SCOPE_DRIFT');
+    return scope.body;
+  };
+  const requireOwnerApproval=async approval=>{
+    const comments=await gh('/issues/'+env.PRODUCTION_CHANGE+'/comments?per_page=100');
+    if(!Array.isArray(comments)||!comments.some(comment=>comment.user?.login?.toLowerCase()==='eak-dev'&&
+       comment.author_association==='OWNER'&&comment.body?.split(/\r?\n/).some(line=>line.trim()===approval)))fail('ORIGIN_APPROVAL_UNVERIFIED');
+  };
+  const preflightWrite=async()=>{
+    await verifyMain();
+    await liveVersion();
+    if(!historicalBackupFresh(backupCreatedAt))fail('BACKUP_EXPIRED');
+  };
+
+  if(roundPhases.includes(phase)){
+    const matches=await d1(`SELECT s.round_id, s.spreadsheet_id, r.state FROM serial_pilot_release_round_scopes s
+      JOIN serial_pilot_rounds r ON r.round_id=s.round_id AND r.state IN ('OPEN','CLOSED')
+      WHERE s.fingerprint=? ORDER BY s.round_id LIMIT 101`,[fingerprint]);
+    if(matches.length>100)fail('ROUND_AMBIGUOUS');
+    const matched=matches.filter(row=>uuid.test(row.round_id)&&hash(row.round_id)===env.ROUND_ID_SHA256);
+    if(matched.length===0)return {status:'ROUND_NOT_OBSERVED'};
+    if(matched.length!==1||!matched[0].spreadsheet_id)fail('ROUND_UNVERIFIED');
+    const selected=matched[0],scope=[selected.round_id,selected.spreadsheet_id,fingerprint];
+    const sealed=await mixedRound.readMixedReleaseRound(DB,scope);
+    if(sealed){
+      if(phase==='ROUND_CLOSE'&&sealed.resultDigest!==env.ROUND_RESULT_SHA256)fail('ROUND_PROOF_DRIFT');
+      return {status:'ROUND_CLOSED',resultDigest:sealed.resultDigest};
+    }
+    if(phase==='ROUND_READ')return {status:'ROUND_RESULT_NOT_OBSERVED'};
+
+    await verifyProfile(version,{ISSUE348_ROUND_READ_ENABLED:'true',ISSUE348_ROUND_CLOSE_ENABLED:'true',
+      ISSUE348_ROUND_MIXED_CLOSE_ENABLED:'true'});
+    const workbook=hash(selected.spreadsheet_id);
+    if((await getScope()).workbookSha256!==workbook)fail('SCOPE_DRIFT');
+    const command={roundId:selected.round_id,fingerprint};
+    const preview=await admin({action:'PREPARE_ROUND_CLOSE',...command});
+    const resultDigest=preview.body.resultDigest;
+    if(!preview.ok||preview.body.ok!==true||preview.body.servedVersion!==version||
+       preview.body.outcome!=='READY'||!digest.test(resultDigest))fail('ROUND_NOT_READY');
+    const pending=await mixedRound.readMixedCloseCandidate(DB,scope);
+    if(!pending||pending.resultDigest!==resultDigest)fail('ROUND_PROOF_DRIFT');
+    const approvalSha256=hash(JSON.stringify(['malipang-348-round-close-approval-v1',sha,env.EXPECTED_WORKER_VERSION_SHA256,
+      env.PRODUCTION_CHANGE,env.DEPLOY_RUN_ID,env.BACKUP_RUN_ID,database.database_id,workbook,fingerprint,
+      env.ROUND_ID_SHA256,resultDigest]));
+    if(phase==='ROUND_PREPARE_CLOSE')return {status:'ROUND_READY',resultDigest,approvalSha256};
+    if(resultDigest!==env.ROUND_RESULT_SHA256)fail('ROUND_PROOF_DRIFT');
+    await requireOwnerApproval('Approved #348 round close SHA-256: '+approvalSha256);
+    await preflightWrite();
+    const grants=await d1('SELECT grant_digest FROM serial_pilot_release_round_close_grants WHERE round_id=?',[selected.round_id]);
+    if(grants.length!==0)fail('ROUND_READBACK_REQUIRED');
+    if(!historicalBackupFresh(backupCreatedAt))fail('BACKUP_EXPIRED');
+    const backupExpiresAt=new Date(backupCreatedAt+HISTORICAL_BACKUP_MAX_AGE_MS).toISOString();
+    try{
+      const issued=await d1(`INSERT INTO serial_pilot_release_round_close_grants
+        (grant_digest,round_id,spreadsheet_id,fingerprint,result_digest,worker_version,expires_at)
+        SELECT ?,m.round_id,m.spreadsheet_id,m.fingerprint,?,?,strftime('%Y-%m-%dT%H:%M:%fZ','now','+10 minutes')
+        FROM serial_pilot_release_round_mixed_ready m WHERE m.round_id=? AND m.spreadsheet_id=? AND m.fingerprint=?
+          AND m.revision=CAST(? AS INTEGER) AND m.member_evidence=?
+          AND strftime('%Y-%m-%dT%H:%M:%fZ','now')<=?
+          AND NOT EXISTS(SELECT 1 FROM serial_pilot_release_round_close_grants g WHERE g.round_id=m.round_id)
+        RETURNING grant_digest`,[approvalSha256,resultDigest,version,...scope,pending.revision,pending.member_evidence,backupExpiresAt]);
+      if(issued.length!==1||issued[0].grant_digest!==approvalSha256)fail('ROUND_READBACK_REQUIRED');
+      await preflightWrite();
+      const reply=await admin({action:'CLOSE_ROUND',...command,expectedResultDigest:resultDigest,closeGrantDigest:approvalSha256});
+      const stored=await mixedRound.readMixedReleaseRound(DB,scope);
+      if(!reply.ok||reply.body.ok!==true||reply.body.outcome!=='CLOSED'||reply.body.servedVersion!==version||
+         reply.body.resultDigest!==resultDigest||stored?.resultDigest!==resultDigest)fail('ROUND_READBACK_REQUIRED');
+      return {status:'ROUND_CLOSED',resultDigest};
+    }catch{
+      fail('ROUND_READBACK_REQUIRED');
+    }
+  }
+
   if(phase==='READBACK'){
     // The original grant and receipt belong to canonical D1 even if the
     // Worker has since changed version, profile, database or active workbook.
@@ -150,20 +247,11 @@ export async function runOrigin(env,send=fetch){
   if(cutovers.length!==1||!cutovers[0].spreadsheet_id)fail('CUTOVER_UNVERIFIED');
   const cutover=cutovers[0],book=cutover.spreadsheet_id;
   const findGrant=async()=>d1('SELECT grant_id, worker_version, preimage_digest FROM issue348_round_origin_grants WHERE spreadsheet_id=? AND fingerprint=? LIMIT 2',[book,fingerprint]);
-  const dispatch=async(action,grantId,extra={})=>{
-    const reply=await send(base+'/admin/stable-sync/serial-round-recovery',{
-      method:'POST',headers:{authorization:'Bearer '+env.MALIPANG_ADMIN_TOKEN,'content-type':'application/json',
-        'x-malipang-expected-worker-version':version},body:JSON.stringify(grantId?{action,grantId,fingerprint,...extra}:{action}),
-      redirect:'error',signal:AbortSignal.timeout(240000),
-    });
-    return {ok:reply.ok,body:await reply.json()};
-  };
   const isExactReceipt=(reply,grant)=>reply.ok&&reply.body.ok===true&&reply.body.outcome==='SETTLED'&&
     reply.body.servedVersion===version&&reply.body.receipt?.grantId===grant.grant_id&&
     reply.body.receipt.fingerprint===fingerprint&&reply.body.receipt.workerVersion===grant.worker_version&&
     reply.body.receipt.preimageDigest===grant.preimage_digest;
 
-  const DB={prepare:sql=>({bind:(...params)=>({all:async()=>({success:true,results:await d1(sql,params)})})})};
   const original=await readFailedDailyIncidentEvidence({DB,GOOGLE_SPREADSHEET_ID:book},phase==='INSPECT'?undefined:fingerprint);
   const matching=original&&original.source_version===1&&original.sheet_id===cutover.continuous_sheet_id&&
     original.sheet_name===cutover.continuous_sheet_name;
@@ -185,31 +273,22 @@ export async function runOrigin(env,send=fetch){
   }
   if(!matching||historical||original.projection_state!=='IN_FLIGHT')fail('ORIGIN_UNVERIFIED');
   if((await findGrant()).length)fail('READBACK_REQUIRED');
-  await verifyOriginProfile(version);
-  const scope=await dispatch('READ_SCOPED_ORIGIN_SCOPE');
+  await verifyProfile(version);
+  const scope=await getScope();
   const workbook=hash(book);
-  if(!scope.ok||scope.body.ok!==true||scope.body.outcome!=='SCOPE_VERIFIED'||scope.body.servedVersion!==version||
-     scope.body.workbookSha256!==workbook||scope.body.writerSha256!==env.ORIGIN_WRITER_SHA256)fail('SCOPE_DRIFT');
+  if(scope.workbookSha256!==workbook||scope.writerSha256!==env.ORIGIN_WRITER_SHA256)fail('SCOPE_DRIFT');
   const approvalSha256=originApprovalDigest(env,database.database_id,workbook);
   if(phase==='PREPARE')return {status:'APPROVAL_READY',approvalSha256};
-  const approval='Approved #348 A operation SHA-256: '+approvalSha256;
-  const comments=await gh('/issues/'+env.PRODUCTION_CHANGE+'/comments?per_page=100');
-  if(!Array.isArray(comments)||!comments.some(comment=>comment.user?.login?.toLowerCase()==='eak-dev'&&
-     comment.author_association==='OWNER'&&comment.body?.split(/\r?\n/).some(line=>line.trim()===approval)))fail('ORIGIN_APPROVAL_UNVERIFIED');
-
-  await verifyMain();
-  await liveVersion();
-  if(!historicalBackupFresh(backupCreatedAt))fail('BACKUP_EXPIRED');
+  await requireOwnerApproval('Approved #348 A operation SHA-256: '+approvalSha256);
+  await preflightWrite();
   const grantId=randomUUID(),preimage=env.ORIGIN_PREIMAGE_SHA256,fence=env.ORIGIN_FENCE_SHA256;
   try{
     const issued=await d1(insertGrant,[grantId,version,env.ORIGIN_WRITER_SHA256,fence,fingerprint,preimage,
       book,original.job_id,original.claim_token,original.failed_id,original.source_revision,original.source_digest,
       cutover.legacy_sheet_id,fingerprint]);
     if(issued.length!==1||issued[0].grant_id!==grantId)fail('GRANT_UNVERIFIED');
-    await verifyMain();
-    await liveVersion();
-    if(!historicalBackupFresh(backupCreatedAt))fail('BACKUP_EXPIRED');
-    const reply=await dispatch('SETTLE_SCOPED_ORIGIN',grantId,{
+    await preflightWrite();
+    const reply=await admin({action:'SETTLE_SCOPED_ORIGIN',grantId,fingerprint,
       jobId:original.job_id,preimageDigest:preimage,externalFenceDigest:fence,externalWritersFenced:true,ownerSupervising:true,
     });
     if(!isExactReceipt(reply,{grant_id:grantId,worker_version:version,preimage_digest:preimage})||
@@ -229,6 +308,7 @@ if(process.argv[1]&&pathToFileURL(process.argv[1]).href===import.meta.url){
     if(result.approvalSha256)console.log('Approval SHA-256: '+result.approvalSha256);
     if(result.fingerprintSha256)console.log('Original A fingerprint: '+result.fingerprintSha256);
     if(result.preimageSha256)console.log('Verified original DAILY preimage SHA-256: '+result.preimageSha256);
+    if(result.resultDigest)console.log('Round result SHA-256: '+result.resultDigest);
   }catch(error){
     const code=/^(?:ISSUE348|MONTHLY)_[A-Z0-9_]+$/.test(error?.message||'')?error.message:'ISSUE348_UNVERIFIED';
     console.error(code);

@@ -40,13 +40,22 @@ const env={
   CLOUDFLARE_API_TOKEN:'synthetic-cloudflare',MALIPANG_WORKER_URL:'https://worker.invalid',
   MALIPANG_ADMIN_TOKEN:'synthetic-admin-token-'.repeat(2),
 };
+const roundId='11111111-2222-4333-8444-999999999999';
+const hash=value=>createHash('sha256').update(value).digest('hex');
+const roundRef=hash(roundId);
+const roundEvidence=JSON.stringify([[0,jobId,'VERIFIED','FULL_READBACK','e'.repeat(64),null]]);
+const roundResult=hash(JSON.stringify(['MP348_RELEASE_ROUND_CLOSE_V2',roundId,book,fingerprint,3,roundEvidence]));
+const roundEnv={...env,ORIGIN_PHASE:'ROUND_CLOSE',ROUND_ID_SHA256:roundRef,ROUND_RESULT_SHA256:roundResult,
+  ORIGIN_CONFIRMATION:'OWNER APPROVES #348 ROUND_CLOSE '+sha.slice(0,7)};
+const roundApproval=hash(JSON.stringify(['malipang-348-round-close-approval-v1',sha,workerHash,env.PRODUCTION_CHANGE,
+  env.DEPLOY_RUN_ID,env.BACKUP_RUN_ID,databaseId,workbookSha256,fingerprint,roundRef,roundResult]));
 const localMigrations=readdirSync(new URL('../migrations/',import.meta.url)).filter(name=>/^\d{4}_.+\.sql$/.test(name)).sort();
 const backupLog=['export','backup_upload','backup_checksum','restore','integrity_before','foreign_keys_before',
   'preexisting_rows_unchanged','integrity_after','foreign_keys_after','smoke_all'].map(step=>'- '+step+': PASS').join('\n');
 
 function world(mode='ok'){
   const writes=[],workerActions=[],calls=[],issuedQueries=[];
-  let settled=['readback','readback-other-book'].includes(mode),grant=null;
+  let settled=['readback','readback-other-book'].includes(mode),grant=null,closed=mode==='round-closed',closeGrant=null;
   if(['existing','readback','readback-other-book'].includes(mode))grant={grant_id:'11111111-2222-4333-8444-777777777777',worker_version:version,preimage_digest:preimage};
   const result=rows=>Response.json({success:true,result:[{success:true,results:rows}]});
   const fetch=async(url,options={})=>{
@@ -60,7 +69,8 @@ function world(mode='ok'){
       ...(mode==='pull-request-shape'?{pull_request:{}}:{})});
     if(link.pathname.endsWith('/issues/450/comments'))return Response.json([{
       user:{login:mode==='wrong-approver'?'outsider':'Eak-dev'},author_association:mode==='wrong-approver'?'MEMBER':'OWNER',
-      body:'Approved #348 A operation SHA-256: '+originApprovalDigest(mode==='approval-drift'?{...env,ORIGIN_FENCE_SHA256:'1'.repeat(64)}:env,databaseId,workbookSha256),
+      body:'Approved #348 A operation SHA-256: '+originApprovalDigest(mode==='approval-drift'?{...env,ORIGIN_FENCE_SHA256:'1'.repeat(64)}:env,databaseId,workbookSha256)+
+        '\nApproved #348 round close SHA-256: '+(mode==='round-approval-drift'?'0'.repeat(64):roundApproval),
     }]);
     if(link.pathname.endsWith('/runs/321'))return Response.json({path:'.github/workflows/prod-release-migrate-deploy.yml',
       event:'workflow_dispatch',status:'completed',conclusion:'success',head_sha:mode==='wrong-deployment-sha'?'8'.repeat(40):sha});
@@ -81,6 +91,8 @@ function world(mode='ok'){
       {name:'DB',type:'d1',database_id:mode==='db-mismatch'?'11111111-2222-4333-8444-000000000000':databaseId},
       ...Object.entries({ISSUE348_ROUND_ORIGIN_ENABLED:mode==='flags-off'?'false':'true',STABLE_RECOVERY_GATE_ENABLED:'false',
         MONTHLY_REPORT_OPERATOR_ENABLED:'true',APP_ENV:'production',RUNTIME_MODE:'production',
+        ISSUE348_ROUND_READ_ENABLED:'true',ISSUE348_ROUND_CLOSE_ENABLED:'true',
+        ISSUE348_ROUND_MIXED_CLOSE_ENABLED:mode==='round-mixed-off'?'false':'true',
       }).map(([name,text])=>({name,text,type:'plain_text'})),
     ]}}});
     if(link.pathname.endsWith('/query')){
@@ -89,6 +101,26 @@ function world(mode='ok'){
       if(sql.includes('FROM d1_migrations'))return result((mode==='ledger-drift'?localMigrations.slice(0,-1):localMigrations).map(name=>({name})));
       if(sql.startsWith('SELECT spreadsheet_id, legacy_sheet_id'))return result([{spreadsheet_id:mode==='readback-other-book'?'other-book':book,legacy_sheet_id:1,
         continuous_sheet_id:2,continuous_sheet_name:'synthetic-daily'}]);
+      if(sql.startsWith('SELECT s.round_id, s.spreadsheet_id'))return result([{round_id:roundId,spreadsheet_id:book}]);
+      if(sql.startsWith('SELECT revision,member_evidence FROM serial_pilot_release_round_mixed_ready')){
+        assert.deepEqual(params,[roundId,book,fingerprint]);
+        return result([{revision:3,member_evidence:mode==='round-preview-drift'?roundEvidence+' ':roundEvidence}]);
+      }
+      if(sql.startsWith('SELECT grant_digest FROM serial_pilot_release_round_close_grants'))return result(closeGrant?[{grant_digest:closeGrant}]:[]);
+      if(sql.startsWith('INSERT INTO serial_pilot_release_round_close_grants')){
+        if(mode==='round-before-grant-drift'&&sql.includes('m.revision=CAST(? AS INTEGER) AND m.member_evidence=?'))return result([]);
+        if(sql.includes('m.member_evidence=?')){
+          assert.deepEqual(params.slice(0,-1),[roundApproval,roundResult,version,roundId,book,fingerprint,'3',roundEvidence]);
+          assert.ok(Number.isFinite(Date.parse(params.at(-1))));
+        }
+        writes.push('round-grant');
+        closeGrant=roundApproval;
+        if(mode==='round-grant-ack-lost')throw Error(book);
+        return result([{grant_digest:closeGrant}]);
+      }
+      if(sql.includes("name='serial_pilot_release_round_mixed_integrity'"))return result([{ok:1}]);
+      if(sql.startsWith('SELECT m.source_revision AS revision'))return result(closed?[{revision:3,
+        member_evidence:roundEvidence,result_digest:roundResult,closed_at:'2026-12-13T00:00:00.000Z',selected_count:1}]:[]);
       if(sql.startsWith('SELECT grant_id, worker_version')){
         if(mode==='readback-other-book')assert.deepEqual(params,[fingerprint]);
         return result(grant?[grant]:[]);
@@ -129,6 +161,19 @@ function world(mode='ok'){
         return Response.json({ok:true,outcome:'SCOPE_VERIFIED',servedVersion:version,
           workbookSha256:mode==='scope-book-drift'?'8'.repeat(64):workbookSha256,
           writerSha256:mode==='scope-writer-drift'?'8'.repeat(64):writer});
+      }
+      if(body.action==='PREPARE_ROUND_CLOSE'){
+        assert.deepEqual(body,{action:'PREPARE_ROUND_CLOSE',roundId,fingerprint});
+        return mode==='round-held'?Response.json({ok:false,outcome:'UNVERIFIED',servedVersion:version},{status:409}):
+          Response.json({ok:true,outcome:closed?'CLOSED':'READY',servedVersion:version,resultDigest:roundResult});
+      }
+      if(body.action==='CLOSE_ROUND'){
+        assert.equal(closeGrant,roundApproval);
+        assert.deepEqual(body,{action:'CLOSE_ROUND',roundId,fingerprint,expectedResultDigest:roundResult,closeGrantDigest:roundApproval});
+        writes.push('round-close');
+        closed=true;
+        if(mode==='round-ack-lost')throw Error(book);
+        return Response.json({ok:true,outcome:'CLOSED',servedVersion:version,resultDigest:roundResult});
       }
       assert.equal(body.grantId,grant.grant_id);
       assert.equal(body.fingerprint,fingerprint);
@@ -257,11 +302,76 @@ test('the parameterized grant statement runs on the migration schema and ignores
   assert.equal(d1.sqlite.prepare('SELECT count(*) AS n FROM issue348_round_origin_grants').get().n,0);
 });
 
+test('round prepare reads only and protected close seals the exact approved snapshot once',async()=>{
+  const w=world();
+  assert.deepEqual(await runOrigin({...roundEnv,ORIGIN_PHASE:'ROUND_PREPARE_CLOSE'},w.fetch),{
+    status:'ROUND_READY',resultDigest:roundResult,approvalSha256:roundApproval,
+  });
+  assert.deepEqual(w.writes,[]);
+  assert.deepEqual(await runOrigin(roundEnv,w.fetch),{status:'ROUND_CLOSED',resultDigest:roundResult});
+  assert.deepEqual(w.writes,['round-grant','round-close']);
+  assert.deepEqual(await runOrigin(roundEnv,w.fetch),{status:'ROUND_CLOSED',resultDigest:roundResult});
+  assert.deepEqual(w.writes,['round-grant','round-close']);
+});
+
+test('round close refuses missing mixed proof, disabled mixed close and changed approval',async()=>{
+  for(const mode of ['round-held','round-mixed-off','round-approval-drift']){
+    const w=world(mode);
+    await assert.rejects(runOrigin(roundEnv,w.fetch),/^Error: ISSUE348_/);
+    assert.deepEqual(w.writes,[]);
+  }
+  const w=world();
+  await assert.rejects(runOrigin({...roundEnv,ROUND_RESULT_SHA256:'0'.repeat(64)},w.fetch),/ISSUE348_ROUND_PROOF_DRIFT/);
+  assert.deepEqual(w.writes,[]);
+});
+
+test('the round grant requires the exact D1 snapshot approved through the Worker',async()=>{
+  for(const mode of ['round-preview-drift','round-before-grant-drift']){
+    const w=world(mode);
+    await assert.rejects(runOrigin(roundEnv,w.fetch),/ISSUE348_ROUND_(PROOF_DRIFT|READBACK_REQUIRED)/);
+    assert.deepEqual(w.writes,[]);
+    assert.ok(!w.workerActions.includes('CLOSE_ROUND'));
+  }
+});
+
+test('an expired backup cannot reserve a round grant after the prior-grant lookup',async t=>{
+  const w=world(),originalTime=Date.now(),backupTime=originalTime-60*60*1000+500;
+  let now=originalTime;
+  t.mock.method(Date,'now',()=>now);
+  const fetch=async(url,options)=>{
+    const reply=await w.fetch(url,options),link=new URL(url);
+    if(link.pathname.endsWith('/runs/123'))return Response.json({...await reply.json(),created_at:new Date(backupTime).toISOString()});
+    if(link.pathname.endsWith('/query')&&JSON.parse(options.body).sql.startsWith('SELECT grant_digest FROM serial_pilot_release_round_close_grants'))now+=1000;
+    return reply;
+  };
+  await assert.rejects(runOrigin(roundEnv,fetch),/ISSUE348_(BACKUP_EXPIRED|ROUND_READBACK_REQUIRED)/);
+  assert.deepEqual(w.writes,[]);
+  assert.ok(!w.workerActions.includes('CLOSE_ROUND'));
+});
+
+test('uncertain round close reads the durable original from canonical D1 without dispatch',async()=>{
+  const w=world('round-ack-lost');
+  await assert.rejects(runOrigin(roundEnv,w.fetch),/ISSUE348_ROUND_READBACK_REQUIRED/);
+  const actions=[...w.workerActions];
+  const result=await runOrigin({...roundEnv,ORIGIN_PHASE:'ROUND_READ',MALIPANG_ADMIN_TOKEN:''},w.fetch);
+  assert.deepEqual(result,{status:'ROUND_CLOSED',resultDigest:roundResult});
+  assert.deepEqual(w.writes,['round-grant','round-close']);
+  assert.deepEqual(w.workerActions,actions);
+});
+
+test('an uncertain protected close grant never dispatches or issues a replacement grant',async()=>{
+  const w=world('round-grant-ack-lost');
+  await assert.rejects(runOrigin(roundEnv,w.fetch),/ISSUE348_ROUND_READBACK_REQUIRED/);
+  await assert.rejects(runOrigin(roundEnv,w.fetch),/ISSUE348_ROUND_READBACK_REQUIRED/);
+  assert.deepEqual(w.writes,['round-grant']);
+  assert.ok(!w.workerActions.includes('CLOSE_ROUND'));
+});
 test('workflow guards main and serializes with the protected production operations',()=>{
   const workflow=readFileSync(new URL('../.github/workflows/prod-issue348-origin.yml',import.meta.url),'utf8');
   assert.match(workflow,/environment: production/);
   assert.match(workflow,/group: malipang-release-control/);
   assert.match(workflow,/cancel-in-progress: false/);
+  assert.match(workflow,/options: .*ROUND_PREPARE_CLOSE, ROUND_CLOSE/);
   assert.match(workflow,/refs\/heads\/main/);
   assert.doesNotMatch(workflow,/pull_request_target|schedule:|continue-on-error:/);
 });

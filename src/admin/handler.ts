@@ -166,7 +166,7 @@ export async function handleAdmin(request:Request,env:Env,_ctx:ExecutionContext)
       if(env.ISSUE348_ROUND_READ_ENABLED==='true'||env.ISSUE348_ROUND_CLOSE_ENABLED==='true'||env.ISSUE348_ROUND_OPEN_ENABLED==='true'){
         if(body?.action==='OPEN_SCOPED_ROUND'||body?.action==='REOPEN_SCOPED_ROUND')
           return handleReleaseRoundOpen(env,body,served);
-        if(body?.action==='READ_ROUND_RESULT'||body?.action==='CLOSE_ROUND'||body?.action==='RETIRE_SCOPED_ROUND')
+        if(body?.action==='READ_ROUND_RESULT'||body?.action==='PREPARE_ROUND_CLOSE'||body?.action==='CLOSE_ROUND'||body?.action==='RETIRE_SCOPED_ROUND')
           return handleReleaseRoundResult(env,body,served);
       }
     }

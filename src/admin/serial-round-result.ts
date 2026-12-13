@@ -2,7 +2,7 @@ import type { Env } from '../types';
 import { readFailedDailyIncidentEvidence } from './exact-daily-proof-evidence';
 import { verifiedHeldDailyGuard } from './exact-daily-settlement';
 import { pilotUuid } from './serial-pilot-identity';
-import { closeMixedReleaseRound, hasScopedB, readMixedReleaseRound } from './serial-round-mixed-result';
+import { closeMixedReleaseRound, hasScopedB, prepareMixedReleaseRoundClose, readMixedReleaseRound } from './serial-round-mixed-result';
 import type { RoundResult } from './serial-round-store';
 
 interface ResultRow {
@@ -92,29 +92,46 @@ export async function handleReleaseRoundResult(
   const { DB: db, GOOGLE_SPREADSHEET_ID: workbook } = env;
   const retiring = body.action === 'RETIRE_SCOPED_ROUND';
   const closing = retiring || body.action === 'CLOSE_ROUND';
+  const preparing = body.action === 'PREPARE_ROUND_CLOSE';
   const allowed = () => (closing ? env.ISSUE348_ROUND_CLOSE_ENABLED : env.ISSUE348_ROUND_READ_ENABLED) === 'true';
   const reply = (status: number, details: object) => Response.json({ ...details, servedVersion },
     { status, headers: { 'cache-control': 'no-store' } });
   const unverified = () => reply(409, { ok: false, outcome: 'UNVERIFIED' });
   if (!allowed()) return reply(404, { ok: false });
-  const { roundId, fingerprint } = body;
-  if (Object.keys(body).length !== 3 || typeof roundId !== 'string' || !pilotUuid.test(roundId) ||
-    typeof fingerprint !== 'string' || !/^[0-9a-f]{64}$/.test(fingerprint)) return reply(400, { ok: false });
-  if (!workbook || !servedVersion) return unverified();
+  const { roundId, fingerprint, expectedResultDigest, closeGrantDigest } = body;
+  const pinned = Object.hasOwn(body, 'expectedResultDigest');
+  const granted = Object.hasOwn(body, 'closeGrantDigest');
+  if (Object.keys(body).length !== 3 + Number(pinned) + Number(granted) || typeof roundId !== 'string' || !pilotUuid.test(roundId) ||
+    typeof fingerprint !== 'string' || !/^[a-f0-9]{64}$/.test(fingerprint) ||
+    pinned && (body.action !== 'CLOSE_ROUND' || typeof expectedResultDigest !== 'string' ||
+      !/^[a-f0-9]{64}$/.test(expectedResultDigest)) ||
+    granted && (!pinned || typeof closeGrantDigest !== 'string' || !/^[a-f0-9]{64}$/.test(closeGrantDigest)))
+    return reply(400, { ok: false });
+  const expected = pinned ? expectedResultDigest as string : undefined;
+  const production = env.APP_ENV === 'production' || env.RUNTIME_MODE === 'production';
+  if (!workbook || !servedVersion || production && closing && !granted) return unverified();
+  const approval = granted ? {digest:closeGrantDigest as string,workerVersion:servedVersion} : undefined;
   const scope: [string, string, string] = [roundId, workbook, fingerprint];
   const stable = () => allowed() && env.DB === db && env.GOOGLE_SPREADSHEET_ID === workbook &&
     env.CF_VERSION_METADATA?.id === servedVersion;
   try {
     if (!retiring) {
       const retained=await readMixedReleaseRound(db,scope);
-      if(retained)return stable()?reply(200,{ok:true,...retained}):unverified();
-      const mixedEnabled=env.ISSUE348_ROUND_MIXED_CLOSE_ENABLED==='true';
-      if(closing&&mixedEnabled&&stable()&&await hasScopedB(db,scope)){
-        const stillAllowed=()=>stable()&&env.ISSUE348_ROUND_MIXED_CLOSE_ENABLED==='true';
-        await closeMixedReleaseRound(db,scope,stillAllowed).catch(()=>undefined);
-        const sealed=await readMixedReleaseRound(db,scope);
-        return sealed&&stillAllowed()?reply(200,{ok:true,...sealed}):unverified();
+      if(retained)return stable()&&(expected===undefined||retained.resultDigest===expected)?
+        reply(200,{ok:true,...retained}):unverified();
+      const mixedAllowed=()=>stable()&&env.ISSUE348_ROUND_MIXED_CLOSE_ENABLED==='true';
+      if(preparing){
+        if(!mixedAllowed())return unverified();
+        const resultDigest=await prepareMixedReleaseRoundClose(db,scope);
+        return resultDigest&&mixedAllowed()?reply(200,{ok:true,outcome:'READY',resultDigest}):unverified();
       }
+      if(closing&&mixedAllowed()&&await hasScopedB(db,scope)){
+        await closeMixedReleaseRound(db,scope,mixedAllowed,expected,approval).catch(()=>undefined);
+        const sealed=await readMixedReleaseRound(db,scope);
+        return sealed&&mixedAllowed()&&(expected===undefined||sealed.resultDigest===expected)?
+          reply(200,{ok:true,...sealed}):unverified();
+      }
+      if(pinned)return unverified();
     }
     let observed = await readRound(db, scope);
     if (!observed || !stable()) return unverified();

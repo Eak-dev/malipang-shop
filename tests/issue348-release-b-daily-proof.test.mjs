@@ -6,6 +6,7 @@ import test from 'node:test';
 
 import { cutoverReadySql } from './helpers/cutover-ready.mjs';
 import { expenseSqlite } from './helpers/expense-sqlite.mjs';
+import { workerdFixture } from './helpers/issue348-release-b-fixture.mjs';
 
 test('release B DAILY proof persists in the release schema', t => {
   const h = expenseSqlite({draft:false});
@@ -125,7 +126,7 @@ const verifier = '75555555-5555-4555-8555-555555555555';
 const reader = 'reader@synthetic-book.iam.gserviceaccount.com';
 const verificationGrant = '1'.repeat(64);
 
-async function spentFixture(t, {spend=true, padding=true, badRequest=false, lateCarrierChange=false}={}) {
+async function spentFixture(t, {spend=true, padding=true, badRequest=false, lateCarrierChange=false, protectedSpend=false}={}) {
   const h = fixture(t);
   const oauth = require('../dist/sheets/google-auth.js');
   t.mock.method(oauth,'createGoogleOAuthLease',async env => new oauth.GoogleOAuthLease('synthetic-token',
@@ -143,7 +144,11 @@ async function spentFixture(t, {spend=true, padding=true, badRequest=false, late
     return await allowed() ? style : null;
   });
   const {adoptReleaseB}=require('../dist/sheets/release-b-adoption.js');
-  const adopted = await adoptReleaseB(h.env,job);
+  const adoptionApproval = protectedSpend?'9'.repeat(64):undefined;
+  if (adoptionApproval) h.sqlite.prepare(`INSERT INTO issue348_b_adoption_approvals
+    SELECT ?,round_id,owner_grant_digest,spreadsheet_id,job_id,worker_version,strftime('%Y-%m-%dT%H:%M:%fZ','now','+3 minutes')
+    FROM serial_pilot_release_b_reservations WHERE round_id=?`).run(adoptionApproval,round);
+  const adopted = await adoptReleaseB(h.env,job,round,adoptionApproval);
   assert.equal(adopted.outcome,'ADOPTED');
   const {readStableExpenseSource}=require('../dist/sheets/stable-expense-source.js');
   const expense = await readStableExpenseSource(h.env,job,adopted.leaseToken,claim);
@@ -186,11 +191,17 @@ async function spentFixture(t, {spend=true, padding=true, badRequest=false, late
   const prepared = '76666666-6666-4666-8666-666666666666';
   const dispatch = '76666666-6666-4666-8666-666666666667';
   const timestamp = "strftime('%Y-%m-%dT%H:%M:%fZ','now')";
+  const dailyApproval='8'.repeat(64);
+  if (protectedSpend) h.sqlite.prepare(`INSERT INTO issue348_b_daily_dispatch_approvals
+    VALUES(?,?,?,?,'book',?,?,strftime('%Y-%m-%dT%H:%M:%fZ','now','+3 minutes'))`)
+    .run(dailyApproval,round,adoptionApproval,adopted.leaseToken,jobId,worker);
   h.sqlite.prepare(`INSERT INTO serial_pilot_release_b_daily_preparations
     VALUES(?,?,?,?,?,?,?,?,?,?,?,?,${timestamp})`).run(round,prepared,adopted.leaseToken,expense.revision,expense.digest,marker,5,9,29,
     await dailySnapshotDigest(before,coords),await dailyPayloadDigest(payload),requestDigest);
   if (spend) h.sqlite.prepare(`INSERT INTO serial_pilot_release_b_daily_dispatches VALUES(?,?,?,?,?,${timestamp})`)
     .run(round,prepared,dispatch,adopted.leaseToken,requestDigest);
+  if (protectedSpend && spend) h.sqlite.prepare('INSERT INTO issue348_b_daily_dispatch_approval_uses VALUES(?,?,?,?)')
+    .run(round,dailyApproval,dispatch,requestDigest);
 
   const proof = require('../dist/sheets/release-b-daily-proof.js');
   const grant = async (grantDigest=verificationGrant,workerVersion=verifier,readerAddress=reader,intentDigest=requestDigest) =>
@@ -377,4 +388,66 @@ test('DAILY proof commit survives lost acknowledgment and rolls back on drift or
     assert.deepEqual({...proofState(h)},{state:completed?'VERIFIED':'IN_FLIGHT',proofs:Number(completed),preimages:Number(completed),spends:1});
     assert.deepEqual(heldState(h),old);
   });
+});
+
+
+test('Production DAILY observer requires the approved original spend before touching Sheets',async t=>{
+  const h=await spentFixture(t);
+  await h.grant();
+  h.env.APP_ENV='production';
+  const reads=h.sheets.mock.callCount();
+  assert.deepEqual(await h.proof.verifyReleaseBDailyProof(h.env,h.keys,verifier),{outcome:'UNVERIFIED'});
+  assert.equal(h.sheets.mock.callCount(),reads);
+  assert.equal(proofState(h).proofs,0);
+});
+
+test('protected DAILY proof keeps the original Workerd receipt through a lost Worker reply',async t=>{
+  const h=await spentFixture(t,{protectedSpend:true});
+  const db=await workerdFixture(t,h.sqlite);
+  const {runBDailyProof}=await import('../scripts/prod-issue348-b-daily-proof.mjs');
+  const {handleAdmin}=require('../dist/admin/handler.js');
+  const hashText=value=>createHash('sha256').update(value).digest('hex');
+  const auth='synthetic-private-token-'.repeat(3),scope={round_id:round,spreadsheet_id:'book'};
+  Object.assign(h.env,{DB:db,APP_ENV:'production',ADMIN_TOKEN:auth,ISSUE348_ROUND_TYPED_STAGES_ENABLED:'true'});
+  let expected,actions=0;
+  const ctx={sha:'a'.repeat(40),version:verifier,databaseId:'synthetic-d1',backupCreatedAt:Date.now(),
+    env:{ORIGIN_FINGERPRINT:fingerprint,ROUND_ID_SHA256:hashText(round),ROUND_B_DAILY_REQUEST_SHA256:h.keys.requestDigest,
+      ORIGIN_WRITER_SHA256:hashText(reader),ORIGIN_FENCE_SHA256:fence,EXPECTED_WORKER_VERSION_SHA256:hashText(verifier),
+      PRODUCTION_CHANGE:'123',DEPLOY_RUN_ID:'456',BACKUP_RUN_ID:'789'},
+    d1:async(sql,params=[])=>{
+      const result=await db.prepare(sql).bind(...params.map(String)).all();
+      assert.equal(result.success,true);
+      return result.results;
+    },
+    verifyProfile:async(version,flags)=>{
+      assert.equal(version,verifier);
+      assert.equal(flags.ISSUE348_ROUND_B_DAILY_PROOF_ENABLED,'true');
+    },
+    getScope:async()=>({workbookSha256:hashText('book'),writerSha256:hashText(reader),
+      bDailyReaderSha256:await h.proof.releaseBDailyReaderDigest(reader)}),
+    requireOwnerApproval:async(value)=>assert.equal(value,'Approved #348 B DAILY proof SHA-256: '+expected),
+    preflightWrite:async()=>{},
+    admin:async(body)=>{
+      actions++;
+      const reply=await handleAdmin(new Request('https://example.invalid/admin/stable-sync/serial-round-recovery',{
+        method:'POST',headers:{authorization:'Bearer '+auth,'x-malipang-expected-worker-version':verifier},
+        body:JSON.stringify(body),
+      }),h.env,{});
+      assert.equal((await reply.json()).outcome,'VERIFIED');
+      throw Error('synthetic response loss');
+    },
+  };
+  const ready=await runBDailyProof({...ctx,phase:'B_PREPARE_DAILY_PROOF'},scope);
+  assert.equal(ready.status,'B_DAILY_PROOF_READY');
+  assert.equal(actions,0);
+  expected=ready.approvalSha256;
+  await assert.rejects(runBDailyProof({...ctx,phase:'B_OBSERVE_DAILY_PROOF'},scope),/ISSUE348_B_DAILY_PROOF_READBACK_REQUIRED/);
+  const verified=await runBDailyProof({...ctx,phase:'B_DAILY_PROOF_READ'},scope);
+  assert.equal(verified.status,'B_DAILY_VERIFIED');
+  const reads=h.capture.mock.callCount();
+  assert.ok(reads>0);
+  assert.deepEqual(await runBDailyProof({...ctx,phase:'B_OBSERVE_DAILY_PROOF'},scope),verified);
+  assert.equal(h.capture.mock.callCount(),reads);
+  assert.equal(actions,1);
+  assert.equal((await ctx.d1('SELECT count(*) n FROM serial_pilot_release_b_daily_proofs'))[0].n,1);
 });

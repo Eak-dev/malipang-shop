@@ -23,13 +23,16 @@ const digest = /^[0-9a-f]{64}$/;
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const readerEmail = /^[a-z0-9-]+@[a-z0-9-]+\.iam\.gserviceaccount\.com$/;
 const integrity = 'EXISTS(SELECT 1 FROM serial_pilot_release_b_daily_proof_integrity)';
+export const protectedBDailySpend = `EXISTS(SELECT 1 FROM issue348_b_daily_dispatch_approval_uses spend
+  WHERE spend.round_id=b.round_id AND spend.dispatch_token=b.dispatch_token AND spend.request_digest=b.request_digest)
+  AND EXISTS(SELECT 1 FROM issue348_b_daily_dispatch_approval_integrity)`;
 const live = `FROM serial_pilot_release_b_daily_proof_candidates b
   WHERE b.spreadsheet_id=? AND b.round_id=? AND b.grant_digest=? AND b.request_digest=?
     AND b.verification_worker_version=? AND b.reader_digest=? AND b.notice_sheet_name=?
     AND b.daily_sheet_id=? AND b.daily_sheet_name=? AND b.raw_sheet_id=? AND b.raw_sheet_name=?
     AND b.detail_sheet_id=? AND b.detail_sheet_name=? AND ${integrity}`;
 const proofBinding = [
-  'ISSUE348_ROUND_B_DAILY_PROOF_ENABLED','SHEETS_SYNC_ENABLED','STABLE_PHASE1_ENABLED','STABLE_CANCELLATION_PREIMAGE_ENABLED',
+  'APP_ENV','RUNTIME_MODE','ISSUE348_ROUND_B_DAILY_PROOF_ENABLED','SHEETS_SYNC_ENABLED','STABLE_PHASE1_ENABLED','STABLE_CANCELLATION_PREIMAGE_ENABLED',
   'STABLE_SHEETS_PACING_ENABLED','STABLE_SHEETS_READ_BUDGET_PER_MINUTE','CONTINUOUS_DAILY_ENABLED',
   'GOOGLE_SERVICE_ACCOUNT_EMAIL','GOOGLE_PRIVATE_KEY_BASE64','EXTERNAL_API_TIMEOUT_MS',
   'SHEET_EXPENSE_DAILY','SHEET_EXPENSE_RAW','SHEET_PURCHASE_DETAILS','SHEET_PERSONAL_USE_RAW',
@@ -50,23 +53,26 @@ export function releaseBDailyReaderDigest(email:string): Promise<string> {
 function bindSelection(env:Env,input:Selection,servedVersion:string) {
   const {DB:db,GOOGLE_SPREADSHEET_ID:book} = env;
   const {roundId,grantDigest,requestDigest} = input;
+  const production = env.APP_ENV==='production'||env.RUNTIME_MODE==='production';
   if (!book || !uuid.test(roundId) || !uuid.test(servedVersion) || !digest.test(grantDigest) || !digest.test(requestDigest)) return null;
   const stable = () => env.DB===db && env.GOOGLE_SPREADSHEET_ID===book && env.CF_VERSION_METADATA?.id===servedVersion &&
-    input.roundId===roundId && input.grantDigest===grantDigest && input.requestDigest===requestDigest;
-  return {db,book,roundId,grantDigest,requestDigest,stable};
+    input.roundId===roundId && input.grantDigest===grantDigest && input.requestDigest===requestDigest &&
+    (env.APP_ENV==='production'||env.RUNTIME_MODE==='production')===production;
+  return {db,book,roundId,grantDigest,requestDigest,production,stable};
 }
 
-async function readReceipt(db:D1Database,book:string,roundId:string,grantDigest:string,requestDigest:string) {
+async function readReceipt(db:D1Database,book:string,roundId:string,grantDigest:string,requestDigest:string,production:boolean) {
   const row = await db.prepare(`SELECT p.proof_digest,g.worker_version FROM serial_pilot_release_b_daily_proofs p
     JOIN serial_pilot_release_b_daily_verification_grants g ON g.grant_digest=p.grant_digest AND g.round_id=p.round_id
       AND g.dispatch_token=p.dispatch_token
-    JOIN serial_pilot_release_b_daily_proof_intents i ON i.round_id=p.round_id AND i.dispatch_token=p.dispatch_token
-      AND i.request_digest=g.request_digest AND i.projection_state='VERIFIED' AND i.projection_updated_at=p.verified_at
-    JOIN stable_expense_projection_preimages image ON image.spreadsheet_id=i.spreadsheet_id AND image.entity_type='EXPENSE'
-      AND image.entity_id=i.expense_id AND image.projection='DAILY' AND image.sheet_id=i.daily_sheet_id
-      AND image.sheet_name=i.daily_sheet_name AND image.source_version=i.source_version AND image.source_digest=i.source_digest
-      AND image.preimage_width=i.before_columns AND image.preimage_digest=p.preimage_digest AND image.created_at=p.verified_at
-    WHERE i.spreadsheet_id=? AND i.round_id=? AND p.grant_digest=? AND i.request_digest=? AND ${integrity}`)
+    JOIN serial_pilot_release_b_daily_proof_intents b ON b.round_id=p.round_id AND b.dispatch_token=p.dispatch_token
+      AND b.request_digest=g.request_digest AND b.projection_state='VERIFIED' AND b.projection_updated_at=p.verified_at
+    JOIN stable_expense_projection_preimages image ON image.spreadsheet_id=b.spreadsheet_id AND image.entity_type='EXPENSE'
+      AND image.entity_id=b.expense_id AND image.projection='DAILY' AND image.sheet_id=b.daily_sheet_id
+      AND image.sheet_name=b.daily_sheet_name AND image.source_version=b.source_version AND image.source_digest=b.source_digest
+      AND image.preimage_width=b.before_columns AND image.preimage_digest=p.preimage_digest AND image.created_at=p.verified_at
+    WHERE b.spreadsheet_id=? AND b.round_id=? AND p.grant_digest=? AND b.request_digest=? AND ${integrity}
+      ${production?`AND ${protectedBDailySpend}`:''}`)
     .bind(book,roundId,grantDigest,requestDigest).first<ProofReceipt>();
   return row && uuid.test(row.worker_version) && digest.test(row.proof_digest)
     ? {outcome:'VERIFIED', proofDigest:row.proof_digest, verifiedByVersion:row.worker_version} as const : unverified;
@@ -77,7 +83,7 @@ export async function readReleaseBDailyProof(env:Env,input:Selection,servedVersi
   const scope = bindSelection(env,input,servedVersion);
   if (!scope?.stable() || env.ISSUE348_ROUND_READ_ENABLED!=='true') return unverified;
   try {
-    const answer = await readReceipt(scope.db,scope.book,scope.roundId,scope.grantDigest,scope.requestDigest);
+    const answer = await readReceipt(scope.db,scope.book,scope.roundId,scope.grantDigest,scope.requestDigest,scope.production);
     return scope.stable() && env.ISSUE348_ROUND_READ_ENABLED==='true' ? answer : unverified;
   } catch {
     return unverified;
@@ -90,13 +96,14 @@ export async function verifyReleaseBDailyProof(env:Env,input:Selection,servedVer
   const email = env.GOOGLE_SERVICE_ACCOUNT_EMAIL;
   if (!scope?.stable() || env.ISSUE348_ROUND_B_DAILY_PROOF_ENABLED!=='true' || env.SHEETS_SYNC_ENABLED!=='true' ||
     !stablePacingValid(env) || !email || !readerEmail.test(email) || !env.GOOGLE_PRIVATE_KEY_BASE64) return unverified;
-  const {db,book,roundId,grantDigest,requestDigest} = scope;
+  const {db,book,roundId,grantDigest,requestDigest,production} = scope;
+  const candidate = production?`${live} AND ${protectedBDailySpend}`:live;
   const profile = proofBinding.map(key => env[key]);
   const stable = () => scope.stable() && proofBinding.every((key,index) => env[key]===profile[index]);
   const observe = async () => {
     if (!stable()) return unverified;
     try {
-      const answer = await readReceipt(db,book,roundId,grantDigest,requestDigest);
+      const answer = await readReceipt(db,book,roundId,grantDigest,requestDigest,production);
       return stable() ? answer : unverified;
     } catch {
       return unverified;
@@ -115,9 +122,9 @@ export async function verifyReleaseBDailyProof(env:Env,input:Selection,servedVer
     const row = await db.prepare(`SELECT b.expense_id,b.trace_id,b.dispatch_token,b.source_revision,b.daily_sheet_id AS sheet_id,
       b.daily_sheet_name AS sheet_name,b.source_version,b.source_digest,b.claim_token AS operation_token,b.marker,b.target_row,
       b.before_rows,b.before_columns,b.before_digest,b.payload_digest,b.notice_sheet_id,b.origin_notice_stamp AS notice_stamp,
-      b.origin_notice_identity AS notice_identity,b.notice_style_digest,b.projection_state ${live}`).bind(...args).first<ProofTarget>();
+      b.origin_notice_identity AS notice_identity,b.notice_style_digest,b.projection_state ${candidate}`).bind(...args).first<ProofTarget>();
     if (!row || !stable()) return await observe();
-    const selected = `${live} AND b.dispatch_token=?`;
+    const selected = `${candidate} AND b.dispatch_token=?`;
     const pins = [...args,row.dispatch_token];
     const authorize = async () => stable() &&
       (await db.prepare(`SELECT 1 AS ok ${selected}`).bind(...pins).first<{ok:number}>())?.ok===1 && stable();

@@ -518,6 +518,11 @@ test('protected B reserve requires the round, exact proof, writer and external f
   assert.throws(()=>validateOriginInputs(daily),/ISSUE348_B_LEASE_PIN_REQUIRED/);
   assert.equal(validateOriginInputs({...daily,ROUND_B_LEASE_SHA256:roundResult}).phase,'B_DAILY_DISPATCH');
   assert.equal(validateOriginInputs({...b,ORIGIN_PHASE:'B_DAILY_READ',MALIPANG_ADMIN_TOKEN:''}).phase,'B_DAILY_READ');
+  const observation={...b,ORIGIN_PHASE:'B_OBSERVE_DAILY_PROOF',
+    ORIGIN_CONFIRMATION:'OWNER APPROVES #348 B_OBSERVE_DAILY_PROOF '+sha.slice(0,7)};
+  assert.throws(()=>validateOriginInputs(observation),/ISSUE348_B_DAILY_REQUEST_PIN_REQUIRED/);
+  assert.equal(validateOriginInputs({...observation,ROUND_B_DAILY_REQUEST_SHA256:roundResult}).phase,'B_OBSERVE_DAILY_PROOF');
+  assert.equal(validateOriginInputs({...b,ORIGIN_PHASE:'B_DAILY_PROOF_READ',MALIPANG_ADMIN_TOKEN:''}).phase,'B_DAILY_PROOF_READ');
 });
 
 test('workflow guards main and serializes with the protected production operations',()=>{

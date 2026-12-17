@@ -9,6 +9,7 @@ import roundStore from '../dist/admin/serial-round-store.js';
 import {bReservationPhases,runBReservation,runBReserveAndAdopt} from './prod-issue348-b-reservation.mjs';
 import {bAdoptionPhases,runBAdoption} from './prod-issue348-b-adoption.mjs';
 import {bDailyPhases,runBDaily} from './prod-issue348-b-daily.mjs';
+import {bDailyProofPhases,runBDailyProof} from './prod-issue348-b-daily-proof.mjs';
 import {readProductionJobEvidence,requireVerifiedBackup} from './prod-monthly-report.mjs';
 import {HISTORICAL_BACKUP_MAX_AGE_MS,historicalBackupFresh} from './prod-historical-daily-probe.mjs';
 
@@ -23,8 +24,8 @@ const hash=value=>createHash('sha256').update(value).digest('hex');
 const originPhases=['PREPARE','SETTLE'];
 const roundPhases=['ROUND_READ','ROUND_PREPARE_CLOSE','ROUND_CLOSE'];
 const openPhases=['ROUND_OPEN_READ','ROUND_PREPARE_OPEN','ROUND_OPEN'];
-const bPhases=[...bReservationPhases,...bAdoptionPhases,...bDailyPhases];
-const protectedB=['B_PREPARE_RESERVATION','B_RESERVE','B_RESERVE_ADOPT','B_PREPARE_ADOPTION','B_ADOPT','B_PREPARE_DAILY','B_DAILY_DISPATCH'];
+const bPhases=[...bReservationPhases,...bAdoptionPhases,...bDailyPhases,...bDailyProofPhases];
+const protectedB=['B_PREPARE_RESERVATION','B_RESERVE','B_RESERVE_ADOPT','B_PREPARE_ADOPTION','B_ADOPT','B_PREPARE_DAILY','B_DAILY_DISPATCH','B_PREPARE_DAILY_PROOF','B_OBSERVE_DAILY_PROOF'];
 const protectedPhases=[...originPhases,'ROUND_PREPARE_CLOSE','ROUND_CLOSE','ROUND_PREPARE_OPEN','ROUND_OPEN',...protectedB];
 
 function scopedRoundId(workbook,fingerprint,preimage){
@@ -47,7 +48,7 @@ export function validateOriginInputs(env){
   if([...roundPhases,...bPhases].includes(phase)&&!digest.test(env.ROUND_ID_SHA256))fail('ROUND_PIN_REQUIRED');
   if(protectedPhases.includes(phase)&&(!number.test(env.PRODUCTION_CHANGE)||!number.test(env.DEPLOY_RUN_ID)||
      !number.test(env.BACKUP_RUN_ID)||env.OWNER_SUPERVISING!=='true'))fail('APPROVAL_REQUIRED');
-  if(['SETTLE','ROUND_CLOSE','ROUND_OPEN','B_RESERVE','B_RESERVE_ADOPT','B_ADOPT','B_DAILY_DISPATCH'].includes(phase)&&
+  if(['SETTLE','ROUND_CLOSE','ROUND_OPEN','B_RESERVE','B_RESERVE_ADOPT','B_ADOPT','B_DAILY_DISPATCH','B_OBSERVE_DAILY_PROOF'].includes(phase)&&
      env.ORIGIN_CONFIRMATION!=='OWNER APPROVES #348 '+phase+' '+sha.slice(0,7))fail('APPROVAL_REQUIRED');
   if(phase==='ROUND_CLOSE'&&!digest.test(env.ROUND_RESULT_SHA256))fail('ROUND_PROOF_PIN_REQUIRED');
   if((openPhases.includes(phase)&&!digest.test(env.ORIGIN_PREIMAGE_SHA256))||
@@ -55,6 +56,8 @@ export function validateOriginInputs(env){
   if(['B_RESERVE','B_RESERVE_ADOPT','B_PREPARE_ADOPTION','B_ADOPT','B_PREPARE_DAILY','B_DAILY_DISPATCH'].includes(phase)&&!digest.test(env.ROUND_B_PROOF_SHA256))fail('B_PROOF_PIN_REQUIRED');
   if(phase==='B_RESERVE_ADOPT'&&!digest.test(env.ROUND_B_ADOPTION_APPROVAL_SHA256))fail('B_ADOPTION_PIN_REQUIRED');
   if(['B_PREPARE_DAILY','B_DAILY_DISPATCH'].includes(phase)&&!digest.test(env.ROUND_B_LEASE_SHA256))fail('B_LEASE_PIN_REQUIRED');
+  if(bDailyProofPhases.includes(phase)&&(phase!=='B_DAILY_PROOF_READ'||env.ROUND_B_DAILY_REQUEST_SHA256)&&
+    !digest.test(env.ROUND_B_DAILY_REQUEST_SHA256))fail('B_DAILY_REQUEST_PIN_REQUIRED');
   if(protectedB.includes(phase)&&(env.EXTERNAL_WRITERS_FENCED!=='true'||
     ![env.ORIGIN_FENCE_SHA256,env.ORIGIN_WRITER_SHA256].every(value=>digest.test(value))))fail('APPROVAL_REQUIRED');
   if(originPhases.includes(phase)&&(env.EXTERNAL_WRITERS_FENCED!=='true'||
@@ -195,7 +198,8 @@ export async function runOrigin(env,send=fetch){
     if(bPhases.includes(phase)){
       const run=phase==='B_RESERVE_ADOPT'?runBReserveAndAdopt
         : bReservationPhases.includes(phase)?runBReservation
-        : bAdoptionPhases.includes(phase)?runBAdoption:runBDaily;
+        : bAdoptionPhases.includes(phase)?runBAdoption
+        : bDailyPhases.includes(phase)?runBDaily:runBDailyProof;
       return run({phase,sha,version,databaseId:database.database_id,env,d1,admin,
         verifyProfile,getScope,requireOwnerApproval,preflightWrite,backupCreatedAt},selected);
     }
@@ -456,6 +460,7 @@ if(process.argv[1]&&pathToFileURL(process.argv[1]).href===import.meta.url){
     if(result.bProofSha256)console.log('B reservation proof SHA-256: '+result.bProofSha256);
     if(result.bLeaseSha256)console.log('B lease SHA-256: '+result.bLeaseSha256);
     if(result.bDailyRequestSha256)console.log('B DAILY request SHA-256: '+result.bDailyRequestSha256);
+    if(result.bDailyProofSha256)console.log('B DAILY verification proof SHA-256: '+result.bDailyProofSha256);
     if(result.selectedCount!==undefined)console.log('Selected members: '+result.selectedCount);
   }catch(error){
     const code=/^(?:ISSUE348|MONTHLY)_[A-Z0-9_]+$/.test(error?.message||'')?error.message:'ISSUE348_UNVERIFIED';

@@ -3,9 +3,9 @@ on:
   workflow_dispatch:
     inputs:
       phase:
-        description: Only SETTLE, ROUND_OPEN, ROUND_CLOSE, B_RESERVE B_ADOPT and B_RESERVE_ADOPT may write.
+        description: Only SETTLE, ROUND_OPEN, ROUND_CLOSE, B_RESERVE B_ADOPT and B_RESERVE_ADOPT and B_DAILY_DISPATCH may write.
         type: choice
-        options: [INSPECT, PREPARE, SETTLE, READBACK, ROUND_READ, ROUND_PREPARE_CLOSE, ROUND_CLOSE, ROUND_OPEN_READ, ROUND_PREPARE_OPEN, ROUND_OPEN, B_RESERVATION_READ, B_PREPARE_RESERVATION, B_RESERVE, B_RESERVE_ADOPT, B_ADOPTION_READ, B_PREPARE_ADOPTION, B_ADOPT]
+        options: [INSPECT, PREPARE, SETTLE, READBACK, ROUND_READ, ROUND_PREPARE_CLOSE, ROUND_CLOSE, ROUND_OPEN_READ, ROUND_PREPARE_OPEN, ROUND_OPEN, B_RESERVATION_READ, B_PREPARE_RESERVATION, B_RESERVE, B_RESERVE_ADOPT, B_ADOPTION_READ, B_PREPARE_ADOPTION, B_ADOPT, B_DAILY_READ, B_PREPARE_DAILY, B_DAILY_DISPATCH]
         required: true
       expected_sha:
         description: Exact reviewed canonical main SHA
@@ -60,11 +60,15 @@ on:
         type: string
         required: false
       b_proof_sha256:
-        description: SHA-256 from B_PREPARE_RESERVATION. Required for B_RESERVE, B_PREPARE_ADOPTION and B_ADOPT.
+        description: SHA-256 from B_PREPARE_RESERVATION. Required for protected B write phases after prepare.
         type: string
         required: false
       b_adoption_approval_sha256:
         description: Preapproved B adoption digest from B_PREPARE_RESERVATION. Required for B_RESERVE_ADOPT.
+        type: string
+        required: false
+      b_lease_sha256:
+        description: SHA-256 of the original B lease. Required for B_PREPARE_DAILY and B_DAILY_DISPATCH.
         type: string
         required: false
       external_writers_fenced:
@@ -126,6 +130,7 @@ jobs:
           ROUND_SELECTION_SHA256: ${{ inputs.round_selection_sha256 }}
           ROUND_B_PROOF_SHA256: ${{ inputs.b_proof_sha256 }}
           ROUND_B_ADOPTION_APPROVAL_SHA256: ${{ inputs.b_adoption_approval_sha256 }}
+          ROUND_B_LEASE_SHA256: ${{ inputs.b_lease_sha256 }}
           EXTERNAL_WRITERS_FENCED: ${{ inputs.external_writers_fenced }}
           OWNER_SUPERVISING: ${{ inputs.owner_supervising }}
           GITHUB_TOKEN: ${{ github.token }}

@@ -91,7 +91,7 @@ const stages:Record<string,Stage>={
     {RUN:(env,job,selection,_version,approvalDigest)=>adoptReleaseB(env,job,selection.roundId,approvalDigest),
       READ:(env,job,selection,version)=>readReleaseBAdoption(env,job,selection.roundId,version)}),
   B_DAILY_SEND:stage<{roundId:string;leaseToken:string}>(0,{roundId:'uuid',leaseToken:'uuid'},
-    {RUN:(env,job,selection)=>dispatchReleaseBDaily(env,job,{outcome:'ADOPTED',...selection})}),
+    {RUN:(env,job,selection,_version,approvalDigest)=>dispatchReleaseBDaily(env,job,{outcome:'ADOPTED',...selection},approvalDigest)}),
   B_DAILY_PROOF:stage<Parameters<typeof verifyReleaseBDailyProof>[1]>(0,
     {roundId:'uuid',grantDigest:'sha',requestDigest:'sha'},
     {OBSERVE:(env,_job,selection,version)=>verifyReleaseBDailyProof(env,selection,version),
@@ -312,8 +312,8 @@ export async function handleReleaseRoundStage(env:Env,body:Record<string,unknown
     isProduction()===production;
   if(!allowedStage())return reply(404,{ok:false});
   const {stage,mode,jobId,selection,approvalDigest}=body;
-  const approvedAdoption=stage==='B_ADOPT'&&mode==='RUN'&&typeof approvalDigest==='string'&&hash.test(approvalDigest);
-  if(Object.keys(body).length!==(approvedAdoption?6:5)||typeof stage!=='string'||!Object.hasOwn(stages,stage)||
+  const approvedContinuation=(stage==='B_ADOPT'||stage==='B_DAILY_SEND')&&mode==='RUN'&&typeof approvalDigest==='string'&&hash.test(approvalDigest);
+  if(Object.keys(body).length!==(approvedContinuation?6:5)||typeof stage!=='string'||!Object.hasOwn(stages,stage)||
     typeof mode!=='string'||!['RUN','DISPATCH','OBSERVE','READ'].includes(mode)||typeof jobId!=='string'||!isPilotJobId(jobId,false)||
     !object(selection))return reply(400,{ok:false});
   const definition=stages[stage]!,run=definition.actions[mode as Mode];
@@ -323,7 +323,7 @@ export async function handleReleaseRoundStage(env:Env,body:Record<string,unknown
     !fields.every(([name,rule])=>Object.hasOwn(selection,name)&&allowed[rule](selection[name]))||
     (targetJob!==undefined&&targetJob!==jobId))return reply(400,{ok:false});
   // Later Production write stages need protected continuation authority.
-  if(production&&mode!=='READ'&&stage!=='B_RESERVE_PREPARE'&&stage!=='B_RESERVE'&&!approvedAdoption)return unavailable();
+  if(production&&mode!=='READ'&&stage!=='B_RESERVE_PREPARE'&&stage!=='B_RESERVE'&&!approvedContinuation)return unavailable();
   if(!book||!version||!pilotUuid.test(version)||!stable())return unavailable();
   try{
     const budget=new InvocationBindingBudget({d1:50,queue:1});
@@ -338,7 +338,7 @@ export async function handleReleaseRoundStage(env:Env,body:Record<string,unknown
       .first<{entity_key:string;trace_id:string}>();
     if(!scoped?.entity_key||!scoped.trace_id||!stable())return unavailable();
     const job:SheetsSyncJob={kind:'SHEETS_SYNC',entityType:'EXPENSE',entityKey:scoped.entity_key,entityVersion:1,traceId:scoped.trace_id};
-    const result=await run(invoked,job,selection as never,version,approvedAdoption?approvalDigest:undefined);
+    const result=await run(invoked,job,selection as never,version,approvedContinuation?approvalDigest:undefined);
     return stable()?reply(200,result):unavailable();
   }catch{return unavailable();}
 }

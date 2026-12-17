@@ -5,7 +5,8 @@ import { continuousDailyTarget } from './continuous-daily-route';
 import { createGoogleOAuthLease } from './google-auth';
 import { scopedDailyPreimageReader, type ScopedDailyPreimageScope } from './scoped-daily-provider';
 import { captureReleaseBAdoptionProfile } from './release-b-adoption';
-import { prepareReleaseBDailyIntent, releaseBAdoptedDailyScope, releaseBDailyIntegrity, type ReleaseBDailyAdoption } from './release-b-daily-intent';
+import { prepareReleaseBDailyIntent, releaseBAdoptedDailyScope, releaseBDailyDispatchApprovalSql, releaseBDailyIntegrity,
+  validReleaseBDailyApproval, type ReleaseBDailyAdoption } from './release-b-daily-intent';
 import { bindReleaseBLeaseScope } from './release-b-queue';
 import { ReviewRequestBudget } from './review-request-budget';
 import { readHistoricalExpenseItemIds, readStableExpenseSource } from './stable-expense-source';
@@ -20,12 +21,12 @@ const preparing = `EXISTS(SELECT 1 FROM serial_pilot_release_b_daily_preparation
 /** Dormant RELEASE B adapter. Its only write path consumes the original
  * invocation's private permit immediately before the canonical client sends.
  * Every prepared outcome still requires separate positive reconciliation. */
-export async function dispatchReleaseBDaily(env: Env, job: SheetsSyncJob, adopted: ReleaseBDailyAdoption) {
+export async function dispatchReleaseBDaily(env: Env, job: SheetsSyncJob, adopted: ReleaseBDailyAdoption, approvalDigest?:string) {
   let preparedHere = false;
   let retained = async () => false;
   try {
     const profileUnchanged = captureReleaseBAdoptionProfile(env);
-    if (!profileUnchanged || adopted.outcome!=='ADOPTED') return unverified;
+    if (!profileUnchanged || adopted.outcome!=='ADOPTED' || !validReleaseBDailyApproval(env,approvalDigest)) return unverified;
     const {roundId,leaseToken} = adopted;
     const bound = await bindReleaseBLeaseScope(env,job);
     if (!bound) return unverified;
@@ -42,8 +43,9 @@ export async function dispatchReleaseBDaily(env: Env, job: SheetsSyncJob, adopte
         .bind(roundId,leaseToken,book,worker,writer,expense,trace).first<{ok:number}>())?.ok===1 && stable();
     if (!stable()) return unverified;
 
-    const pins = [...args,roundId,leaseToken];
-    const currentScope = `${releaseBAdoptedDailyScope} AND ${releaseBDailyIntegrity}`;
+    const pins = [...args,roundId,leaseToken,...(approvalDigest?[approvalDigest]:[])];
+    const currentScope = `${releaseBAdoptedDailyScope} AND ${releaseBDailyIntegrity}
+      ${approvalDigest?`AND ${releaseBDailyDispatchApprovalSql}`:''}`;
     const scope = await db.prepare(`SELECT b.claim_token,b.source_revision,b.posting_month,b.origin_notice_identity,
       b.origin_notice_stamp,b.notice_style_digest,b.notice_sheet_id,b.notice_sheet_name,b.daily_sheet_id,b.daily_sheet_name,
       b.raw_sheet_id,b.raw_sheet_name,b.detail_sheet_id,b.detail_sheet_name ${currentScope} AND NOT ${preparing}`)
@@ -79,7 +81,7 @@ export async function dispatchReleaseBDaily(env: Env, job: SheetsSyncJob, adopte
     const baseline = await capture(preparedHere);
     if (!budget.reserveMutation()) return unverified;
     try {
-      const intent = await prepareReleaseBDailyIntent(env,job,{outcome:'ADOPTED',roundId,leaseToken},baseline.grid);
+      const intent = await prepareReleaseBDailyIntent(env,job,{outcome:'ADOPTED',roundId,leaseToken},baseline.grid,approvalDigest);
       if (intent.outcome!=='PREPARED') return await retained() ? reconcile : unverified;
       preparedHere = true;
       const {requestBody} = intent;
@@ -90,7 +92,8 @@ export async function dispatchReleaseBDaily(env: Env, job: SheetsSyncJob, adopte
         if (JSON.stringify(final.legacy)!==JSON.stringify(baseline.legacy) ||
             JSON.stringify(final.tabs)!==JSON.stringify(baseline.tabs)) throw Error('RELEASE_B_DAILY_PROVIDER_DRIFT');
         oauth.tokenFor(env);
-        if (!stable() || !await intent.authorizeDispatch(requestBody,final.grid) || !stable()) throw Error('RELEASE_B_DAILY_SEND_NOT_AUTHORIZED');
+        if (!stable() || !await intent.authorizeDispatch(requestBody,final.grid) || !stable() || !intent.dispatchWindowOpen())
+          throw Error('RELEASE_B_DAILY_SEND_NOT_AUTHORIZED');
       },budget,oauth);
       return reconcile;
     } finally {

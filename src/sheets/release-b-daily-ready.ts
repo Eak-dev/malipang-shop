@@ -6,6 +6,7 @@ import { continuousDailyTarget } from './continuous-daily-route';
 import { proveDailyProviderPostimage } from './exact-daily-provider-proof';
 import { createGoogleOAuthLease } from './google-auth';
 import { captureReleaseBAdoptionProfile } from './release-b-adoption';
+import { protectedBDailySpend, protectedBDailySpendFor } from './release-b-daily-proof';
 import { ReviewRequestBudget } from './review-request-budget';
 import { stableExpensePreimageDigest } from './stable-expense-preimage';
 import { readReleaseBDailyReadySource } from './stable-expense-source';
@@ -18,7 +19,7 @@ type Mode = 'DISPATCH' | 'OBSERVE';
 type Authority = Parameters<typeof proveDailyProviderPostimage>[3] & {
   expense_id:string; trace_id:string; source_revision:number; daily_dispatch_token:string;
   daily_request_digest:string; daily_proof_grant_digest:string; daily_preimage_digest:string;
-  mode:Mode; ready_status:string; notice_sheet_id:number; origin_notice_stamp:string;
+  mode:Mode; ready_status:string; notice_sheet_id:number; origin_notice_stamp:string; grant_expires_at:string; posting_month:string;
   origin_notice_identity:string; notice_style_digest:string;
 };
 type Attempt = {
@@ -33,7 +34,7 @@ const digest = /^[a-f0-9]{64}$/;
 const uuid = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/;
 const integrity = 'EXISTS(SELECT 1 FROM serial_pilot_release_b_daily_ready_integrity)';
 const now = "strftime('%Y-%m-%dT%H:%M:%fZ','now')";
-const authority = `FROM serial_pilot_release_b_daily_ready_authority b
+const readyAuthority = `FROM serial_pilot_release_b_daily_ready_authority b
   WHERE b.round_id=? AND b.grant_digest=? AND b.proof_digest=? AND b.external_fence_digest=?
     AND b.spreadsheet_id=? AND b.ready_worker_version=? AND b.reader_digest=? AND b.notice_sheet_name=?
     AND b.daily_sheet_id=? AND b.daily_sheet_name=? AND b.raw_sheet_id=? AND b.raw_sheet_name=?
@@ -66,6 +67,8 @@ export async function settleReleaseBDailyReady(env: ReadyEnv, selection: Selecti
       env.STABLE_RECOVERY_GATE_ENABLED,env.STABLE_SHEETS_PACING_ENABLED,env.CONTINUOUS_DAILY_ENABLED,
       selection.roundId,selection.grantDigest,selection.proofDigest,selection.externalFenceDigest] as const;
     const initial = binding();
+    const production = env.APP_ENV==='production'||env.RUNTIME_MODE==='production';
+    const authority = production?`${readyAuthority} AND ${protectedBDailySpend}`:readyAuthority;
     const stable = () => env.CF_VERSION_METADATA?.id===servedVersion && env.SHEETS_SYNC_ENABLED==='true' &&
       profile() && binding().every((x,i) => x===initial[i]);
     const reader = await releaseBDailyReadyReaderDigest(email);
@@ -101,7 +104,8 @@ export async function settleReleaseBDailyReady(env: ReadyEnv, selection: Selecti
           AND g.external_fence_digest=? AND i.spreadsheet_id=? AND g.worker_version=? AND g.reader_digest=?
           AND r.next_stage='EXPENSE_RAW'
           AND (g.grant_digest=a.grant_digest OR (g.mode='OBSERVE' AND g.attempt_token=a.attempt_token))
-          AND ${integrity}`).bind(roundId,grantDigest,proofDigest,externalFenceDigest,book,servedVersion,reader)
+          AND ${integrity} ${production?`AND ${protectedBDailySpendFor('i')}`:''}`)
+        .bind(roundId,grantDigest,proofDigest,externalFenceDigest,book,servedVersion,reader)
         .first<{current_cursor:number}>();
       return receipt && stable() ? (receipt.current_cursor===1 ? ready : history) : undefined;
     };
@@ -112,7 +116,8 @@ export async function settleReleaseBDailyReady(env: ReadyEnv, selection: Selecti
     const pins = [roundId,grantDigest,proofDigest,externalFenceDigest,book,servedVersion,reader,env.SHEET_EXPENSE_DAILY,
       target.sheetId,target.sheet,Number(env.CONTINUOUS_RAW_SHEET_ID),env.CONTINUOUS_RAW_SHEET,
       Number(env.CONTINUOUS_DETAIL_SHEET_ID),env.CONTINUOUS_DETAIL_SHEET];
-    const scope = await db.prepare(`SELECT b.mode,b.ready_status,b.notice_sheet_id,b.origin_notice_stamp,
+    const scope = await db.prepare(`SELECT b.mode,b.ready_status,b.notice_sheet_id,b.origin_notice_stamp,b.posting_month,
+      (SELECT expires_at FROM serial_pilot_release_b_daily_ready_grants grant_row WHERE grant_row.grant_digest=b.grant_digest) AS grant_expires_at,
       b.origin_notice_identity,b.notice_style_digest,b.expense_id,b.trace_id,b.source_revision,
       b.daily_sheet_id AS sheet_id,b.daily_sheet_name AS sheet_name,b.source_version,b.source_digest,
       b.claim_token AS operation_token,b.marker,b.target_row,b.before_rows,b.before_columns,b.before_digest,b.payload_digest,
@@ -122,6 +127,12 @@ export async function settleReleaseBDailyReady(env: ReadyEnv, selection: Selecti
       (SELECT p.preimage_digest FROM serial_pilot_release_b_daily_proofs p WHERE p.round_id=b.round_id) AS daily_preimage_digest
       ${authority}`).bind(...pins).first<Authority>();
     if (!scope || !stable() || (action==='DISPATCH' && scope.mode!=='DISPATCH')) return reconcile;
+    const approvalExpiry = Date.parse(scope.grant_expires_at);
+    const dispatchWindowOpen = () => {
+      if (!production) return true;
+      const at = Date.now();
+      return at<approvalExpiry && new Date(at+7*60*60*1000).toISOString().slice(0,7)===scope.posting_month;
+    };
     const attemptSql = `EXISTS(SELECT 1 FROM serial_pilot_release_b_daily_ready_attempts a
       WHERE a.round_id=b.round_id AND a.attempt_token=?
         AND (a.grant_digest=b.grant_digest OR (b.mode='OBSERVE' AND b.observer_attempt_token=a.attempt_token)))`;
@@ -237,7 +248,7 @@ export async function settleReleaseBDailyReady(env: ReadyEnv, selection: Selecti
         }
         const current=await db.prepare(`SELECT 1 AS ok ${authority} AND b.mode='DISPATCH' AND b.ready_status=?
           AND ${attemptSql} AND ${spendSql}`).bind(...pins,scope.ready_status,token,token,dispatch).first<{ok:number}>();
-        if (current?.ok!==1||!stable()) throw Error('RELEASE_B_READY_DISPATCH_UNVERIFIED');
+        if (current?.ok!==1||!stable()||!dispatchWindowOpen()) throw Error('RELEASE_B_READY_DISPATCH_UNVERIFIED');
       },budget,oauth);
       return reconcile;
     } finally {

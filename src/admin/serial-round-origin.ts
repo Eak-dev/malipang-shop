@@ -1,4 +1,5 @@
 import { releaseBDailyReaderDigest } from '../sheets/release-b-daily-proof';
+import { releaseBDailyReadyReaderDigest } from '../sheets/release-b-daily-ready';
 import type {Env, SheetsSyncJob} from '../types';
 import {assertContinuousDailyActivated} from '../sheets/continuous-daily-route';
 import {proveDailyProviderPostimage} from '../sheets/exact-daily-provider-proof';
@@ -84,12 +85,13 @@ export async function handleReleaseRoundOrigin(env: Env, body: Record<string, un
     if (Object.keys(body).length !== 1) return reply(400, 'INVALID');
     if (!served || env.CF_VERSION_METADATA?.id !== served || !productionProfile(env) ||
         !env.GOOGLE_SPREADSHEET_ID || !env.GOOGLE_SERVICE_ACCOUNT_EMAIL) return reply(409, 'HELD');
-    const [workbookSha256, writerSha256, bDailyReaderSha256] = await Promise.all([
+    const [workbookSha256, writerSha256, bDailyReaderSha256, bDailyReadyReaderSha256] = await Promise.all([
       dailyFailedPayloadDigest(env.GOOGLE_SPREADSHEET_ID),
       dailyFailedPayloadDigest(env.GOOGLE_SERVICE_ACCOUNT_EMAIL),
       releaseBDailyReaderDigest(env.GOOGLE_SERVICE_ACCOUNT_EMAIL),
+      releaseBDailyReadyReaderDigest(env.GOOGLE_SERVICE_ACCOUNT_EMAIL),
     ]);
-    return reply(200, 'SCOPE_VERIFIED', {workbookSha256, writerSha256, bDailyReaderSha256});
+    return reply(200, 'SCOPE_VERIFIED', {workbookSha256, writerSha256, bDailyReaderSha256, bDailyReadyReaderSha256});
   }
   const operation = parse(body);
   if (!operation) return reply(400, 'INVALID');

@@ -3,9 +3,9 @@ on:
   workflow_dispatch:
     inputs:
       phase:
-        description: Only SETTLE, ROUND_OPEN, ROUND_CLOSE, B_RESERVE B_ADOPT and B_RESERVE_ADOPT, B_DAILY_DISPATCH and B_OBSERVE_DAILY_PROOF may write.
+        description: Only SETTLE, ROUND_OPEN, ROUND_CLOSE, B_RESERVE B_ADOPT and B_RESERVE_ADOPT, B_DAILY_DISPATCH B_OBSERVE_DAILY_PROOF, B_DAILY_READY_DISPATCH and B_DAILY_READY_OBSERVE may write.
         type: choice
-        options: [INSPECT, PREPARE, SETTLE, READBACK, ROUND_READ, ROUND_PREPARE_CLOSE, ROUND_CLOSE, ROUND_OPEN_READ, ROUND_PREPARE_OPEN, ROUND_OPEN, B_RESERVATION_READ, B_PREPARE_RESERVATION, B_RESERVE, B_RESERVE_ADOPT, B_ADOPTION_READ, B_PREPARE_ADOPTION, B_ADOPT, B_DAILY_READ, B_PREPARE_DAILY, B_DAILY_DISPATCH, B_DAILY_PROOF_READ, B_PREPARE_DAILY_PROOF, B_OBSERVE_DAILY_PROOF]
+        options: [INSPECT, PREPARE, SETTLE, READBACK, ROUND_READ, ROUND_PREPARE_CLOSE, ROUND_CLOSE, ROUND_OPEN_READ, ROUND_PREPARE_OPEN, ROUND_OPEN, B_RESERVATION_READ, B_PREPARE_RESERVATION, B_RESERVE, B_RESERVE_ADOPT, B_ADOPTION_READ, B_PREPARE_ADOPTION, B_ADOPT, B_DAILY_READ, B_PREPARE_DAILY, B_DAILY_DISPATCH, B_DAILY_PROOF_READ, B_PREPARE_DAILY_PROOF, B_OBSERVE_DAILY_PROOF, B_DAILY_READY_READ, B_PREPARE_DAILY_READY_DISPATCH, B_DAILY_READY_DISPATCH, B_PREPARE_DAILY_READY_OBSERVE, B_DAILY_READY_OBSERVE]
         required: true
       expected_sha:
         description: Exact reviewed canonical main SHA
@@ -75,6 +75,10 @@ on:
         description: Original B DAILY request digest from B_DAILY_READ. Required to prepare and observe proof.
         type: string
         required: false
+      b_daily_proof_sha256:
+        description: Verified B DAILY proof digest. Required to prepare and process B DAILY READY.
+        type: string
+        required: false
       external_writers_fenced:
         description: External and manual writers are currently fenced for this operation
         type: boolean
@@ -136,6 +140,7 @@ jobs:
           ROUND_B_ADOPTION_APPROVAL_SHA256: ${{ inputs.b_adoption_approval_sha256 }}
           ROUND_B_LEASE_SHA256: ${{ inputs.b_lease_sha256 }}
           ROUND_B_DAILY_REQUEST_SHA256: ${{ inputs.b_daily_request_sha256 }}
+          ROUND_B_DAILY_PROOF_SHA256: ${{ inputs.b_daily_proof_sha256 }}
           EXTERNAL_WRITERS_FENCED: ${{ inputs.external_writers_fenced }}
           OWNER_SUPERVISING: ${{ inputs.owner_supervising }}
           GITHUB_TOKEN: ${{ github.token }}

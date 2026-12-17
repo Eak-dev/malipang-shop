@@ -324,7 +324,8 @@ export async function handleReleaseRoundStage(env:Env,body:Record<string,unknown
     (targetJob!==undefined&&targetJob!==jobId))return reply(400,{ok:false});
   // Later Production write stages need protected continuation authority.
   const observesBDaily=stage==='B_DAILY_PROOF'&&mode==='OBSERVE';
-  if(production&&mode!=='READ'&&stage!=='B_RESERVE_PREPARE'&&stage!=='B_RESERVE'&&!approvedContinuation&&!observesBDaily)
+  const updatesBDailyReady=stage==='B_DAILY_READY'&&(mode==='DISPATCH'||mode==='OBSERVE');
+  if(production&&mode!=='READ'&&stage!=='B_RESERVE_PREPARE'&&stage!=='B_RESERVE'&&!approvedContinuation&&!observesBDaily&&!updatesBDailyReady)
     return unavailable();
   if(!book||!version||!pilotUuid.test(version)||!stable())return unavailable();
   try{

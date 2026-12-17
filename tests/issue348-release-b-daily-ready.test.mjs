@@ -27,7 +27,7 @@ const reportViews=[
 const fullDailyCarrierFixtures=new WeakSet();
 const successorDetailFixtures=new WeakMap();
 
-async function setup(t,mode='ack',workerd=false,reports,detailItems) {
+async function setup(t,mode='ack',workerd=false,reports,detailItems,protectedSpend=false) {
   const before=[[],[],Array(7).fill(null).concat('เงินโอน')];
   const h=releaseBFixture(t,{canonicalLegacy:true,reports,views:reportViews,detailItems,successor:true,
     originDailyBefore:fullDailyCarrierFixtures.has(t)?before:undefined,successorDetailItems:successorDetailFixtures.get(t)});
@@ -45,12 +45,31 @@ async function setup(t,mode='ack',workerd=false,reports,detailItems) {
   const client=require('../dist/sheets/client.js');
   const metadata=t.mock.method(client,'getSpreadsheetSheetProperties',async()=>props);
   const inherited=t.mock.method(notice,'stableNoticeStyleFingerprint',async()=>style);
-  const adopted=await adoptReleaseB(h.env,job);
+  const adoptionApproval=protectedSpend?'3'.repeat(64):undefined;
+  if(protectedSpend){
+    Object.assign(h.env,{APP_ENV:'production',RUNTIME_MODE:'production',STABLE_RECOVERY_GATE_ENABLED:'false',
+      MONTHLY_REPORT_OPERATOR_ENABLED:'true'});
+    sql.prepare(`INSERT INTO issue348_b_adoption_approvals
+      SELECT ?,b.round_id,b.owner_grant_digest,b.spreadsheet_id,b.job_id,b.worker_version,
+        min(g.expires_at,strftime('%Y-%m-%dT%H:%M:%fZ','now','+4 minutes'))
+      FROM serial_pilot_release_b_reservations b JOIN serial_pilot_release_b_writer_grants g ON g.grant_digest=b.owner_grant_digest`)
+      .run(adoptionApproval);
+  }
+  const adopted=await adoptReleaseB(h.env,job,undefined,adoptionApproval);
   metadata.mock.restore();
   inherited.mock.restore();
   assert.equal(adopted.outcome,'ADOPTED');
   const grid={sheetId:2,sheetName:'draft',rowCount:9,columnCount:29,before:{formula:beforeFormula,effective:beforeEffective}};
-  const prepared=await prepareReleaseBDailyIntent(h.env,job,adopted,grid);
+  const dailyApproval=protectedSpend?'8'.repeat(64):undefined;
+  if(protectedSpend){
+    sql.prepare(`INSERT INTO issue348_b_daily_dispatch_approvals
+      SELECT ?,b.round_id,u.grant_digest,u.lease_token,b.spreadsheet_id,b.job_id,b.worker_version,
+        min(g.expires_at,l.lease_until,strftime('%Y-%m-%dT%H:%M:%fZ','now','+3 minutes'))
+      FROM serial_pilot_release_b_reservations b JOIN issue348_b_adoption_approval_uses u ON u.round_id=b.round_id
+      JOIN serial_pilot_release_b_first_leases l ON l.round_id=b.round_id AND l.lease_token=u.lease_token
+      JOIN serial_pilot_release_b_writer_grants g ON g.grant_digest=b.owner_grant_digest`).run(dailyApproval);
+  }
+  const prepared=await prepareReleaseBDailyIntent(h.env,job,adopted,grid,dailyApproval);
   assert.equal(prepared.outcome,'PREPARED');
   assert.equal(await prepared.authorizeDispatch(prepared.requestBody,grid),true);
   const sent=sql.prepare(`SELECT s.dispatch_token,s.request_digest,d.source_revision,d.source_digest,d.marker,
@@ -111,7 +130,7 @@ async function setup(t,mode='ack',workerd=false,reports,detailItems) {
   h.env.CF_VERSION_METADATA={id:readyWorker};
   h.env.ISSUE348_ROUND_B_DAILY_READY_ENABLED='true';
   const reader=await releaseBDailyReadyReaderDigest(email);
-  sql.prepare(`INSERT INTO serial_pilot_release_b_daily_ready_grants
+  if(!protectedSpend)sql.prepare(`INSERT INTO serial_pilot_release_b_daily_ready_grants
     (grant_digest,round_id,proof_digest,owner_grant_digest,worker_version,reader_digest,external_fence_digest,mode,attempt_token,approved_at,expires_at)
     VALUES(?,?,?,?,?,?,?,'DISPATCH',NULL,strftime('%Y-%m-%dT%H:%M:%fZ','now'),strftime('%Y-%m-%dT%H:%M:%fZ','now','+5 minutes'))`)
     .run(readyGrant,round,proofDigest,owner,readyWorker,reader,fenceDigest);
@@ -167,7 +186,7 @@ async function setup(t,mode='ack',workerd=false,reports,detailItems) {
       .map((name,index)=>({name,namedRangeId:['pause-status','pause-time'][index],
         range:{sheetId:1,startRowIndex:0,endRowIndex:1,startColumnIndex:index+1,endColumnIndex:index+2}}))});
   });
-  return {...h,sql,sentinel,selection,read,settleReleaseBDailyReady,releaseBDailyReadyReaderDigest,deleteDaily,changeDaily,duplicateDaily,transport,
+  return {...h,sql,sentinel,selection,read,reader,settleReleaseBDailyReady,releaseBDailyReadyReaderDigest,deleteDaily,changeDaily,duplicateDaily,transport,
     daily,legacy,mockReportHealth,mockFormats,mockCarrier,posts:()=>posts,reads:()=>reads,
     run:kind=>settleReleaseBDailyReady(h.env,selection,readyWorker,kind)};
 }
@@ -320,6 +339,65 @@ test('release B DAILY READY in Workerd leaves the old claim fence, with ordinary
   await db.prepare("INSERT INTO stable_recovery_operations VALUES('legacy-296-op','normal_pilot296_legacy','ADMITTED','now',NULL)").run();
   await db.prepare("UPDATE stable_recovery_operations SET state='VERIFIED',verified_at='now' WHERE operation_token='legacy-296-op'").run();
   assert.equal((await h.read("SELECT state FROM stable_recovery_operations WHERE operation_token='legacy-296-op'")).state,'VERIFIED');
+});
+
+test('Production DAILY READY rejects a proof without its approved original DAILY spend',async t=>{
+  const h=await setup(t);
+  Object.assign(h.env,{APP_ENV:'production',RUNTIME_MODE:'production',STABLE_RECOVERY_GATE_ENABLED:'false',
+    MONTHLY_REPORT_OPERATOR_ENABLED:'true'});
+  assert.deepEqual(await h.run('DISPATCH'),{outcome:'RECONCILE'});
+  assert.equal(h.posts(),0);
+  assert.equal(h.reads(),0);
+});
+
+test('protected DAILY READY records exactly one provider write and one Workerd receipt',async t=>{
+  const h=await setup(t,'ack',true,undefined,undefined,true);
+  const {runBDailyReady}=await import('../scripts/prod-issue348-b-daily-ready.mjs');
+  const {handleAdmin}=require('../dist/admin/handler.js');
+  const db=h.env.DB;
+  const hash=value=>createHash('sha256').update(value).digest('hex');
+  const auth='synthetic-private-token-'.repeat(3);
+  const scope={round_id:round,spreadsheet_id:'book'};
+  Object.assign(h.env,{ADMIN_TOKEN:auth,ISSUE348_ROUND_TYPED_STAGES_ENABLED:'true'});
+  let expected;
+  const actions=[];
+  const ctx={sha:'a'.repeat(40),version:readyWorker,databaseId:'synthetic-d1',backupCreatedAt:Date.now(),
+    env:{ORIGIN_FINGERPRINT:'a'.repeat(64),ROUND_ID_SHA256:hash(round),ROUND_B_DAILY_PROOF_SHA256:h.selection.proofDigest,
+      ORIGIN_WRITER_SHA256:hash(email),ORIGIN_FENCE_SHA256:'e'.repeat(64),EXPECTED_WORKER_VERSION_SHA256:hash(readyWorker),
+      PRODUCTION_CHANGE:'123',DEPLOY_RUN_ID:'456',BACKUP_RUN_ID:'789'},
+    d1:async(sql,params=[])=>{
+      const result=await db.prepare(sql).bind(...params.map(String)).all();
+      assert.equal(result.success,true);
+      return result.results;
+    },
+    verifyProfile:async(version,flags)=>{
+      assert.equal(version,readyWorker);
+      assert.equal(flags.ISSUE348_ROUND_B_DAILY_READY_ENABLED,'true');
+    },
+    getScope:async()=>({workbookSha256:hash('book'),writerSha256:hash(email),bDailyReadyReaderSha256:h.reader}),
+    requireOwnerApproval:async(value)=>assert.equal(value,'Approved #348 B DAILY READY DISPATCH SHA-256: '+expected),
+    preflightWrite:async()=>{},
+    admin:async body=>{
+      actions.push(body.mode);
+      const reply=await handleAdmin(new Request('https://example.invalid/admin/stable-sync/serial-round-recovery',{
+        method:'POST',headers:{authorization:'Bearer '+auth,'x-malipang-expected-worker-version':readyWorker},
+        body:JSON.stringify(body),
+      }),h.env,{});
+      return {ok:reply.ok,body:await reply.json()};
+    },
+  };
+  const prepared=await runBDailyReady({...ctx,phase:'B_PREPARE_DAILY_READY_DISPATCH'},scope);
+  assert.equal(prepared.status,'B_DAILY_READY_PREPARED');
+  assert.equal(h.posts(),0);
+  expected=prepared.approvalSha256;
+  const result=await runBDailyReady({...ctx,phase:'B_DAILY_READY_DISPATCH'},scope);
+  assert.equal(result.status,'B_DAILY_READY_RECORDED');
+  assert.match(result.bDailyReadySha256,/^[a-f0-9]{64}$/);
+  assert.deepEqual(actions,['DISPATCH','OBSERVE']);
+  assert.equal(h.posts(),1);
+  assert.deepEqual(await runBDailyReady({...ctx,phase:'B_DAILY_READY_DISPATCH'},scope),result);
+  assert.equal(h.posts(),1);
+  assert.equal((await h.read('SELECT count(*) AS n FROM serial_pilot_release_b_daily_ready_results')).n,1);
 });
 
 test('release B DAILY READY never dispatches twice across concurrent attempts',async t=>{

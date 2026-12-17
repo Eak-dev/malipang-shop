@@ -6313,7 +6313,8 @@ test('scoped origin binds the live workbook and writer to the authenticated Work
  assert.deepEqual(result,{status:200,ok:true,outcome:'SCOPE_VERIFIED',servedVersion:f.version,
   workbookSha256:createHash('sha256').update(f.h.env.GOOGLE_SPREADSHEET_ID).digest('hex'),
   writerSha256:createHash('sha256').update(f.h.env.GOOGLE_SERVICE_ACCOUNT_EMAIL).digest('hex'),
-  bDailyReaderSha256:await require('../dist/sheets/release-b-daily-proof.js').releaseBDailyReaderDigest(f.h.env.GOOGLE_SERVICE_ACCOUNT_EMAIL)});
+  bDailyReaderSha256:await require('../dist/sheets/release-b-daily-proof.js').releaseBDailyReaderDigest(f.h.env.GOOGLE_SERVICE_ACCOUNT_EMAIL),
+  bDailyReadyReaderSha256:await require('../dist/sheets/release-b-daily-ready.js').releaseBDailyReadyReaderDigest(f.h.env.GOOGLE_SERVICE_ACCOUNT_EMAIL)});
  assert.equal((await f.call({action},{authorization:'Bearer wrong'})).status,401);
  assert.equal((await f.call({action},{'x-malipang-expected-worker-version':'11111111-2222-4333-8444-555555555555'})).status,409);
  assert.equal((await f.call({action,unexpected:true})).outcome,'INVALID');

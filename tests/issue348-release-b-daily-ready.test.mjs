@@ -259,6 +259,17 @@ test('release B DAILY READY leaves committed attempts and spends inert after a l
   });
 });
 
+test('release B DAILY READY leaves no attempt when the provider proof times out before sending',async t=>{
+  const h=await setup(t);
+  h.mockReportHealth.mock.mockImplementationOnce(async()=>{throw Error('synthetic Google read timeout');});
+  assert.equal((await h.run('DISPATCH')).outcome,'RECONCILE');
+  assert.equal(h.posts(),0);
+  assert.equal((await h.read('SELECT count(*) AS n FROM serial_pilot_release_b_daily_ready_attempts')).n,0);
+  assert.equal((await h.run('DISPATCH')).outcome,'RECONCILE');
+  assert.equal(h.posts(),1);
+  assert.equal((await h.run('OBSERVE')).outcome,'READY_RECORDED');
+});
+
 test('release B DAILY READY spend rejects same-window source, grant and D1 fence drift',async t=>{
   for(const mode of ['source','grant','schema']) await t.test(mode,async t=>{
     const h=await setup(t);
@@ -359,14 +370,15 @@ test('protected DAILY READY records exactly one provider write and one Workerd r
   const auth='synthetic-private-token-'.repeat(3);
   const scope={round_id:round,spreadsheet_id:'book'};
   Object.assign(h.env,{ADMIN_TOKEN:auth,ISSUE348_ROUND_TYPED_STAGES_ENABLED:'true'});
-  let expected;
+  let expected,afterRollover=false;
   const actions=[];
   const ctx={sha:'a'.repeat(40),version:readyWorker,databaseId:'synthetic-d1',backupCreatedAt:Date.now(),
     env:{ORIGIN_FINGERPRINT:'a'.repeat(64),ROUND_ID_SHA256:hash(round),ROUND_B_DAILY_PROOF_SHA256:h.selection.proofDigest,
       ORIGIN_WRITER_SHA256:hash(email),ORIGIN_FENCE_SHA256:'e'.repeat(64),EXPECTED_WORKER_VERSION_SHA256:hash(readyWorker),
       PRODUCTION_CHANGE:'123',DEPLOY_RUN_ID:'456',BACKUP_RUN_ID:'789'},
     d1:async(sql,params=[])=>{
-      const result=await db.prepare(sql).bind(...params.map(String)).all();
+      const query=afterRollover?sql.replace("strftime('%Y-%m','now','+7 hours')","strftime('%Y-%m','now','+7 hours','+1 month')"):sql;
+      const result=await db.prepare(query).bind(...params.map(String)).all();
       assert.equal(result.success,true);
       return result.results;
     },
@@ -386,6 +398,11 @@ test('protected DAILY READY records exactly one provider write and one Workerd r
       return {ok:reply.ok,body:await reply.json()};
     },
   };
+  afterRollover=true;
+  assert.equal((await runBDailyReady({...ctx,phase:'B_DAILY_READY_OBSERVE'},scope)).status,'B_DAILY_READY_HISTORICAL_RECONCILE');
+  assert.equal(h.reads(),0);
+  assert.deepEqual(actions,[]);
+  afterRollover=false;
   const prepared=await runBDailyReady({...ctx,phase:'B_PREPARE_DAILY_READY_DISPATCH'},scope);
   assert.equal(prepared.status,'B_DAILY_READY_PREPARED');
   assert.equal(h.posts(),0);
@@ -396,6 +413,8 @@ test('protected DAILY READY records exactly one provider write and one Workerd r
   assert.deepEqual(actions,['DISPATCH','OBSERVE']);
   assert.equal(h.posts(),1);
   assert.deepEqual(await runBDailyReady({...ctx,phase:'B_DAILY_READY_DISPATCH'},scope),result);
+  afterRollover=true;
+  assert.deepEqual(await runBDailyReady({...ctx,phase:'B_DAILY_READY_READ'},scope),result);
   assert.equal(h.posts(),1);
   assert.equal((await h.read('SELECT count(*) AS n FROM serial_pilot_release_b_daily_ready_results')).n,1);
 });

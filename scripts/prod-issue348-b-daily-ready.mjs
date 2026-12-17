@@ -32,7 +32,8 @@ export async function runBDailyReady(ctx,round){
   const proofDigest=env.ROUND_B_DAILY_PROOF_SHA256;
   const mode=phase.endsWith('OBSERVE')?'OBSERVE':'DISPATCH';
   const read=async()=>{
-    const rows=await d1(`SELECT b.job_id,p.proof_digest,a.attempt_token,s.dispatch_token,r.observation_digest
+    const rows=await d1(`SELECT b.job_id,p.proof_digest,a.attempt_token,s.dispatch_token,r.observation_digest,
+        b.posting_month=strftime('%Y-%m','now','+7 hours') AS current_month
       FROM serial_pilot_release_b_daily_proof_intents b
       JOIN serial_pilot_release_b_daily_proofs p ON p.round_id=b.round_id AND p.dispatch_token=b.dispatch_token
         AND b.projection_state='VERIFIED' AND b.projection_updated_at=p.verified_at
@@ -45,13 +46,14 @@ export async function runBDailyReady(ctx,round){
         AND ${integrity} AND ${authority.protectedBDailySpend} LIMIT 2`,scope);
     if(!rows.length)return {status:'B_DAILY_READY_NOT_OBSERVED'};
     const row=rows[0];
-    if(rows.length!==1||!identity.isPilotJobId(row.job_id,false)||!digest.test(row.proof_digest)||
+    if(rows.length!==1||!identity.isPilotJobId(row.job_id,false)||!digest.test(row.proof_digest)||![0,1].includes(row.current_month)||
       (row.attempt_token!==null&&!identity.pilotUuid.test(row.attempt_token))||
       (row.dispatch_token!==null&&!identity.pilotUuid.test(row.dispatch_token))||
       (row.observation_digest!==null&&!digest.test(row.observation_digest)))fail('READBACK_REQUIRED');
     if(proofDigest&&proofDigest!==row.proof_digest)fail('PROOF_DRIFT');
     const jobSha256=hash(row.job_id);
     if(row.observation_digest)return {status:'B_DAILY_READY_RECORDED',jobSha256,bDailyReadySha256:row.observation_digest};
+    if(row.current_month===0)return {status:'B_DAILY_READY_HISTORICAL_RECONCILE',jobSha256};
     if(row.dispatch_token)return {status:'B_DAILY_READY_NEEDS_OBSERVATION',jobSha256};
     if(row.attempt_token)return {status:'B_DAILY_READY_PREPARATION_RECORDED',jobSha256};
     return {status:'B_DAILY_READY_NOT_OBSERVED',jobSha256};

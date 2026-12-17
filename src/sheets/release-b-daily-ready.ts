@@ -166,7 +166,7 @@ export async function settleReleaseBDailyReady(env: ReadyEnv, selection: Selecti
       entityVersion:scope.source_version,traceId:scope.trace_id};
     const readSource = () => readReleaseBDailyReadySource(env,job,scope.operation_token,
       {roundId,grantDigest,proofDigest,externalFenceDigest,worker:servedVersion,reader});
-    const proveDaily = async (status:string,stamp:string,token:string,dispatch?:string) => {
+    const proveDaily = async (status:string,stamp:string,token?:string,dispatch?:string) => {
       const authorizeRead = () => allow(token,dispatch);
       const source = await readSource();
       if (!source || source.revision!==scope.source_revision || source.digest!==scope.source_digest || !stable()) return false;
@@ -231,18 +231,21 @@ export async function settleReleaseBDailyReady(env: ReadyEnv, selection: Selecti
         SELECT b.round_id,b.grant_digest,?,b.ready_status,?,?,?,${now} ${authority}
           AND b.mode='DISPATCH' AND b.ready_status=? AND ${absentAttempt} RETURNING attempt_token`)
         .bind(token,stamp,body,bodyDigest,...pins,scope.ready_status);
-      if (!stable() || (await prepare.first<{attempt_token:string}>())?.attempt_token!==token || !stable()) return reconcile;
       const dispatch = crypto.randomUUID();
       await batchUpdateSpreadsheetWithReply(env,requests,async () => {
-        if (!await proveDaily('พักแก้ไฟล์',scope.origin_notice_stamp,token)) throw Error('RELEASE_B_READY_PREIMAGE');
+        if (!await proveDaily('พักแก้ไฟล์',scope.origin_notice_stamp) ||
+            await notice('พักแก้ไฟล์',scope.origin_notice_stamp)!==scope.notice_style_digest) {
+          throw Error('RELEASE_B_READY_PREIMAGE');
+        }
+        oauth.tokenFor(env);
+        if (!stable() || !dispatchWindowOpen() ||
+            (await prepare.first<{attempt_token:string}>())?.attempt_token!==token || !stable()) {
+          throw Error('RELEASE_B_READY_DISPATCH_UNVERIFIED');
+        }
         const spend = db.prepare(`INSERT INTO serial_pilot_release_b_daily_ready_spends
           (round_id,attempt_token,dispatch_token,request_digest,started_at)
           SELECT b.round_id,?,?,?,${now} ${authority} AND b.mode='DISPATCH'
             AND ${attemptSql} RETURNING dispatch_token`).bind(token,dispatch,bodyDigest,...pins,token);
-        if (await notice('พักแก้ไฟล์',scope.origin_notice_stamp,token)!==scope.notice_style_digest) {
-          throw Error('RELEASE_B_READY_PREIMAGE');
-        }
-        oauth.tokenFor(env);
         if (!stable() || (await spend.first<{dispatch_token:string}>())?.dispatch_token!==dispatch || !stable()) {
           throw Error('RELEASE_B_READY_DISPATCH_UNVERIFIED');
         }

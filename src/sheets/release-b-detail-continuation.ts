@@ -4,6 +4,7 @@ import type { Env, SheetsSyncJob } from '../types';
 import { assertContinuousDailyActivated } from './continuous-daily-route';
 import { InvocationBindingBudget } from './invocation-binding-budget';
 import { captureReleaseBAdoptionProfile } from './release-b-adoption';
+import { hasProtectedBDailySpend, protectedBDailySpend } from './release-b-daily-proof';
 import { releaseBDetailPlanDigest } from './release-b-detail-admission';
 import { proveReleaseBDetailProvider, type ReleaseBDetailProviderScope } from './release-b-detail-postimage';
 import { releaseBDetailProofDigest } from './release-b-detail-proof';
@@ -19,6 +20,7 @@ type Selection = {
 };
 type Scope = ReleaseBDetailProviderScope & {
   next_stage:'DETAIL'; next_stage_index:number; next_item_id:string;
+  posting_month:string; admitted_at:string; lease_until:string; pacing_limit:number;
   recorded_ready_status:string; recorded_ready_stamp:string; attempt_token:string; dispatch_token:string; ready_request_digest:string;
   observation_grant_digest:string; observer_fence:string; detail_proof_digest:string; detail_preimage_digest:string;
   detail_proof_grant_digest:string; detail_proof_fence:string; ledger_prepare_token:string; ledger_dispatch_token:string; ledger_request_digest:string;
@@ -30,6 +32,12 @@ type History = {
 const reconcile={outcome:'RECONCILE'} as const;
 const digest=/^[a-f0-9]{64}$/;
 const now="strftime('%Y-%m-%dT%H:%M:%fZ','now')";
+const requireLineage=`SELECT CASE WHEN EXISTS(SELECT 1 FROM serial_pilot_release_b_daily_dispatches b
+  WHERE b.round_id=? AND ${protectedBDailySpend}) THEN 1 ELSE json_extract('invalid-json','$') END AS ok`;
+const insert=`INSERT INTO serial_pilot_release_b_detail_continuations
+  (operation_token,round_id,grant_digest,admission_token,prior_operation_token,prior_ready_digest,prior_proof_digest,
+   prior_lease_token,prior_admitted_at,prior_lease_until,prior_pacing_limit,plan_digest,stage_index,item_id,lease_token,
+   pacing_limit,admitted_at,lease_until)`;
 const integrity='EXISTS(SELECT 1 FROM serial_pilot_release_b_detail_continuation_integrity)';
 const authority=`FROM serial_pilot_release_b_detail_continuation_authority p
   WHERE p.spreadsheet_id=? AND p.continuation_worker=? AND p.continuation_reader=? AND p.expense_id=? AND p.trace_id=?
@@ -64,6 +72,7 @@ export async function readReleaseBDetailContinuation(env:Env,selection:Selection
     env.ISSUE348_ROUND_READ_ENABLED==='true';
   if (!key||!book||!pilotUuid.test(servedVersion)||!stable()) return reconcile;
   try {
+    if ((env.APP_ENV==='production'||env.RUNTIME_MODE==='production')&&!await hasProtectedBDailySpend(db,key[0])) return reconcile;
     const row=await db.prepare(`SELECT n.stage_index,n.item_id,p.plan_digest,p.plan_ready_digest,p.plan_json,p.source_revision,p.source_digest
       ${history}`).bind(book,...key).first<History>();
     if (!row) return reconcile;
@@ -96,41 +105,64 @@ export async function continueReleaseBDetail(env:ContinuationEnv,job:SheetsSyncJ
     const scope=await db.prepare(`SELECT p.* ${authority}`).bind(...pins).first<Scope>();
     if (!scope||!stable()||!await assertContinuousDailyActivated(sheets)||!stable()) return reconcile;
     const {roundId,priorOperationToken,readyDigest,planDigest,grantDigest,externalFenceDigest}=request;
+    const production=env.APP_ENV==='production'||env.RUNTIME_MODE==='production';
+    if (production&&!await hasProtectedBDailySpend(db,roundId)) return reconcile;
+    const grant=await db.prepare(`SELECT expires_at FROM serial_pilot_release_b_detail_continuation_grants
+      WHERE grant_digest=? AND revoked_at IS NULL AND expires_at>${now}`).bind(grantDigest).first<{expires_at:string}>();
+    if (!grant) return reconcile;
+    const deadline=Date.parse(grant.expires_at);
+    const active=()=>{
+      const clock=Date.now();
+      // The grant can hand off the exact same-month held cursor after the prior lease ends.
+      return stable()&&clock<deadline&&new Date(clock+7*60*60*1000).toISOString().slice(0,7)===scope.posting_month;
+    };
     const previous={roundId,operationToken:priorOperationToken,leaseToken:scope.lease_token,planDigest,pauseDigest:scope.pause_digest};
     if (await releaseBDetailReadyCursorDigest(book,{...previous,proofDigest:scope.detail_proof_digest},scope,scope)!==readyDigest||
-      !stable()) return reconcile;
+      !active()) return reconcile;
     const exact=[...pins,scope.source_revision,scope.source_digest,scope.lease_token,scope.detail_proof_digest,
       scope.stage_index,scope.item_id,scope.next_stage_index,scope.next_item_id,scope.recorded_ready_status,scope.recorded_ready_stamp];
-    const allow=async()=>stable()&&(await db.prepare(`SELECT 1 AS ok ${authority} ${observed}`)
-      .bind(...exact).first<{ok:number}>())?.ok===1&&stable();
+    const allow=async()=>active()&&(await db.prepare(`SELECT 1 AS ok ${authority} ${observed}`)
+      .bind(...exact).first<{ok:number}>())?.ok===1&&active();
     const readSource=()=>readReleaseBDetailContinuationSource(sheets,job,priorOperationToken,
       {roundId,grantDigest,planDigest,readyDigest,worker:version,reader,externalFenceDigest});
     const verified=await proveReleaseBDetailProvider(sheets,scope,{roundId,operationToken:priorOperationToken,
       requestDigest:scope.ledger_request_digest,notice:{status:scope.recorded_ready_status,stamp:scope.recorded_ready_stamp},
-      budget:new ReviewRequestBudget(24,'invocation'),stable,allow,readSource});
+      budget:new ReviewRequestBudget(24,'invocation'),stable:active,allow,readSource});
     if (!verified||verified.preimage!==scope.detail_preimage_digest||await releaseBDetailProofDigest(book,{
       ...previous,grantDigest:scope.detail_proof_grant_digest,externalFenceDigest:scope.detail_proof_fence,
       prepareToken:scope.ledger_prepare_token,dispatchToken:scope.ledger_dispatch_token,requestDigest:scope.ledger_request_digest,
-    },scope,verified.preimage)!==scope.detail_proof_digest||!stable()) return reconcile;
+    },scope,verified.preimage)!==scope.detail_proof_digest||!active()) return reconcile;
 
     const admissionToken=crypto.randomUUID(),operationToken=crypto.randomUUID(),leaseToken=crypto.randomUUID();
     const pacing=Number(sheets.STABLE_SHEETS_READ_BUDGET_PER_MINUTE??55);
-    const apply=db.prepare(`INSERT INTO serial_pilot_release_b_detail_continuations
-      (operation_token,round_id,grant_digest,admission_token,prior_operation_token,prior_ready_digest,prior_proof_digest,
-       prior_lease_token,prior_admitted_at,prior_lease_until,prior_pacing_limit,plan_digest,stage_index,item_id,lease_token,
-       pacing_limit,admitted_at,lease_until)
+    const apply=production
+      ? db.prepare(`${insert} VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,${now},strftime('%Y-%m-%dT%H:%M:%fZ','now','+15 minutes'))`)
+        .bind(operationToken,roundId,grantDigest,admissionToken,priorOperationToken,readyDigest,scope.detail_proof_digest,
+          scope.lease_token,scope.admitted_at,scope.lease_until,scope.pacing_limit,planDigest,scope.next_stage_index,
+          scope.next_item_id,leaseToken,pacing)
+      : db.prepare(`${insert}
       SELECT ?,p.round_id,p.continuation_grant_digest,?,p.operation_token,p.observation_digest,p.detail_proof_digest,
         p.lease_token,p.admitted_at,p.lease_until,p.pacing_limit,p.plan_digest,p.next_stage_index,p.next_item_id,?,?,
         ${now},strftime('%Y-%m-%dT%H:%M:%fZ','now','+15 minutes')
       ${authority} ${observed}`).bind(operationToken,admissionToken,leaseToken,pacing,...exact);
     verified.oauth.tokenFor(sheets);
-    if (!stable()) return reconcile;
-    try { await apply.run(); } catch { /* Only this invocation's exact applied handoff may return the lease. */ }
+    if (!active()) return reconcile;
+    try {
+      if (production) {
+        // Materialize the retained scope in a separate assertion to keep the 0092 insert below D1's expression limit.
+        const requireObserved=db.prepare(`SELECT CASE WHEN EXISTS(SELECT 1 ${authority} ${observed})
+          THEN 1 ELSE json_extract('invalid-json','$') END AS ok`).bind(...exact);
+        await db.batch([db.prepare(requireLineage).bind(roundId),requireObserved,apply]);
+      } else await apply.run();
+    } catch { /* Only this invocation's exact applied handoff may return the lease. */ }
+    if (!active()||(production&&!await hasProtectedBDailySpend(db,roundId))||!active()) return reconcile;
 
     const saved=await db.prepare(`SELECT 1 AS ok ${history}
       AND n.admission_token=? AND n.operation_token=? AND n.lease_token=? AND n.stage_index=? AND n.item_id=?
       AND p.source_revision=? AND p.source_digest=? AND g.worker_version=? AND g.reader_digest=?
       AND g.revoked_at IS NULL AND g.expires_at>${now} AND n.lease_until>${now}
+      AND p.posting_month=strftime('%Y-%m','now','+7 hours')
+      AND EXISTS(SELECT 1 FROM serial_pilot_rounds WHERE round_id=p.round_id AND state='OPEN')
       AND EXISTS(SELECT 1 FROM stable_source_revision WHERE singleton=1 AND revision=p.source_revision)
       AND EXISTS(SELECT 1 FROM sync_jobs j WHERE j.job_id=p.job_id AND j.status='PROCESSING'
         AND j.attempt_count=n.stage_index+2 AND j.last_error IS NULL AND j.next_attempt_at IS NULL
@@ -145,7 +177,7 @@ export async function continueReleaseBDetail(env:ContinuationEnv,job:SheetsSyncJ
         AND pace.window_minute=CAST(unixepoch(n.admitted_at)/60 AS INTEGER))`)
       .bind(book,...key,admissionToken,operationToken,leaseToken,scope.next_stage_index,scope.next_item_id,
         scope.source_revision,scope.source_digest,version,reader).first<{ok:number}>();
-    return saved?.ok===1&&stable()
+    return saved?.ok===1&&active()
       ? {outcome:'ADMITTED',stage:'DETAIL',stageIndex:scope.next_stage_index,itemId:scope.next_item_id,operationToken,leaseToken} as const
       : reconcile;
   } catch {

@@ -76,6 +76,9 @@ test('approved observer recovers the exact close after a lost reply and an expir
       if(sql.includes('FROM serial_pilot_release_b_final_close_scope'))return [{next_ready_status:readyStatus}];
       if(sql.startsWith('INSERT')){
         assert.match(sql,/serial_pilot_release_b_final_close_grants/);
+        assert.match(sql,/JOIN serial_pilot_release_b_final_admissions a/);
+        assert.match(sql,/a\.stage_index=CAST\(\? AS INTEGER\)/);
+        assert.doesNotMatch(sql,/p\.stage_index/);
         assert.equal([...sql.matchAll(/\?/g)].length,args.length);
         assert.ok(args.includes(reader));
         assert.ok(args.includes(readyAttempt));

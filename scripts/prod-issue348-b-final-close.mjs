@@ -138,17 +138,22 @@ export async function runBFinalClose(ctx,round){
     const issued=await d1(`INSERT INTO serial_pilot_release_b_final_close_grants
       (grant_digest,round_id,owner_grant_digest,stage_index,operation_token,lease_token,admission_token,final_seal_token,
        final_proof_digest,pause_digest,plan_digest,worker_version,reader_digest,external_fence_digest,mode,observer_attempt_token,approved_at,expires_at)
-      SELECT ?,p.round_id,?,p.stage_index,p.operation_token,?,p.admission_token,p.seal_token,p.proof_digest,p.pause_digest,?,
-        ?,?,?,?,NULLIF(?,''),${now},min(strftime('%Y-%m-%dT%H:%M:%fZ','now','+2 minutes'),?,CASE WHEN ?='DISPATCH' THEN ? ELSE ? END)
-      FROM serial_pilot_release_b_final_proofs p WHERE p.round_id=? AND p.operation_token=? AND p.admission_token=?
-        AND p.stage_index=CAST(? AS INTEGER) AND p.seal_token=? AND p.proof_digest=? AND p.grant_digest=? AND p.pause_digest=? AND p.verified_at=?
-        AND ${protectedLineage} AND ${now}<? AND ${monthSql}=? AND (?='OBSERVE' OR ?>${now})
+      SELECT ?,p.round_id,a.owner_grant_digest,a.stage_index,p.operation_token,a.lease_token,p.admission_token,p.seal_token,
+        p.proof_digest,p.pause_digest,a.plan_digest,?,?,?,?,NULLIF(?,''),${now},
+        min(strftime('%Y-%m-%dT%H:%M:%fZ','now','+2 minutes'),?,CASE WHEN ?='DISPATCH' THEN a.lease_until ELSE ? END)
+      FROM serial_pilot_release_b_final_proofs p JOIN serial_pilot_release_b_final_admissions a
+        ON a.round_id=p.round_id AND a.operation_token=p.operation_token AND a.admission_token=p.admission_token
+      WHERE p.round_id=? AND p.operation_token=? AND p.admission_token=? AND a.stage_index=CAST(? AS INTEGER)
+        AND a.owner_grant_digest=? AND a.lease_token=? AND a.lease_until=? AND a.plan_digest=?
+        AND p.seal_token=? AND p.proof_digest=? AND p.grant_digest=? AND p.pause_digest=? AND p.verified_at=?
+        AND ${protectedLineage} AND ${now}<? AND ${monthSql}=? AND (?='OBSERVE' OR a.lease_until>${now})
         AND COALESCE((SELECT grant_digest FROM serial_pilot_release_b_final_close_grants WHERE operation_token=p.operation_token
           ORDER BY rowid DESC LIMIT 1),'')=?
         AND (?='DISPATCH' OR EXISTS(SELECT 1 FROM serial_pilot_release_b_final_close_spends s
           WHERE s.operation_token=p.operation_token AND s.attempt_token=? AND s.dispatch_token=? AND s.request_digest=?))
-      RETURNING grant_digest,expires_at`,[approvalSha256,owner,lease,plan,version,reader,fence,mode,token??'',cutoff,mode,leaseUntil,cutoff,
-      roundId,operation,admission,stage,seal,pin,proofGrant,pause,proofTime,cutoff,month,mode,leaseUntil,priorDigest,mode,token??'',dispatch??'',request??'']);
+      RETURNING grant_digest,expires_at`,[approvalSha256,version,reader,fence,mode,token??'',cutoff,mode,cutoff,
+      roundId,operation,admission,stage,owner,lease,leaseUntil,plan,seal,pin,proofGrant,pause,proofTime,cutoff,month,mode,
+      priorDigest,mode,token??'',dispatch??'',request??'']);
     const grant=issued[0];
     if(issued.length!==1||grant.grant_digest!==approvalSha256||!iso.test(grant.expires_at)||grant.expires_at>cutoff||
       (mode==='DISPATCH'&&grant.expires_at>leaseUntil))fail('READBACK_REQUIRED');

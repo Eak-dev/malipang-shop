@@ -8,6 +8,7 @@ import { verifyInstalledReportFormulas } from './continuous-report-health';
 import { createGoogleOAuthLease } from './google-auth';
 import { InvocationBindingBudget } from './invocation-binding-budget';
 import { captureReleaseBAdoptionProfile } from './release-b-adoption';
+import { hasProtectedBDailySpend } from './release-b-daily-proof';
 import { bindReleaseBLeaseScope } from './release-b-queue';
 import { ReviewRequestBudget } from './review-request-budget';
 import { stableNoticeStyleFingerprint } from './stable-edit-notice';
@@ -63,6 +64,7 @@ export async function readReleaseBDetailAdmission(env:Env,selection:Selection) {
   const key=selectionKey(selection),{DB:db,GOOGLE_SPREADSHEET_ID:book}=env;
   if (!key||!book) return unverified;
   try {
+    if ((env.APP_ENV==='production'||env.RUNTIME_MODE==='production')&&!await hasProtectedBDailySpend(db,key[0])) return unverified;
     const row=await db.prepare(`SELECT p.next_stage AS nextStage,p.item_count AS itemCount,p.first_item_id AS itemId,
       p.plan_digest AS planDigest,p.plan_json AS planJson,p.source_revision AS sourceRevision,p.source_digest AS sourceDigest
       FROM serial_pilot_release_b_detail_admission_intents p WHERE ${historicalKey}`).bind(book,...key).first<HistoryRow>();
@@ -96,6 +98,7 @@ export async function admitReleaseBDetail(env:DetailEnv,job:SheetsSyncJob,select
     const sheets={...env,DB:new InvocationBindingBudget({d1:50,queue:1}).wrapD1(bound.db)};
     const {DB:db,GOOGLE_SPREADSHEET_ID:book}=sheets;
     const [roundId,,,readyDigest,grantDigest,externalFenceDigest]=key;
+    if ((env.APP_ENV==='production'||env.RUNTIME_MODE==='production')&&!await hasProtectedBDailySpend(db,roundId)) return unverified;
     const reader=await releaseBDetailAdmissionReaderDigest(email);
     const pins=[book,worker,reader,entity,trace,...cutover,...key];
     const scope=await db.prepare(`SELECT p.* ${authority}`).bind(...pins).first<Scope>();

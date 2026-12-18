@@ -6318,7 +6318,9 @@ test('scoped origin binds the live workbook and writer to the authenticated Work
   bRawReaderSha256:await require('../dist/sheets/release-b-raw-admission.js').releaseBRawReaderDigest(f.h.env.GOOGLE_SERVICE_ACCOUNT_EMAIL),
   bRawPauseReaderSha256:await require('../dist/sheets/release-b-raw-pause.js').releaseBRawPauseReaderDigest(f.h.env.GOOGLE_SERVICE_ACCOUNT_EMAIL),
   bRawLedgerWriterSha256:await require('../dist/sheets/release-b-raw-ledger.js').releaseBRawLedgerWriterDigest(f.h.env.GOOGLE_SERVICE_ACCOUNT_EMAIL),
-  bRawProofReaderSha256:await require('../dist/sheets/release-b-raw-proof.js').releaseBRawProofReaderDigest(f.h.env.GOOGLE_SERVICE_ACCOUNT_EMAIL)});
+  bRawProofReaderSha256:await require('../dist/sheets/release-b-raw-proof.js').releaseBRawProofReaderDigest(f.h.env.GOOGLE_SERVICE_ACCOUNT_EMAIL),
+  bRawReadyReaderSha256:await require('../dist/sheets/release-b-raw-ready.js').releaseBRawReadyReaderDigest(f.h.env.GOOGLE_SERVICE_ACCOUNT_EMAIL),
+  bDetailAdmissionReaderSha256:await require('../dist/sheets/release-b-detail-admission.js').releaseBDetailAdmissionReaderDigest(f.h.env.GOOGLE_SERVICE_ACCOUNT_EMAIL)});
  assert.equal((await f.call({action},{authorization:'Bearer wrong'})).status,401);
  assert.equal((await f.call({action},{'x-malipang-expected-worker-version':'11111111-2222-4333-8444-555555555555'})).status,409);
  assert.equal((await f.call({action,unexpected:true})).outcome,'INVALID');

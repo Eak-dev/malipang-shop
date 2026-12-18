@@ -1524,7 +1524,8 @@ test('release B RAW ledger migration reruns without changing the original prepar
 
 });
 
-async function setupRawProof(t,{workerd=false,drift,append=false,expired=false,detailItems,protectedSpend=false}={}) {
+async function setupRawProof(t,{workerd=false,drift,append=false,expired=false,detailItems,protectedSpend=false,
+  seedProofGrant=!protectedSpend}={}) {
   const h=await setupRawLedger(t,{mode:'LOST',append,detailItems,protectedSpend,seedLedgerGrant:true});
   assert.deepEqual(await h.dispatch(),{outcome:'RECONCILE'});
   assert.equal(h.posts(),1);
@@ -1569,7 +1570,7 @@ async function setupRawProof(t,{workerd=false,drift,append=false,expired=false,d
       strftime('%Y-%m-%dT%H:%M:%fZ','now'),strftime('%Y-%m-%dT%H:%M:%fZ','now','+5 minutes')
     FROM serial_pilot_release_b_raw_ledger_retained d JOIN serial_pilot_release_b_raw_ledger_spends s USING(round_id)`)
     .bind(id,version,proofReader,externalFenceDigest).run();
-  if(!protectedSpend)await grant();
+  if(seedProofGrant)await grant();
   let rawReads=0,proofPosts=0,reportRead=false,noticePairs=0;
   globalThis.fetch.mock.mockImplementation(async(input,init)=>{
     const url=new URL(input);
@@ -1781,8 +1782,8 @@ test('release B RAW proof receipt stays readable after grant and Worker replacem
   assert.deepEqual(await h.read('SELECT * FROM serial_pilot_release_b_raw_proofs'),original);
 });
 
-async function setupRawReady(t,{workerd=false,mode='ACK',detailItems}={}) {
-  const h=await setupRawProof(t,{detailItems});
+async function setupRawReady(t,{workerd=false,mode='ACK',detailItems,protectedSpend=false,seedRawReadyGrant=true}={}) {
+  const h=await setupRawProof(t,{detailItems,protectedSpend,seedProofGrant:true});
   assert.deepEqual(await h.observe(),{outcome:'PROOF_RECORDED',stage:'EXPENSE_RAW'});
   const rawProof=await h.read('SELECT * FROM serial_pilot_release_b_raw_proofs');
   h.sql.exec(readFileSync(new URL('../migrations/0086_issue348_release_b_raw_ready.sql',import.meta.url),'utf8'));
@@ -1794,7 +1795,7 @@ async function setupRawReady(t,{workerd=false,mode='ACK',detailItems}={}) {
   h.env.ISSUE348_ROUND_B_RAW_READY_ENABLED='true';
   const newWorker='72222222-2222-4222-8222-222222222222', observer='73333333-3333-4333-8333-333333333333';
   h.env.CF_VERSION_METADATA={id:newWorker};
-  const dispatchGrant='2'.repeat(64),observeGrant='3'.repeat(64),fence='4'.repeat(64);
+  const dispatchGrant='2'.repeat(64),observeGrant='3'.repeat(64),fence=protectedSpend?'e'.repeat(64):'4'.repeat(64);
   const digest=await releaseBRawReadyReaderDigest(email);
   const read=(sql,...args)=>db.prepare(sql).bind(...args).first();
   const state=()=>Promise.all([
@@ -1812,7 +1813,7 @@ async function setupRawReady(t,{workerd=false,mode='ACK',detailItems}={}) {
       strftime('%Y-%m-%dT%H:%M:%fZ','now'),strftime('%Y-%m-%dT%H:%M:%fZ','now','+5 minutes')
     FROM serial_pilot_release_b_reservations r JOIN serial_pilot_release_b_raw_proofs p USING(round_id)`)
     .bind(grant,version,digest,fence,action,attempt).run();
-  await issue('DISPATCH',dispatchGrant,newWorker);
+  if(seedRawReadyGrant)await issue('DISPATCH',dispatchGrant,newWorker);
   const selection=action=>({roundId:round,jobId,fingerprint:h.selection.fingerprint,operationToken:h.admitted.operationToken,
     leaseToken:h.admitted.leaseToken,proofDigest:rawProof.proof_digest,
     grantDigest:action==='DISPATCH'?dispatchGrant:observeGrant,externalFenceDigest:fence});
@@ -1863,11 +1864,79 @@ async function setupRawReady(t,{workerd=false,mode='ACK',detailItems}={}) {
     await issue('OBSERVE',observeGrant,observer,attempt.attempt_token);
     h.env.CF_VERSION_METADATA={id:observer};
   };
-  return {...h,db,read,before,state,issue,authorizeObserve,posts:()=>posts,reads:()=>reads,
+  return {...h,db,read,before,state,issue,authorizeObserve,rawProof,fence,readyReader:digest,posts:()=>posts,reads:()=>reads,
     run:action=>{reports=false;return transitionReleaseBRawReady(h.env,job,selection(action),action)},
     history:()=>readReleaseBRawReady(h.env,selection('DISPATCH')),
     setDrift:next=>{drift=next}};
 }
+
+test('protected B RAW READY verifies the original notice and retains its receipt after a late D1 reply',async t=>{
+  const h=await setupRawReady(t,{workerd:true,mode:'LOST',protectedSpend:true,seedRawReadyGrant:false});
+  const {runBRawReady}=await import('../scripts/prod-issue348-b-raw-ready.mjs');
+  const {handleAdmin}=require('../dist/admin/handler.js');
+  const hash=value=>createHash('sha256').update(value).digest('hex');
+  const auth='synthetic-private-token-'.repeat(3),scope={round_id:round,spreadsheet_id:'book'};
+  const version=h.env.CF_VERSION_METADATA.id;
+  Object.assign(h.env,{ADMIN_TOKEN:auth,ISSUE348_ROUND_TYPED_STAGES_ENABLED:'true'});
+  let approval,lateClock;
+  const actions=[];
+  const lateDB=new Proxy(h.db,{get(target,member){
+    if(member==='batch')return async statements=>{
+      const result=await target.batch(statements);
+      const saved=await target.prepare('SELECT 1 AS ok FROM serial_pilot_release_b_raw_ready_results').first();
+      if(saved?.ok===1&&!lateClock){
+        const late=Date.now()+16*60000;
+        lateClock=t.mock.method(Date,'now',()=>late);
+      }
+      return result;
+    };
+    const value=Reflect.get(target,member);
+    return typeof value==='function'?value.bind(target):value;
+  }});
+  const ctx={sha:'a'.repeat(40),version,databaseId:'synthetic-d1',backupCreatedAt:Date.now(),
+    env:{ORIGIN_FINGERPRINT:'a'.repeat(64),ROUND_ID_SHA256:hash(round),ROUND_B_RAW_PROOF_SHA256:h.rawProof.proof_digest,
+      ORIGIN_WRITER_SHA256:hash(email),ORIGIN_FENCE_SHA256:h.fence,EXPECTED_WORKER_VERSION_SHA256:hash(version),
+      PRODUCTION_CHANGE:'123',DEPLOY_RUN_ID:'456',BACKUP_RUN_ID:'789'},
+    d1:async(sql,params=[])=>{
+      const result=await h.db.prepare(sql).bind(...params.map(String)).all();
+      assert.equal(result.success,true);
+      return result.results;
+    },
+    verifyProfile:async(_version,flags)=>assert.equal(flags.ISSUE348_ROUND_B_RAW_READY_ENABLED,'true'),
+    getScope:async()=>({workbookSha256:hash('book'),writerSha256:hash(email),bRawReadyReaderSha256:h.readyReader}),
+    requireOwnerApproval:async(value)=>assert.equal(value,approval),
+    preflightWrite:async()=>{},
+    admin:async body=>{
+      actions.push(body.mode);
+      const env=body.mode==='OBSERVE'?{...h.env,DB:lateDB}:h.env;
+      const reply=await handleAdmin(new Request('https://example.invalid/admin/stable-sync/serial-round-recovery',{
+        method:'POST',headers:{authorization:'Bearer '+auth,'x-malipang-expected-worker-version':version},
+        body:JSON.stringify(body),
+      }),env,{});
+      return {ok:reply.ok,body:await reply.json()};
+    },
+  };
+  const run=phase=>runBRawReady({...ctx,phase},scope);
+  const prepared=await run('B_PREPARE_RAW_READY_DISPATCH');
+  assert.equal(prepared.status,'B_RAW_READY_PREPARED');
+  approval='Approved #348 B RAW READY DISPATCH SHA-256: '+prepared.approvalSha256;
+  const spent=await run('B_RAW_READY_DISPATCH');
+  assert.equal(spent.status,'B_RAW_READY_NEEDS_OBSERVATION');
+  assert.deepEqual(await run('B_RAW_READY_DISPATCH'),spent);
+  const observe=await run('B_PREPARE_RAW_READY_OBSERVE');
+  assert.equal(observe.status,'B_RAW_READY_PREPARED');
+  approval='Approved #348 B RAW READY OBSERVE SHA-256: '+observe.approvalSha256;
+  await assert.rejects(run('B_RAW_READY_OBSERVE'),/ISSUE348_B_RAW_READY_READBACK_REQUIRED/);
+  assert.ok(lateClock);
+  lateClock.mock.restore();
+  const receipt=await run('B_RAW_READY_READ');
+  assert.equal(receipt.status,'B_RAW_READY_RECORDED');
+  assert.match(receipt.bRawReadySha256,/^[a-f0-9]{64}$/);
+  assert.deepEqual(await run('B_RAW_READY_OBSERVE'),receipt);
+  assert.deepEqual(actions,['DISPATCH','OBSERVE']);
+  assert.equal(h.posts(),1);
+  assert.deepEqual(await h.state(),h.before);
+});
 
 test('release B RAW READY observes an exact lost reply and records only the typed DETAIL cursor in Workerd',async t=>{
   const h=await setupRawReady(t,{workerd:true,mode:'LOST'});
@@ -2025,8 +2094,8 @@ test('earlier scoped B sends stay inert when the spend reply carries superseded 
 });
 
 const threeDetailItems=[['item_b','2025-02-01'],['item_a','2025-02-01'],['item_z','2025-01-01']];
-async function setupDetailAdmission(t,{workerd=false,detailItems=[],paced=true,drift}={}) {
-  const h=await setupRawReady(t,{detailItems});
+async function setupDetailAdmission(t,{workerd=false,detailItems=[],paced=true,drift,protectedSpend=false}={}) {
+  const h=await setupRawReady(t,{detailItems,protectedSpend});
   assert.deepEqual(await h.run('DISPATCH'),{outcome:'RECONCILE'});
   await h.authorizeObserve();
   assert.deepEqual(await h.run('OBSERVE'),{outcome:'READY_RECORDED',nextStage:'DETAIL'});
@@ -2046,7 +2115,8 @@ async function setupDetailAdmission(t,{workerd=false,detailItems=[],paced=true,d
   const db=workerd?await workerdFixture(t,h.sql):h.db;
   h.env.DB=db;
   h.env.ISSUE348_ROUND_B_DETAIL_ADMISSION_ENABLED='true';
-  const workerVersion='74444444-4444-4444-8444-444444444444',grantDigest='7'.repeat(64),externalFenceDigest='8'.repeat(64);
+  const workerVersion='74444444-4444-4444-8444-444444444444',grantDigest='7'.repeat(64);
+  const externalFenceDigest=protectedSpend?'e'.repeat(64):'8'.repeat(64);
   h.env.CF_VERSION_METADATA={id:workerVersion};
   const review=await releaseBDetailAdmissionReaderDigest(email);
   const read=(sql,...args)=>db.prepare(sql).bind(...args).first();
@@ -2056,7 +2126,7 @@ async function setupDetailAdmission(t,{workerd=false,detailItems=[],paced=true,d
       strftime('%Y-%m-%dT%H:%M:%fZ','now'),strftime('%Y-%m-%dT%H:%M:%fZ','now','+5 minutes')
     FROM serial_pilot_release_b_reservations b JOIN serial_pilot_release_b_raw_ready_results r USING(round_id)`)
     .bind(digest,version,review,externalFenceDigest).run();
-  await grant();
+  if(!protectedSpend)await grant();
   const selection={roundId:round,fingerprint:'a'.repeat(64),jobId,readyDigest:ready.observation_digest,grantDigest,externalFenceDigest};
   const state=()=>Promise.all([
     read('SELECT * FROM sync_jobs WHERE job_id=?',jobId),
@@ -2092,9 +2162,64 @@ async function setupDetailAdmission(t,{workerd=false,detailItems=[],paced=true,d
       .map((name,index)=>({name,namedRangeId:['pause-status','pause-time'][index],
         range:{sheetId:1,startRowIndex:0,endRowIndex:1,startColumnIndex:index+1,endColumnIndex:index+2}}))});
   });
-  return {...h,db,read,state,before,grant,selection,reads:()=>reads,reports:()=>reports,
+  return {...h,db,read,state,before,grant,selection,detailReader:review,workerVersion,reads:()=>reads,reports:()=>reports,
     admit:()=>admitReleaseBDetail(h.env,job,selection),history:()=>readReleaseBDetailAdmission(h.env,selection)};
 }
+
+test('protected B DETAIL admission retains the ordered plan and admits the original job once',async t=>{
+  for(const detailItems of [[],threeDetailItems])await t.test(detailItems.length?'ordered DETAIL':'empty FINAL in Workerd',async t=>{
+    const h=await setupDetailAdmission(t,{workerd:!detailItems.length,detailItems,protectedSpend:true});
+    const {runBDetailAdmission}=await import('../scripts/prod-issue348-b-detail-admission.mjs');
+    const {handleAdmin}=require('../dist/admin/handler.js');
+    const hash=value=>createHash('sha256').update(value).digest('hex');
+    const auth='synthetic-private-token-'.repeat(3),scope={round_id:round,spreadsheet_id:'book'};
+    const version=h.workerVersion,nextStage=detailItems.length?'DETAIL':'FINAL';
+    Object.assign(h.env,{ADMIN_TOKEN:auth,ISSUE348_ROUND_TYPED_STAGES_ENABLED:'true'});
+    let approval,actions=0;
+    const ctx={sha:'a'.repeat(40),version,databaseId:'synthetic-d1',backupCreatedAt:Date.now(),
+      env:{ORIGIN_FINGERPRINT:'a'.repeat(64),ROUND_ID_SHA256:hash(round),ROUND_B_RAW_READY_SHA256:h.selection.readyDigest,
+        ORIGIN_WRITER_SHA256:hash(email),ORIGIN_FENCE_SHA256:h.selection.externalFenceDigest,EXPECTED_WORKER_VERSION_SHA256:hash(version),
+        PRODUCTION_CHANGE:'123',DEPLOY_RUN_ID:'456',BACKUP_RUN_ID:'789'},
+      d1:async(sql,params=[])=>{
+        const result=await h.db.prepare(sql).bind(...params.map(String)).all();
+        assert.equal(result.success,true);
+        return result.results;
+      },
+      verifyProfile:async(_version,flags)=>assert.equal(flags.ISSUE348_ROUND_B_DETAIL_ADMISSION_ENABLED,'true'),
+      getScope:async()=>({workbookSha256:hash('book'),writerSha256:hash(email),bDetailAdmissionReaderSha256:h.detailReader}),
+      requireOwnerApproval:async(value)=>assert.equal(value,'Approved #348 B DETAIL admission SHA-256: '+approval),
+      preflightWrite:async()=>{},
+      admin:async body=>{
+        actions++;
+        const reply=await handleAdmin(new Request('https://example.invalid/admin/stable-sync/serial-round-recovery',{
+          method:'POST',headers:{authorization:'Bearer '+auth,'x-malipang-expected-worker-version':version},
+          body:JSON.stringify(body),
+        }),h.env,{});
+        assert.equal((await reply.json()).outcome,detailItems.length?'ADMITTED':'FINAL_RECORDED');
+        throw Error('synthetic Worker reply lost');
+      },
+    };
+    const run=phase=>runBDetailAdmission({...ctx,phase},scope);
+    const prepared=await run('B_PREPARE_DETAIL_ADMISSION');
+    assert.equal(prepared.status,'B_DETAIL_ADMISSION_PREPARED');
+    approval=prepared.approvalSha256;
+    assert.equal(h.reads(),0);
+    await assert.rejects(run('B_DETAIL_ADMISSION'),/ISSUE348_B_DETAIL_ADMISSION_READBACK_REQUIRED/);
+    const receipt=await run('B_DETAIL_ADMISSION_READ');
+    assert.equal(receipt.status,'B_DETAIL_ADMISSION_RECORDED');
+    assert.equal(receipt.nextStage,nextStage);
+    assert.equal(receipt.itemCount,detailItems.length);
+    assert.match(receipt.bDetailAdmissionSha256,/^[a-f0-9]{64}$/);
+    const readCount=h.reads();
+    assert.ok(readCount>0);
+    assert.deepEqual(await run('B_DETAIL_ADMISSION'),receipt);
+    assert.equal(h.reads(),readCount);
+    assert.equal(actions,1);
+    const row=await h.read('SELECT plan_json,lease_token FROM serial_pilot_release_b_detail_admissions');
+    assert.deepEqual(JSON.parse(row.plan_json),detailItems.length?['item_z','item_a','item_b']:[]);
+    assert.equal(Boolean(row.lease_token),Boolean(detailItems.length));
+  });
+});
 
 test('release B DETAIL admission records an explicit zero-item FINAL cursor in Workerd',async t=>{
   const h=await setupDetailAdmission(t,{workerd:true});

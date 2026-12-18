@@ -4,6 +4,8 @@ import { releaseBRawReaderDigest } from '../sheets/release-b-raw-admission';
 import { releaseBRawLedgerWriterDigest } from '../sheets/release-b-raw-ledger';
 import { releaseBRawPauseReaderDigest } from '../sheets/release-b-raw-pause';
 import { releaseBRawProofReaderDigest } from '../sheets/release-b-raw-proof';
+import { releaseBRawReadyReaderDigest } from '../sheets/release-b-raw-ready';
+import { releaseBDetailAdmissionReaderDigest } from '../sheets/release-b-detail-admission';
 import type {Env, SheetsSyncJob} from '../types';
 import {assertContinuousDailyActivated} from '../sheets/continuous-daily-route';
 import {proveDailyProviderPostimage} from '../sheets/exact-daily-provider-proof';
@@ -90,7 +92,8 @@ export async function handleReleaseRoundOrigin(env: Env, body: Record<string, un
     if (!served || env.CF_VERSION_METADATA?.id !== served || !productionProfile(env) ||
         !env.GOOGLE_SPREADSHEET_ID || !env.GOOGLE_SERVICE_ACCOUNT_EMAIL) return reply(409, 'HELD');
     const [workbookSha256, writerSha256, bDailyReaderSha256, bDailyReadyReaderSha256, bRawReaderSha256,
-      bRawPauseReaderSha256,bRawLedgerWriterSha256,bRawProofReaderSha256] = await Promise.all([
+      bRawPauseReaderSha256,bRawLedgerWriterSha256,bRawProofReaderSha256,bRawReadyReaderSha256,
+      bDetailAdmissionReaderSha256] = await Promise.all([
       dailyFailedPayloadDigest(env.GOOGLE_SPREADSHEET_ID),
       dailyFailedPayloadDigest(env.GOOGLE_SERVICE_ACCOUNT_EMAIL),
       releaseBDailyReaderDigest(env.GOOGLE_SERVICE_ACCOUNT_EMAIL),
@@ -99,9 +102,12 @@ export async function handleReleaseRoundOrigin(env: Env, body: Record<string, un
       releaseBRawPauseReaderDigest(env.GOOGLE_SERVICE_ACCOUNT_EMAIL),
       releaseBRawLedgerWriterDigest(env.GOOGLE_SERVICE_ACCOUNT_EMAIL),
       releaseBRawProofReaderDigest(env.GOOGLE_SERVICE_ACCOUNT_EMAIL),
+      releaseBRawReadyReaderDigest(env.GOOGLE_SERVICE_ACCOUNT_EMAIL),
+      releaseBDetailAdmissionReaderDigest(env.GOOGLE_SERVICE_ACCOUNT_EMAIL),
     ]);
     return reply(200, 'SCOPE_VERIFIED', {workbookSha256, writerSha256, bDailyReaderSha256, bDailyReadyReaderSha256,
-      bRawReaderSha256,bRawPauseReaderSha256,bRawLedgerWriterSha256,bRawProofReaderSha256});
+      bRawReaderSha256,bRawPauseReaderSha256,bRawLedgerWriterSha256,bRawProofReaderSha256,bRawReadyReaderSha256,
+      bDetailAdmissionReaderSha256});
   }
   const operation = parse(body);
   if (!operation) return reply(400, 'INVALID');

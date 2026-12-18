@@ -4,6 +4,7 @@ import type { Env, SheetsSyncJob } from '../types';
 import { assertContinuousDailyActivated } from './continuous-daily-route';
 import { InvocationBindingBudget } from './invocation-binding-budget';
 import { captureReleaseBAdoptionProfile } from './release-b-adoption';
+import { hasProtectedBDailySpend, protectedBDailySpend } from './release-b-daily-proof';
 import { releaseBDetailPlanDigest } from './release-b-detail-admission';
 import { proveReleaseBDetailProvider, type ReleaseBDetailProviderScope } from './release-b-detail-postimage';
 import { releaseBDetailProofDigest } from './release-b-detail-proof';
@@ -22,7 +23,7 @@ type Selection = {
 };
 type History = {item_count:number;plan_digest:string;plan_ready_digest:string;plan_json:string;source_revision:number;source_digest:string};
 type Common = History & {
-  lease_token:string; ledger_request_digest:string; ledger_prepare_token:string; ledger_dispatch_token:string;
+  lease_token:string; lease_until:string; admitted_at:string; pacing_limit:number; posting_month:string; ledger_request_digest:string; ledger_prepare_token:string; ledger_dispatch_token:string;
   recorded_ready_status:string; recorded_ready_stamp:string; proof_digest:string; preimage_digest:string; proof_grant_digest:string; proof_fence:string;
 };
 type Scope = Common & (
@@ -34,6 +35,12 @@ type Scope = Common & (
 const reconcile={outcome:'RECONCILE'} as const;
 const digest=/^[a-f0-9]{64}$/;
 const now="strftime('%Y-%m-%dT%H:%M:%fZ','now')";
+const requireLineage=`SELECT CASE WHEN EXISTS(SELECT 1 FROM serial_pilot_release_b_daily_dispatches b
+  WHERE b.round_id=? AND ${protectedBDailySpend}) THEN 1 ELSE json_extract('invalid-json','$') END AS ok`;
+const insert=`INSERT INTO serial_pilot_release_b_final_admissions
+  (operation_token,round_id,grant_digest,admission_token,prior_operation_token,prior_ready_digest,prior_proof_digest,
+   prior_lease_token,prior_admitted_at,prior_lease_until,prior_pacing_limit,plan_digest,item_count,source_stage,lease_token,
+   pacing_limit,admitted_at,lease_until)`;
 const integrity='EXISTS(SELECT 1 FROM serial_pilot_release_b_final_admission_integrity)';
 const authority=`FROM serial_pilot_release_b_final_admission_authority p
   WHERE p.spreadsheet_id=? AND p.final_admission_worker=? AND p.final_admission_reader=? AND p.expense_id=? AND p.trace_id=?
@@ -67,6 +74,7 @@ export async function readReleaseBFinalAdmission(env:Env,selection:Selection,ser
     env.ISSUE348_ROUND_READ_ENABLED==='true';
   if (!key||!book||!pilotUuid.test(servedVersion)||!stable()) return reconcile;
   try {
+    if ((env.APP_ENV==='production'||env.RUNTIME_MODE==='production')&&!await hasProtectedBDailySpend(db,key[0])) return reconcile;
     const row=await db.prepare(`SELECT p.item_count,p.plan_digest,p.plan_ready_digest,p.plan_json,p.source_revision,p.source_digest
       ${history}`).bind(book,...key).first<History>();
     if (!row) return reconcile;
@@ -100,12 +108,24 @@ export async function admitReleaseBFinal(env:FinalEnv,job:SheetsSyncJob,selectio
       p.recorded_ready_status,p.recorded_ready_stamp ${authority}`).bind(...pins).first<Common>();
     if (!current||!stable()||!await assertContinuousDailyActivated(sheets)||!stable()) return reconcile;
     const {roundId,priorOperationToken,sourceStage,readyDigest,planDigest,grantDigest,externalFenceDigest}=request;
+    const production=env.APP_ENV==='production'||env.RUNTIME_MODE==='production';
+    if (production&&!await hasProtectedBDailySpend(db,roundId)) return reconcile;
+    const grant=await db.prepare(`SELECT expires_at FROM serial_pilot_release_b_final_admission_grants
+      WHERE grant_digest=? AND revoked_at IS NULL AND expires_at>${now}`).bind(grantDigest).first<{expires_at:string}>();
+    if (!grant) return reconcile;
     const witness=[current.source_revision,current.source_digest,current.lease_token,current.proof_digest,current.item_count,
       current.recorded_ready_status,current.recorded_ready_stamp];
     const scope=await db.prepare(`SELECT p.* FROM serial_pilot_release_b_final_admission_predecessors p
       WHERE p.spreadsheet_id=? AND p.round_id=? AND p.operation_token=? AND p.source_stage=? AND p.ready_digest=? AND p.plan_digest=?
       ${witnessed}`).bind(book,roundId,priorOperationToken,sourceStage,readyDigest,planDigest,...witness).first<Scope>();
     if (!scope||!stable()) return reconcile;
+    const deadline=Date.parse(grant.expires_at);
+    const active=()=>{
+      const clock=Date.now();
+      // The terminal cursor can transfer the exact held predecessor within the same posting month.
+      return stable()&&clock<deadline&&new Date(clock+7*60*60*1000).toISOString().slice(0,7)===scope.posting_month;
+    };
+    if (!active()) return reconcile;
     const proofKey={roundId,grantDigest:scope.proof_grant_digest,externalFenceDigest:scope.proof_fence,
       prepareToken:scope.ledger_prepare_token,dispatchToken:scope.ledger_dispatch_token,requestDigest:scope.ledger_request_digest};
     const prior={...proofKey,operationToken:priorOperationToken,leaseToken:scope.lease_token,planDigest};
@@ -114,8 +134,8 @@ export async function admitReleaseBFinal(env:FinalEnv,job:SheetsSyncJob,selectio
       {...scope,detail_preimage_digest:scope.preimage_digest,next_stage:'FINAL',next_stage_index:null,next_item_id:null},scope)!==readyDigest) return reconcile;
 
     const exact=[...pins,...witness];
-    const allow=async()=>stable()&&(await db.prepare(`SELECT 1 AS ok ${authority} ${witnessed}`)
-      .bind(...exact).first<{ok:number}>())?.ok===1&&stable();
+    const allow=async()=>active()&&(await db.prepare(`SELECT 1 AS ok ${authority} ${witnessed}`)
+      .bind(...exact).first<{ok:number}>())?.ok===1&&active();
     const readSource=async()=>{
       const source=await readReleaseBFinalAdmissionSource(sheets,job,priorOperationToken,
         {roundId,grantDigest,planDigest,readyDigest,sourceStage,worker:version,reader,externalFenceDigest});
@@ -125,7 +145,7 @@ export async function admitReleaseBFinal(env:FinalEnv,job:SheetsSyncJob,selectio
     };
     const proofAuthority={roundId,operationToken:priorOperationToken,requestDigest:scope.ledger_request_digest,
       notice:{status:scope.recorded_ready_status,stamp:scope.recorded_ready_stamp},budget:new ReviewRequestBudget(24,'invocation'),
-      stable,allow,readSource};
+      stable:active,allow,readSource};
     let oauth;
     if (scope.source_stage==='EXPENSE_RAW') {
       const verified=await proveReleaseBRawProvider(sheets,scope,proofAuthority);
@@ -141,22 +161,32 @@ export async function admitReleaseBFinal(env:FinalEnv,job:SheetsSyncJob,selectio
 
     const admissionToken=crypto.randomUUID(),operationToken=crypto.randomUUID(),leaseToken=crypto.randomUUID();
     const pacing=Number(sheets.STABLE_SHEETS_READ_BUDGET_PER_MINUTE??55);
-    const apply=db.prepare(`INSERT INTO serial_pilot_release_b_final_admissions
-      (operation_token,round_id,grant_digest,admission_token,prior_operation_token,prior_ready_digest,prior_proof_digest,
-       prior_lease_token,prior_admitted_at,prior_lease_until,prior_pacing_limit,plan_digest,item_count,source_stage,lease_token,
-       pacing_limit,admitted_at,lease_until)
+    const apply=production
+      ? db.prepare(`${insert} VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,${now},strftime('%Y-%m-%dT%H:%M:%fZ','now','+15 minutes'))`)
+        .bind(operationToken,roundId,grantDigest,admissionToken,priorOperationToken,readyDigest,scope.proof_digest,scope.lease_token,
+          scope.admitted_at,scope.lease_until,scope.pacing_limit,planDigest,scope.item_count,sourceStage,leaseToken,pacing)
+      : db.prepare(`${insert}
       SELECT ?,p.round_id,p.final_admission_grant_digest,?,p.operation_token,p.ready_digest,p.proof_digest,
         p.lease_token,p.admitted_at,p.lease_until,p.pacing_limit,p.plan_digest,p.item_count,p.source_stage,?,?,
         ${now},strftime('%Y-%m-%dT%H:%M:%fZ','now','+15 minutes')
       ${authority} ${witnessed}`).bind(operationToken,admissionToken,leaseToken,pacing,...exact);
     oauth.tokenFor(sheets);
-    if (!stable()) return reconcile;
-    try { await apply.run(); } catch { /* Only this invocation's exact applied handoff may return the lease. */ }
+    if (!active()) return reconcile;
+    try {
+      if (production) {
+        // Recheck the provider scope in the same transaction without deepening the 0093 mutation trigger.
+        const requireWitness=db.prepare(`SELECT CASE WHEN EXISTS(SELECT 1 ${authority} ${witnessed})
+          THEN 1 ELSE json_extract('invalid-json','$') END AS ok`).bind(...exact);
+        await db.batch([db.prepare(requireLineage).bind(roundId),requireWitness,apply]);
+      } else await apply.run();
+    } catch { /* Only this invocation's exact applied handoff may return the lease. */ }
+    if (!active()||(production&&!await hasProtectedBDailySpend(db,roundId))||!active()) return reconcile;
 
     const saved=await db.prepare(`SELECT 1 AS ok ${history}
       AND p.final_admission_token=? AND p.final_operation_token=? AND p.final_lease_token=? AND p.item_count=?
       AND p.source_revision=? AND p.source_digest=? AND p.final_admission_worker=? AND p.final_admission_reader=?
-      AND p.final_lease_until>${now}
+      AND p.final_lease_until>${now} AND p.posting_month=strftime('%Y-%m','now','+7 hours')
+      AND EXISTS(SELECT 1 FROM serial_pilot_rounds WHERE round_id=p.round_id AND state='OPEN')
       AND EXISTS(SELECT 1 FROM serial_pilot_release_b_final_admission_grants g WHERE g.grant_digest=p.final_admission_grant_digest
         AND g.revoked_at IS NULL AND g.expires_at>${now})
       AND EXISTS(SELECT 1 FROM stable_source_revision WHERE singleton=1 AND revision=p.source_revision)
@@ -173,7 +203,7 @@ export async function admitReleaseBFinal(env:FinalEnv,job:SheetsSyncJob,selectio
         AND pace.window_minute=CAST(unixepoch(p.final_admitted_at)/60 AS INTEGER))`)
       .bind(book,...key,admissionToken,operationToken,leaseToken,scope.item_count,scope.source_revision,scope.source_digest,version,reader)
       .first<{ok:number}>();
-    return saved?.ok===1&&stable()?{outcome:'ADMITTED',stage:'FINAL',itemCount:scope.item_count,operationToken,leaseToken} as const:reconcile;
+    return saved?.ok===1&&active()?{outcome:'ADMITTED',stage:'FINAL',itemCount:scope.item_count,operationToken,leaseToken} as const:reconcile;
   } catch {
     return reconcile;
   }

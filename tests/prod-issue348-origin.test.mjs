@@ -551,6 +551,14 @@ test('protected B reserve requires the round, exact proof, writer and external f
   assert.throws(()=>validateOriginInputs(detail),/ISSUE348_B_RAW_READY_PIN_REQUIRED/);
   assert.equal(validateOriginInputs({...detail,ROUND_B_RAW_READY_SHA256:roundResult}).phase,'B_DETAIL_ADMISSION');
   assert.equal(validateOriginInputs({...b,ORIGIN_PHASE:'B_DETAIL_ADMISSION_READ',MALIPANG_ADMIN_TOKEN:''}).phase,'B_DETAIL_ADMISSION_READ');
+  const detailPause={...b,ORIGIN_PHASE:'B_DETAIL_PAUSE_OBSERVE',ORIGIN_CONFIRMATION:'OWNER APPROVES #348 B_DETAIL_PAUSE_OBSERVE '+sha.slice(0,7)};
+  assert.throws(()=>validateOriginInputs(detailPause),/ISSUE348_B_DETAIL_ADMISSION_PIN_REQUIRED/);
+  assert.equal(validateOriginInputs({...detailPause,ROUND_B_DETAIL_ADMISSION_SHA256:roundResult,ROUND_B_DETAIL_STAGE_INDEX:'3'}).phase,'B_DETAIL_PAUSE_OBSERVE');
+  const detailSend={...b,ORIGIN_PHASE:'B_DETAIL_SEND',ORIGIN_CONFIRMATION:'OWNER APPROVES #348 B_DETAIL_SEND '+sha.slice(0,7)};
+  assert.throws(()=>validateOriginInputs(detailSend),/ISSUE348_B_DETAIL_PAUSE_PIN_REQUIRED/);
+  assert.throws(()=>validateOriginInputs({...detailSend,ROUND_B_DETAIL_STAGE_INDEX:'501'}),/ISSUE348_B_DETAIL_STAGE_PIN_REQUIRED/);
+  assert.equal(validateOriginInputs({...detailSend,ROUND_B_DETAIL_PAUSE_SHA256:roundResult}).phase,'B_DETAIL_SEND');
+  assert.equal(validateOriginInputs({...b,ORIGIN_PHASE:'B_DETAIL_SEND_READ',MALIPANG_ADMIN_TOKEN:''}).phase,'B_DETAIL_SEND_READ');
 });
 
 test('workflow guards main and serializes with the protected production operations',()=>{

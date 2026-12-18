@@ -6,6 +6,8 @@ import { releaseBRawPauseReaderDigest } from '../sheets/release-b-raw-pause';
 import { releaseBRawProofReaderDigest } from '../sheets/release-b-raw-proof';
 import { releaseBRawReadyReaderDigest } from '../sheets/release-b-raw-ready';
 import { releaseBDetailAdmissionReaderDigest } from '../sheets/release-b-detail-admission';
+import { releaseBDetailPauseReaderDigest } from '../sheets/release-b-detail-pause';
+import { releaseBDetailLedgerWriterDigest } from '../sheets/release-b-detail-ledger';
 import type {Env, SheetsSyncJob} from '../types';
 import {assertContinuousDailyActivated} from '../sheets/continuous-daily-route';
 import {proveDailyProviderPostimage} from '../sheets/exact-daily-provider-proof';
@@ -93,7 +95,7 @@ export async function handleReleaseRoundOrigin(env: Env, body: Record<string, un
         !env.GOOGLE_SPREADSHEET_ID || !env.GOOGLE_SERVICE_ACCOUNT_EMAIL) return reply(409, 'HELD');
     const [workbookSha256, writerSha256, bDailyReaderSha256, bDailyReadyReaderSha256, bRawReaderSha256,
       bRawPauseReaderSha256,bRawLedgerWriterSha256,bRawProofReaderSha256,bRawReadyReaderSha256,
-      bDetailAdmissionReaderSha256] = await Promise.all([
+      bDetailAdmissionReaderSha256,bDetailPauseReaderSha256,bDetailLedgerWriterSha256] = await Promise.all([
       dailyFailedPayloadDigest(env.GOOGLE_SPREADSHEET_ID),
       dailyFailedPayloadDigest(env.GOOGLE_SERVICE_ACCOUNT_EMAIL),
       releaseBDailyReaderDigest(env.GOOGLE_SERVICE_ACCOUNT_EMAIL),
@@ -104,10 +106,12 @@ export async function handleReleaseRoundOrigin(env: Env, body: Record<string, un
       releaseBRawProofReaderDigest(env.GOOGLE_SERVICE_ACCOUNT_EMAIL),
       releaseBRawReadyReaderDigest(env.GOOGLE_SERVICE_ACCOUNT_EMAIL),
       releaseBDetailAdmissionReaderDigest(env.GOOGLE_SERVICE_ACCOUNT_EMAIL),
+      releaseBDetailPauseReaderDigest(env.GOOGLE_SERVICE_ACCOUNT_EMAIL),
+      releaseBDetailLedgerWriterDigest(env.GOOGLE_SERVICE_ACCOUNT_EMAIL),
     ]);
     return reply(200, 'SCOPE_VERIFIED', {workbookSha256, writerSha256, bDailyReaderSha256, bDailyReadyReaderSha256,
       bRawReaderSha256,bRawPauseReaderSha256,bRawLedgerWriterSha256,bRawProofReaderSha256,bRawReadyReaderSha256,
-      bDetailAdmissionReaderSha256});
+      bDetailAdmissionReaderSha256,bDetailPauseReaderSha256,bDetailLedgerWriterSha256});
   }
   const operation = parse(body);
   if (!operation) return reply(400, 'INVALID');

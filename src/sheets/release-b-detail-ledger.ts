@@ -13,6 +13,7 @@ import { batchGetExactSheetValues } from './exact-range-read';
 import { createGoogleOAuthLease } from './google-auth';
 import { InvocationBindingBudget } from './invocation-binding-budget';
 import { captureReleaseBAdoptionProfile } from './release-b-adoption';
+import { hasProtectedBDailySpend } from './release-b-daily-proof';
 import { releaseBDetailPlanDigest } from './release-b-detail-admission';
 import { bindReleaseBLeaseScope } from './release-b-queue';
 import { ReviewRequestBudget } from './review-request-budget';
@@ -27,6 +28,7 @@ type Selection = {
 };
 type Authority = {
   stage_index:number; item_id:string; plan_json:string; plan_ready_digest:string; raw_rows:number;
+  posting_month:string; grant_expires_at:string; lease_until:string;
   source_revision:number; source_digest:string; pause_stamp:string; origin_notice_identity:string; notice_style_digest:string;
   notice_sheet_id:number; notice_sheet_name:string; daily_sheet_id:number; daily_sheet_name:string;
   raw_sheet_id:number; raw_sheet_name:string; detail_sheet_id:number; detail_sheet_name:string;
@@ -66,6 +68,7 @@ export async function readReleaseBDetailLedger(env:Env,selection:Selection) {
   const key=selectionKey(selection),{DB:db,GOOGLE_SPREADSHEET_ID:book}=env;
   if (!key||!book) return unverified;
   try {
+    if ((env.APP_ENV==='production'||env.RUNTIME_MODE==='production')&&!await hasProtectedBDailySpend(db,key[0])) return unverified;
     const row=await db.prepare(`SELECT d.ledger_request_digest AS requestDigest,
       CASE WHEN s.dispatch_token IS NULL THEN 'PREPARED' ELSE 'DISPATCH_RECORDED' END AS evidence
       FROM serial_pilot_release_b_detail_ledger_retained d
@@ -96,6 +99,8 @@ export async function dispatchReleaseBDetailLedger(env:DetailEnv,job:SheetsSyncJ
   try {
     const profile=captureReleaseBAdoptionProfile(env);
     if (!profile||env.ISSUE348_ROUND_B_DETAIL_LEDGER_ENABLED!=='true') return unverified;
+    const production=env.APP_ENV==='production'||env.RUNTIME_MODE==='production';
+    if (production&&!await hasProtectedBDailySpend(db,roundId)) return unverified;
     const bound=await bindReleaseBLeaseScope(env,job);
     if (!bound) return unverified;
     const stable=()=>env.CF_VERSION_METADATA?.id===version&&env.GOOGLE_SERVICE_ACCOUNT_EMAIL===email&&
@@ -107,9 +112,17 @@ export async function dispatchReleaseBDetailLedger(env:DetailEnv,job:SheetsSyncJ
     const pins=[workbook,worker,writer,entity,trace,...sheetScope,...key];
     const scoped=await db.prepare(`SELECT stage_index,item_id,plan_json,plan_ready_digest,raw_rows,
       source_revision,source_digest,pause_stamp,origin_notice_identity,notice_style_digest,
+      p.posting_month,p.lease_until,(SELECT expires_at FROM serial_pilot_release_b_detail_ledger_grants g
+        WHERE g.grant_digest=p.grant_digest) AS grant_expires_at,
       notice_sheet_id,notice_sheet_name,daily_sheet_id,daily_sheet_name,raw_sheet_id,raw_sheet_name,detail_sheet_id,detail_sheet_name
       ${authority} ${fresh}`).bind(...pins).first<Authority>();
     if (!scoped||!stable()) return unverified;
+    const deadline=Math.min(Date.parse(scoped.grant_expires_at),Date.parse(scoped.lease_until));
+    const dispatchWindowOpen=()=>{
+      if(!production)return true;
+      const at=Date.now();
+      return at<deadline&&new Date(at+7*60*60*1000).toISOString().slice(0,7)===scoped.posting_month;
+    };
     const args=[...pins,scoped.stage_index,scoped.item_id,scoped.source_revision,scoped.source_digest,scoped.plan_json];
     const live=`${authority} ${witnessed}`;
     const target=resolveCarrierLedgerTarget(sheets,projection);
@@ -225,7 +238,7 @@ export async function dispatchReleaseBDetailLedger(env:DetailEnv,job:SheetsSyncJ
             WHERE d.operation_token=p.operation_token AND d.grant_digest=p.grant_digest AND d.ledger_prepare_token=?
               AND d.ledger_request_digest=? AND d.ledger_state='IN_FLIGHT' AND s.dispatch_token=?)`)
           .bind(...args,prepareToken,requestDigest,dispatch).first<{ok:number}>();
-        if (current?.ok!==1||!stable()) throw Error('RELEASE_B_DETAIL_SEND_NOT_AUTHORIZED');
+        if (current?.ok!==1||!stable()||!dispatchWindowOpen()) throw Error('RELEASE_B_DETAIL_SEND_NOT_AUTHORIZED');
         oauth.tokenFor(sheets);
       },budget,oauth);
     } finally {

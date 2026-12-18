@@ -2094,7 +2094,8 @@ test('earlier scoped B sends stay inert when the spend reply carries superseded 
 });
 
 const threeDetailItems=[['item_b','2025-02-01'],['item_a','2025-02-01'],['item_z','2025-01-01']];
-async function setupDetailAdmission(t,{workerd=false,detailItems=[],paced=true,drift,protectedSpend=false}={}) {
+async function setupDetailAdmission(t,{workerd=false,detailItems=[],paced=true,drift,protectedSpend=false,
+  seedDetailAdmissionGrant=!protectedSpend}={}) {
   const h=await setupRawReady(t,{detailItems,protectedSpend});
   assert.deepEqual(await h.run('DISPATCH'),{outcome:'RECONCILE'});
   await h.authorizeObserve();
@@ -2126,7 +2127,7 @@ async function setupDetailAdmission(t,{workerd=false,detailItems=[],paced=true,d
       strftime('%Y-%m-%dT%H:%M:%fZ','now'),strftime('%Y-%m-%dT%H:%M:%fZ','now','+5 minutes')
     FROM serial_pilot_release_b_reservations b JOIN serial_pilot_release_b_raw_ready_results r USING(round_id)`)
     .bind(digest,version,review,externalFenceDigest).run();
-  if(!protectedSpend)await grant();
+  if(seedDetailAdmissionGrant)await grant();
   const selection={roundId:round,fingerprint:'a'.repeat(64),jobId,readyDigest:ready.observation_digest,grantDigest,externalFenceDigest};
   const state=()=>Promise.all([
     read('SELECT * FROM sync_jobs WHERE job_id=?',jobId),
@@ -2357,8 +2358,8 @@ test('release B DETAIL history checks the stored plan against its digest',async 
   assert.equal(h.reads(),reads);
 });
 
-async function setupDetailPause(t,{workerd=false,mode='ACK',detailItems=threeDetailItems}={}) {
-  const h=await setupDetailAdmission(t,{workerd,detailItems});
+async function setupDetailPause(t,{workerd=false,mode='ACK',detailItems=threeDetailItems,protectedSpend=false,seedDetailPauseGrant=true}={}) {
+  const h=await setupDetailAdmission(t,{workerd,detailItems,protectedSpend,seedDetailAdmissionGrant:true});
   if(workerd) {
     const due=Date.parse(h.before[2].admitted_at)+75100;
     await new Promise(resolve=>setTimeout(resolve,Math.max(1,due-Date.now())));
@@ -2381,7 +2382,7 @@ async function setupDetailPause(t,{workerd=false,mode='ACK',detailItems=threeDet
   }
   h.env.ISSUE348_ROUND_B_DETAIL_PAUSE_ENABLED='true';
   const dispatchWorker='71111111-1111-4111-8111-111111111111',observer='72222222-2222-4222-8222-222222222222';
-  const dispatchGrant='a'.repeat(64),observeGrant='b'.repeat(64),fence='c'.repeat(64);
+  const dispatchGrant='a'.repeat(64),observeGrant='b'.repeat(64),fence=protectedSpend?'e'.repeat(64):'c'.repeat(64);
   const reader=await releaseBDetailPauseReaderDigest(email);
   h.env.CF_VERSION_METADATA={id:dispatchWorker};
   const grant=(action,digest,version,attempt=null)=>db.prepare(`INSERT INTO serial_pilot_release_b_detail_pause_grants
@@ -2391,7 +2392,7 @@ async function setupDetailPause(t,{workerd=false,mode='ACK',detailItems=threeDet
       strftime('%Y-%m-%dT%H:%M:%fZ','now'),strftime('%Y-%m-%dT%H:%M:%fZ','now','+2 minutes')
     FROM serial_pilot_release_b_detail_admissions a JOIN serial_pilot_release_b_reservations b USING(round_id)`)
     .bind(digest,version,reader,fence,action,attempt).run();
-  await grant('DISPATCH',dispatchGrant,dispatchWorker);
+  if(seedDetailPauseGrant)await grant('DISPATCH',dispatchGrant,dispatchWorker);
   let pair=[prior.ready_status,prior.ready_stamp],posts=0,reads=0,afterReport=false,drift;
   let reportAction;
   globalThis.fetch.mock.mockImplementation(async(input,init)=>{
@@ -2439,11 +2440,65 @@ async function setupDetailPause(t,{workerd=false,mode='ACK',detailItems=threeDet
     h.env.CF_VERSION_METADATA={id:observer};
   };
   const state=async()=>[...await h.state(),await read('SELECT * FROM stable_recovery_operations WHERE operation_token=?',row.operation_token)];
-  return {...h,db,read,row,state,before:await state(),grant,revoke,authorizeObserve,setNoticeClock,posts:()=>posts,reads:()=>reads,
+  return {...h,db,read,row,state,before:await state(),grant,revoke,authorizeObserve,setNoticeClock,detailPauseReader:reader,
+    detailPauseFence:fence,posts:()=>posts,reads:()=>reads,
     run:action=>{afterReport=false;return transitionReleaseBDetailPause(h.env,job,select(action),action)},
     history:()=>readReleaseBDetailPause(h.env,select('DISPATCH')),
     setDrift:value=>{drift=value},afterReport:fn=>{reportAction=fn}};
 }
+
+test('protected B DETAIL PAUSE observes one lost notice reply for the original ordinal in Workerd',async t=>{
+  const h=await setupDetailPause(t,{workerd:true,mode:'LOST',protectedSpend:true,seedDetailPauseGrant:false});
+  const {runBDetailPause}=await import('../scripts/prod-issue348-b-detail-pause.mjs');
+  const {handleAdmin}=require('../dist/admin/handler.js');
+  const hash=value=>createHash('sha256').update(value).digest('hex');
+  const auth='synthetic-private-token-'.repeat(3),scope={round_id:round,spreadsheet_id:'book'};
+  const version=h.env.CF_VERSION_METADATA.id;
+  const admission=hash(JSON.stringify(['malipang-348-b-detail-admission-receipt-v1',round,jobId,h.row.ready_digest,
+    h.row.grant_digest,h.row.admission_token,h.row.plan_digest,h.row.operation_token,h.row.lease_token]));
+  Object.assign(h.env,{ADMIN_TOKEN:auth,ISSUE348_ROUND_TYPED_STAGES_ENABLED:'true'});
+  let approval;
+  const actions=[];
+  const ctx={sha:'a'.repeat(40),version,databaseId:'synthetic-d1',backupCreatedAt:Date.now(),
+    env:{ORIGIN_FINGERPRINT:'a'.repeat(64),ROUND_ID_SHA256:hash(round),ROUND_B_DETAIL_STAGE_INDEX:'1',
+      ROUND_B_DETAIL_ADMISSION_SHA256:admission,ORIGIN_WRITER_SHA256:hash(email),ORIGIN_FENCE_SHA256:h.detailPauseFence,
+      EXPECTED_WORKER_VERSION_SHA256:hash(version),PRODUCTION_CHANGE:'123',DEPLOY_RUN_ID:'456',BACKUP_RUN_ID:'789'},
+    d1:async(sql,params=[])=>{
+      const result=await h.db.prepare(sql).bind(...params.map(String)).all();
+      assert.equal(result.success,true);
+      return result.results;
+    },
+    verifyProfile:async(_version,flags)=>assert.equal(flags.ISSUE348_ROUND_B_DETAIL_PAUSE_ENABLED,'true'),
+    getScope:async()=>({workbookSha256:hash('book'),writerSha256:hash(email),bDetailPauseReaderSha256:h.detailPauseReader}),
+    requireOwnerApproval:async(value)=>assert.equal(value,approval),
+    preflightWrite:async()=>{},
+    admin:async body=>{
+      actions.push(body.mode);
+      const reply=await handleAdmin(new Request('https://example.invalid/admin/stable-sync/serial-round-recovery',{
+        method:'POST',headers:{authorization:'Bearer '+auth,'x-malipang-expected-worker-version':version},
+        body:JSON.stringify(body),
+      }),h.env,{});
+      return {ok:reply.ok,body:await reply.json()};
+    },
+  };
+  const run=phase=>runBDetailPause({...ctx,phase},scope);
+  const prepared=await run('B_PREPARE_DETAIL_PAUSE_DISPATCH');
+  assert.equal(prepared.status,'B_DETAIL_PAUSE_PREPARED');
+  approval='Approved #348 B DETAIL PAUSE DISPATCH SHA-256: '+prepared.approvalSha256;
+  const sent=await run('B_DETAIL_PAUSE_DISPATCH');
+  assert.equal(sent.status,'B_DETAIL_PAUSE_NEEDS_OBSERVATION');
+  assert.deepEqual(await run('B_DETAIL_PAUSE_DISPATCH'),sent);
+  const observe=await run('B_PREPARE_DETAIL_PAUSE_OBSERVE');
+  approval='Approved #348 B DETAIL PAUSE OBSERVE SHA-256: '+observe.approvalSha256;
+  const receipt=await run('B_DETAIL_PAUSE_OBSERVE');
+  assert.equal(receipt.status,'B_DETAIL_PAUSE_RECORDED');
+  assert.equal(receipt.bDetailStageIndex,1);
+  assert.match(receipt.bDetailPauseSha256,/^[a-f0-9]{64}$/);
+  assert.deepEqual(await run('B_DETAIL_PAUSE_READ'),receipt);
+  assert.deepEqual(actions,['DISPATCH','OBSERVE']);
+  assert.equal(h.posts(),1);
+  assert.deepEqual(await h.state(),h.before);
+});
 
 test('release B DETAIL PAUSE independently records one lost reply for the first immutable item',async t=>{
   const h=await setupDetailPause(t,{mode:'LOST'});
@@ -2564,8 +2619,9 @@ test('release B DETAIL PAUSE rejects an inert result guard and preserves the ori
   assert.deepEqual(await h.state(),h.before);
 });
 
-async function setupDetailLedger(t,{workerd=false,mode='ACK',append=false,detailItems}={}) {
-  const h=await setupDetailPause(t,{workerd,detailItems});
+async function setupDetailLedger(t,{workerd=false,mode='ACK',append=false,detailItems,protectedSpend=false,
+  seedDetailLedgerGrant=!protectedSpend}={}) {
+  const h=await setupDetailPause(t,{workerd,detailItems,protectedSpend});
   assert.deepEqual(await h.run('DISPATCH'),{outcome:'RECONCILE'});
   await h.authorizeObserve();
   assert.deepEqual(await h.run('OBSERVE'),{outcome:'PAUSE_RECORDED',stage:'DETAIL',stageIndex:1,itemId:'item_z'});
@@ -2578,14 +2634,15 @@ async function setupDetailLedger(t,{workerd=false,mode='ACK',append=false,detail
   h.env.CF_VERSION_METADATA={id:worker};
   h.env.ISSUE348_ROUND_B_DETAIL_LEDGER_ENABLED='true';
   if(append) h.env.SHEET_PURCHASE_DETAILS='legacy_detail';
-  await db.prepare(`INSERT INTO serial_pilot_release_b_detail_ledger_grants
+  const detailWriter=await releaseBDetailLedgerWriterDigest(email);
+  if(seedDetailLedgerGrant)await db.prepare(`INSERT INTO serial_pilot_release_b_detail_ledger_grants
     (grant_digest,round_id,owner_grant_digest,stage_index,operation_token,lease_token,plan_digest,pause_digest,
      worker_version,writer_digest,external_fence_digest,approved_at,expires_at)
     SELECT ?,a.round_id,b.owner_grant_digest,a.stage_index,a.operation_token,a.lease_token,a.plan_digest,p.observation_digest,?,?,?,
       strftime('%Y-%m-%dT%H:%M:%fZ','now'),strftime('%Y-%m-%dT%H:%M:%fZ','now','+2 minutes')
     FROM serial_pilot_release_b_detail_admissions a JOIN serial_pilot_release_b_reservations b USING(round_id)
       JOIN serial_pilot_release_b_detail_pause_results p ON p.operation_token=a.operation_token`)
-    .bind(grantDigest,worker,await releaseBDetailLedgerWriterDigest(email),externalFenceDigest).run();
+    .bind(grantDigest,worker,detailWriter,externalFenceDigest).run();
   const selection={roundId:round,jobId,fingerprint:'a'.repeat(64),planDigest:h.row.plan_digest,operationToken:h.row.operation_token,
     leaseToken:h.row.lease_token,pauseDigest:pause.observation_digest,grantDigest,externalFenceDigest};
   const {detailCarrierHeaders,decodeLedgerCarrier,ledgerCarrierDisplay,ledgerCarrierFormulas}=
@@ -2660,7 +2717,7 @@ async function setupDetailLedger(t,{workerd=false,mode='ACK',append=false,detail
       .map((name,index)=>({name,namedRangeId:['pause-status','pause-time'][index],
         range:{sheetId:1,startRowIndex:0,endRowIndex:1,startColumnIndex:index+1,endColumnIndex:index+2}}))});
   });
-  return {...h,db,read,before,formula,effective,selection,posts:()=>posts,reads:()=>reads,
+  return {...h,db,read,before,formula,effective,selection,detailWriter,posts:()=>posts,reads:()=>reads,
     dispatch:()=>dispatchReleaseBDetailLedger(h.env,job,selection),history:()=>readReleaseBDetailLedger(h.env,selection)};
 }
 
@@ -2690,6 +2747,57 @@ test('release B DETAIL ledger sends only the first canonical item once and retai
   assert.deepEqual(await h.state(),h.before);
   assert.equal(h.queue.length,0);
   t.diagnostic('DETAIL ledger binding count: '+budget.snapshot().used.d1+' D1 (dispatch, repeat and history)');
+});
+
+test('protected B DETAIL send retains just the selected original item after Google loses its reply',async t=>{
+  const h=await setupDetailLedger(t,{protectedSpend:true,mode:'LOST'});
+  const {runBDetailSend}=await import('../scripts/prod-issue348-b-detail-send.mjs');
+  const {handleAdmin}=require('../dist/admin/handler.js');
+  const hash=value=>createHash('sha256').update(value).digest('hex');
+  const auth='synthetic-private-token-'.repeat(3),scope={round_id:round,spreadsheet_id:'book'};
+  const version=h.env.CF_VERSION_METADATA.id;
+  Object.assign(h.env,{ADMIN_TOKEN:auth,ISSUE348_ROUND_TYPED_STAGES_ENABLED:'true'});
+  let approval,actions=0;
+  const ctx={sha:'a'.repeat(40),version,databaseId:'synthetic-d1',backupCreatedAt:Date.now(),
+    env:{ORIGIN_FINGERPRINT:'a'.repeat(64),ROUND_ID_SHA256:hash(round),ROUND_B_DETAIL_STAGE_INDEX:'1',
+      ROUND_B_DETAIL_PAUSE_SHA256:h.selection.pauseDigest,ORIGIN_WRITER_SHA256:hash(email),
+      ORIGIN_FENCE_SHA256:h.selection.externalFenceDigest,EXPECTED_WORKER_VERSION_SHA256:hash(version),
+      PRODUCTION_CHANGE:'123',DEPLOY_RUN_ID:'456',BACKUP_RUN_ID:'789'},
+    d1:async(sql,params=[])=>{
+      const result=await h.db.prepare(sql).bind(...params.map(String)).all();
+      assert.equal(result.success,true);
+      return result.results;
+    },
+    verifyProfile:async(_version,flags)=>assert.equal(flags.ISSUE348_ROUND_B_DETAIL_LEDGER_ENABLED,'true'),
+    getScope:async()=>({workbookSha256:hash('book'),writerSha256:hash(email),bDetailLedgerWriterSha256:h.detailWriter}),
+    requireOwnerApproval:async(value)=>assert.equal(value,'Approved #348 B DETAIL send SHA-256: '+approval),
+    preflightWrite:async()=>{},
+    admin:async body=>{
+      actions++;
+      const reply=await handleAdmin(new Request('https://example.invalid/admin/stable-sync/serial-round-recovery',{
+        method:'POST',headers:{authorization:'Bearer '+auth,'x-malipang-expected-worker-version':version},
+        body:JSON.stringify(body),
+      }),h.env,{});
+      return {ok:reply.ok,body:await reply.json()};
+    },
+  };
+  const run=(phase,index='1')=>runBDetailSend({...ctx,phase,env:{...ctx.env,ROUND_B_DETAIL_STAGE_INDEX:index}},scope);
+  await assert.rejects(run('B_PREPARE_DETAIL_SEND','2'),/ISSUE348_B_DETAIL_SEND_NOT_READY/);
+  const prepared=await run('B_PREPARE_DETAIL_SEND');
+  assert.equal(prepared.status,'B_DETAIL_SEND_PREPARED');
+  assert.equal(prepared.bDetailStageIndex,1);
+  approval=prepared.approvalSha256;
+  assert.equal(h.reads(),0);
+  const spent=await run('B_DETAIL_SEND');
+  assert.equal(spent.status,'B_DETAIL_SEND_NEEDS_PROOF');
+  assert.match(spent.bDetailRequestSha256,/^[a-f0-9]{64}$/);
+  assert.deepEqual(await run('B_DETAIL_SEND'),spent);
+  assert.deepEqual(await run('B_DETAIL_SEND_READ'),spent);
+  assert.equal(actions,1);
+  assert.equal(h.posts(),1);
+  assert.ok((await h.read('SELECT revoked_at FROM serial_pilot_release_b_detail_ledger_grants')).revoked_at);
+  assert.equal((await h.read('SELECT count(*) AS n FROM serial_pilot_release_b_detail_ledger_spends')).n,1);
+  assert.equal((await h.read("SELECT entity_id FROM stable_projection_writes WHERE projection='DETAIL'")).entity_id,'exp_b|item_z');
 });
 
 test('release B DETAIL ledger uses the canonical append row and keeps the existing grid intact',async t=>{

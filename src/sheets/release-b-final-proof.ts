@@ -4,6 +4,7 @@ import type { Env, SheetsSyncJob } from '../types';
 import { assertContinuousDailyActivated } from './continuous-daily-route';
 import { InvocationBindingBudget } from './invocation-binding-budget';
 import { captureReleaseBAdoptionProfile } from './release-b-adoption';
+import { hasProtectedBDailySpend, protectedBDailySpend } from './release-b-daily-proof';
 import { releaseBDetailPlanDigest } from './release-b-detail-admission';
 import { matchesReleaseBFinalPauseEvidence, type ReleaseBFinalPauseEvidence } from './release-b-final-pause';
 import { proveScopedFinalProvider, readProjectionManifest } from './release-final-postimage';
@@ -17,13 +18,20 @@ export type ReleaseBFinalProofSelection={
   planDigest:string;pauseDigest:string;grantDigest:string;externalFenceDigest:string;
 };
 type Selection=ReleaseBFinalProofSelection;
-type Scope=ReleaseBFinalPauseEvidence&{predecessor_ready_digest:string;dispatch_grant_digest:string;dispatch_fence:string;epoch_id:string;expense_id:string};
+type Scope=ReleaseBFinalPauseEvidence&{predecessor_ready_digest:string;dispatch_grant_digest:string;dispatch_fence:string;
+  epoch_id:string;expense_id:string;posting_month:string};
+type DigestScope=Pick<Scope,'epoch_id'|'predecessor_ready_digest'|'predecessor_proof_digest'|'source_revision'|'source_digest'|'stage_index'|'item_count'>;
 export type ReleaseBFinalProofEvidence=Scope&{seal_token:string;projection_manifest:string;manifest_digest:string;provider_digest:string;proof_digest:string};
 
 const reconcile={outcome:'RECONCILE'} as const;
 const digest=/^[a-f0-9]{64}$/;
 const hash=(s:string)=>sha256Hex(new TextEncoder().encode(s).buffer);
 const now="strftime('%Y-%m-%dT%H:%M:%fZ','now')";
+const requireLineage=`SELECT CASE WHEN EXISTS(SELECT 1 FROM serial_pilot_release_b_daily_dispatches b
+  WHERE b.round_id=? AND ${protectedBDailySpend}) THEN 1 ELSE json_extract('invalid-json','$') END AS ok`;
+const insert=`INSERT INTO serial_pilot_release_b_final_proofs
+  (operation_token,round_id,admission_token,grant_digest,seal_token,pause_digest,projection_manifest,
+   manifest_digest,provider_digest,proof_digest,verified_at)`;
 const integrity='EXISTS(SELECT 1 FROM serial_pilot_release_b_final_proof_integrity)';
 const authority=`FROM serial_pilot_release_b_final_proof_authority p
   WHERE p.spreadsheet_id=? AND p.final_proof_worker=? AND p.final_proof_reader=? AND p.expense_id=? AND p.trace_id=?
@@ -51,7 +59,7 @@ function originalPauseMatches(book:string,request:Selection,scope:Scope) {
     grantDigest:scope.dispatch_grant_digest,externalFenceDigest:scope.dispatch_fence},scope);
 }
 
-function finalDigest(book:string,request:Selection,scope:Scope,seal:string,manifest:string,provider:string) {
+export function releaseBFinalProofDigest(book:string,request:Selection,scope:DigestScope,seal:string,manifest:string,provider:string) {
   const {roundId,fingerprint,jobId,operationToken,leaseToken,admissionToken,planDigest,pauseDigest,grantDigest,externalFenceDigest}=request;
   return hash(JSON.stringify(['MP348_RELEASE_B_FINAL_PROOF_V1',book,roundId,fingerprint,jobId,scope.epoch_id,
     operationToken,leaseToken,admissionToken,planDigest,pauseDigest,scope.predecessor_ready_digest,scope.predecessor_proof_digest,
@@ -61,10 +69,11 @@ function finalDigest(book:string,request:Selection,scope:Scope,seal:string,manif
 /** Authenticate the original seal and its ordered manifest for a later scoped stage. */
 export async function verifyReleaseBFinalProofEvidence(book:string,request:Selection,row:ReleaseBFinalProofEvidence) {
   const ordered:unknown=JSON.parse(row.plan_json);
-  if(!Array.isArray(ordered)||
+  if(!Array.isArray(ordered)||ordered.length!==row.item_count||ordered.length>500||
+    typeof row.projection_manifest!=='string'||row.projection_manifest.length>524288||
     await releaseBDetailPlanDigest(book,request.roundId,row.plan_ready_digest,row.source_revision,row.source_digest,ordered)!==request.planDigest||
     !await originalPauseMatches(book,request,row)||await hash(row.projection_manifest)!==row.manifest_digest||
-    await finalDigest(book,request,row,row.seal_token,row.manifest_digest,row.provider_digest)!==row.proof_digest) return null;
+    await releaseBFinalProofDigest(book,request,row,row.seal_token,row.manifest_digest,row.provider_digest)!==row.proof_digest) return null;
   return readProjectionManifest(row.projection_manifest,row,ordered);
 }
 
@@ -75,6 +84,8 @@ export async function readReleaseBFinalProof(env:Env,selection:Selection,servedV
     env.ISSUE348_ROUND_READ_ENABLED==='true';
   if(!key||!book||!pilotUuid.test(servedVersion)||!stable()) return reconcile;
   try {
+    if ((env.APP_ENV==='production'||env.RUNTIME_MODE==='production')&&!await hasProtectedBDailySpend(db,request.roundId))
+      return reconcile;
     const row=await db.prepare(`SELECT p.* FROM serial_pilot_release_b_final_proof_lineage p
       WHERE p.spreadsheet_id=? AND p.round_id=? AND p.incident_fingerprint=? AND p.job_id=? AND p.operation_token=?
         AND p.lease_token=? AND p.admission_token=? AND p.plan_digest=? AND p.pause_digest=?
@@ -106,42 +117,64 @@ export async function observeReleaseBFinalProof(env:ProofEnv,job:SheetsSyncJob,s
     const scope=await db.prepare(`SELECT p.* ${authority} ${fresh}`).bind(...pins).first<Scope>();
     if(!scope||!stable()||!await originalPauseMatches(book,request,scope)||!await assertContinuousDailyActivated(sheets)||!stable()) return reconcile;
     const {roundId,operationToken,admissionToken,planDigest,pauseDigest,grantDigest,externalFenceDigest}=request;
+    const production=env.APP_ENV==='production'||env.RUNTIME_MODE==='production';
+    if (production&&!await hasProtectedBDailySpend(db,roundId)) return reconcile;
+    const grant=await db.prepare(`SELECT expires_at FROM serial_pilot_release_b_final_proof_grants
+      WHERE grant_digest=? AND revoked_at IS NULL AND expires_at>${now}`).bind(grantDigest).first<{expires_at:string}>();
+    if (!grant) return reconcile;
+    const deadline=Date.parse(grant.expires_at);
+    const active=()=>{
+      const clock=Date.now();
+      // Observation can seal a paused, still-held FINAL after the prior lease clock ends.
+      return stable()&&clock<deadline&&new Date(clock+7*60*60*1000).toISOString().slice(0,7)===scope.posting_month;
+    };
     const args=[...pins,scope.stage_index,scope.item_count,scope.source_revision,scope.source_digest,scope.plan_json,
       scope.attempt_token,scope.dispatch_token,scope.request_digest];
     const live=`${authority} ${witnessed}`;
-    const allow=async()=>stable()&&(await db.prepare(`SELECT 1 AS ok ${live} ${fresh}`)
-      .bind(...args).first<{ok:number}>())?.ok===1&&stable();
+    const allow=async()=>active()&&(await db.prepare(`SELECT 1 AS ok ${live} ${fresh}`)
+      .bind(...args).first<{ok:number}>())?.ok===1&&active();
     const readSource=()=>readReleaseBFinalProofSource(sheets,job,operationToken,
       {roundId,grantDigest,planDigest,pauseDigest,admissionToken,worker:version,reader,externalFenceDigest});
+    if (!active()) return reconcile;
     const source=await readSource();
-    if(!source||source.revision!==scope.source_revision||source.digest!==scope.source_digest||!stable()) return reconcile;
+    if(!source||source.revision!==scope.source_revision||source.digest!==scope.source_digest||!active()) return reconcile;
     const ordered=planStableExpenseProjections(source).details.map(item=>item.itemId);
     if(JSON.stringify(ordered)!==scope.plan_json||scope.stage_index!==ordered.length+1||
-      await releaseBDetailPlanDigest(book,roundId,scope.plan_ready_digest,source.revision,source.digest,ordered)!==planDigest||!stable()) return reconcile;
+      await releaseBDetailPlanDigest(book,roundId,scope.plan_ready_digest,source.revision,source.digest,ordered)!==planDigest||!active()) return reconcile;
     const candidate=await db.prepare(`SELECT m.projection_manifest
       FROM serial_pilot_release_b_final_proof_manifests m WHERE m.round_id=? AND m.operation_token=?`)
       .bind(roundId,operationToken).first<{projection_manifest:string|null}>();
-    if(!candidate?.projection_manifest||candidate.projection_manifest.length>524288||!stable()) return reconcile;
+    if(!candidate?.projection_manifest||candidate.projection_manifest.length>524288||!active()) return reconcile;
     const manifest=candidate.projection_manifest,projections=readProjectionManifest(manifest,scope,ordered);
     if(!projections) return reconcile;
-    const verified=await proveScopedFinalProvider('B',sheets,job,scope,source,projections,{stable,allow,readSource});
-    if(!verified||!stable()) return reconcile;
+    const verified=await proveScopedFinalProvider('B',sheets,job,scope,source,projections,{stable:active,allow,readSource});
+    if(!verified||!active()) return reconcile;
     const seal=crypto.randomUUID(),manifestDigest=await hash(manifest),providerDigest=verified.providerDigest;
-    const proofDigest=await finalDigest(book,request,scope,seal,manifestDigest,providerDigest);
-    const apply=db.prepare(`INSERT INTO serial_pilot_release_b_final_proofs
-      (operation_token,round_id,admission_token,grant_digest,seal_token,pause_digest,projection_manifest,
-       manifest_digest,provider_digest,proof_digest,verified_at)
-      SELECT p.operation_token,p.round_id,p.admission_token,p.final_proof_grant_digest,?,p.pause_digest,?,?,?,?,${now}
-      ${live} ${fresh}`).bind(seal,manifest,manifestDigest,providerDigest,proofDigest,...args);
+    const proofDigest=await releaseBFinalProofDigest(book,request,scope,seal,manifestDigest,providerDigest);
+    const apply=production
+      ? db.prepare(`${insert} VALUES(?,?,?,?,?,?,?,?,?,?,${now})`)
+        .bind(operationToken,roundId,admissionToken,grantDigest,seal,pauseDigest,manifest,manifestDigest,providerDigest,proofDigest)
+      : db.prepare(`${insert}
+        SELECT p.operation_token,p.round_id,p.admission_token,p.final_proof_grant_digest,?,p.pause_digest,?,?,?,?,${now}
+        ${live} ${fresh}`).bind(seal,manifest,manifestDigest,providerDigest,proofDigest,...args);
     verified.oauth.tokenFor(sheets);
-    if(!stable()) return reconcile;
-    try { await apply.run(); } catch { /* Only the same sealed readback can establish a commit. */ }
+    if(!active()) return reconcile;
+    try {
+      if (production) {
+        // Separate SQL statements preserve the exact witness without deepening the 0095 insert trigger.
+        const requireWitness=db.prepare(`SELECT CASE WHEN EXISTS(SELECT 1 ${live} ${fresh})
+          THEN 1 ELSE json_extract('invalid-json','$') END AS ok`).bind(...args);
+        await db.batch([db.prepare(requireLineage).bind(roundId),requireWitness,apply]);
+      } else await apply.run();
+    } catch { /* Only the same sealed readback can establish a commit. */ }
+    if (!active()||(production&&!await hasProtectedBDailySpend(db,roundId))||!active()) return reconcile;
+    // The immutable insert trigger pins the canonical manifest; the seal binds its digest.
     const result=await db.prepare(`SELECT 1 AS ok ${live}
       AND EXISTS(SELECT 1 FROM serial_pilot_release_b_final_proofs q WHERE q.operation_token=p.operation_token AND q.round_id=p.round_id
         AND q.admission_token=p.admission_token AND q.grant_digest=p.final_proof_grant_digest AND q.pause_digest=p.pause_digest
-        AND q.seal_token=? AND q.projection_manifest=? AND q.manifest_digest=? AND q.provider_digest=? AND q.proof_digest=?)`)
-      .bind(...args,seal,manifest,manifestDigest,providerDigest,proofDigest).first<{ok:number}>();
-    return result?.ok===1&&stable()?{outcome:'FINAL_PROOF_RECORDED',stage:'FINAL',itemCount:scope.item_count,proofDigest} as const:reconcile;
+        AND q.seal_token=? AND q.manifest_digest=? AND q.provider_digest=? AND q.proof_digest=?)`)
+      .bind(...args,seal,manifestDigest,providerDigest,proofDigest).first<{ok:number}>();
+    return result?.ok===1&&active()?{outcome:'FINAL_PROOF_RECORDED',stage:'FINAL',itemCount:scope.item_count,proofDigest} as const:reconcile;
   } catch {
     return reconcile;
   }

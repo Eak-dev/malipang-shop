@@ -161,9 +161,9 @@ export async function observeReleaseBFinalProof(env:ProofEnv,job:SheetsSyncJob,s
     if(!active()) return reconcile;
     try {
       if (production) {
-        // Separate SQL statements preserve the exact witness without deepening the 0095 insert trigger.
-        const requireWitness=db.prepare(`SELECT CASE WHEN EXISTS(SELECT 1 ${live} ${fresh})
-          THEN 1 ELSE json_extract('invalid-json','$') END AS ok`).bind(...args);
+        // Materialize the exact provider witness before enforcing it inside the write transaction.
+        const requireWitness=db.prepare(`WITH current_witness AS MATERIALIZED (SELECT 1 ${live} ${fresh})
+          SELECT CASE WHEN EXISTS(SELECT 1 FROM current_witness) THEN 1 ELSE json_extract('invalid-json','$') END AS ok`).bind(...args);
         await db.batch([db.prepare(requireLineage).bind(roundId),requireWitness,apply]);
       } else await apply.run();
     } catch { /* Only the same sealed readback can establish a commit. */ }

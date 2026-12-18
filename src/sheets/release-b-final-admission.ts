@@ -174,9 +174,9 @@ export async function admitReleaseBFinal(env:FinalEnv,job:SheetsSyncJob,selectio
     if (!active()) return reconcile;
     try {
       if (production) {
-        // Recheck the provider scope in the same transaction without deepening the 0093 mutation trigger.
-        const requireWitness=db.prepare(`SELECT CASE WHEN EXISTS(SELECT 1 ${authority} ${witnessed})
-          THEN 1 ELSE json_extract('invalid-json','$') END AS ok`).bind(...exact);
+        // Materialize the exact provider witness before enforcing it inside the write transaction.
+        const requireWitness=db.prepare(`WITH current_witness AS MATERIALIZED (SELECT 1 AS ok ${authority} ${witnessed})
+          SELECT CASE WHEN (SELECT ok FROM current_witness)=1 THEN 1 ELSE json_extract('invalid-json','$') END AS ok`).bind(...exact);
         await db.batch([db.prepare(requireLineage).bind(roundId),requireWitness,apply]);
       } else await apply.run();
     } catch { /* Only this invocation's exact applied handoff may return the lease. */ }

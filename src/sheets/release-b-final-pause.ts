@@ -8,6 +8,7 @@ import { verifyInstalledReportFormulas } from './continuous-report-health';
 import { createGoogleOAuthLease } from './google-auth';
 import { InvocationBindingBudget } from './invocation-binding-budget';
 import { captureReleaseBAdoptionProfile } from './release-b-adoption';
+import { hasProtectedBDailySpend } from './release-b-daily-proof';
 import { releaseBDetailPlanDigest } from './release-b-detail-admission';
 import { bindReleaseBLeaseScope } from './release-b-queue';
 import { ReviewRequestBudget } from './review-request-budget';
@@ -134,6 +135,15 @@ export async function transitionReleaseBFinalPause(env:PauseEnv,job:SheetsSyncJo
     const {DB:db,GOOGLE_SPREADSHEET_ID:book}=sheets;
     const reader=await releaseBFinalPauseReaderDigest(email,mode);
     const pins=[book,worker,reader,entity,trace,...tabs,...key,mode];
+    if (env.APP_ENV==='production'||env.RUNTIME_MODE==='production') {
+      if (!await hasProtectedBDailySpend(db,roundId)||!stable()) return reconcile;
+      const prior=await db.prepare(`SELECT 1 AS ok FROM serial_pilot_release_b_final_admissions a
+        JOIN serial_pilot_release_b_final_admission_grants g ON g.grant_digest=a.grant_digest AND g.round_id=a.round_id
+        WHERE a.round_id=? AND a.operation_token=? AND a.lease_token=? AND a.plan_digest=?
+          AND a.prior_ready_digest=? AND g.external_fence_digest=?`)
+        .bind(roundId,operationToken,leaseToken,planDigest,readyDigest,externalFenceDigest).first<{ok:number}>();
+      if (prior?.ok!==1||!stable()) return reconcile;
+    }
     const scope=await db.prepare(`SELECT p.* ${authority}`).bind(...pins).first<Authority>();
     if (!scope||!stable()||!await assertContinuousDailyActivated(sheets)||!stable()) return reconcile;
     const exact=[...pins,scope.stage_index,scope.item_count,scope.admission_token,scope.predecessor_proof_digest,

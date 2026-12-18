@@ -570,6 +570,15 @@ test('protected B reserve requires the round, exact proof, writer and external f
   assert.throws(()=>validateOriginInputs({...continuation,ROUND_B_DETAIL_STAGE_INDEX:'1'}),/ISSUE348_B_DETAIL_STAGE_PIN_REQUIRED/);
   assert.throws(()=>validateOriginInputs({...continuation,ROUND_B_DETAIL_STAGE_INDEX:'2'}),/ISSUE348_B_DETAIL_READY_PIN_REQUIRED/);
   assert.equal(validateOriginInputs({...continuation,ROUND_B_DETAIL_STAGE_INDEX:'2',ROUND_B_DETAIL_READY_SHA256:roundResult}).phase,'B_DETAIL_CONTINUATION');
+  const admission={...b,ORIGIN_PHASE:'B_FINAL_ADMISSION',ORIGIN_CONFIRMATION:'OWNER APPROVES #348 B_FINAL_ADMISSION '+sha.slice(0,7)};
+  assert.throws(()=>validateOriginInputs(admission),/ISSUE348_B_FINAL_PREDECESSOR_PIN_REQUIRED/);
+  assert.equal(validateOriginInputs({...admission,ROUND_B_FINAL_PREDECESSOR_SHA256:roundResult}).phase,'B_FINAL_ADMISSION');
+  const finalPause={...b,ORIGIN_PHASE:'B_FINAL_PAUSE_OBSERVE',ORIGIN_CONFIRMATION:'OWNER APPROVES #348 B_FINAL_PAUSE_OBSERVE '+sha.slice(0,7)};
+  assert.throws(()=>validateOriginInputs(finalPause),/ISSUE348_B_FINAL_ADMISSION_PIN_REQUIRED/);
+  assert.equal(validateOriginInputs({...finalPause,ROUND_B_FINAL_ADMISSION_SHA256:roundResult}).phase,'B_FINAL_PAUSE_OBSERVE');
+  const finalProof={...b,ORIGIN_PHASE:'B_OBSERVE_FINAL_PROOF',ORIGIN_CONFIRMATION:'OWNER APPROVES #348 B_OBSERVE_FINAL_PROOF '+sha.slice(0,7)};
+  assert.throws(()=>validateOriginInputs(finalProof),/ISSUE348_B_FINAL_PAUSE_PIN_REQUIRED/);
+  assert.equal(validateOriginInputs({...finalProof,ROUND_B_FINAL_PAUSE_SHA256:roundResult}).phase,'B_OBSERVE_FINAL_PROOF');
 });
 
 test('workflow guards main and serializes with the protected production operations',()=>{

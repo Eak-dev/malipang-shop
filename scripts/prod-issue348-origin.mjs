@@ -22,6 +22,9 @@ import {bDetailSendPhases,runBDetailSend} from './prod-issue348-b-detail-send.mj
 import {bDetailProofPhases,runBDetailProof} from './prod-issue348-b-detail-proof.mjs';
 import {bDetailReadyPhases,runBDetailReady} from './prod-issue348-b-detail-ready.mjs';
 import {bDetailContinuationPhases,runBDetailContinuation} from './prod-issue348-b-detail-continuation.mjs';
+import {bFinalAdmissionPhases,runBFinalAdmission} from './prod-issue348-b-final-admission.mjs';
+import {bFinalPausePhases,runBFinalPause} from './prod-issue348-b-final-pause.mjs';
+import {bFinalProofPhases,runBFinalProof} from './prod-issue348-b-final-proof.mjs';
 import {readProductionJobEvidence,requireVerifiedBackup} from './prod-monthly-report.mjs';
 import {HISTORICAL_BACKUP_MAX_AGE_MS,historicalBackupFresh} from './prod-historical-daily-probe.mjs';
 
@@ -38,7 +41,8 @@ const roundPhases=['ROUND_READ','ROUND_PREPARE_CLOSE','ROUND_CLOSE'];
 const openPhases=['ROUND_OPEN_READ','ROUND_PREPARE_OPEN','ROUND_OPEN'];
 const bPhases=[...bReservationPhases,...bAdoptionPhases,...bDailyPhases,...bDailyProofPhases,...bDailyReadyPhases,
   ...bRawAdmissionPhases,...bRawPausePhases,...bRawSendPhases,...bRawProofPhases,...bRawReadyPhases,
-  ...bDetailAdmissionPhases,...bDetailPausePhases,...bDetailSendPhases,...bDetailProofPhases,...bDetailReadyPhases,...bDetailContinuationPhases];
+  ...bDetailAdmissionPhases,...bDetailPausePhases,...bDetailSendPhases,...bDetailProofPhases,...bDetailReadyPhases,...bDetailContinuationPhases,
+  ...bFinalAdmissionPhases,...bFinalPausePhases,...bFinalProofPhases];
 const protectedB=bPhases.filter(phase=>!phase.endsWith('_READ'));
 const protectedPhases=[...originPhases,'ROUND_PREPARE_CLOSE','ROUND_CLOSE','ROUND_PREPARE_OPEN','ROUND_OPEN',...protectedB];
 const writes=['SETTLE','ROUND_CLOSE','ROUND_OPEN',...protectedB.filter(phase=>!phase.startsWith('B_PREPARE_'))];
@@ -105,6 +109,12 @@ export function validateOriginInputs(env){
     if((phase!=='B_DETAIL_CONTINUATION_READ'||env.ROUND_B_DETAIL_READY_SHA256)&&!digest.test(env.ROUND_B_DETAIL_READY_SHA256))
       fail('B_DETAIL_READY_PIN_REQUIRED');
   }
+  if(bFinalAdmissionPhases.includes(phase)&&(phase!=='B_FINAL_ADMISSION_READ'||env.ROUND_B_FINAL_PREDECESSOR_SHA256)&&
+    !digest.test(env.ROUND_B_FINAL_PREDECESSOR_SHA256))fail('B_FINAL_PREDECESSOR_PIN_REQUIRED');
+  if(bFinalPausePhases.includes(phase)&&(phase!=='B_FINAL_PAUSE_READ'||env.ROUND_B_FINAL_ADMISSION_SHA256)&&
+    !digest.test(env.ROUND_B_FINAL_ADMISSION_SHA256))fail('B_FINAL_ADMISSION_PIN_REQUIRED');
+  if(bFinalProofPhases.includes(phase)&&(phase!=='B_FINAL_PROOF_READ'||env.ROUND_B_FINAL_PAUSE_SHA256)&&
+    !digest.test(env.ROUND_B_FINAL_PAUSE_SHA256))fail('B_FINAL_PAUSE_PIN_REQUIRED');
   if(protectedB.includes(phase)&&(env.EXTERNAL_WRITERS_FENCED!=='true'||
     ![env.ORIGIN_FENCE_SHA256,env.ORIGIN_WRITER_SHA256].every(value=>digest.test(value))))fail('APPROVAL_REQUIRED');
   if(originPhases.includes(phase)&&(env.EXTERNAL_WRITERS_FENCED!=='true'||
@@ -258,7 +268,10 @@ export async function runOrigin(env,send=fetch){
         : bDetailPausePhases.includes(phase)?runBDetailPause
         : bDetailSendPhases.includes(phase)?runBDetailSend
         : bDetailProofPhases.includes(phase)?runBDetailProof
-        : bDetailReadyPhases.includes(phase)?runBDetailReady:runBDetailContinuation;
+        : bDetailReadyPhases.includes(phase)?runBDetailReady
+        : bDetailContinuationPhases.includes(phase)?runBDetailContinuation
+        : bFinalAdmissionPhases.includes(phase)?runBFinalAdmission
+        : bFinalPausePhases.includes(phase)?runBFinalPause:runBFinalProof;
       return run({phase,sha,version,databaseId:database.database_id,env,d1,DB,admin,
         verifyProfile,getScope,requireOwnerApproval,preflightWrite,backupCreatedAt},selected);
     }
@@ -533,6 +546,9 @@ if(process.argv[1]&&pathToFileURL(process.argv[1]).href===import.meta.url){
     if(result.bDetailProofSha256)console.log('B DETAIL proof SHA-256: '+result.bDetailProofSha256);
     if(result.bDetailReadySha256)console.log('B DETAIL READY SHA-256: '+result.bDetailReadySha256);
     if(result.bDetailContinuationSha256)console.log('B DETAIL continuation SHA-256: '+result.bDetailContinuationSha256);
+    if(result.bFinalAdmissionSha256)console.log('B FINAL admission SHA-256: '+result.bFinalAdmissionSha256);
+    if(result.bFinalPauseSha256)console.log('B FINAL PAUSE SHA-256: '+result.bFinalPauseSha256);
+    if(result.bFinalProofSha256)console.log('B FINAL proof SHA-256: '+result.bFinalProofSha256);
     if(result.bDetailStageIndex!==undefined)console.log('B DETAIL stage index: '+result.bDetailStageIndex);
     if(result.nextStage)console.log('Next stage: '+result.nextStage);
     if(result.nextStageIndex!=null)console.log('Next DETAIL stage index: '+result.nextStageIndex);

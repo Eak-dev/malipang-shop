@@ -3682,7 +3682,7 @@ async function proveContinuedDetail(h,admitted,oldCursor) {
   return result;
 }
 
-async function mockFinalAdmission(t,h,stage,{workerd=false,drift}={}) {
+async function mockFinalAdmission(t,h,stage,{workerd=false,drift,seedGrant=true}={}) {
   h.sql.exec(readFileSync(new URL('../migrations/0093_issue348_release_b_final_admission.sql',import.meta.url),'utf8'));
   const {admitReleaseBFinal,readReleaseBFinalAdmission,releaseBFinalAdmissionReaderDigest}=
     require('../dist/sheets/release-b-final-admission.js');
@@ -3701,7 +3701,7 @@ async function mockFinalAdmission(t,h,stage,{workerd=false,drift}={}) {
   h.env.CF_VERSION_METADATA={id:version};
   h.env.ISSUE348_ROUND_B_FINAL_ADMISSION_ENABLED='true';
   const reader=await releaseBFinalAdmissionReaderDigest(email);
-  await h.db.prepare(`INSERT INTO serial_pilot_release_b_final_admission_grants
+  if(seedGrant)await h.db.prepare(`INSERT INTO serial_pilot_release_b_final_admission_grants
     (grant_digest,round_id,owner_grant_digest,prior_operation_token,source_stage,ready_digest,plan_digest,item_count,
      worker_version,reader_digest,external_fence_digest,approved_at,expires_at)
     SELECT ?,p.round_id,p.owner_grant_digest,p.operation_token,p.source_stage,p.ready_digest,p.plan_digest,p.item_count,?,?,?,
@@ -3815,9 +3815,9 @@ test('release B FINAL admission fails closed if the scoped D1 apply is inert',as
   assert.deepEqual(await h.state(),original);
 });
 
-async function setupFinalPause(t,{detail,admittedFinal,partial=false,workerd=false}={}) {
+async function setupFinalPause(t,{detail,admittedFinal,partial=false,workerd=false,seedGrant=true}={}) {
   const h=detail??await setupDetailAdmission(t,{workerd});
-  if(!detail) assert.equal((await h.admit()).outcome,'FINAL_RECORDED');
+  if(!detail&&!admittedFinal) assert.equal((await h.admit()).outcome,'FINAL_RECORDED');
   const final=admittedFinal?.final??await mockFinalAdmission(t,h,detail?'DETAIL':'EXPENSE_RAW',{workerd});
   const admission=admittedFinal?.admission??await final.admit();
   assert.equal(admission.outcome,'ADMITTED');
@@ -3837,7 +3837,7 @@ async function setupFinalPause(t,{detail,admittedFinal,partial=false,workerd=fal
     FROM serial_pilot_release_b_final_pause_lineage p WHERE p.operation_token=?`)
     .bind(grant,worker,reader,externalFenceDigest,mode,attempt,admission.operationToken).run();
   const reader=await releaseBFinalPauseReaderDigest(email,'DISPATCH');
-  await issue('DISPATCH',writerGrant,version,reader);
+  if(seedGrant)await issue('DISPATCH',writerGrant,version,reader);
   const selection={roundId:round,fingerprint:h.selection.fingerprint,jobId,operationToken:admission.operationToken,
     leaseToken:admission.leaseToken,readyDigest:final.p.ready_digest,planDigest:final.p.plan_digest,externalFenceDigest};
   const authorizeObserve=async()=>{
@@ -3902,6 +3902,106 @@ async function setupFinalPause(t,{detail,admittedFinal,partial=false,workerd=fal
       {...selection,grantDigest:mode==='DISPATCH'?writerGrant:observerGrant},mode),
     history:()=>readReleaseBFinalPause(h.env,{...selection,grantDigest:writerGrant},h.env.CF_VERSION_METADATA.id)};
 }
+
+for(const workerd of [false,true])test('protected B FINAL operators recover the empty admission, one PAUSE and proof after lost ACKs '+(workerd?'Workerd':'SQLite'),async t=>{
+  const h=await setupDetailAdmission(t,{workerd,protectedSpend:true,seedDetailAdmissionGrant:true});
+  assert.equal((await h.admit()).outcome,'FINAL_RECORDED');
+  const final=await mockFinalAdmission(t,h,'EXPENSE_RAW',{workerd,seedGrant:false});
+  const {runBFinalAdmission}=await import('../scripts/prod-issue348-b-final-admission.mjs');
+  const {runBFinalPause}=await import('../scripts/prod-issue348-b-final-pause.mjs');
+  const {runBFinalProof}=await import('../scripts/prod-issue348-b-final-proof.mjs');
+  const {handleAdmin}=require('../dist/admin/handler.js');
+  const hash=value=>createHash('sha256').update(value).digest('hex');
+  const auth='synthetic-private-token-'.repeat(3),scope={round_id:round,spreadsheet_id:'book'};
+  Object.assign(h.env,{APP_ENV:'production',RUNTIME_MODE:'production',ADMIN_TOKEN:auth,ISSUE348_ROUND_ORIGIN_ENABLED:'true',
+    ISSUE348_ROUND_READ_ENABLED:'true',ISSUE348_ROUND_TYPED_STAGES_ENABLED:'true'});
+  const plan=await h.read('SELECT * FROM serial_pilot_release_b_detail_admissions');
+  const predecessor=hash(JSON.stringify(['malipang-348-b-detail-admission-receipt-v1',round,jobId,plan.ready_digest,
+    plan.grant_digest,plan.admission_token,plan.plan_digest,null,null]));
+  const env={ORIGIN_FINGERPRINT:h.selection.fingerprint,ROUND_ID_SHA256:hash(round),ORIGIN_FENCE_SHA256:h.selection.externalFenceDigest,
+    ORIGIN_WRITER_SHA256:hash(email),ROUND_B_FINAL_PREDECESSOR_SHA256:predecessor,PRODUCTION_CHANGE:'123',DEPLOY_RUN_ID:'456',BACKUP_RUN_ID:'789'};
+  let approval,loseWorkerAck=false,actions=0;
+  const request=async(body,version)=>{
+    const reply=await handleAdmin(new Request('https://example.invalid/admin/stable-sync/serial-round-recovery',{
+      method:'POST',headers:{authorization:'Bearer '+auth,'x-malipang-expected-worker-version':version},body:JSON.stringify(body),
+    }),h.env,{});
+    return {ok:reply.ok,body:await reply.json()};
+  };
+  const run=(runner,phase)=>{
+    const version=h.env.CF_VERSION_METADATA.id;
+    return runner({phase,sha:'a'.repeat(40),version,databaseId:'synthetic-d1',backupCreatedAt:Date.now(),
+      env:{...env,EXPECTED_WORKER_VERSION_SHA256:hash(version)},
+      d1:async(sql,params=[])=>{
+        const result=await h.db.prepare(sql).bind(...params.map(String)).all();
+        assert.equal(result.success,true);
+        return result.results;
+      },
+      verifyProfile:async()=>{},
+      getScope:async()=>{
+        const reply=await request({action:'READ_SCOPED_ORIGIN_SCOPE'},version);
+        assert.equal(reply.body.outcome,'SCOPE_VERIFIED');
+        return reply.body;
+      },
+      requireOwnerApproval:async(value)=>assert.equal(value,approval),
+      preflightWrite:async()=>{},
+      admin:async body=>{
+        actions++;
+        const reply=await request(body,version);
+        assert.ok(reply.ok,JSON.stringify(reply.body));
+        if(loseWorkerAck)throw Error('synthetic committed Worker reply lost');
+        return reply;
+      },
+    },scope);
+  };
+  const prepared=await run(runBFinalAdmission,'B_PREPARE_FINAL_ADMISSION');
+  assert.equal(prepared.status,'B_FINAL_ADMISSION_PREPARED');
+  approval='Approved #348 B FINAL admission SHA-256: '+prepared.approvalSha256;
+  loseWorkerAck=true;
+  await assert.rejects(run(runBFinalAdmission,'B_FINAL_ADMISSION'),/ISSUE348_B_FINAL_ADMISSION_READBACK_REQUIRED/);
+  const admitted=await run(runBFinalAdmission,'B_FINAL_ADMISSION_READ');
+  assert.equal(admitted.status,'B_FINAL_ADMISSION_RECORDED');
+  assert.equal(admitted.itemCount,0);
+  assert.equal(final.providerPosts(),0);
+  env.ROUND_B_FINAL_ADMISSION_SHA256=admitted.bFinalAdmissionSha256;
+  const lease=await h.read('SELECT * FROM serial_pilot_release_b_final_admissions');
+  const pausing=await setupFinalPause(t,{workerd,detail:h,admittedFinal:{final,admission:{outcome:'ADMITTED',
+    operationToken:lease.operation_token,leaseToken:lease.lease_token}},seedGrant:false});
+  const before=await pausing.state();
+  loseWorkerAck=false;
+  const toDispatch=await run(runBFinalPause,'B_PREPARE_FINAL_PAUSE_DISPATCH');
+  assert.equal(toDispatch.status,'B_FINAL_PAUSE_PREPARED');
+  approval='Approved #348 B FINAL PAUSE DISPATCH SHA-256: '+toDispatch.approvalSha256;
+  assert.equal((await run(runBFinalPause,'B_FINAL_PAUSE_DISPATCH')).status,'B_FINAL_PAUSE_SPEND_HELD');
+  assert.equal((await run(runBFinalPause,'B_FINAL_PAUSE_DISPATCH')).status,'B_FINAL_PAUSE_SPEND_HELD');
+  assert.equal(pausing.posts(),1);
+  h.env.CF_VERSION_METADATA={id:'75757575-7575-4575-8575-757575757575'};
+  const toObserve=await run(runBFinalPause,'B_PREPARE_FINAL_PAUSE_OBSERVE');
+  assert.equal(toObserve.status,'B_FINAL_PAUSE_PREPARED');
+  approval='Approved #348 B FINAL PAUSE OBSERVE SHA-256: '+toObserve.approvalSha256;
+  loseWorkerAck=true;
+  await assert.rejects(run(runBFinalPause,'B_FINAL_PAUSE_OBSERVE'),/ISSUE348_B_FINAL_PAUSE_READBACK_REQUIRED/);
+  const accepted=await run(runBFinalPause,'B_FINAL_PAUSE_READ');
+  assert.equal(accepted.status,'B_FINAL_PAUSE_RECORDED');
+  assert.match(accepted.bFinalPauseSha256,/^[a-f0-9]{64}$/);
+  assert.equal(accepted.itemCount,0);
+  assert.deepEqual(await run(runBFinalPause,'B_FINAL_PAUSE_OBSERVE'),accepted);
+  assert.deepEqual(await pausing.state(),before);
+  const proving=await setupFinalProof(t,{workerd,pausedFinal:pausing,seedGrant:false});
+  env.ROUND_B_FINAL_PAUSE_SHA256=accepted.bFinalPauseSha256;
+  const toProve=await run(runBFinalProof,'B_PREPARE_FINAL_PROOF');
+  assert.equal(toProve.status,'B_FINAL_PROOF_PREPARED');
+  approval='Approved #348 B FINAL proof SHA-256: '+toProve.approvalSha256;
+  await assert.rejects(run(runBFinalProof,'B_OBSERVE_FINAL_PROOF'),/ISSUE348_B_FINAL_PROOF_READBACK_REQUIRED/);
+  const proved=await run(runBFinalProof,'B_FINAL_PROOF_READ');
+  assert.equal(proved.status,'B_FINAL_PROOF_RECORDED');
+  assert.match(proved.bFinalProofSha256,/^[a-f0-9]{64}$/);
+  assert.equal(proved.itemCount,0);
+  assert.deepEqual(await run(runBFinalProof,'B_OBSERVE_FINAL_PROOF'),proved);
+  assert.deepEqual(await pausing.state(),before);
+  assert.equal(pausing.posts(),1);
+  assert.equal(proving.posts(),0);
+  assert.equal(actions,4);
+});
 
 test('release B FINAL PAUSE observes one exact paired send after a lost reply and preserves the admitted lease',async t=>{
   const h=await setupFinalPause(t);
@@ -3985,7 +4085,7 @@ test('release B FINAL PAUSE does not send after the spend reply observes revocat
   assert.deepEqual(await h.state(),original);
 });
 
-async function setupFinalProof(t,{workerd=false,detail,pausedFinal}={}) {
+async function setupFinalProof(t,{workerd=false,detail,pausedFinal,seedGrant=true}={}) {
   const h=pausedFinal??await setupFinalPause(t,{detail,workerd});
   if(!pausedFinal){
     assert.deepEqual(await h.run('DISPATCH'),{outcome:'RECONCILE'});
@@ -4005,7 +4105,7 @@ async function setupFinalProof(t,{workerd=false,detail,pausedFinal}={}) {
   h.env.CF_VERSION_METADATA={id:version};
   h.env.SHEET_EXPENSE_RAW='V52_EXPENSE_RAW';
   h.env.SHEET_PURCHASE_DETAILS='รายละเอียดการซื้อ';
-  await h.db.prepare(`INSERT INTO serial_pilot_release_b_final_proof_grants
+  if(seedGrant)await h.db.prepare(`INSERT INTO serial_pilot_release_b_final_proof_grants
     (grant_digest,round_id,operation_token,owner_grant_digest,admission_token,lease_token,plan_digest,pause_digest,
      worker_version,reader_digest,external_fence_digest,approved_at,expires_at)
     SELECT ?,p.round_id,p.operation_token,p.owner_grant_digest,p.admission_token,p.lease_token,p.plan_digest,p.pause_digest,?,?,?,

@@ -6,6 +6,7 @@ import { assertContinuousDailyActivated } from './continuous-daily-route';
 import { createGoogleOAuthLease, type GoogleOAuthLease } from './google-auth';
 import { InvocationBindingBudget } from './invocation-binding-budget';
 import { captureReleaseBAdoptionProfile } from './release-b-adoption';
+import { protectedBDailySpend } from './release-b-daily-proof';
 import { bindReleaseBLeaseScope } from './release-b-queue';
 import { proveReleaseBRawProvider, releaseBRawPostimageDigest, type ReleaseBRawProviderScope } from './release-b-raw-postimage';
 import { ReviewRequestBudget } from './review-request-budget';
@@ -21,6 +22,7 @@ type Selection = {
 type Scope = ReleaseBRawProviderScope & {
   next_ready_status:string; ledger_request_digest:string; ledger_prepare_token:string; ledger_dispatch_token:string;
   raw_preimage_digest:string; raw_proof_grant_digest:string; raw_proof_fence:string;
+  posting_month:string; raw_lease_until:string; grant_expires_at:string;
 };
 type Attempt = { attempt_token:string; ready_status:string; ready_stamp:string; request_body:string;
   request_digest:string; dispatch_token:string|null };
@@ -36,7 +38,7 @@ const authority=`FROM serial_pilot_release_b_raw_ready_authority p
   AND p.notice_sheet_name=? AND p.daily_sheet_id=? AND p.daily_sheet_name=? AND p.raw_sheet_id=? AND p.raw_sheet_name=?
   AND p.detail_sheet_id=? AND p.detail_sheet_name=? AND p.round_id=? AND p.incident_fingerprint=? AND p.job_id=?
   AND p.raw_operation_token=? AND p.raw_lease_token=? AND p.raw_proof_digest=? AND p.ready_grant_digest=? AND p.ready_fence=?
-  AND p.mode=? AND ${integrity}`;
+  AND p.mode=? AND p.raw_lease_until>${now} AND ${integrity}`;
 const noAttempt='NOT EXISTS(SELECT 1 FROM serial_pilot_release_b_raw_ready_attempts a WHERE a.round_id=p.round_id)';
 const originalAttempt=`EXISTS(SELECT 1 FROM serial_pilot_release_b_raw_ready_attempts a
   WHERE a.round_id=p.round_id AND a.grant_digest=p.ready_grant_digest AND a.attempt_token=? AND a.request_digest=?
@@ -46,6 +48,13 @@ const spentAttempt=`EXISTS(SELECT 1 FROM serial_pilot_release_b_raw_ready_spends
     AND a.request_digest=s.request_digest AND a.ready_status=p.next_ready_status
   WHERE s.round_id=p.round_id AND s.attempt_token=p.observer_attempt_token AND s.attempt_token=? AND s.dispatch_token=?)`;
 const hash=(values:readonly unknown[])=>sha256Hex(new TextEncoder().encode(JSON.stringify(values)).buffer);
+const protectedLineage=`EXISTS(SELECT 1 FROM serial_pilot_release_b_daily_dispatches b
+  WHERE b.round_id=? AND ${protectedBDailySpend})`;
+const requireLineage=`SELECT CASE WHEN ${protectedLineage} THEN 1 ELSE json_extract('invalid-json','$') END AS ok`;
+
+async function hasProtectedLineage(db:D1Database,roundId:string) {
+  return (await db.prepare(`SELECT 1 AS ok WHERE ${protectedLineage}`).bind(roundId).first<{ok:number}>())?.ok===1;
+}
 
 function selectionKey(selection:Selection) {
   const {roundId,fingerprint,jobId,operationToken,leaseToken,proofDigest,grantDigest,externalFenceDigest}=selection;
@@ -83,7 +92,9 @@ export async function readReleaseBRawReady(env:Env,selection:Selection) {
       WHERE p.spreadsheet_id=? AND p.round_id=? AND p.incident_fingerprint=? AND p.job_id=? AND p.raw_operation_token=?
         AND p.raw_lease_token=? AND p.raw_proof_digest=? AND requested.grant_digest=? AND requested.external_fence_digest=?
         AND result.next_stage='DETAIL' AND ${integrity}`).bind(book,...key).first<{nextStage:'DETAIL';receiptDigest:string}>();
-    return row&&env.DB===db&&env.GOOGLE_SPREADSHEET_ID===book
+    const production=env.APP_ENV==='production'||env.RUNTIME_MODE==='production';
+    return row&&digest.test(row.receiptDigest)&&(!production||await hasProtectedLineage(db,key[0]))&&
+      env.DB===db&&env.GOOGLE_SPREADSHEET_ID===book
       ? {outcome:'READY_HISTORY',...row} as const : reconcile;
   } catch {
     return reconcile;
@@ -109,15 +120,24 @@ export async function transitionReleaseBRawReady(env:ReadyEnv,job:SheetsSyncJob,
     const {DB:db,GOOGLE_SPREADSHEET_ID:book}=sheets;
     const reader=await releaseBRawReadyReaderDigest(email);
     const pins=[book,worker,reader,entity,trace,...tabs,...key,mode];
-    const scope=await db.prepare(`SELECT p.* ${authority}`).bind(...pins).first<Scope>();
+    const scope=await db.prepare(`SELECT p.*,(SELECT expires_at FROM serial_pilot_release_b_raw_ready_grants
+      WHERE grant_digest=p.ready_grant_digest) AS grant_expires_at ${authority}`).bind(...pins).first<Scope>();
     if (!scope||!stable()||!await assertContinuousDailyActivated(sheets)||!stable()) return reconcile;
+    const production=env.APP_ENV==='production'||env.RUNTIME_MODE==='production';
+    const deadline=Math.min(Date.parse(scope.grant_expires_at),Date.parse(scope.raw_lease_until));
+    const live=()=>{
+      const clock=Date.now();
+      return stable()&&clock<deadline&&new Date(clock+7*60*60*1000).toISOString().slice(0,7)===scope.posting_month;
+    };
+    const lineage=async()=>live()&&(!production||await hasProtectedLineage(db,roundId))&&live();
+    if (!await lineage()) return reconcile;
     const attempt=await db.prepare(`SELECT a.attempt_token,a.ready_status,a.ready_stamp,a.request_body,a.request_digest,s.dispatch_token
       FROM serial_pilot_release_b_raw_ready_attempts a LEFT JOIN serial_pilot_release_b_raw_ready_spends s
         ON s.round_id=a.round_id AND s.attempt_token=a.attempt_token AND s.request_digest=a.request_digest
       WHERE a.round_id=? AND (a.grant_digest=? OR EXISTS(SELECT 1 FROM serial_pilot_release_b_raw_ready_grants g
         WHERE g.grant_digest=? AND g.mode='OBSERVE' AND g.observer_attempt_token=a.attempt_token))`)
       .bind(roundId,grantDigest,grantDigest).first<Attempt>();
-    if (mode==='DISPATCH'?attempt!==null:!attempt?.dispatch_token) return reconcile;
+    if (!live()||(mode==='DISPATCH'?attempt!==null:!attempt?.dispatch_token)) return reconcile;
 
     const budget=new ReviewRequestBudget(24,'invocation');
     const requests=(status:string,stamp:string)=>stableNoticeCompareAndSwapRequests(scope.notice_sheet_id,
@@ -126,30 +146,31 @@ export async function transitionReleaseBRawReady(env:ReadyEnv,job:SheetsSyncJob,
     const readSource=()=>readReleaseBRawReadySource(sheets,job,operationToken,
       {roundId,grantDigest,proofDigest,worker:version,reader,externalFenceDigest});
     const prove=async (status:string,stamp:string,predicate:string,parameters:string[],oauth:GoogleOAuthLease)=>{
-      const allow=async()=>stable()&&(await db.prepare(`SELECT 1 AS ok ${authority} AND ${predicate}`)
-        .bind(...pins,...parameters).first<{ok:number}>())?.ok===1&&stable();
+      const allow=async()=>live()&&(await db.prepare(`SELECT 1 AS ok ${authority} AND ${predicate}`)
+        .bind(...pins,...parameters).first<{ok:number}>())?.ok===1&&live();
       const verified=await proveReleaseBRawProvider(sheets,scope,{roundId,operationToken,requestDigest:scope.ledger_request_digest,
-        notice:{status,stamp},budget,oauthLease:oauth,stable,allow,readSource});
+        notice:{status,stamp},budget,oauthLease:oauth,stable:live,allow,readSource});
       return !!verified&&verified.preimage===scope.raw_preimage_digest&&await releaseBRawPostimageDigest(book,scope,{
         roundId,grantDigest:scope.raw_proof_grant_digest,externalFenceDigest:scope.raw_proof_fence,
         prepareToken:scope.ledger_prepare_token,dispatchToken:scope.ledger_dispatch_token,requestDigest:scope.ledger_request_digest,
-      },verified)===proofDigest&&stable();
+      },verified)===proofDigest&&live();
     };
 
     if (mode==='OBSERVE'&&attempt?.dispatch_token) {
       const dispatch=attempt.dispatch_token;
       if (JSON.stringify({requests:requests(attempt.ready_status,attempt.ready_stamp)})!==attempt.request_body||
-          await hashRequest(attempt.request_body)!==attempt.request_digest||!stable()) return reconcile;
+          await hashRequest(attempt.request_body)!==attempt.request_digest||!live()) return reconcile;
       const proof=await hash(['MP348_RELEASE_B_RAW_READY_OBSERVATION_V1',book,roundId,operationToken,leaseToken,
         proofDigest,scope.raw_preimage_digest,grantDigest,externalFenceDigest,attempt.attempt_token,dispatch,attempt.request_digest,
         scope.notice_sheet_id,scope.origin_notice_identity,scope.notice_style_digest,attempt.ready_status,attempt.ready_stamp,'DETAIL']);
       const spent=[attempt.attempt_token,dispatch];
       const readApplied=async()=>{
+        if (!await lineage()) return false;
         const row=await db.prepare(`SELECT 1 AS ok ${authority} AND ${spentAttempt}
           AND EXISTS(SELECT 1 FROM serial_pilot_release_b_raw_ready_results r WHERE r.round_id=p.round_id
             AND r.attempt_token=? AND r.dispatch_token=? AND r.observation_grant_digest=p.ready_grant_digest
             AND r.observation_digest=? AND r.next_stage='DETAIL')`).bind(...pins,...spent,...spent,proof).first<{ok:number}>();
-        return row?.ok===1&&stable();
+        return row?.ok===1&&live();
       };
       if (await readApplied()) return recorded;
       const oauth=await createGoogleOAuthLease(sheets,budget,60000);
@@ -159,23 +180,29 @@ export async function transitionReleaseBRawReady(env:ReadyEnv,job:SheetsSyncJob,
         .bind(...spent,proof,...pins,...spent);
       if (!await prove(attempt.ready_status,attempt.ready_stamp,spentAttempt,spent,oauth)) return reconcile;
       oauth.tokenFor(sheets);
-      if (!stable()) return reconcile;
-      try { await apply.run(); } catch { /* Only the exact applied typed cursor resolves this reply. */ }
+      if (!live()) return reconcile;
+      try {
+        if (production) await db.batch([db.prepare(requireLineage).bind(roundId),apply]);
+        else await apply.run();
+      } catch { /* Only the exact applied typed cursor resolves this reply. */ }
       return await readApplied()?recorded:reconcile;
     }
 
     const oauth=await createGoogleOAuthLease(sheets,budget,60000);
     const stamp=stableNoticeTimestamp();
-    if (stamp===scope.pause_stamp||!stable()||!budget.reserveMutation()) return reconcile;
+    if (stamp===scope.pause_stamp||!live()||!budget.reserveMutation()) return reconcile;
     try {
       const batch=requests(scope.next_ready_status,stamp),body=JSON.stringify({requests:batch}),requestDigest=await hashRequest(body);
       const attemptToken=crypto.randomUUID(),dispatch=crypto.randomUUID();
-      if (!stable()) return reconcile;
-      const prepared=await db.prepare(`INSERT INTO serial_pilot_release_b_raw_ready_attempts
+      if (!live()) return reconcile;
+      const prepare=db.prepare(`INSERT INTO serial_pilot_release_b_raw_ready_attempts
         (round_id,grant_digest,attempt_token,ready_status,ready_stamp,request_body,request_digest,prepared_at)
         SELECT p.round_id,p.ready_grant_digest,?,?,?,?,?,${now} ${authority} AND ${noAttempt} RETURNING attempt_token`)
-        .bind(attemptToken,scope.next_ready_status,stamp,body,requestDigest,...pins).first<{attempt_token:string}>();
-      if (prepared?.attempt_token!==attemptToken||!stable()) return reconcile;
+        .bind(attemptToken,scope.next_ready_status,stamp,body,requestDigest,...pins);
+      // Run the protected predecessor assertion separately so Workerd can compile the stage triggers.
+      const prepared=production ? (await db.batch<{attempt_token:string}>([db.prepare(requireLineage).bind(roundId),prepare]))[1]?.results?.[0]
+        : await prepare.first<{attempt_token:string}>();
+      if (prepared?.attempt_token!==attemptToken||!live()) return reconcile;
       const spend=db.prepare(`INSERT INTO serial_pilot_release_b_raw_ready_spends
         (round_id,attempt_token,dispatch_token,request_digest,started_at)
         SELECT p.round_id,?,?,?,${now} ${authority} AND ${originalAttempt} RETURNING dispatch_token`)
@@ -185,14 +212,15 @@ export async function transitionReleaseBRawReady(env:ReadyEnv,job:SheetsSyncJob,
           throw Error('RELEASE_B_RAW_READY_PREIMAGE');
         }
         oauth.tokenFor(sheets);
-        if (!stable()||(await spend.first<{dispatch_token:string}>())?.dispatch_token!==dispatch||!stable()) {
-          throw Error('RELEASE_B_RAW_READY_DISPATCH_UNVERIFIED');
-        }
+        if (!live()) throw Error('RELEASE_B_RAW_READY_DISPATCH_UNVERIFIED');
+        const spent=production ? (await db.batch<{dispatch_token:string}>([db.prepare(requireLineage).bind(roundId),spend]))[1]?.results?.[0]
+          : await spend.first<{dispatch_token:string}>();
+        if (spent?.dispatch_token!==dispatch||!await lineage()) throw Error('RELEASE_B_RAW_READY_DISPATCH_UNVERIFIED');
         const current=await db.prepare(`SELECT 1 AS ok ${authority} AND ${originalAttempt}
           AND EXISTS(SELECT 1 FROM serial_pilot_release_b_raw_ready_spends s
             WHERE s.round_id=p.round_id AND s.attempt_token=? AND s.dispatch_token=? AND s.request_digest=?)`)
           .bind(...pins,attemptToken,requestDigest,attemptToken,dispatch,requestDigest).first<{ok:number}>();
-        if (current?.ok!==1||!stable()) throw Error('RELEASE_B_RAW_READY_DISPATCH_UNVERIFIED');
+        if (current?.ok!==1||!live()) throw Error('RELEASE_B_RAW_READY_DISPATCH_UNVERIFIED');
       },budget,oauth);
       return reconcile;
     } finally {

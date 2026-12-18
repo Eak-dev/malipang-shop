@@ -34,7 +34,7 @@ test('DETAIL READY read returns only the exact historical next cursor on a repla
     ready_status:status,ready_stamp:stamp,prepared_at:stampAt,started_at:started,writer_approved:writerApproved,
     writer_expires:expires,writer_revoked:writerRevoked,result_digest:receipt};
   const cursor={...row,...evidence,observation_digest:receipt,observation_grant_digest:grant,observer_fence:fence,
-    recorded_ready_status:status,recorded_ready_stamp:stamp,ready_request_digest:request,verified_at:verified};
+    observation_worker:uuid('8'),recorded_ready_status:status,recorded_ready_stamp:stamp,ready_request_digest:request,verified_at:verified};
   const ctx={phase:'B_DETAIL_READY_READ',version:uuid('9'),env:{ORIGIN_FINGERPRINT:'f'.repeat(64),
     ROUND_B_DETAIL_PROOF_SHA256:proof,ROUND_B_DETAIL_STAGE_INDEX:'2'},
     d1:async(sql,args)=>{

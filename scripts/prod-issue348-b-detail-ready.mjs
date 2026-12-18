@@ -83,13 +83,16 @@ export async function runBDetailReady(ctx,round){
           stage,row.item_id,':batchUpdate',body])))fail('READBACK_REQUIRED');
       retained.evidence=evidence;
       if(evidence.result_digest!==null){
-        const cursors=await d1(`SELECT p.* FROM serial_pilot_release_b_detail_ready_cursors p
+        const cursors=await d1(`SELECT p.*,observer.worker_version AS observation_worker
+          FROM serial_pilot_release_b_detail_ready_cursors p
+          JOIN serial_pilot_release_b_detail_ready_grants observer ON observer.grant_digest=p.observation_grant_digest
           WHERE p.operation_token=? AND p.round_id=? AND p.stage_index=CAST(? AS INTEGER) AND p.detail_proof_digest=? LIMIT 2`,
         [operation,roundId,stage,proof]);
         const cursor=cursors[0];
         if(cursors.length!==1||cursor.observation_digest!==evidence.result_digest||
           cursor.attempt_token!==attempt||cursor.dispatch_token!==dispatch||cursor.ready_request_digest!==request||
           ![cursor.observation_grant_digest,cursor.observer_fence,cursor.observation_digest].every(value=>digest.test(value))||
+          !identity.pilotUuid.test(cursor.observation_worker)||
           await ready.releaseBDetailReadyCursorDigest(book,selectionFor(row),row,cursor)!==cursor.observation_digest)fail('READBACK_REQUIRED');
         return {status:'B_DETAIL_READY_RECORDED',...retained,cursor,bDetailReadySha256:cursor.observation_digest,
           nextStage:row.next_stage,nextStageIndex:row.next_stage_index};
@@ -174,7 +177,11 @@ export async function runBDetailReady(ctx,round){
       current.detail_proof_digest!==pin)fail('READBACK_REQUIRED');
     if(outcome.status==='B_DETAIL_READY_RECORDED'){
       if(mode!=='OBSERVE'||observed.observation_grant_digest!==approvalSha256||observed.observer_fence!==fence||
+        observed.observation_worker!==version||
         original.attempt_token!==attempt||original.dispatch_token!==dispatch||original.request_digest!==request)fail('READBACK_REQUIRED');
+      if(reply&&(reply.body.servedVersion!==version||(reply.body.outcome==='READY_RECORDED'&&
+        (reply.body.stageIndex!==stage||reply.body.nextStage!==outcome.nextStage||reply.body.nextStageIndex!==outcome.nextStageIndex))))
+        fail('READBACK_REQUIRED');
       return outcome;
     }
     if(!reply?.ok||reply.body.servedVersion!==version||reply.body.outcome!=='RECONCILE')fail('READBACK_REQUIRED');

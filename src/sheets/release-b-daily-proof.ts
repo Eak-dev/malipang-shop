@@ -23,7 +23,7 @@ const digest = /^[0-9a-f]{64}$/;
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const readerEmail = /^[a-z0-9-]+@[a-z0-9-]+\.iam\.gserviceaccount\.com$/;
 const integrity = 'EXISTS(SELECT 1 FROM serial_pilot_release_b_daily_proof_integrity)';
-export const protectedBDailySpendFor = (scope:'b'|'i') => `EXISTS(SELECT 1 FROM issue348_b_daily_dispatch_approval_uses spend
+export const protectedBDailySpendFor = (scope:'b'|'i'|'p'|'s') => `EXISTS(SELECT 1 FROM issue348_b_daily_dispatch_approval_uses spend
   WHERE spend.round_id=${scope}.round_id AND spend.dispatch_token=${scope}.dispatch_token
     AND spend.request_digest=${scope}.request_digest)
   AND EXISTS(SELECT 1 FROM issue348_b_daily_dispatch_approval_integrity)`;

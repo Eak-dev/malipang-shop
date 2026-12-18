@@ -7,6 +7,7 @@ import { assertContinuousDailyActivated } from './continuous-daily-route';
 import { verifyInstalledReportFormulas } from './continuous-report-health';
 import { createGoogleOAuthLease } from './google-auth';
 import { captureReleaseBAdoptionProfile } from './release-b-adoption';
+import { protectedBDailySpendFor } from './release-b-daily-proof';
 import { bindReleaseBLeaseScope } from './release-b-queue';
 import { ReviewRequestBudget } from './review-request-budget';
 import { stableNoticeStyleFingerprint } from './stable-edit-notice';
@@ -90,7 +91,8 @@ export async function readReleaseBRawAdmission(env: Env, selection: Selection) {
           OR (applied.state='VERIFIED' AND strftime('%Y-%m-%dT%H:%M:%fZ',applied.verified_at)=applied.verified_at
             AND applied.verified_at>=applied.admitted_at))
       WHERE p.spreadsheet_id=? AND a.round_id=? AND p.incident_fingerprint=? AND p.job_id=?
-        AND p.ready_digest=? AND a.grant_digest=? AND g.external_fence_digest=? AND a.stage_index=0 AND ${integrity}`)
+        AND p.ready_digest=? AND a.grant_digest=? AND g.external_fence_digest=? AND a.stage_index=0 AND ${integrity}
+        ${env.APP_ENV==='production'||env.RUNTIME_MODE==='production'? `AND ${protectedBDailySpendFor('p')}`:''}`)
       .bind(book,...key).first<Receipt>();
     return receipt && env.DB===db && env.GOOGLE_SPREADSHEET_ID===book
       ? {outcome:'ADMISSION_RECORDED',...receipt} as const : unverified;
@@ -118,14 +120,16 @@ export async function admitReleaseBRaw(env: RawEnv, job: SheetsSyncJob, selectio
     const reader=await releaseBRawReaderDigest(email);
     const [book,worker,,entity,trace,...cutover]=args;
     const exact=[book,worker,reader,entity,trace,...cutover,...key];
+    const production=env.APP_ENV==='production'||env.RUNTIME_MODE==='production';
+    const lineage=production? `AND ${protectedBDailySpendFor('s')}`:'';
     const pending=`FROM serial_pilot_release_b_raw_pending s WHERE ${scopeKey}`;
     const row=await db.prepare(`SELECT claim_token,ready_status,ready_stamp,origin_notice_identity,notice_style_digest,
       notice_sheet_id,notice_sheet_name,daily_sheet_id,daily_sheet_name,raw_sheet_id,raw_sheet_name,detail_sheet_id,detail_sheet_name
-      ${pending}`).bind(...exact).first<Candidate>();
+      ${pending} ${lineage}`).bind(...exact).first<Candidate>();
     if (!row || !stable()) return unverified;
     const pins=[...exact,row.claim_token,row.ready_status,row.ready_stamp,row.origin_notice_identity,row.notice_style_digest];
     const allow=async()=>stable() &&
-      (await db.prepare(`SELECT 1 AS ok ${pending} ${observed}`).bind(...pins).first<{ok:number}>())?.ok===1 && stable();
+      (await db.prepare(`SELECT 1 AS ok ${pending} ${observed} ${lineage}`).bind(...pins).first<{ok:number}>())?.ok===1 && stable();
     if (!await allow()) return unverified;
 
     const budget=new ReviewRequestBudget(16,'invocation');
@@ -152,6 +156,11 @@ export async function admitReleaseBRaw(env: RawEnv, job: SheetsSyncJob, selectio
     const owned=[...pins,operation,lease];
     try {
       await db.batch([
+        // Keep the immutable predecessor check inside the transaction while
+        // keeping the admission triggers below Workerd's SQL expression limit.
+        ...(production?[db.prepare(`SELECT CASE WHEN EXISTS(SELECT 1 FROM serial_pilot_release_b_daily_dispatches b
+          WHERE b.round_id=? AND ${protectedBDailySpendFor('b')}) THEN 1 ELSE json_extract('invalid-json','$') END AS ok`)
+          .bind(selection.roundId)]:[]),
         db.prepare(`INSERT INTO serial_pilot_release_b_raw_admissions
           (round_id,grant_digest,stage_index,operation_token,lease_token,pacing_limit,admitted_at,lease_until)
           SELECT s.round_id,s.grant_digest,0,?,?,?,strftime('%Y-%m-%dT%H:%M:%fZ','now'),
@@ -166,7 +175,7 @@ export async function admitReleaseBRaw(env: RawEnv, job: SheetsSyncJob, selectio
       ]);
     } catch { /* only this invocation's minted lease and operation may be recovered */ }
     if (!stable()) return unverified;
-    const saved=await db.prepare(`SELECT a.round_id ${activeAdmission}`).bind(...owned).first<{round_id:string}>();
+    const saved=await db.prepare(`SELECT a.round_id ${activeAdmission} ${lineage}`).bind(...owned).first<{round_id:string}>();
     return saved && stable()
       ? {outcome:'ADMITTED',stage:'EXPENSE_RAW',roundId:saved.round_id,operationToken:operation,leaseToken:lease} as const : unverified;
   } catch {

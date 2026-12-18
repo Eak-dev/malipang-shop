@@ -27,7 +27,7 @@ const reportViews=[
 const fullDailyCarrierFixtures=new WeakSet();
 const successorDetailFixtures=new WeakMap();
 
-async function setup(t,mode='ack',workerd=false,reports,detailItems,protectedSpend=false) {
+async function setup(t,mode='ack',workerd=false,reports,detailItems,protectedSpend=false,seedReadyGrant=!protectedSpend) {
   const before=[[],[],Array(7).fill(null).concat('เงินโอน')];
   const h=releaseBFixture(t,{canonicalLegacy:true,reports,views:reportViews,detailItems,successor:true,
     originDailyBefore:fullDailyCarrierFixtures.has(t)?before:undefined,successorDetailItems:successorDetailFixtures.get(t)});
@@ -130,13 +130,14 @@ async function setup(t,mode='ack',workerd=false,reports,detailItems,protectedSpe
   h.env.CF_VERSION_METADATA={id:readyWorker};
   h.env.ISSUE348_ROUND_B_DAILY_READY_ENABLED='true';
   const reader=await releaseBDailyReadyReaderDigest(email);
-  if(!protectedSpend)sql.prepare(`INSERT INTO serial_pilot_release_b_daily_ready_grants
+  const readyFence=protectedSpend?'e'.repeat(64):fenceDigest;
+  if(seedReadyGrant)sql.prepare(`INSERT INTO serial_pilot_release_b_daily_ready_grants
     (grant_digest,round_id,proof_digest,owner_grant_digest,worker_version,reader_digest,external_fence_digest,mode,attempt_token,approved_at,expires_at)
     VALUES(?,?,?,?,?,?,?,'DISPATCH',NULL,strftime('%Y-%m-%dT%H:%M:%fZ','now'),strftime('%Y-%m-%dT%H:%M:%fZ','now','+5 minutes'))`)
-    .run(readyGrant,round,proofDigest,owner,readyWorker,reader,fenceDigest);
+    .run(readyGrant,round,proofDigest,owner,readyWorker,reader,readyFence);
   if (workerd) h.env.DB=await workerdFixture(t,sql);
   const read=(query,...args)=>h.env.DB.prepare(query).bind(...args).first();
-  const selection={roundId:round,grantDigest:readyGrant,proofDigest,externalFenceDigest:fenceDigest};
+  const selection={roundId:round,grantDigest:readyGrant,proofDigest,externalFenceDigest:readyFence};
   const sentinel=sql.prepare('SELECT * FROM stable_workbook_claims WHERE operation_token=?').get(claim);
   let status=paused,time=stamp,posts=0,reads=0;
   const deleteDaily=()=>{daily.formula[4]=[];daily.effective[4]=[];};
@@ -597,11 +598,12 @@ test('READY rejects notice changes during the final DAILY values read',async t=>
 
 const rawGrant='6'.repeat(64),rawFence='7'.repeat(64),rawWorker='78888888-8888-4888-8888-888888888888';
 
-async function setupRawAdmission(t,{workerd=false,label,clock,physical,namedRangeDrift=false,latePhysicalDrift=false,reportsDrift=false,grantExpiry='+5 minutes',lateRead,detailItems}={}) {
+async function setupRawAdmission(t,{workerd=false,label,clock,physical,namedRangeDrift=false,latePhysicalDrift=false,reportsDrift=false,
+  grantExpiry='+5 minutes',lateRead,detailItems,protectedSpend=false}={}) {
   const {admitReleaseBRaw,readReleaseBRawAdmission,releaseBRawReaderDigest}=require('../dist/sheets/release-b-raw-admission.js');
   const formula='=SUM(1,2)';
   const report={sheetId:5,sheetName:'report',row:1,column:1,after:createHash('sha256').update(formula).digest('hex')};
-  const h=await setup(t,'ack',false,[report],detailItems);
+  const h=await setup(t,'ack',false,[report],detailItems,protectedSpend,true);
   assert.equal((await h.run('DISPATCH')).outcome,'RECONCILE');
   assert.equal((await h.run('OBSERVE')).outcome,'READY_RECORDED');
   h.transport.mock.restore();
@@ -615,7 +617,7 @@ async function setupRawAdmission(t,{workerd=false,label,clock,physical,namedRang
   h.env.ISSUE348_ROUND_B_RAW_ADMISSION_ENABLED='true';
   const selection={roundId:round,fingerprint:'a'.repeat(64),jobId,readyDigest,grantDigest:rawGrant,externalFenceDigest:rawFence};
   const reader=await releaseBRawReaderDigest(email);
-  h.sql.prepare(`INSERT INTO serial_pilot_release_b_raw_grants
+  if(!protectedSpend)h.sql.prepare(`INSERT INTO serial_pilot_release_b_raw_grants
     (grant_digest,round_id,job_id,ready_digest,worker_version,reader_digest,external_fence_digest,approved_at,expires_at)
     VALUES(?,?,?,?,?,?,?,?,strftime('%Y-%m-%dT%H:%M:%fZ','now',?))`)
     .run(rawGrant,round,jobId,readyDigest,rawWorker,reader,rawFence,ready.verified_at,grantExpiry);
@@ -653,7 +655,7 @@ async function setupRawAdmission(t,{workerd=false,label,clock,physical,namedRang
       .map((name,index)=>({name,namedRangeId:[namedRangeDrift?'different-status-id':'pause-status','pause-time'][index],
         range:{sheetId:1,startRowIndex:0,endRowIndex:1,startColumnIndex:index+1,endColumnIndex:index+2}}))});
   });
-  return {...h,db,ready,selection,admitReleaseBRaw,readReleaseBRawAdmission,reads:()=>reads,
+  return {...h,db,ready,selection,rawReader:reader,admitReleaseBRaw,readReleaseBRawAdmission,reads:()=>reads,
     renames:()=>renames,admit:(env=h.env,key=selection)=>admitReleaseBRaw(env,job,key)};
 }
 
@@ -671,6 +673,69 @@ test('release B RAW admission advances the exact READY once with no Google write
   assert.deepEqual(h.sql.prepare('SELECT * FROM serial_pilot_release_b_daily_ready_results').get(),original);
   assert.deepEqual(await h.admit(),{outcome:'UNVERIFIED'});
   assert.equal(h.posts(),1,'the only Google POST was the fixture’s previous READY');
+});
+
+test('Production RAW admission needs the protected DAILY spend even with an otherwise valid READY receipt',async t=>{
+  const h=await setupRawAdmission(t);
+  Object.assign(h.env,{APP_ENV:'production',RUNTIME_MODE:'production',STABLE_RECOVERY_GATE_ENABLED:'false',
+    MONTHLY_REPORT_OPERATOR_ENABLED:'true'});
+  assert.deepEqual(await h.admit(),{outcome:'UNVERIFIED'});
+  assert.equal(h.reads(),0);
+  assert.equal((await h.read('SELECT count(*) AS n FROM serial_pilot_release_b_raw_admissions')).n,0);
+});
+
+test('protected RAW admission recovers one original Workerd lease after losing the Worker reply',async t=>{
+  const h=await setupRawAdmission(t,{workerd:true,protectedSpend:true});
+  const {runBRawAdmission}=await import('../scripts/prod-issue348-b-raw-admission.mjs');
+  const {handleAdmin}=require('../dist/admin/handler.js');
+  const hash=value=>createHash('sha256').update(value).digest('hex');
+  const auth='synthetic-private-token-'.repeat(3);
+  const scope={round_id:round,spreadsheet_id:'book'};
+  Object.assign(h.env,{ADMIN_TOKEN:auth,ISSUE348_ROUND_TYPED_STAGES_ENABLED:'true'});
+  let approval,actions=0;
+  const ctx={sha:'a'.repeat(40),version:rawWorker,databaseId:'synthetic-d1',backupCreatedAt:Date.now(),
+    env:{ORIGIN_FINGERPRINT:'a'.repeat(64),ROUND_ID_SHA256:hash(round),ROUND_B_DAILY_READY_SHA256:h.ready.observation_digest,
+      ORIGIN_WRITER_SHA256:hash(email),ORIGIN_FENCE_SHA256:'e'.repeat(64),EXPECTED_WORKER_VERSION_SHA256:hash(rawWorker),
+      PRODUCTION_CHANGE:'123',DEPLOY_RUN_ID:'456',BACKUP_RUN_ID:'789'},
+    d1:async(sql,params=[])=>{
+      const result=await h.db.prepare(sql).bind(...params.map(String)).all();
+      assert.equal(result.success,true);
+      return result.results;
+    },
+    verifyProfile:async(version,flags)=>{
+      assert.equal(version,rawWorker);
+      assert.equal(flags.ISSUE348_ROUND_B_RAW_ADMISSION_ENABLED,'true');
+    },
+    getScope:async()=>({workbookSha256:hash('book'),writerSha256:hash(email),bRawReaderSha256:h.rawReader}),
+    requireOwnerApproval:async(value)=>assert.equal(value,'Approved #348 B RAW admission SHA-256: '+approval),
+    preflightWrite:async()=>{},
+    admin:async body=>{
+      actions++;
+      const reply=await handleAdmin(new Request('https://example.invalid/admin/stable-sync/serial-round-recovery',{
+        method:'POST',headers:{authorization:'Bearer '+auth,'x-malipang-expected-worker-version':rawWorker},
+        body:JSON.stringify(body),
+      }),h.env,{});
+      assert.equal((await reply.json()).outcome,'ADMITTED');
+      throw Error('synthetic Worker ACK lost');
+    },
+  };
+  const prepared=await runBRawAdmission({...ctx,phase:'B_PREPARE_RAW_ADMISSION'},scope);
+  assert.equal(prepared.status,'B_RAW_ADMISSION_PREPARED');
+  approval=prepared.approvalSha256;
+  assert.equal(h.reads(),0);
+  await assert.rejects(runBRawAdmission({...ctx,phase:'B_RAW_ADMISSION'},scope),/ISSUE348_B_RAW_ADMISSION_READBACK_REQUIRED/);
+  const result=await runBRawAdmission({...ctx,phase:'B_RAW_ADMISSION_READ'},scope);
+  assert.equal(result.status,'B_RAW_ADMISSION_RECORDED');
+  assert.match(result.bRawAdmissionSha256,/^[a-f0-9]{64}$/);
+  assert.equal(actions,1);
+  const reads=h.reads();
+  assert.ok(reads>0);
+  assert.deepEqual(await runBRawAdmission({...ctx,phase:'B_RAW_ADMISSION'},scope),result);
+  assert.equal(h.reads(),reads);
+  assert.equal(actions,1);
+  assert.equal(h.posts(),1);
+  assert.equal((await h.read('SELECT count(*) AS n FROM serial_pilot_release_b_raw_admissions')).n,1);
+  assert.equal((await h.read('SELECT attempt_count FROM sync_jobs WHERE job_id=?',jobId)).attempt_count,2);
 });
 
 function rawAdmissionState(sql) {

@@ -5,7 +5,7 @@ on:
       phase:
         description: Select one scoped phase. Preparation and readback phases are read-only.
         type: choice
-        options: [INSPECT, PREPARE, SETTLE, READBACK, ROUND_READ, ROUND_PREPARE_CLOSE, ROUND_CLOSE, ROUND_OPEN_READ, ROUND_PREPARE_OPEN, ROUND_OPEN, B_RESERVATION_READ, B_PREPARE_RESERVATION, B_RESERVE, B_RESERVE_ADOPT, B_ADOPTION_READ, B_PREPARE_ADOPTION, B_ADOPT, B_DAILY_READ, B_PREPARE_DAILY, B_DAILY_DISPATCH, B_DAILY_PROOF_READ, B_PREPARE_DAILY_PROOF, B_OBSERVE_DAILY_PROOF, B_DAILY_READY_READ, B_PREPARE_DAILY_READY_DISPATCH, B_DAILY_READY_DISPATCH, B_PREPARE_DAILY_READY_OBSERVE, B_DAILY_READY_OBSERVE, B_RAW_ADMISSION_READ, B_PREPARE_RAW_ADMISSION, B_RAW_ADMISSION, B_RAW_PAUSE_READ, B_PREPARE_RAW_PAUSE_DISPATCH, B_RAW_PAUSE_DISPATCH, B_PREPARE_RAW_PAUSE_OBSERVE, B_RAW_PAUSE_OBSERVE, B_RAW_SEND_READ, B_PREPARE_RAW_SEND, B_RAW_SEND]
+        options: [INSPECT, PREPARE, SETTLE, READBACK, ROUND_READ, ROUND_PREPARE_CLOSE, ROUND_CLOSE, ROUND_OPEN_READ, ROUND_PREPARE_OPEN, ROUND_OPEN, B_RESERVATION_READ, B_PREPARE_RESERVATION, B_RESERVE, B_RESERVE_ADOPT, B_ADOPTION_READ, B_PREPARE_ADOPTION, B_ADOPT, B_DAILY_READ, B_PREPARE_DAILY, B_DAILY_DISPATCH, B_DAILY_PROOF_READ, B_PREPARE_DAILY_PROOF, B_OBSERVE_DAILY_PROOF, B_DAILY_READY_READ, B_PREPARE_DAILY_READY_DISPATCH, B_DAILY_READY_DISPATCH, B_PREPARE_DAILY_READY_OBSERVE, B_DAILY_READY_OBSERVE, B_RAW_ADMISSION_READ, B_PREPARE_RAW_ADMISSION, B_RAW_ADMISSION, B_RAW_PAUSE_READ, B_PREPARE_RAW_PAUSE_DISPATCH, B_RAW_PAUSE_DISPATCH, B_PREPARE_RAW_PAUSE_OBSERVE, B_RAW_PAUSE_OBSERVE, B_RAW_SEND_READ, B_PREPARE_RAW_SEND, B_RAW_SEND, B_RAW_PROOF_READ, B_PREPARE_RAW_PROOF, B_OBSERVE_RAW_PROOF]
         required: true
       expected_sha:
         description: Exact reviewed canonical main SHA
@@ -84,7 +84,7 @@ on:
         type: string
         required: false
       stage_evidence_sha256:
-        description: "Exact predecessor digest for the selected stage. Use the RAW admission receipt for B RAW PAUSE, or the RAW PAUSE receipt for B RAW send."
+        description: "Exact predecessor digest for the selected stage. Use the RAW admission receipt for B RAW PAUSE, the RAW PAUSE receipt for B RAW send, or the RAW request digest for B RAW proof."
         type: string
         required: false
       external_writers_fenced:
@@ -151,6 +151,7 @@ jobs:
           ROUND_B_DAILY_PROOF_SHA256: ${{ inputs.b_daily_proof_sha256 }}
           ROUND_B_DAILY_READY_SHA256: ${{ inputs.b_daily_ready_sha256 }}
           ROUND_B_RAW_ADMISSION_SHA256: ${{ inputs.stage_evidence_sha256 }}
+          ROUND_B_RAW_REQUEST_SHA256: ${{ inputs.stage_evidence_sha256 }}
           ROUND_B_RAW_PAUSE_SHA256: ${{ inputs.stage_evidence_sha256 }}
           EXTERNAL_WRITERS_FENCED: ${{ inputs.external_writers_fenced }}
           OWNER_SUPERVISING: ${{ inputs.owner_supervising }}

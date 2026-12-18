@@ -13,7 +13,7 @@ import { batchGetExactSheetValues } from './exact-range-read';
 import { createGoogleOAuthLease } from './google-auth';
 import { InvocationBindingBudget } from './invocation-binding-budget';
 import { captureReleaseBAdoptionProfile } from './release-b-adoption';
-import { protectedBDailySpendFor } from './release-b-daily-proof';
+import { hasProtectedBDailySpend } from './release-b-daily-proof';
 import { bindReleaseBLeaseScope } from './release-b-queue';
 import { ReviewRequestBudget } from './review-request-budget';
 import { stableNoticeStyleFingerprint } from './stable-edit-notice';
@@ -48,8 +48,6 @@ const prepared=`AND EXISTS(SELECT 1 FROM serial_pilot_release_b_raw_ledger_retai
   AND d.grant_digest=p.grant_digest AND d.ledger_prepare_token=? AND d.ledger_request_digest=? AND d.ledger_state='IN_FLIGHT')
   AND NOT EXISTS(SELECT 1 FROM serial_pilot_release_b_raw_ledger_spends s WHERE s.round_id=p.round_id)`;
 const hash=(values:readonly unknown[])=>sha256Hex(new TextEncoder().encode(JSON.stringify(values)).buffer);
-const originalSpend=`SELECT 1 AS ok FROM serial_pilot_release_b_daily_dispatches b
-  WHERE b.round_id=? AND ${protectedBDailySpendFor('b')}`;
 
 function selectionKey(selection:Selection) {
   const {roundId,fingerprint,jobId,operationToken,leaseToken,pauseDigest,grantDigest,externalFenceDigest}=selection;
@@ -68,7 +66,7 @@ export async function readReleaseBRawLedger(env:Env,selection:Selection) {
   if (!key||!book) return unverified;
   try {
     if ((env.APP_ENV==='production'||env.RUNTIME_MODE==='production')&&
-        (await db.prepare(originalSpend).bind(selection.roundId).first<{ok:number}>())?.ok!==1) return unverified;
+        !await hasProtectedBDailySpend(db,selection.roundId)) return unverified;
     const row=await db.prepare(`SELECT d.ledger_request_digest AS requestDigest,
       CASE WHEN s.dispatch_token IS NULL THEN 'PREPARED' ELSE 'DISPATCH_RECORDED' END AS evidence
       FROM serial_pilot_release_b_raw_ledger_retained d
@@ -108,7 +106,7 @@ export async function dispatchReleaseBRawLedger(env:RawEnv,job:SheetsSyncJob,sel
     const [workbook,worker,,entity,trace,...sheetScope]=bound.args;
     const args=[workbook,worker,writer,entity,trace,...sheetScope,...key];
     const production=env.APP_ENV==='production'||env.RUNTIME_MODE==='production';
-    if (production&&(await db.prepare(originalSpend).bind(request.roundId).first<{ok:number}>())?.ok!==1) return unverified;
+    if (production&&!await hasProtectedBDailySpend(db,request.roundId)) return unverified;
     const scoped=await db.prepare(`SELECT source_revision,source_digest,pause_stamp,origin_notice_identity,notice_style_digest,
       p.posting_month,p.raw_lease_until,(SELECT expires_at FROM serial_pilot_release_b_raw_ledger_grants g
         WHERE g.grant_digest=p.grant_digest) AS grant_expires_at,

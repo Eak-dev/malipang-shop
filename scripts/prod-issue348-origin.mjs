@@ -14,6 +14,7 @@ import {bDailyReadyPhases,runBDailyReady} from './prod-issue348-b-daily-ready.mj
 import {bRawAdmissionPhases,runBRawAdmission} from './prod-issue348-b-raw-admission.mjs';
 import {bRawPausePhases,runBRawPause} from './prod-issue348-b-raw-pause.mjs';
 import {bRawSendPhases,runBRawSend} from './prod-issue348-b-raw-send.mjs';
+import {bRawProofPhases,runBRawProof} from './prod-issue348-b-raw-proof.mjs';
 import {readProductionJobEvidence,requireVerifiedBackup} from './prod-monthly-report.mjs';
 import {HISTORICAL_BACKUP_MAX_AGE_MS,historicalBackupFresh} from './prod-historical-daily-probe.mjs';
 
@@ -29,7 +30,7 @@ const originPhases=['PREPARE','SETTLE'];
 const roundPhases=['ROUND_READ','ROUND_PREPARE_CLOSE','ROUND_CLOSE'];
 const openPhases=['ROUND_OPEN_READ','ROUND_PREPARE_OPEN','ROUND_OPEN'];
 const bPhases=[...bReservationPhases,...bAdoptionPhases,...bDailyPhases,...bDailyProofPhases,...bDailyReadyPhases,
-  ...bRawAdmissionPhases,...bRawPausePhases,...bRawSendPhases];
+  ...bRawAdmissionPhases,...bRawPausePhases,...bRawSendPhases,...bRawProofPhases];
 const protectedB=bPhases.filter(phase=>!phase.endsWith('_READ'));
 const protectedPhases=[...originPhases,'ROUND_PREPARE_CLOSE','ROUND_CLOSE','ROUND_PREPARE_OPEN','ROUND_OPEN',...protectedB];
 const writes=['SETTLE','ROUND_CLOSE','ROUND_OPEN',...protectedB.filter(phase=>!phase.startsWith('B_PREPARE_'))];
@@ -72,6 +73,8 @@ export function validateOriginInputs(env){
     !digest.test(env.ROUND_B_RAW_ADMISSION_SHA256))fail('B_RAW_ADMISSION_PIN_REQUIRED');
   if(bRawSendPhases.includes(phase)&&(phase!=='B_RAW_SEND_READ'||env.ROUND_B_RAW_PAUSE_SHA256)&&
     !digest.test(env.ROUND_B_RAW_PAUSE_SHA256))fail('B_RAW_PAUSE_PIN_REQUIRED');
+  if(bRawProofPhases.includes(phase)&&(phase!=='B_RAW_PROOF_READ'||env.ROUND_B_RAW_REQUEST_SHA256)&&
+    !digest.test(env.ROUND_B_RAW_REQUEST_SHA256))fail('B_RAW_REQUEST_PIN_REQUIRED');
   if(protectedB.includes(phase)&&(env.EXTERNAL_WRITERS_FENCED!=='true'||
     ![env.ORIGIN_FENCE_SHA256,env.ORIGIN_WRITER_SHA256].every(value=>digest.test(value))))fail('APPROVAL_REQUIRED');
   if(originPhases.includes(phase)&&(env.EXTERNAL_WRITERS_FENCED!=='true'||
@@ -217,7 +220,8 @@ export async function runOrigin(env,send=fetch){
         : bDailyProofPhases.includes(phase)?runBDailyProof
         : bDailyReadyPhases.includes(phase)?runBDailyReady
         : bRawAdmissionPhases.includes(phase)?runBRawAdmission
-        : bRawPausePhases.includes(phase)?runBRawPause:runBRawSend;
+        : bRawPausePhases.includes(phase)?runBRawPause
+        : bRawSendPhases.includes(phase)?runBRawSend:runBRawProof;
       return run({phase,sha,version,databaseId:database.database_id,env,d1,admin,
         verifyProfile,getScope,requireOwnerApproval,preflightWrite,backupCreatedAt},selected);
     }
@@ -483,6 +487,7 @@ if(process.argv[1]&&pathToFileURL(process.argv[1]).href===import.meta.url){
     if(result.bRawAdmissionSha256)console.log('B RAW admission SHA-256: '+result.bRawAdmissionSha256);
     if(result.bRawPauseSha256)console.log('B RAW PAUSE SHA-256: '+result.bRawPauseSha256);
     if(result.bRawRequestSha256)console.log('B RAW request SHA-256: '+result.bRawRequestSha256);
+    if(result.bRawProofSha256)console.log('B RAW proof SHA-256: '+result.bRawProofSha256);
     if(result.selectedCount!==undefined)console.log('Selected members: '+result.selectedCount);
   }catch(error){
     const code=/^(?:ISSUE348|MONTHLY)_[A-Z0-9_]+$/.test(error?.message||'')?error.message:'ISSUE348_UNVERIFIED';

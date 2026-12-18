@@ -28,6 +28,12 @@ export const protectedBDailySpendFor = (scope:'b'|'i'|'p'|'s') => `EXISTS(SELECT
     AND spend.request_digest=${scope}.request_digest)
   AND EXISTS(SELECT 1 FROM issue348_b_daily_dispatch_approval_integrity)`;
 export const protectedBDailySpend = protectedBDailySpendFor('b');
+
+export async function hasProtectedBDailySpend(db:D1Database,roundId:string):Promise<boolean> {
+  const row=await db.prepare(`SELECT 1 AS ok FROM serial_pilot_release_b_daily_dispatches b
+    WHERE b.round_id=? AND ${protectedBDailySpend}`).bind(roundId).first<{ok:number}>();
+  return row?.ok===1;
+}
 const live = `FROM serial_pilot_release_b_daily_proof_candidates b
   WHERE b.spreadsheet_id=? AND b.round_id=? AND b.grant_digest=? AND b.request_digest=?
     AND b.verification_worker_version=? AND b.reader_digest=? AND b.notice_sheet_name=?

@@ -4,6 +4,7 @@ import type { Env, SheetsSyncJob } from '../types';
 import { assertContinuousDailyActivated } from './continuous-daily-route';
 import { InvocationBindingBudget } from './invocation-binding-budget';
 import { captureReleaseBAdoptionProfile } from './release-b-adoption';
+import { hasProtectedBDailySpend } from './release-b-daily-proof';
 import { bindReleaseBLeaseScope } from './release-b-queue';
 import { proveReleaseBRawProvider, releaseBRawPostimageDigest, type ReleaseBRawProviderScope } from './release-b-raw-postimage';
 import { ReviewRequestBudget } from './review-request-budget';
@@ -73,6 +74,7 @@ export async function readReleaseBRawProof(env:Env,selection:Selection,servedVer
   if (!book||!stable()||![roundId,operationToken,leaseToken,prepareToken,dispatchToken,servedVersion].every(value=>pilotUuid.test(value))||
       !isPilotJobId(jobId,false)||![fingerprint,pauseDigest,grantDigest,externalFenceDigest,requestDigest].every(value=>digest.test(value))) return reconcile;
   try {
+    if ((env.APP_ENV==='production'||env.RUNTIME_MODE==='production')&&!await hasProtectedBDailySpend(db,roundId)) return reconcile;
     const receipt=await readReceipt(db,book,key);
     return stable()?receipt:reconcile;
   } catch {
@@ -100,6 +102,7 @@ export async function observeReleaseBRawProof(env:RawProofEnv,job:SheetsSyncJob,
     const [,worker,,entity,trace,...tabs]=bound.args;
     const sheets={...env,DB:new InvocationBindingBudget({d1:50,queue:1}).wrapD1(dbBinding)};
     const {DB:db,GOOGLE_SPREADSHEET_ID:book}=sheets;
+    if ((env.APP_ENV==='production'||env.RUNTIME_MODE==='production')&&!await hasProtectedBDailySpend(db,roundId)) return reconcile;
     const reader=await releaseBRawProofReaderDigest(email);
     const pins=[book,worker,reader,entity,trace,...tabs,roundId,fingerprint,jobId,operationToken,leaseToken,pauseDigest,
       grantDigest,externalFenceDigest,prepareToken,dispatchToken,requestDigest];

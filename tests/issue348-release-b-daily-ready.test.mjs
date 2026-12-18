@@ -1211,7 +1211,7 @@ test('release B RAW PAUSE consumes a lost D1 spend once and recovers its exact r
   });
 });
 
-async function setupRawLedger(t,{workerd=false,mode='ACK',append=false,detailItems,protectedSpend=false}={}) {
+async function setupRawLedger(t,{workerd=false,mode='ACK',append=false,detailItems,protectedSpend=false,seedLedgerGrant=!protectedSpend}={}) {
   const {dispatchReleaseBRawLedger,releaseBRawLedgerWriterDigest,readReleaseBRawLedger}=require('../dist/sheets/release-b-raw-ledger.js');
   const h=await setupRawPause(t,{detailItems,protectedSpend});
   assert.equal((await h.run('DISPATCH')).outcome,'RECONCILE');
@@ -1221,7 +1221,7 @@ async function setupRawLedger(t,{workerd=false,mode='ACK',append=false,detailIte
     JOIN serial_pilot_release_b_raw_pause_attempts a USING(round_id)`);
   const grantDigest='c'.repeat(64),externalFenceDigest=protectedSpend?'e'.repeat(64):'d'.repeat(64);
   const ledgerWriter=await releaseBRawLedgerWriterDigest(email);
-  if(!protectedSpend)await h.db.prepare(`INSERT INTO serial_pilot_release_b_raw_ledger_grants
+  if(seedLedgerGrant)await h.db.prepare(`INSERT INTO serial_pilot_release_b_raw_ledger_grants
     (grant_digest,round_id,operation_token,lease_token,pause_digest,worker_version,writer_digest,external_fence_digest,approved_at,expires_at)
     VALUES(?,?,?,?,?,?,?,?,strftime('%Y-%m-%dT%H:%M:%fZ','now'),strftime('%Y-%m-%dT%H:%M:%fZ','now','+2 minutes'))`)
     .bind(grantDigest,round,h.admitted.operationToken,h.admitted.leaseToken,pause.observation_digest,rawWorker,
@@ -1524,8 +1524,8 @@ test('release B RAW ledger migration reruns without changing the original prepar
 
 });
 
-async function setupRawProof(t,{workerd=false,drift,append=false,expired=false,detailItems}={}) {
-  const h=await setupRawLedger(t,{mode:'LOST',append,detailItems});
+async function setupRawProof(t,{workerd=false,drift,append=false,expired=false,detailItems,protectedSpend=false}={}) {
+  const h=await setupRawLedger(t,{mode:'LOST',append,detailItems,protectedSpend,seedLedgerGrant:true});
   assert.deepEqual(await h.dispatch(),{outcome:'RECONCILE'});
   assert.equal(h.posts(),1);
   const sent=await h.read(`SELECT d.*,s.dispatch_token FROM serial_pilot_release_b_raw_ledger_retained d
@@ -1540,7 +1540,8 @@ async function setupRawProof(t,{workerd=false,drift,append=false,expired=false,d
   const {observeReleaseBRawProof,releaseBRawProofReaderDigest}=require('../dist/sheets/release-b-raw-proof.js');
   const db=workerd?await workerdFixture(t,h.sql):h.db;
   h.env.DB=db;
-  const workerVersion='79999999-9999-4999-8999-999999999999', grantDigest='e'.repeat(64), externalFenceDigest='f'.repeat(64);
+  const workerVersion='79999999-9999-4999-8999-999999999999', grantDigest='e'.repeat(64);
+  const externalFenceDigest=protectedSpend?'e'.repeat(64):'f'.repeat(64);
   h.env.CF_VERSION_METADATA={id:workerVersion};
   h.env.ISSUE348_ROUND_B_RAW_PROOF_ENABLED='true';
   const read=(sql,...args)=>db.prepare(sql).bind(...args).first();
@@ -1560,14 +1561,15 @@ async function setupRawProof(t,{workerd=false,drift,append=false,expired=false,d
     });
   }
   await db.prepare("UPDATE serial_pilot_release_b_raw_ledger_grants SET revoked_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')").run();
+  const proofReader=await releaseBRawProofReaderDigest(email);
   const grant=async (id=grantDigest,version=workerVersion)=>db.prepare(`INSERT INTO serial_pilot_release_b_raw_proof_grants
     (grant_digest,round_id,owner_grant_digest,prepare_token,dispatch_token,request_digest,worker_version,reader_digest,
      external_fence_digest,approved_at,expires_at)
     SELECT ?,d.round_id,d.owner_grant_digest,d.ledger_prepare_token,s.dispatch_token,d.ledger_request_digest,?,?,?,
       strftime('%Y-%m-%dT%H:%M:%fZ','now'),strftime('%Y-%m-%dT%H:%M:%fZ','now','+5 minutes')
     FROM serial_pilot_release_b_raw_ledger_retained d JOIN serial_pilot_release_b_raw_ledger_spends s USING(round_id)`)
-    .bind(id,version,await releaseBRawProofReaderDigest(email),externalFenceDigest).run();
-  await grant();
+    .bind(id,version,proofReader,externalFenceDigest).run();
+  if(!protectedSpend)await grant();
   let rawReads=0,proofPosts=0,reportRead=false,noticePairs=0;
   globalThis.fetch.mock.mockImplementation(async(input,init)=>{
     const url=new URL(input);
@@ -1607,7 +1609,7 @@ async function setupRawProof(t,{workerd=false,drift,append=false,expired=false,d
   });
   const selection={...h.selection,grantDigest,externalFenceDigest,prepareToken:sent.ledger_prepare_token,
     dispatchToken:sent.dispatch_token,requestDigest:sent.ledger_request_digest};
-  return {...h,db,read,grant,sent,state,selection,proofPosts:()=>proofPosts,rawReads:()=>rawReads,noticePairs:()=>noticePairs,reportsRead:()=>reportRead,
+  return {...h,db,read,grant,sent,state,selection,proofReader,workerVersion,proofPosts:()=>proofPosts,rawReads:()=>rawReads,noticePairs:()=>noticePairs,reportsRead:()=>reportRead,
     observe:()=>observeReleaseBRawProof(h.env,job,selection)};
 }
 
@@ -1627,6 +1629,57 @@ test('release B RAW positive proof seals the original accepted spend exactly onc
   assert.equal(h.proofPosts(),0);
   assert.equal(h.queue.length,0);
   t.diagnostic('RAW proof D1 calls: '+budget.snapshot().used.d1);
+});
+
+test('protected RAW proof reads the original row in Workerd and recovers its lost Worker reply',async t=>{
+  const h=await setupRawProof(t,{workerd:true,protectedSpend:true});
+  const {runBRawProof}=await import('../scripts/prod-issue348-b-raw-proof.mjs');
+  const {handleAdmin}=require('../dist/admin/handler.js');
+  const hash=value=>createHash('sha256').update(value).digest('hex');
+  const auth='synthetic-private-token-'.repeat(3);
+  const scope={round_id:round,spreadsheet_id:'book'};
+  Object.assign(h.env,{ADMIN_TOKEN:auth,ISSUE348_ROUND_TYPED_STAGES_ENABLED:'true'});
+  let approval,actions=0;
+  const ctx={sha:'a'.repeat(40),version:h.workerVersion,databaseId:'synthetic-d1',backupCreatedAt:Date.now(),
+    env:{ORIGIN_FINGERPRINT:'a'.repeat(64),ROUND_ID_SHA256:hash(round),ROUND_B_RAW_REQUEST_SHA256:h.selection.requestDigest,
+      ORIGIN_WRITER_SHA256:hash(email),ORIGIN_FENCE_SHA256:h.selection.externalFenceDigest,EXPECTED_WORKER_VERSION_SHA256:hash(h.workerVersion),
+      PRODUCTION_CHANGE:'123',DEPLOY_RUN_ID:'456',BACKUP_RUN_ID:'789'},
+    d1:async(sql,params=[])=>{
+      const result=await h.db.prepare(sql).bind(...params.map(String)).all();
+      assert.equal(result.success,true);
+      return result.results;
+    },
+    verifyProfile:async(version,flags)=>{
+      assert.equal(version,h.workerVersion);
+      assert.equal(flags.ISSUE348_ROUND_B_RAW_PROOF_ENABLED,'true');
+    },
+    getScope:async()=>({workbookSha256:hash('book'),writerSha256:hash(email),bRawProofReaderSha256:h.proofReader}),
+    requireOwnerApproval:async(value)=>assert.equal(value,'Approved #348 B RAW proof SHA-256: '+approval),
+    preflightWrite:async()=>{},
+    admin:async body=>{
+      actions++;
+      const reply=await handleAdmin(new Request('https://example.invalid/admin/stable-sync/serial-round-recovery',{
+        method:'POST',headers:{authorization:'Bearer '+auth,'x-malipang-expected-worker-version':h.workerVersion},
+        body:JSON.stringify(body),
+      }),h.env,{});
+      assert.equal((await reply.json()).outcome,'PROOF_RECORDED');
+      throw Error('synthetic Worker response loss');
+    },
+  };
+  const original=await h.state();
+  const prepared=await runBRawProof({...ctx,phase:'B_PREPARE_RAW_PROOF'},scope);
+  assert.equal(prepared.status,'B_RAW_PROOF_PREPARED');
+  assert.equal(h.rawReads(),0);
+  approval=prepared.approvalSha256;
+  await assert.rejects(runBRawProof({...ctx,phase:'B_OBSERVE_RAW_PROOF'},scope),/ISSUE348_B_RAW_PROOF_READBACK_REQUIRED/);
+  const verified=await runBRawProof({...ctx,phase:'B_RAW_PROOF_READ'},scope);
+  assert.equal(verified.status,'B_RAW_VERIFIED');
+  assert.match(verified.bRawProofSha256,/^[a-f0-9]{64}$/);
+  assert.deepEqual(await runBRawProof({...ctx,phase:'B_OBSERVE_RAW_PROOF'},scope),verified);
+  assert.equal(actions,1);
+  assert.ok(h.rawReads()>0);
+  assert.equal(h.proofPosts(),0);
+  assert.deepEqual(await h.state(),original);
 });
 
 test('release B RAW positive proof holds the exact journal after late provider or authority drift',async t=>{

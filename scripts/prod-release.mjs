@@ -37,6 +37,23 @@ const BRIDGE_PIN='HISTORICAL_SERIAL_ROOT_WORKER_VERSION';
 const HELD_RAW_PIN='SERIAL_HELD_RAW_RECOVERY_SHA256';
 const UNDO_PIN='PRE_CUTOVER_UNDO_RECOVERY_SHA256';
 const EXPENSE_ADMISSION_PIN='HISTORICAL_EXPENSE_RECOVERY_SHA256';
+const issue348RoundFlags={
+  ISSUE348_ROUND_B_DAILY_PROOF_ENABLED:'true',
+  ISSUE348_ROUND_B_DAILY_READY_ENABLED:'true',
+  ISSUE348_ROUND_B_RAW_ADMISSION_ENABLED:'true',
+  ISSUE348_ROUND_B_RESERVATION_ENABLED:'true',
+  ISSUE348_ROUND_CLOSE_ENABLED:'true',
+  ISSUE348_ROUND_MIXED_CLOSE_ENABLED:'true',
+  ISSUE348_ROUND_OPEN_ENABLED:'true',
+  ISSUE348_ROUND_ORIGIN_ENABLED:'true',
+  ISSUE348_ROUND_READ_ENABLED:'true',
+  ISSUE348_ROUND_TYPED_STAGES_ENABLED:'true',
+};
+const issue348BaseFlags={
+  APP_ENV:'production',RUNTIME_MODE:'production',MONTHLY_REPORT_OPERATOR_ENABLED:'true',
+  STABLE_RECOVERY_GATE_ENABLED:'false',SHEETS_SYNC_ENABLED:'true',STABLE_PHASE1_ENABLED:'true',
+  STABLE_CANCELLATION_PREIMAGE_ENABLED:'true',STABLE_SHEETS_PACING_ENABLED:'true',CONTINUOUS_DAILY_ENABLED:'true',
+};
 const undoProfileFlags={MONTHLY_REPORT_OPERATOR_ENABLED:'false',STABLE_RECOVERY_GATE_ENABLED:'true'};
 const undoChanges=[UNDO_PIN,...Object.keys(undoProfileFlags)].sort().join(',');
 const expenseAdmissionChanges=[EXPENSE_ADMISSION_PIN,...Object.keys(undoProfileFlags)].sort().join(',');
@@ -173,12 +190,13 @@ function verifyProbeLedger(applied,local){
   if(applied.length!==local.length||applied.some((name,i)=>name!==local[i]))stop('HISTORICAL_PROBE_LEDGER_MISMATCH');
 }
 
-const activationError=(activation,suffix)=>`${isHeldRaw(activation)||isUndoRecovery(activation)||isExpenseAdmission(activation)?'':'HISTORICAL_'}${activation.mode.toUpperCase()}_${suffix}`;
+const activationError=(activation,suffix)=>`${isHeldRaw(activation)||isFencedRecovery(activation)||isIssue348Round(activation)?'':'HISTORICAL_'}${activation.mode.toUpperCase()}_${suffix}`;
 const isBridge=activation=>activation?.mode==='serial_bridge';
 const isHeldRaw=activation=>activation?.mode==='serial_held_raw_recovery';
 const isUndoRecovery=activation=>activation?.mode==='pre_cutover_undo_recovery';
 const isExpenseAdmission=activation=>activation?.mode==='historical_expense_recovery';
 const isFencedRecovery=activation=>isUndoRecovery(activation)||isExpenseAdmission(activation);
+const isIssue348Round=activation=>activation?.mode==='issue348_round';
 const canonicalTime=value=>typeof value==='string'&&
   /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/.test(value)&&
   Number.isFinite(Date.parse(value))&&new Date(value).toISOString()===value;
@@ -216,6 +234,11 @@ function verifyHeldRawState(run,activation){
 }
 
 function verifyActivationLedger(applied,local,activation){
+  if(isIssue348Round(activation)){
+    if(!local.includes('0129_issue348_b_daily_dispatch_approval.sql')||applied.length!==local.length||
+       applied.some((name,i)=>name!==local[i]))stop(activationError(activation,'LEDGER_MISMATCH'));
+    return;
+  }
   const approvedTail=['0068_issue296_historical_daily_audit.sql','0069_issue348_scoped_round_results.sql',
     '0070_issue348_scoped_round_open.sql','0071_issue348_scoped_round_legacy_fence.sql',
     '0072_issue348_scoped_round_retirement.sql','0073_issue348_release_b_reservation.sql',
@@ -241,6 +264,8 @@ function verifyActivationLedger(applied,local,activation){
 }
 
 async function verifyActivationState(run,activation,readBridgeProof=true){
+  // Issue #348's operator verifies the exact job, evidence and per-stage grant.
+  if(isIssue348Round(activation))return;
   if(isHeldRaw(activation)){verifyHeldRawState(run,activation);return;}
   if(isUndoRecovery(activation)){await verifyUndoRecoveryState(run,activation);return;}
   if(isExpenseAdmission(activation)){
@@ -277,6 +302,12 @@ async function verifyActivationState(run,activation,readBridgeProof=true){
 }
 
 function verifyActivationBindings(live,vars,changes,activation){
+  if(isIssue348Round(activation)){
+    if(changes.some(name=>!Object.hasOwn(issue348RoundFlags,name))||
+       [...live].some(([name,value])=>Object.hasOwn(issue348RoundFlags,name)&&value!=='true'&&value!=='false'))
+      stop(activationError(activation,'CONFIG_DRIFT'));
+    return;
+  }
   if(isHeldRaw(activation)){
     if(changes.join(',')!==HELD_RAW_PIN)stop(activationError(activation,'CONFIG_DRIFT'));
     return;
@@ -366,6 +397,23 @@ function withFencedRecoveryBinding(run,config,live,activation){
   };
 }
 
+function withIssue348RoundBinding(run,config,activation){
+  const invalid=activationError(activation,'CONFIG_DRIFT'),vars=config.vars??{};
+  const databases=config.d1_databases?.filter(database=>database.binding==='DB');
+  if(databases?.length!==1||databases[0].database_name!==DB||!VERSION_ID.test(databases[0].database_id??'')||
+     Object.entries(issue348BaseFlags).some(([name,value])=>vars[name]!==value)||
+     Object.entries(vars).some(([name,value])=>name.startsWith('ISSUE348_')&&value!=='false')||
+     [...competingOperators,...pilotCompetingOperators,'EXACT_DAILY_SETTLEMENT_ENABLED',
+       SETTLEMENT_PIN,BRIDGE_PIN,HELD_RAW_PIN,HISTORICAL_DAILY_PIN,UNDO_PIN,EXPENSE_ADMISSION_PIN]
+       .some(name=>vars[name]!==undefined&&vars[name]!=='false'))stop(invalid);
+  activation.databaseId=databases[0].database_id;
+  const flags=Object.entries(issue348RoundFlags).flatMap(([name,value])=>['--var',`${name}:${value}`]);
+  return {
+    config:{...config,vars:{...vars,...issue348RoundFlags}},
+    run:(args,options)=>run(args[0]==='deploy'?[...args,...flags]:args,options),
+  };
+}
+
 export function readLedger(run){
   let out;try{out=JSON.parse(run(['d1','execute',DB,'--remote','--json','--command','SELECT name AS migration FROM d1_migrations ORDER BY id']));}catch{stop('LEDGER_UNREADABLE');}
   const rows=out?.[0]?.results;
@@ -415,6 +463,18 @@ export async function liveVars(api,version,activation){
   const forbidden=isBridge(activation)?BRIDGE_PIN:isHeldRaw(activation)?HELD_RAW_PIN:isUndoRecovery(activation)?UNDO_PIN:
     isExpenseAdmission(activation)?EXPENSE_ADMISSION_PIN:null;
   if(forbidden&&bindings.some(binding=>binding?.name===forbidden))stop(activationError(activation,'CONFIG_DRIFT'));
+  if(isIssue348Round(activation)){
+    const databases=bindings.filter(binding=>binding?.name==='DB');
+    const names=new Set();
+    if(databases.length!==1||databases[0].type!=='d1'||(databases[0].database_id??databases[0].id)!==activation.databaseId||
+       bindings.some(binding=>{
+         if(typeof binding?.name!=='string')return false;
+         if(binding.name.startsWith('ISSUE348_')&&binding.type!=='plain_text')return true;
+         if(names.has(binding.name))return true;
+         names.add(binding.name);
+         return false;
+       }))stop(activationError(activation,'CONFIG_DRIFT'));
+  }
   const vars=new Map();
   for(const b of bindings)if(b?.type==='plain_text'){if(typeof b.name!=='string'||typeof b.text!=='string')stop('LIVE_SETTINGS_UNREADABLE');vars.set(b.name,b.text);}
   return vars;
@@ -480,7 +540,7 @@ export async function preflight({run,api,sha,confirmation,local,config,runId,say
     verifyActivationBindings(vars,config.vars,changes,activation);
     await verifyActivationState(run,activation);
     if(isBridge(activation))await verifyActivationState(run,activation,false);
-    say(`- ${isHeldRaw(activation)?'':'historical_'}${activation.mode}_state: MATCH`);
+    if(!isIssue348Round(activation))say(`- ${isHeldRaw(activation)?'':'historical_'}${activation.mode}_state: MATCH`);
   }
   try{run(['deploy','--dry-run']);}catch{stop('DRY_RUN_FAILED');}
   if(probeOnly&&liveVersion(run)!==live)stop('HISTORICAL_PROBE_WORKER_CHANGED');
@@ -582,7 +642,8 @@ export async function deploy({run,api,sleep,sha,confirmation,local,config,runId,
     if(!historicalBackupFresh(backupCreatedAt))stop(activationError(activation,'BACKUP_UNVERIFIED'));
     if(bridge)say('- historical_serial_bridge_state: MATCH');
     if(isHeldRaw(activation))say('- serial_held_raw_recovery_state: MATCH');
-    if(isFencedRecovery(activation))await activation.verifyMain();
+    if(isIssue348Round(activation))await activation.verifyChange();
+    if(isFencedRecovery(activation)||isIssue348Round(activation))await activation.verifyMain();
   }
   let ackLost=false,deployLog;
   try{deployLog=run(['deploy']);}catch(error){ackLost=true;deployLog=error?.stdout;}
@@ -600,9 +661,10 @@ export async function deploy({run,api,sleep,sha,confirmation,local,config,runId,
     if(probeOnly||activation)return 1;
   }
   if(probeOnly||activation){
-    if(varChanges(await liveVars(api,after),config.vars).length!==0||liveVersion(run)!==after)
+    const readbackActivation=isIssue348Round(activation)?activation:undefined;
+    if(varChanges(await liveVars(api,after,readbackActivation),config.vars).length!==0||liveVersion(run)!==after)
       stop(activation?activationError(activation,'READBACK_UNVERIFIED'):'HISTORICAL_PROBE_READBACK_UNVERIFIED');
-    say(`- ${isHeldRaw(activation)?'':'historical_'}${activation?.mode??'probe'}_bindings: MATCH`);
+    say(`- ${isHeldRaw(activation)||isIssue348Round(activation)?'':'historical_'}${activation?.mode??'probe'}_bindings: MATCH`);
   }
   if(ackLost)say('- deploy_ack: LOST (live version changed)');
   say(`- deployed_version_sha256: ${sha256Hex(after)}`);say('- deploy: PASS');return 0;
@@ -644,7 +706,15 @@ export async function runOperation(op,{run=wrangler,api=cloudflare,send=fetch,ve
     const undo=undoPin!==''||env.PRE_CUTOVER_UNDO_OWNER_AND_FENCE==='true';
     const expensePin=env.HISTORICAL_EXPENSE_RECOVERY_SHA256??'';
     const expenseAdmission=expensePin!==''||env.HISTORICAL_EXPENSE_OWNER_AND_FENCE==='true';
-    const mode=expenseAdmission?'historical_expense_recovery':undo?'pre_cutover_undo_recovery':
+    const issue348=env.ISSUE348_ROUND_PROFILE==='true';
+    const issue348Fence=env.ISSUE348_ROUND_OWNER_AND_FENCE==='true';
+    const invalidIssue348=issue348!==issue348Fence||
+      [env.ISSUE348_ROUND_PROFILE,env.ISSUE348_ROUND_OWNER_AND_FENCE]
+        .some(value=>value!==undefined&&!['','true','false'].includes(value))||
+      (issue348&&(env.GITHUB_REF!=='refs/heads/main'||env.EXPECTED_SHA!==env.GITHUB_SHA||
+        env.GITHUB_REPOSITORY?.toLowerCase()!=='eak-dev/malipang-shop'));
+    if(invalidIssue348)stop('ISSUE348_ROUND_MODE_INVALID');
+    const mode=issue348?'issue348_round':expenseAdmission?'historical_expense_recovery':undo?'pre_cutover_undo_recovery':
       heldRaw?'serial_held_raw_recovery':bridge?'serial_bridge':pilot?'pilot':settle?'settlement':null;
     const invalidBridge=bridge&&(env.HISTORICAL_BRIDGE_OWNER_AND_FENCE!=='true'||env.GITHUB_REF!=='refs/heads/main'||
       env.EXPECTED_SHA!==env.GITHUB_SHA);
@@ -654,7 +724,7 @@ export async function runOperation(op,{run=wrangler,api=cloudflare,send=fetch,ve
       env.GITHUB_REF!=='refs/heads/main'||env.EXPECTED_SHA!==env.GITHUB_SHA);
     const invalidExpense=expenseAdmission&&(!DIGEST.test(expensePin)||env.HISTORICAL_EXPENSE_OWNER_AND_FENCE!=='true'||
       env.GITHUB_REF!=='refs/heads/main'||env.EXPECTED_SHA!==env.GITHUB_SHA);
-    if(mode&&([probeOnly,settle,pilot,bridge,heldRaw,undo,expenseAdmission].filter(Boolean).length!==1||!['preflight','deploy'].includes(op)||
+    if(mode&&([probeOnly,settle,pilot,bridge,heldRaw,undo,expenseAdmission,issue348].filter(Boolean).length!==1||!['preflight','deploy'].includes(op)||
        env.GITHUB_RUN_ATTEMPT!=='1'||!DIGEST.test(env.EXPECTED_WORKER_VERSION_SHA256??'')||
        invalidBridge||invalidHeldRaw||invalidUndo||invalidExpense))stop(activationError({mode},'MODE_INVALID'));
     if(probeOnly&&op!=='preflight'&&op!=='deploy')stop('HISTORICAL_PROBE_OPERATION_INVALID');
@@ -669,7 +739,28 @@ export async function runOperation(op,{run=wrangler,api=cloudflare,send=fetch,ve
       if(heldRaw)activation.heldRawPin=heldRawPin;
       if(undo)activation.undoPin=undoPin;
       if(expenseAdmission)activation.expensePin=expensePin;
-      if(undo||expenseAdmission){
+      if(issue348){
+        short(env.EXPECTED_SHA);
+        ({run:releaseRun,config:effective}=withIssue348RoundBinding(run,effective,activation));
+        activation.verifyChange=async()=>{
+          const invalid=activationError(activation,'CHANGE_UNVERIFIED');
+          if(!RUN_ID.test(env.PRODUCTION_CHANGE??'')||!env.GITHUB_TOKEN)stop(invalid);
+          let change;
+          try{
+            const response=await send('https://api.github.com/repos/Eak-dev/malipang-shop/issues/'+env.PRODUCTION_CHANGE,{
+              headers:{authorization:`Bearer ${env.GITHUB_TOKEN}`,accept:'application/json'},
+              redirect:'error',signal:AbortSignal.timeout(15000),
+            });
+            if(response.ok)change=await response.json();
+          }catch{/* A failed lookup cannot authorize deployment. */}
+          const approvedSha=new RegExp('^\\s*(?:[-*]\\s*)?(?:Commit SHA|Approved commit):\\s*'+env.EXPECTED_SHA+'\\s*$','im');
+          if(change?.state!=='open'||change.pull_request||change.user?.login?.toLowerCase()!=='eak-dev'||
+             !change.title?.startsWith('[Production]')||
+             !/(^|[^0-9])#348\b/.test(change.title+'\n'+(change.body??''))||!approvedSha.test(change.body??''))stop(invalid);
+        };
+        await activation.verifyChange();
+      }
+      if(undo||expenseAdmission||issue348){
         activation.verifyMain=async()=>{
           const url='https://api.github.com/repos/Eak-dev/malipang-shop/git/ref/heads/main';
           let ref;
@@ -682,7 +773,7 @@ export async function runOperation(op,{run=wrangler,api=cloudflare,send=fetch,ve
             stop(activationError(activation,'MAIN_CHANGED'));
         };
       }
-      if(probeOnly||mode&&!heldRaw&&!undo&&!expenseAdmission){
+      if(probeOnly||mode&&!heldRaw&&!undo&&!expenseAdmission&&!issue348){
         const evidence=parseProbeEvidence(env.MALIPANG_HISTORICAL_DAILY_PROBE);
         if(!evidence)stop('HISTORICAL_PROBE_EVIDENCE_INVALID');
         const overrides={[HISTORICAL_DAILY_PIN]:evidence.pin};

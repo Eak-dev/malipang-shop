@@ -12,7 +12,8 @@ export const STABLE_SHEETS_PACING_BLOCKED='STABLE_SHEETS_PACING_BLOCKED';
 export const STABLE_SHEETS_PACING_UNAVAILABLE='STABLE_SHEETS_PACING_UNAVAILABLE';
 const DEFAULT_UNITS=52;
 const DEFAULT_BUDGET=55;
-const DEFAULT_GAP_MS=75_000;
+export const DEFAULT_GAP_MS=75_000;
+export {DEFAULT_GAP_MS as STABLE_SHEETS_ADMISSION_GAP_MS};
 export function stablePacingConfigured(env:Env):boolean{
  return env.STABLE_SHEETS_PACING_ENABLED!==undefined&&env.STABLE_SHEETS_PACING_ENABLED!=='false';
 }
@@ -70,12 +71,18 @@ export function preparePacedWorkbookReservation(env:Env,token:string,nowMs=Date.
 
 /** One atomic reserve before B1/C1 and all projection writes; a full minute
  * of request budget and 75s spacing. No credit refund after uncertainty. */
+export function stablePacingAdmissionStatements(env:Env,identity:RecoveryIdentity|undefined,token:string,nowMs:number):[D1PreparedStatement,D1PreparedStatement]|null{
+ if(!stablePacingValid(env)||!identity||!token)return null;
+ return preparePacedWorkbookReservation(env,token,nowMs);
+}
+
 export async function admitPacedWorkbookOperation(env:Env,identity:RecoveryIdentity|undefined,token:string,nowMs=Date.now()):Promise<boolean>{
  if(!stablePacingConfigured(env))return true;
- if(!stablePacingValid(env)||!identity||!token)return false;
- const [initialize,reserve]=preparePacedWorkbookReservation(env,token,nowMs);
+ const statements=stablePacingAdmissionStatements(env,identity,token,nowMs);
+ if(!statements)return false;
+ const [initialize,admit]=statements;
  await initialize.run();
- const result=await reserve.run();
+ const result=await admit.run();
  if(result.success!==true||!Number.isSafeInteger(result.meta?.changes))throw Error('STABLE_SHEETS_PACING_OUTCOME_UNKNOWN');
  return result.meta.changes===1;
 }

@@ -35,7 +35,8 @@ export interface ConfirmExpenseInput {
  * survives a crash before the caller sends its optional queue notification.
  * Supporting documents linked through expense_document_links are not promoted.
  */
-export async function confirmExpenseAtomically(env:Env,input:ConfirmExpenseInput):Promise<number|null>{
+export async function confirmExpenseAtomically(env:Pick<Env,'DB'|'SERIAL_JOB_PROVENANCE_ENABLED'|'GOOGLE_SPREADSHEET_ID'|'SHEETS_SYNC_ENABLED'>,input:ConfirmExpenseInput,
+  transaction?:{before:D1PreparedStatement;after:D1PreparedStatement[]}):Promise<number|null>{
   const {snapshot,documentSnapshot}=input;
   const scopeDb=env.DB,scopeFlag=env.SERIAL_JOB_PROVENANCE_ENABLED,scopeBook=env.GOOGLE_SPREADSHEET_ID,scopeSync=env.SHEETS_SYNC_ENABLED;
   const stable=()=>env.DB===scopeDb&&env.SERIAL_JOB_PROVENANCE_ENABLED===scopeFlag&&env.GOOGLE_SPREADSHEET_ID===scopeBook&&env.SHEETS_SYNC_ENABLED===scopeSync;
@@ -98,14 +99,16 @@ export async function confirmExpenseAtomically(env:Env,input:ConfirmExpenseInput
       WHERE a.audit_id=? AND a.action='CONFIRM' AND e.status='CONFIRMED' AND e.version=json_extract(a.after_json,'$.version')`)
       .bind(randomId("sync"),input.traceId,now,now,...(provenance?[env.GOOGLE_SPREADSHEET_ID||'',env.GOOGLE_SPREADSHEET_ID||'']:[]),auditId)
   );
+  if(transaction)statements.push(...transaction.after);
   statements.push(scopeDb.prepare(`SELECT e.version FROM expense_events e JOIN expense_audit_log a ON a.expense_id=e.expense_id
     WHERE a.audit_id=? AND a.action='CONFIRM' AND e.status='CONFIRMED' AND e.version=json_extract(a.after_json,'$.version')`).bind(auditId));
+  if(transaction)statements.unshift(transaction.before);
   if(!stable())throw new Error('EXPENSE_CONFIRM_OUTCOME_UNCERTAIN');
   const results=await scopeDb.batch<{version:number}>(statements);
   if(!stable()||results.length!==statements.length||results.some(result=>result.success!==true))throw new Error('EXPENSE_CONFIRM_OUTCOME_UNCERTAIN');
   // D1 meta.changes includes trigger side effects. Count the directly updated
   // source row so a committed confirmation is not mistaken for a CAS loss.
-  const updated=results[1];
+  const updated=results[transaction?2:1];
   if(updated?.success!==true||!Array.isArray(updated.results)||updated.results.length>1)throw new Error('EXPENSE_CONFIRM_OUTCOME_UNCERTAIN');
   if(updated.results.length===0)return null;
   const row=updated.results[0] as {expense_id?:unknown;version?:unknown};

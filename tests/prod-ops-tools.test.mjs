@@ -7,9 +7,13 @@ import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {sanitizeRows,SnapshotSanitizerError,QUERIES,collect,countBucket,workerVersionCheck,sha256Hex,pendingMigrations,localMigrations,snapshotIncomplete} from '../scripts/prod-ops-snapshot.mjs';
 
-/** Strip migration file names, range labels and fixed program codes such as
- * GOOGLE_OAUTH_HTTP_429 (a status code, not Production data); nothing numeric may remain. */
-const digitsOutsideAllowed=text=>text.replace(/\b\d{4}_[a-z0-9_]+\.sql\b/g,'').replace(/\| [A-Z][A-Z_]*_\d{3} \|/g,'| |').replace(/\| (0|1-9|10\+) \|/g,'| |').replace(/\bd1_migrations\b/g,'').match(/\d/g);
+/** Only static names, count buckets and fixed operation codes may contain digits. */
+const digitsOutsideAllowed=text=>text
+  .replace(/\b\d{4}_[a-z0-9_]+\.sql\b/g,'')
+  .replace(/\| [A-Z][A-Z_]*_\d{3} \|/g,'| |')
+  .replace(/\| (0|1-9|10\+) \|/g,'| |')
+  .replace(/^\| (?:d1_migrations|issue348_round_origin_(?:grants|receipts)|issue348_round_open_(?:approvals|approval_uses)|issue348_b_adoption_(?:approvals|approval_uses)|issue348_b_daily_dispatch_(?:approvals|approval_uses)) \|$/gm,'| |')
+  .match(/\d/g);
 
 const reject=(query,rows,reason)=>assert.throws(()=>sanitizeRows(query,rows),e=>e instanceof SnapshotSanitizerError&&e.message===`SNAPSHOT_SANITIZER_${reason}`);
 const code=c=>`CASE WHEN ${c} IS NULL THEN 'NONE' WHEN ${c} GLOB '*[^A-Z0-9_]*' OR ${c} GLOB '[^A-Z]*' OR length(${c})>64 THEN 'OTHER' ELSE ${c} END`;

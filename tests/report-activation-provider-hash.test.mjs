@@ -22,3 +22,11 @@ test('activation rejects unrelated quote changes, different formulas and invalid
  assert.equal(await expectedReportFormulaHashMatches(123,sha(expected)),false);
  assert.equal(await expectedReportFormulaHashMatches(expected,'not-a-hash'),false);
 });
+test('UAT activation matches canonical raw and detail references without changing formula literal content',async()=>{
+ const canonical=`=IF(A1="RAW!A1",SUM('RAW'!D2:D10),SUM('DETAIL'!L2:L10))`;
+ const observed=`=IF(A1="RAW!A1",SUM(RAW!D2:D10),SUM(DETAIL!L2:L10))`;
+ assert.equal(await expectedReportFormulaHashMatches(observed,sha(canonical)),false);
+ assert.equal(await expectedReportFormulaHashMatches(observed,sha(canonical),true),true);
+ assert.equal(await expectedReportFormulaHashMatches(observed.replace('"RAW!A1"','"\'RAW\'!A1"'),sha(canonical),true),false);
+ assert.equal(await expectedReportFormulaHashMatches(observed.replace('L2:L10','L2:L9'),sha(canonical),true),false);
+});

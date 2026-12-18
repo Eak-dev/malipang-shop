@@ -1,5 +1,7 @@
 import {normalNoticeHandoffEnabled,finishVerifiedNormalStage} from './continuous-normal-notice-handoff';
 import {continuousSheetsReadPolicy,type ContinuousSheetsReadPolicy} from './client';
+import {withProviderReadAuthority} from './approved-sheet-read';
+import type {ScopedCancellationDispatch} from './scoped-cancellation-dispatch';
 import type {Env,SheetsSyncJob} from '../types';
 import {batchGetSheetEffectiveSerialValues,batchGetSheetFormulaValues,batchUpdateSpreadsheetWithReply,getSheetGridInfo,getSpreadsheetSheetProperties} from './client';
 import {columnName} from './daily-expense';
@@ -29,12 +31,16 @@ async function digest(row:unknown[],width:number):Promise<string>{if(row.length>
 /** Gated building block, NEW carrier helper rows only. Requires separately
  * proven provider settlement and external writer exclusion. Legacy rows,
  * version gaps and existing cancellation intents hold for reconciliation. */
-export async function cancelCarrierLedgerUnderClaim(env:Env,job:SheetsSyncJob,lease:string,claim:string,projection:CarrierLedger,itemId?:string,publication?:PublicationAccountingTarget,budget?:ReviewRequestBudget):Promise<void>{
+export async function cancelCarrierLedgerUnderClaim(env:Env,job:SheetsSyncJob,lease:string,claim:string,projection:CarrierLedger,itemId?:string,publication?:PublicationAccountingTarget,budget?:ReviewRequestBudget,scoped?:ScopedCancellationDispatch):Promise<void>{
+ if(scoped&&(env.APP_ENV!=='uat'||env.RUNTIME_MODE!=='shadow'||env.STABLE_SHEETS_PACING_ENABLED!=='true'||
+   job.entityVersion!==2||publication||normalNoticeHandoffEnabled(env)||!(budget instanceof ReviewRequestBudget)||
+   scoped.policy.budget!==budget||!scoped.policy.oauthLease||!scoped.policy.authorizeRead||scoped.policy.authorizeOnceWithOAuthLease!==true))
+  throw Error('LEDGER_CANCEL_UAT_SCOPE');
  if(!await assertContinuousDailyActivated(env))throw Error('LEDGER_CANCEL_DISABLED');
  const {sheet,sheetId}=resolveCarrierLedgerTarget(env,projection),db=env.DB,book=env.GOOGLE_SPREADSHEET_ID,identity=JSON.stringify([job.kind,job.entityType,job.entityKey,job.entityVersion]);
  const scope=()=>JSON.stringify([env.GOOGLE_SPREADSHEET_ID,env.GOOGLE_SERVICE_ACCOUNT_EMAIL,env.GOOGLE_PRIVATE_KEY_BASE64,env.STABLE_PHASE1_ENABLED,env.CONTINUOUS_DAILY_ENABLED,env.CONTINUOUS_DAILY_SHEET,env.CONTINUOUS_DAILY_SHEET_ID,env.CONTINUOUS_RAW_SHEET,env.CONTINUOUS_RAW_SHEET_ID,env.CONTINUOUS_DETAIL_SHEET,env.CONTINUOUS_DETAIL_SHEET_ID,env.SHEET_EXPENSE_DAILY,env.SHEET_EXPENSE_RAW,env.SHEET_PURCHASE_DETAILS,env.APP_ENV,env.RUNTIME_MODE]);const initial=scope();
  if(!book||!lease||!claim||job.kind!=='SHEETS_SYNC'||job.entityType!=='EXPENSE'||!/^exp_[A-Za-z0-9_-]{1,128}$/.test(job.entityKey)||!Number.isSafeInteger(job.entityVersion)||job.entityVersion<2||(projection==='DETAIL'&&!/^item_[A-Za-z0-9_-]{1,128}$/.test(itemId||'')))throw Error('LEDGER_CANCEL_INVALID');
- const pubIdentity=publication?JSON.stringify(publication):undefined,policy:ContinuousSheetsReadPolicy=publication?{kind:'continuous-expense',budget:budget!}:continuousSheetsReadPolicy;
+ const pubIdentity=publication?JSON.stringify(publication):undefined,policy:ContinuousSheetsReadPolicy=scoped?.policy??(publication?{kind:'continuous-expense',budget:budget!}:continuousSheetsReadPolicy);
  let publicationValue:string|undefined;
  if(publication){if(!(budget instanceof ReviewRequestBudget)||env.STABLE_SHEETS_PACING_ENABLED!=='true')throw Error('LEDGER_CANCEL_PUBLICATION_BUDGET');publicationValue=encodePublicationCarrier(publication.expected);if(publication.expected.expenseId!==job.entityKey||publication.expected.version!==job.entityVersion||publication.expected.state!=='REVOKED'||[sheet,env.CONTINUOUS_DAILY_SHEET,env.CONTINUOUS_RAW_SHEET,env.CONTINUOUS_DETAIL_SHEET,env.SHEET_EXPENSE_DAILY,env.SHEET_EXPENSE_RAW,env.SHEET_PURCHASE_DETAILS||'รายละเอียดการซื้อ','V52_EXPENSE_RAW_ALL','V52_PURCHASE_DETAIL_ALL','97_EXPENSE_CLEAN'].includes(publication.sheet)||publication.sheetId===sheetId||String(publication.sheetId)===env.CONTINUOUS_DAILY_SHEET_ID||String(publication.sheetId)===env.CONTINUOUS_RAW_SHEET_ID||String(publication.sheetId)===env.CONTINUOUS_DETAIL_SHEET_ID)throw Error('LEDGER_CANCEL_PUBLICATION_TARGET');}
  const stable=()=>env.DB===db&&scope()===initial&&identity===JSON.stringify([job.kind,job.entityType,job.entityKey,job.entityVersion])&&(!publication||JSON.stringify(publication)===pubIdentity),entity=projection==='DETAIL'?`${job.entityKey}|${itemId}`:job.entityKey;
@@ -47,13 +53,22 @@ export async function cancelCarrierLedgerUnderClaim(env:Env,job:SheetsSyncJob,le
  const publicationGuard=publication?` AND EXISTS(SELECT 1 FROM continuous_publication_markers p JOIN continuous_publication_intents i ON i.transition_id=p.transition_id AND i.spreadsheet_id=p.spreadsheet_id AND i.entity_id=p.entity_id AND i.sheet_id=p.sheet_id AND i.sheet_name=p.sheet_name AND i.row_number=p.row_number AND i.source_version=p.version AND i.after_value=p.marker AND i.kind='REVOKE' AND i.state='VERIFIED' WHERE p.spreadsheet_id=? AND p.entity_id=? AND p.sheet_id=? AND p.sheet_name=? AND p.row_number=? AND p.version=? AND p.state='REVOKED' AND p.marker=? AND i.source_digest=?) AND NOT EXISTS(SELECT 1 FROM continuous_publication_intents pending WHERE pending.spreadsheet_id=? AND pending.entity_id=? AND pending.state IN ('IN_FLIGHT','REVIEW')) AND EXISTS(SELECT 1 FROM stable_expense_cancellation_writes daily WHERE daily.spreadsheet_id=? AND daily.entity_type='EXPENSE' AND daily.entity_id=? AND daily.projection='DAILY' AND daily.cancellation_version=? AND daily.previous_version=? AND daily.state='VERIFIED')`:'';
  const guarded=guard+publicationGuard,args:unknown[]=[previous.revision,book,claim,job.entityKey,job.entityVersion,previous.cancelled_at,lease,book,job.entityKey,job.entityKey,job.entityKey,book,job.entityKey,job.entityKey,job.entityKey,entity,projection,job.entityVersion,claim,book,env.CONTINUOUS_DAILY_SHEET,Number(env.CONTINUOUS_DAILY_SHEET_ID),job.entityKey,Number(env.CONTINUOUS_RAW_SHEET_ID),env.CONTINUOUS_RAW_SHEET,Number(env.CONTINUOUS_DETAIL_SHEET_ID),env.CONTINUOUS_DETAIL_SHEET];
  if(publication)args.push(book,job.entityKey,publication.sheetId,publication.sheet,publication.row,job.entityVersion,publicationValue,cancelledSource.digest,book,job.entityKey,book,job.entityKey,job.entityVersion,job.entityVersion-1);
- const sourceValid=async()=>{const ok=await db.prepare(`SELECT 1 AS ok WHERE ${guarded}`).bind(...args).first<{ok:number}>();return stable()&&ok?.ok===1&&await stableWorkbookClaimOwned(env,claim,publication?budget:undefined)&&stable();};
+ const sourceValid=async(intent?:D1PreparedStatement)=>{
+  const source=db.prepare(`SELECT 1 AS ok WHERE ${guarded}`).bind(...args);
+  if(scoped)return stable()&&await scoped.authorize(source,...(intent?[intent]:[]))&&stable();
+  const ok=await source.first<{ok:number}>();
+  return stable()&&ok?.ok===1&&await stableWorkbookClaimOwned(env,claim,publication?budget:undefined)&&stable();
+ };
  if(!await sourceValid())throw Error('LEDGER_CANCEL_SOURCE');
  const prior=await db.prepare("SELECT state FROM stable_expense_cancellation_writes WHERE spreadsheet_id=? AND entity_type='EXPENSE' AND entity_id=? AND projection=?").bind(book,entity,projection).all();if(prior.success!==true||!Array.isArray(prior.results)||prior.results.length)throw Error('LEDGER_CANCEL_PRIOR_REVIEW');
- const allSheets=publication?await getSpreadsheetSheetProperties(env,policy):undefined,selected=allSheets?.filter(x=>x.title===sheet),grid=publication?(selected?.length===1?{sheetId:selected[0]!.sheetId,rowCount:selected[0]!.rowCount,columnCount:selected[0]!.columnCount}:null):await getSheetGridInfo(env,sheet,policy);if(!grid||!stable()||grid.sheetId!==sheetId||grid.rowCount<2||grid.rowCount>5000||grid.columnCount!==26)throw Error('LEDGER_CANCEL_GRID');
+ const read=<T>(readPolicy:ContinuousSheetsReadPolicy,operation:(approved:ContinuousSheetsReadPolicy)=>Promise<T>)=>
+  withProviderReadAuthority(env,readPolicy,operation);
+ const readGrid=(readPolicy:ContinuousSheetsReadPolicy)=>read(readPolicy,approved=>getSheetGridInfo(env,sheet,approved));
+ const allSheets=publication?await getSpreadsheetSheetProperties(env,policy):undefined,selected=allSheets?.filter(x=>x.title===sheet),grid=publication?(selected?.length===1?{sheetId:selected[0]!.sheetId,rowCount:selected[0]!.rowCount,columnCount:selected[0]!.columnCount}:null):await readGrid(policy);if(!grid||!stable()||grid.sheetId!==sheetId||grid.rowCount<2||grid.rowCount>5000||grid.columnCount!==26)throw Error('LEDGER_CANCEL_GRID');
  const range=`'${sheet.replace(/'/g,"''")}'!A1:${columnName(grid.columnCount)}${grid.rowCount}`;
  const specs=publication?await planPublicationSnapshot(env,allSheets!,{sheetId:publication.sheetId,sheetName:publication.sheet,rows:publication.rows}):undefined;
- const snapshot=async(readPolicy:ContinuousSheetsReadPolicy=policy):Promise<{ledger:Snapshot;batch?:PublicationBatchSnapshot}>=>{if(publication){const batch=await capturePublicationBatchSnapshot(env,specs!,budget!);if(!stable())throw Error('LEDGER_CANCEL_READ');return{batch,ledger:{formula:publicationSnapshotRange(batch,sheetId,1,grid.rowCount,1,26,'FORMULA'),effective:publicationSnapshotRange(batch,sheetId,1,grid.rowCount,1,26,'EFFECTIVE')}};}const a=await getSheetGridInfo(env,sheet,readPolicy),f=await batchGetSheetFormulaValues(env,[range],readPolicy),e=await batchGetSheetEffectiveSerialValues(env,[range],readPolicy),b=await getSheetGridInfo(env,sheet,readPolicy);if(!stable()||JSON.stringify(a)!==JSON.stringify(grid)||JSON.stringify(b)!==JSON.stringify(grid)||f.length!==1||e.length!==1||f[0]!.length>grid.rowCount||e[0]!.length>grid.rowCount||[...f[0]!,...e[0]!].some(r=>!Array.isArray(r)||r.length>26))throw Error('LEDGER_CANCEL_READ');return{ledger:{formula:f[0]!,effective:e[0]!}};};
+ const snapshot=async(readPolicy:ContinuousSheetsReadPolicy=policy):Promise<{ledger:Snapshot;batch?:PublicationBatchSnapshot}>=>{if(publication){const batch=await capturePublicationBatchSnapshot(env,specs!,budget!);if(!stable())throw Error('LEDGER_CANCEL_READ');return{batch,ledger:{formula:publicationSnapshotRange(batch,sheetId,1,grid.rowCount,1,26,'FORMULA'),effective:publicationSnapshotRange(batch,sheetId,1,grid.rowCount,1,26,'EFFECTIVE')}};}const a=await readGrid(readPolicy),f=await read(readPolicy,approved=>batchGetSheetFormulaValues(env,[range],approved)),
+ e=await read(readPolicy,approved=>batchGetSheetEffectiveSerialValues(env,[range],approved)),b=await readGrid(readPolicy);if(!stable()||JSON.stringify(a)!==JSON.stringify(grid)||JSON.stringify(b)!==JSON.stringify(grid)||f.length!==1||e.length!==1||f[0]!.length>grid.rowCount||e[0]!.length>grid.rowCount||[...f[0]!,...e[0]!].some(r=>!Array.isArray(r)||r.length>26))throw Error('LEDGER_CANCEL_READ');return{ledger:{formula:f[0]!,effective:e[0]!}};};
  const verifyPublication=async(batch?:PublicationBatchSnapshot)=>{
   if(!publication)return true;if(!batch)return false;
   const evidence=await readPublicationAccountingEvidence(env,publication,policy,batch),daily=batch.metadata.find(s=>s.title===env.CONTINUOUS_DAILY_SHEET);if(!daily||evidence.markers.get(job.entityKey)?.state!=='REVOKED'||evidence.markers.get(job.entityKey)?.version!==job.entityVersion)return false;
@@ -74,18 +89,37 @@ export async function cancelCarrierLedgerUnderClaim(env:Env,job:SheetsSyncJob,le
  const cancelMarker=`LXC_${crypto.randomUUID().replaceAll('-','').toLowerCase()}`,change=planLedgerCarrierCancellation({sheetId,row:index+1,projection,expenseId:job.entityKey,itemId:projection==='DETAIL'?itemId!:'',confirmedVersion:previous.previous_version,cancelVersion:job.entityVersion,cancelledAt:previous.cancelled_at,original,cancelMarker});
  const coordinates={sheetId,row:index+1,beforeRows:grid.rowCount,projection,kind:'CANCEL' as const,mode:'REPLACE' as const},beforeDigest=await ledgerBeforeDigest(before,coordinates),payloadDigest=await ledgerPayloadDigest(change.replacement,'CANCEL');
  let heldMutation=false,heldPost=false;
- if(publication){heldMutation=budget!.reserveMutation();if(!heldMutation)throw Error('LEDGER_CANCEL_PUBLICATION_BUDGET');if(budget!.remaining<28||!budget!.reservePost(12)){budget!.releaseMutation();heldMutation=false;throw Error('LEDGER_CANCEL_PUBLICATION_BUDGET');}heldPost=true;}
+ if(publication||scoped){heldMutation=budget!.reserveMutation();if(!heldMutation)throw Error('LEDGER_CANCEL_PUBLICATION_BUDGET');if(budget!.remaining<28||!budget!.reservePost(12)){budget!.releaseMutation();heldMutation=false;throw Error('LEDGER_CANCEL_PUBLICATION_BUDGET');}heldPost=true;}
  try{
- const reserved=await db.batch([
+ const scopeGuards=scoped?[...scoped.guards(),...(scoped.reserve?.()??[])]:[];
+ if(scoped&&(scopeGuards.length===0||!await scoped.paused()||!stable()))throw Error('LEDGER_CANCEL_UAT_SCOPE');
+ const transaction=await db.batch([...scopeGuards,
   db.prepare(`INSERT INTO stable_expense_cancellation_writes(spreadsheet_id,entity_type,entity_id,projection,cancellation_version,previous_version,preimage_digest,operation_token,state,created_at,updated_at) SELECT ?,'EXPENSE',?,?,?,?,?,?, 'IN_FLIGHT',strftime('%Y-%m-%dT%H:%M:%fZ','now'),strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE ${guarded} AND NOT EXISTS(SELECT 1 FROM stable_expense_cancellation_writes c WHERE c.spreadsheet_id=? AND c.entity_type='EXPENSE' AND c.entity_id=? AND c.projection=?)`).bind(book,entity,projection,job.entityVersion,previous.previous_version,previous.preimage_digest,claim,...args,book,entity,projection),
   db.prepare(`INSERT INTO continuous_ledger_write_evidence(spreadsheet_id,entity_id,projection,operation_kind,sheet_id,sheet_name,source_version,operation_token,cancel_source_revision,cancel_source_fingerprint,marker,target_row,before_rows,write_mode,before_digest,payload_digest,created_at) SELECT ?,?,?,'CANCEL',?,?,?,?,?,?,?,?,?,'REPLACE',?,?,strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE changes()=1 AND ${guarded}`).bind(book,entity,projection,sheetId,sheet,job.entityVersion,claim,cancelledSource.revision,cancelledSource.digest,cancelMarker,index+1,grid.rowCount,beforeDigest,payloadDigest,...args),
   db.prepare("SELECT CASE WHEN changes()=1 THEN 1 ELSE json_extract('invalid-json','$') END AS ok")
  ]);
- if(reserved.length!==3||reserved.some(x=>x.success!==true)||Number(reserved[0]!.meta?.changes)!==1||Number(reserved[1]!.meta?.changes)!==1||!stable())throw Error('LEDGER_CANCEL_RESERVATION_UNCERTAIN');
- const reply=await batchUpdateSpreadsheetWithReply(env,[change.request],async()=>{if(!await sourceValid())throw Error('LEDGER_CANCEL_PRE_DISPATCH_CHANGED');const current=await snapshot();if(publication&&JSON.stringify(current.batch)!==JSON.stringify(beforeBatch)||JSON.stringify(current.ledger)!==JSON.stringify(before)||!await verifyPublication(current.batch)||!await sourceValid()||publication&&budget!.postReserved!==12)throw Error('LEDGER_CANCEL_PRE_DISPATCH_CHANGED');},publication?budget:undefined);
+ const reserved=transaction.slice(scopeGuards.length);
+ if(transaction.length!==scopeGuards.length+3||transaction.slice(0,scopeGuards.length).some(r=>r.success!==true)||reserved.length!==3||reserved.some(x=>x.success!==true)||Number(reserved[0]!.meta?.changes)!==1||Number(reserved[1]!.meta?.changes)!==1||!stable())throw Error('LEDGER_CANCEL_RESERVATION_UNCERTAIN');
+ const intent=()=>db.prepare(`SELECT 1 AS ok FROM stable_expense_cancellation_writes w
+   JOIN continuous_ledger_write_evidence e ON e.spreadsheet_id=w.spreadsheet_id AND e.entity_id=w.entity_id
+     AND e.projection=w.projection AND e.operation_token=w.operation_token AND e.source_version=w.cancellation_version AND e.operation_kind='CANCEL'
+   WHERE w.spreadsheet_id=? AND w.entity_type='EXPENSE' AND w.entity_id=? AND w.projection=? AND w.state='IN_FLIGHT'
+     AND w.operation_token=? AND w.cancellation_version=? AND w.previous_version=? AND w.preimage_digest=?
+     AND e.sheet_id=? AND e.sheet_name=? AND e.cancel_source_revision=? AND e.cancel_source_fingerprint=?
+     AND e.marker=? AND e.target_row=? AND e.before_rows=? AND e.write_mode='REPLACE' AND e.before_digest=? AND e.payload_digest=?`)
+   .bind(book,entity,projection,claim,job.entityVersion,previous.previous_version,previous.preimage_digest,sheetId,sheet,
+     cancelledSource.revision,cancelledSource.digest,cancelMarker,index+1,grid.rowCount,beforeDigest,payloadDigest);
+ const reply=await batchUpdateSpreadsheetWithReply(env,[change.request],async()=>{if(!await sourceValid())throw Error('LEDGER_CANCEL_PRE_DISPATCH_CHANGED');const current=await snapshot();if(publication&&JSON.stringify(current.batch)!==JSON.stringify(beforeBatch)||JSON.stringify(current.ledger)!==JSON.stringify(before)||!await verifyPublication(current.batch)||scoped&&!await scoped.paused()||
+  !await sourceValid(scoped?intent():undefined)||publication&&budget!.postReserved!==12)throw Error('LEDGER_CANCEL_PRE_DISPATCH_CHANGED');},
+  publication||scoped?budget:undefined,scoped?.policy.oauthLease);
  if(heldPost){budget!.releasePost();heldPost=false;}
  const replies=reply&&typeof reply==='object'?(reply as {replies?:Array<{findReplace?:{valuesChanged?:unknown;occurrencesChanged?:unknown;formulasChanged?:unknown}}>}).replies:undefined,updated=replies?.[0]?.findReplace;
  if(!Array.isArray(replies)||replies.length!==1||!updated||updated.valuesChanged!==1||updated.occurrencesChanged!==1||Number(updated.formulasChanged??0)!==0)throw Error('LEDGER_CANCEL_OUTCOME_UNKNOWN');
+ if(scoped){
+  if(!await scoped.paused()||!await sourceValid(intent())||!stable())throw Error('LEDGER_CANCEL_OUTCOME_UNKNOWN');
+  await scoped.accepted();
+  return;
+ }
  // Only the post-ACK RAW readback gets a longer read deadline; never resend the POST.
  const postReadPolicy:ContinuousSheetsReadPolicy=projection==='EXPENSE_RAW'&&!publication?{...policy,postWriteRead:true}:policy;
  const afterCapture=await snapshot(postReadPolicy),after=afterCapture.ledger,cancelled=decodeLedgerCarrier(change.replacement);if(!cancelled||!await verifyPublication(afterCapture.batch))throw Error('LEDGER_CANCEL_READBACK_UNCERTAIN');

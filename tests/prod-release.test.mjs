@@ -471,6 +471,41 @@ test('historical pilot accepts only the exact settled held source and two pilot 
   evidence.receipt.incidentFingerprint,'admin-test-only',V0,V1])assert.ok(!w.text().includes(privateValue));
 });
 
+test('historical pilot accepts only the current reviewed #348 release schema when the entire ledger matches',async()=>{
+ const local=localMigrations(),tail=['0068_issue296_historical_daily_audit.sql','0069_issue348_scoped_round_results.sql',
+  '0070_issue348_scoped_round_open.sql','0071_issue348_scoped_round_legacy_fence.sql',
+  '0072_issue348_scoped_round_retirement.sql','0073_issue348_release_b_reservation.sql',
+    '0074_issue348_release_b_writer_grants.sql','0075_issue348_release_b_failure_fence.sql','0076_issue348_release_b_adoption.sql',
+    '0077_issue348_release_b_daily_intent.sql','0078_issue348_release_c_park.sql',
+    '0079_issue348_release_b_daily_proof.sql','0080_issue348_release_c_adoption.sql',
+    '0081_issue348_release_b_daily_ready.sql','0082_issue348_release_b_raw_admission.sql',
+    '0083_issue348_release_b_raw_pause.sql','0084_issue348_release_b_raw_ledger.sql','0085_issue348_release_b_raw_proof.sql',
+    '0086_issue348_release_b_raw_ready.sql','0087_issue348_release_b_detail_admission.sql',
+    '0088_issue348_release_b_detail_pause.sql','0089_issue348_release_b_detail_ledger.sql',
+    '0090_issue348_release_b_detail_proof.sql','0091_issue348_release_b_detail_ready.sql',
+    '0092_issue348_release_b_detail_continuation.sql','0093_issue348_release_b_final_admission.sql',
+    '0094_issue348_release_b_final_pause.sql','0095_issue348_release_b_final_proof.sql','0096_issue348_release_b_final_close.sql',
+     '0097_issue348_release_c_after_b.sql','0098_issue348_release_c_pause.sql',
+     '0099_issue348_release_c_after_b_adoption.sql','0100_issue348_release_c_daily_intent.sql',
+     '0101_issue348_release_c_daily_proof.sql','0102_issue348_release_c_daily_ready.sql',
+     '0103_issue348_release_c_raw_admission.sql','0104_issue348_release_c_raw_pause.sql','0105_issue348_release_c_raw_ledger.sql','0106_issue348_release_c_raw_proof.sql','0107_issue348_release_c_raw_ready.sql','0108_issue348_release_c_detail_admission.sql','0109_issue348_release_c_detail_pause.sql','0110_issue348_release_c_detail_ledger.sql','0111_issue348_release_c_detail_proof.sql','0112_issue348_release_c_detail_ready.sql','0113_issue348_release_c_detail_continuation.sql','0114_issue348_release_c_detail_recurring_pause.sql','0115_issue348_release_c_detail_recurring_ledger.sql','0116_issue348_release_c_final_admission.sql','0117_issue348_release_c_final_notice.sql','0118_issue348_release_c_final_close.sql','0119_issue348_release_c_detail_recurring_ready.sql','0120_issue348_release_round_mixed_close.sql','0121_issue348_release_c_park_bridge.sql','0122_issue348_release_c_park_execution.sql','0123_issue348_release_c_detail_recurring_continuation.sql','0124_issue348_release_c_final_recurring.sql',
+     '0125_issue348_round_origin_settlement.sql','0126_issue348_protected_round_close.sql','0127_issue348_round_open_approval.sql','0128_issue348_b_adoption_approval.sql','0129_issue348_b_daily_dispatch_approval.sql'];
+ assert.deepEqual(local.slice(-tail.length),tail);
+ const exact=pilotWorld({local,ledger:local});
+ assert.equal(await exact.go('preflight',`PREFLIGHT ${S}`,pilotOptions),0,exact.text());
+ assert.equal(await exact.go('deploy',pilotConfirmation,pilotOptions),0,exact.text());
+
+ const notApplied=pilotWorld({local,ledger:local.slice(0,-1)});
+ const unreviewed=[...local,'0074_unreviewed.sql'];
+ const unknown=pilotWorld({local:unreviewed,ledger:unreviewed});
+ const gap=local.filter(name=>name!==tail[1]);
+ for(const w of [notApplied,unknown,pilotWorld({local:gap,ledger:gap})]){
+  assert.equal(await w.go('preflight',`PREFLIGHT ${S}`,pilotOptions),1,w.text());
+  assert.match(w.text(),/HISTORICAL_PILOT_LEDGER_MISMATCH/);
+  assert.deepEqual(w.writes(),[]);
+ }
+});
+
 test('historical pilot stops before writes on drift, missing audit/hold, malformed counts or backup',async()=>{
  const invalidState=Object.entries({guards:2,held_daily:0,claims:2,epochs:1,processing:1,owner_ops:1,audits:0,handoffs:1})
   .map(([key,value])=>[{pilotState:{...eligiblePilotState,[key]:value}},pilotOptions,'STATE_UNVERIFIED']);
@@ -863,6 +898,116 @@ test('unknown operations and invalid SHA stop with a fixed code',async()=>{
   const bad=world();assert.equal(await runOperation('migrate',{run:bad.run,api:bad.api,local:LOCAL,env:{EXPECTED_SHA:'abc',CONFIRMATION:'x'},say:l=>bad.lines.push(l)}),1);assert.match(bad.text(),/stop: EXPECTED_SHA_INVALID/);
 });
 
+const issue348Flags=[
+  'ISSUE348_ROUND_B_DAILY_PROOF_ENABLED','ISSUE348_ROUND_B_DAILY_READY_ENABLED',
+  'ISSUE348_ROUND_B_DETAIL_ADMISSION_ENABLED','ISSUE348_ROUND_B_DETAIL_CONTINUATION_ENABLED','ISSUE348_ROUND_B_DETAIL_LEDGER_ENABLED',
+  'ISSUE348_ROUND_B_DETAIL_PAUSE_ENABLED','ISSUE348_ROUND_B_DETAIL_PROOF_ENABLED','ISSUE348_ROUND_B_DETAIL_READY_ENABLED',
+  'ISSUE348_ROUND_B_RAW_ADMISSION_ENABLED','ISSUE348_ROUND_B_RAW_LEDGER_ENABLED',
+  'ISSUE348_ROUND_B_RAW_PAUSE_ENABLED','ISSUE348_ROUND_B_RAW_PROOF_ENABLED','ISSUE348_ROUND_B_RAW_READY_ENABLED',
+  'ISSUE348_ROUND_B_RESERVATION_ENABLED',
+  'ISSUE348_ROUND_CLOSE_ENABLED','ISSUE348_ROUND_MIXED_CLOSE_ENABLED',
+  'ISSUE348_ROUND_OPEN_ENABLED','ISSUE348_ROUND_ORIGIN_ENABLED','ISSUE348_ROUND_READ_ENABLED',
+  'ISSUE348_ROUND_TYPED_STAGES_ENABLED',
+];
+const issue348Confirmation=`DEPLOY ${S} CHANGES ${issue348Flags.join(',')}`;
+const issue348D1='12345678-1234-4321-8765-123456789abc';
+const issue348Config={...CONFIG,d1_databases:[{binding:'DB',database_name:DB,database_id:issue348D1}],
+  vars:{...CONFIG.vars,RUNTIME_MODE:'production',SHEETS_SYNC_ENABLED:'true',STABLE_PHASE1_ENABLED:'true',
+    STABLE_CANCELLATION_PREIMAGE_ENABLED:'true',STABLE_SHEETS_PACING_ENABLED:'true',CONTINUOUS_DAILY_ENABLED:'true',
+    STABLE_RECOVERY_GATE_ENABLED:'false',MONTHLY_REPORT_OPERATOR_ENABLED:'true'}};
+const issue348Ledger=localMigrations();
+const issue348World=(extra={})=>world({
+  local:issue348Ledger,ledger:issue348Ledger,liveVars:{...issue348Config.vars},
+  extraBindings:[{type:'d1',name:'DB',database_id:issue348D1}],...extra,
+});
+const productionChange={state:'open',user:{login:'Eak-dev'},title:'[Production] Release #348',body:'Commit SHA: '+SHA};
+const productionChangeUrl='https://api.github.com/repos/Eak-dev/malipang-shop/issues/438';
+const issue348Options={config:issue348Config,verifyBackup:async()=>Date.now(),
+  send:async url=>{
+    if(url===productionChangeUrl)return Response.json(productionChange);
+    assert.equal(url,'https://api.github.com/repos/Eak-dev/malipang-shop/git/ref/heads/main');
+    return Response.json({ref:'refs/heads/main',object:{type:'commit',sha:SHA}});
+  },
+  env:{ISSUE348_ROUND_PROFILE:'true',ISSUE348_ROUND_OWNER_AND_FENCE:'true',
+    EXPECTED_WORKER_VERSION_SHA256:sha256Hex(V0),GITHUB_REF:'refs/heads/main',GITHUB_SHA:SHA,
+    GITHUB_REPOSITORY:'Eak-dev/malipang-shop',GITHUB_RUN_ATTEMPT:'1',GITHUB_TOKEN:'fixture',
+    BACKUP_RUN_ID:'1234',PRODUCTION_CHANGE:'438'}};
+
+test('#348 round profile is opt-in and deploys only the approved early round bindings',async()=>{
+  const defaultWorld=issue348World();
+  assert.equal(await defaultWorld.go('deploy',`DEPLOY ${S} CHANGES NONE`,{config:issue348Config}),0,defaultWorld.text());
+  assert.equal(defaultWorld.calls.filter(call=>call.includes('--var')).length,0);
+
+  const w=issue348World();
+  const flags=issue348Flags.map(name=>`--var ${name}:true`).join(' ');
+  assert.equal(await w.go('preflight',`PREFLIGHT ${S}`,issue348Options),0,w.text());
+  assert.equal(w.deployed,false);
+  assert.equal(await w.go('deploy',issue348Confirmation,issue348Options),0,w.text());
+  assert.ok(w.calls.includes(`deploy --dry-run ${flags}`));
+  assert.ok(w.calls.includes(`deploy ${flags}`));
+  assert.equal(w.calls.filter(call=>call.startsWith('d1')&&!call.includes('FROM d1_migrations')).length,0);
+  assert.deepEqual(JSON.parse(w.r2.get(`${BUCKET}/release-versions/44300000001.json`)),{sha:SHA,prior:V0,deployed:V1});
+  assert.match(w.text(),/issue348_round_bindings: MATCH/);
+  assert.match(w.text(),new RegExp(`- deployed_version_sha256: ${sha256Hex(V1)}\n- deploy: PASS`));
+  for(const value of [V0,V1,issue348D1])assert.ok(!w.text().includes(value));
+});
+
+test('#348 round profile stops before Worker deployment on wrong authority, evidence, or config',async()=>{
+  for(const [overrides,opt,code] of [
+    [{},{env:{...issue348Options.env,ISSUE348_ROUND_OWNER_AND_FENCE:'false'}},'MODE_INVALID'],
+    [{},{env:{...issue348Options.env,ISSUE348_ROUND_PROFILE:'false'}},'MODE_INVALID'],
+    [{},{env:{...issue348Options.env,GITHUB_REF:'refs/heads/topic'}},'MODE_INVALID'],
+    [{},{env:{...issue348Options.env,GITHUB_REPOSITORY:'fork/malipang-shop'}},'MODE_INVALID'],
+    [{},{env:{...issue348Options.env,HISTORICAL_DAILY_PROBE:'true'}},'MODE_INVALID'],
+    [{},{env:{...issue348Options.env,EXPECTED_WORKER_VERSION_SHA256:sha256Hex(V2)}},'WORKER_CHANGED'],
+    [{},{env:{...issue348Options.env,BACKUP_RUN_ID:''}},'BACKUP_UNVERIFIED'],
+    [{},{verifyBackup:async()=>Date.now()-3600001},'BACKUP_UNVERIFIED'],
+    [{},{env:{...issue348Options.env,PRODUCTION_CHANGE:''}},'CHANGE_UNVERIFIED'],
+    [{},{send:async()=>Response.json({...productionChange,body:'Commit SHA: '+'0'.repeat(40)})},'CHANGE_UNVERIFIED'],
+    [{},{send:async url=>url===productionChangeUrl?Response.json(productionChange)
+      :Response.json({ref:'refs/heads/main',object:{type:'commit',sha:'0'.repeat(40)}})},'MAIN_CHANGED'],
+    [{ledger:issue348Ledger.slice(0,-1)},{},'LEDGER_MISMATCH'],
+    [{extraBindings:[{type:'d1',name:'DB',database_id:V2}]},{},'CONFIG_DRIFT'],
+    [{extraBindings:[{type:'d1',name:'DB',database_id:issue348D1},
+      {type:'secret_text',name:'ISSUE348_ROUND_B_DAILY_READY_ENABLED'}]},{},'CONFIG_DRIFT'],
+    [{liveVars:{...issue348Config.vars,ISSUE348_ROUND_B_FINAL_ADMISSION_ENABLED:'true'}},{},'CONFIG_DRIFT'],
+    [{liveVars:{...issue348Config.vars,FLAG_A_ENABLED:'true'}},{},'CONFIG_DRIFT'],
+  ]){
+    const w=issue348World(overrides);
+    assert.equal(await w.go('deploy',issue348Confirmation,{...issue348Options,...opt}),1,w.text());
+    assert.match(w.text(),new RegExp(`ISSUE348_ROUND_${code}`));
+    assert.equal(w.deployed,false);
+  }
+  const w=issue348World();
+  assert.equal(await w.go('migrate',`MIGRATE ${S} FROM 0128 TO 0129`,issue348Options),1);
+  assert.deepEqual(w.calls,[]);
+  let reads=0;
+  const closed=issue348World();
+  const send=async url=>{
+    if(url===productionChangeUrl){
+      reads++;
+      return Response.json({...productionChange,state:reads===1?'open':'closed'});
+    }
+    return issue348Options.send(url);
+  };
+  assert.equal(await closed.go('deploy',issue348Confirmation,{...issue348Options,send}),1);
+  assert.equal(reads,2);
+  assert.equal(closed.deployed,false);
+  assert.match(closed.text(),/ISSUE348_ROUND_CHANGE_UNVERIFIED/);
+});
+
+test('#348 round profile validates actual deployment identity and immutable binding readback',async()=>{
+  for(const [fail,code] of [
+    [{unrelatedDeploy:true},'DEPLOY_IDENTITY_UNVERIFIED'],
+    [{bindingReadback:true},'READBACK_UNVERIFIED'],
+  ]){
+    const w=issue348World({fail});
+    assert.equal(await w.go('deploy',issue348Confirmation,issue348Options),1,w.text());
+    assert.match(w.text(),new RegExp(`ISSUE348_ROUND_${code}`));
+    assert.doesNotMatch(w.text(),/- deploy: PASS/);
+  }
+});
+
 test('the live wrangler.jsonc parses as the deploy config',()=>{
   const config=JSON.parse(readFileSync(new URL('../wrangler.jsonc',import.meta.url),'utf8'));
   assert.equal(config.name,WORKER);
@@ -896,8 +1041,9 @@ test('release workflow is manual-only, main-only, gated, pinned and scopes the t
    'historical_bridge_owner_and_fence','serial_held_raw_recovery_sha256','serial_held_raw_owner_and_fence',
    'pre_cutover_undo_recovery_sha256','pre_cutover_undo_owner_and_fence',
    'historical_expense_recovery_sha256','historical_expense_owner_and_fence',
+   'issue348_round_profile','issue348_round_owner_and_fence','issue348_production_change',
    'expected_worker_version_sha256','backup_run_id','verify_payroll_attendance_report']);
-  assert.match(wf,/permissions:\n {2}contents: read\n {2}actions: read/);
+  assert.match(wf,/permissions:\n {2}contents: read\n {2}actions: read\n {2}issues: read/);
   assert.match(wf,/name: Verify current main for historical activation\n\s+if: inputs\.historical_daily_settlement \|\| inputs\.historical_daily_pilot \|\| inputs\.historical_daily_serial_bridge \|\| inputs\.serial_held_raw_recovery_sha256 != ''[\s\S]+git ls-remote origin refs\/heads\/main/);
   assert.match(wf,/MALIPANG_HISTORICAL_DAILY_PROBE: \$\{\{ \(inputs\.historical_daily_probe \|\| inputs\.historical_daily_settlement \|\| inputs\.historical_daily_pilot \|\| inputs\.historical_daily_serial_bridge\) && secrets\.MALIPANG_HISTORICAL_DAILY_PROBE \|\| '' \}\}/);
   assert.match(wf,/MALIPANG_ADMIN_TOKEN: \$\{\{ \(inputs\.historical_daily_pilot \|\| inputs\.historical_daily_serial_bridge\) && secrets\.MALIPANG_ADMIN_TOKEN \|\| '' \}\}/);
@@ -926,6 +1072,12 @@ test('the workflow pins confirmation, modes, version hash and backup inputs',()=
     check('deploy',heldRawConfirmation,SHA,'false',{...heldRaw,BACKUP_RUN_ID:'1234'}).then(s=>assert.equal(s,0)),
     check('deploy',`DEPLOY ${S} CHANGES NONE`,SHA,'false',{...heldRaw,BACKUP_RUN_ID:'1234'}).then(s=>assert.notEqual(s,0)),
     check('rollback_worker',`ROLLBACK ${S} BEFORE RUN 44300000001`,SHA,'false',heldRaw).then(s=>assert.notEqual(s,0)),
+    check('preflight',`PREFLIGHT ${S}`,SHA,'false',issue348Options.env).then(s=>assert.equal(s,0)),
+    check('preflight',`PREFLIGHT ${S}`,SHA,'true',issue348Options.env).then(s=>assert.notEqual(s,0)),
+    check('preflight',`PREFLIGHT ${S}`,SHA,'false',{...issue348Options.env,ISSUE348_ROUND_OWNER_AND_FENCE:'false'}).then(s=>assert.notEqual(s,0)),
+    check('migrate',`MIGRATE ${S} FROM 0128 TO 0129`,SHA,'false',issue348Options.env).then(s=>assert.notEqual(s,0)),
+    check('deploy',issue348Confirmation,SHA,'false',{...issue348Options.env,BACKUP_RUN_ID:''}).then(s=>assert.notEqual(s,0)),
+    check('deploy',issue348Confirmation,SHA,'false',{...issue348Options.env,GITHUB_RUN_ATTEMPT:'1'}).then(s=>assert.equal(s,0)),
     check('migrate',`MIGRATE ${S} FROM 0023 TO 0061`).then(s=>assert.equal(s,0)),
     check('preflight',`PREFLIGHT ${S}`).then(s=>assert.equal(s,0)),
     check('preflight',`PREFLIGHT ${S}`,SHA,'true').then(s=>assert.equal(s,0)),

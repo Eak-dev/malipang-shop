@@ -80,6 +80,18 @@ on:
         description: Confirm owner supervision, external writer fence and drained prior provider requests
         type: boolean
         default: false
+      issue348_round_profile:
+        description: "#348 enable the scoped round and approved B stages (preflight and deploy only)"
+        type: boolean
+        default: false
+      issue348_round_owner_and_fence:
+        description: "#348 confirm owner supervision and the external Sheets writer fence"
+        type: boolean
+        default: false
+      issue348_production_change:
+        description: "Open #348 Production Change issue approving this exact SHA"
+        type: string
+        required: false
       expected_worker_version_sha256:
         description: "Protected profiles: SHA-256 of the current Worker version serving 100%"
         type: string
@@ -96,6 +108,7 @@ on:
 permissions:
   contents: read
   actions: read
+  issues: read
 
 # Shared with the earlier release workflows so two release runs never overlap.
 concurrency:
@@ -126,6 +139,9 @@ jobs:
           PRE_CUTOVER_UNDO_OWNER_AND_FENCE: ${{ inputs.pre_cutover_undo_owner_and_fence }}
           HISTORICAL_EXPENSE_RECOVERY_SHA256: ${{ inputs.historical_expense_recovery_sha256 }}
           HISTORICAL_EXPENSE_OWNER_AND_FENCE: ${{ inputs.historical_expense_owner_and_fence }}
+          ISSUE348_ROUND_PROFILE: ${{ inputs.issue348_round_profile }}
+          ISSUE348_ROUND_OWNER_AND_FENCE: ${{ inputs.issue348_round_owner_and_fence }}
+          PRODUCTION_CHANGE: ${{ inputs.issue348_production_change }}
           EXPECTED_WORKER_VERSION_SHA256: ${{ inputs.expected_worker_version_sha256 }}
           BACKUP_RUN_ID: ${{ inputs.backup_run_id }}
         run: |
@@ -150,9 +166,15 @@ jobs:
             [[ "${HISTORICAL_EXPENSE_OWNER_AND_FENCE:-false}" = true && "$GITHUB_REF" = refs/heads/main ]] || exit 1
             historical_expense=true
           fi
+          issue348_round="${ISSUE348_ROUND_PROFILE:-false}"
+          [[ "$issue348_round" = "${ISSUE348_ROUND_OWNER_AND_FENCE:-false}" ]] || exit 1
+          if [[ "$issue348_round" = true ]]; then
+            [[ "$GITHUB_REF" = refs/heads/main && "$(tr '[:upper:]' '[:lower:]' <<< "$GITHUB_REPOSITORY")" = eak-dev/malipang-shop ]] || exit 1
+            [[ "$PRODUCTION_CHANGE" =~ ^[1-9][0-9]{0,19}$ ]] || exit 1
+          fi
           profiles=0
           for profile in "${HISTORICAL_DAILY_PROBE:-false}" "${HISTORICAL_DAILY_SETTLEMENT:-false}" \
-            "${HISTORICAL_DAILY_PILOT:-false}" "${HISTORICAL_DAILY_SERIAL_BRIDGE:-false}" "$held_raw" "$undo" "$historical_expense"; do
+            "${HISTORICAL_DAILY_PILOT:-false}" "${HISTORICAL_DAILY_SERIAL_BRIDGE:-false}" "$held_raw" "$undo" "$historical_expense" "$issue348_round"; do
             if [ "$profile" = true ]; then profiles=$((profiles + 1)); fi
           done
           [ "$profiles" -le 1 ] || exit 1
@@ -200,7 +222,7 @@ jobs:
         if: inputs.pre_cutover_undo_recovery_sha256 != ''
         run: npm run build:test
       - name: Verify current main for historical activation
-        if: inputs.historical_daily_settlement || inputs.historical_daily_pilot || inputs.historical_daily_serial_bridge || inputs.serial_held_raw_recovery_sha256 != '' || inputs.pre_cutover_undo_recovery_sha256 != '' || inputs.historical_expense_recovery_sha256 != ''
+        if: inputs.historical_daily_settlement || inputs.historical_daily_pilot || inputs.historical_daily_serial_bridge || inputs.serial_held_raw_recovery_sha256 != '' || inputs.pre_cutover_undo_recovery_sha256 != '' || inputs.historical_expense_recovery_sha256 != '' || inputs.issue348_round_profile
         shell: bash
         run: test "$(git ls-remote origin refs/heads/main | cut -f1)" = "$GITHUB_SHA"
       - name: Release operation
@@ -223,9 +245,12 @@ jobs:
           PRE_CUTOVER_UNDO_OWNER_AND_FENCE: ${{ inputs.pre_cutover_undo_owner_and_fence }}
           HISTORICAL_EXPENSE_RECOVERY_SHA256: ${{ inputs.historical_expense_recovery_sha256 }}
           HISTORICAL_EXPENSE_OWNER_AND_FENCE: ${{ inputs.historical_expense_owner_and_fence }}
+          ISSUE348_ROUND_PROFILE: ${{ inputs.issue348_round_profile }}
+          ISSUE348_ROUND_OWNER_AND_FENCE: ${{ inputs.issue348_round_owner_and_fence }}
+          PRODUCTION_CHANGE: ${{ inputs.issue348_production_change }}
           EXPECTED_WORKER_VERSION_SHA256: ${{ inputs.expected_worker_version_sha256 }}
           BACKUP_RUN_ID: ${{ inputs.backup_run_id }}
-          GITHUB_TOKEN: ${{ (inputs.historical_daily_settlement || inputs.historical_daily_pilot || inputs.historical_daily_serial_bridge || inputs.serial_held_raw_recovery_sha256 != '' || inputs.pre_cutover_undo_recovery_sha256 != '' || inputs.historical_expense_recovery_sha256 != '') && inputs.operation == 'deploy' && github.token || '' }}
+          GITHUB_TOKEN: ${{ (inputs.issue348_round_profile || ((inputs.historical_daily_settlement || inputs.historical_daily_pilot || inputs.historical_daily_serial_bridge || inputs.serial_held_raw_recovery_sha256 != '' || inputs.pre_cutover_undo_recovery_sha256 != '' || inputs.historical_expense_recovery_sha256 != '') && inputs.operation == 'deploy')) && github.token || '' }}
           MALIPANG_HISTORICAL_DAILY_PROBE: ${{ (inputs.historical_daily_probe || inputs.historical_daily_settlement || inputs.historical_daily_pilot || inputs.historical_daily_serial_bridge) && secrets.MALIPANG_HISTORICAL_DAILY_PROBE || '' }}
           MALIPANG_ADMIN_TOKEN: ${{ (inputs.historical_daily_pilot || inputs.historical_daily_serial_bridge) && secrets.MALIPANG_ADMIN_TOKEN || '' }}
           MALIPANG_WORKER_URL: ${{ (inputs.historical_daily_pilot || inputs.historical_daily_serial_bridge) && vars.MALIPANG_WORKER_URL || '' }}

@@ -13,6 +13,7 @@ import { batchGetExactSheetValues } from './exact-range-read';
 import { createGoogleOAuthLease } from './google-auth';
 import { InvocationBindingBudget } from './invocation-binding-budget';
 import { captureReleaseBAdoptionProfile } from './release-b-adoption';
+import { protectedBDailySpendFor } from './release-b-daily-proof';
 import { bindReleaseBLeaseScope } from './release-b-queue';
 import { ReviewRequestBudget } from './review-request-budget';
 import { stableNoticeStyleFingerprint } from './stable-edit-notice';
@@ -26,6 +27,7 @@ type Selection = {
 };
 type Authority = {
   source_revision:number; source_digest:string; pause_stamp:string; origin_notice_identity:string; notice_style_digest:string;
+  posting_month:string; grant_expires_at:string; raw_lease_until:string;
   notice_sheet_id:number; notice_sheet_name:string; daily_sheet_id:number; daily_sheet_name:string;
   raw_sheet_id:number; raw_sheet_name:string; detail_sheet_id:number; detail_sheet_name:string;
 };
@@ -46,6 +48,8 @@ const prepared=`AND EXISTS(SELECT 1 FROM serial_pilot_release_b_raw_ledger_retai
   AND d.grant_digest=p.grant_digest AND d.ledger_prepare_token=? AND d.ledger_request_digest=? AND d.ledger_state='IN_FLIGHT')
   AND NOT EXISTS(SELECT 1 FROM serial_pilot_release_b_raw_ledger_spends s WHERE s.round_id=p.round_id)`;
 const hash=(values:readonly unknown[])=>sha256Hex(new TextEncoder().encode(JSON.stringify(values)).buffer);
+const originalSpend=`SELECT 1 AS ok FROM serial_pilot_release_b_daily_dispatches b
+  WHERE b.round_id=? AND ${protectedBDailySpendFor('b')}`;
 
 function selectionKey(selection:Selection) {
   const {roundId,fingerprint,jobId,operationToken,leaseToken,pauseDigest,grantDigest,externalFenceDigest}=selection;
@@ -63,6 +67,8 @@ export async function readReleaseBRawLedger(env:Env,selection:Selection) {
   const key=selectionKey(selection),{DB:db,GOOGLE_SPREADSHEET_ID:book}=env;
   if (!key||!book) return unverified;
   try {
+    if ((env.APP_ENV==='production'||env.RUNTIME_MODE==='production')&&
+        (await db.prepare(originalSpend).bind(selection.roundId).first<{ok:number}>())?.ok!==1) return unverified;
     const row=await db.prepare(`SELECT d.ledger_request_digest AS requestDigest,
       CASE WHEN s.dispatch_token IS NULL THEN 'PREPARED' ELSE 'DISPATCH_RECORDED' END AS evidence
       FROM serial_pilot_release_b_raw_ledger_retained d
@@ -101,10 +107,20 @@ export async function dispatchReleaseBRawLedger(env:RawEnv,job:SheetsSyncJob,sel
     const writer=await releaseBRawLedgerWriterDigest(email);
     const [workbook,worker,,entity,trace,...sheetScope]=bound.args;
     const args=[workbook,worker,writer,entity,trace,...sheetScope,...key];
+    const production=env.APP_ENV==='production'||env.RUNTIME_MODE==='production';
+    if (production&&(await db.prepare(originalSpend).bind(request.roundId).first<{ok:number}>())?.ok!==1) return unverified;
     const scoped=await db.prepare(`SELECT source_revision,source_digest,pause_stamp,origin_notice_identity,notice_style_digest,
+      p.posting_month,p.raw_lease_until,(SELECT expires_at FROM serial_pilot_release_b_raw_ledger_grants g
+        WHERE g.grant_digest=p.grant_digest) AS grant_expires_at,
       notice_sheet_id,notice_sheet_name,daily_sheet_id,daily_sheet_name,raw_sheet_id,raw_sheet_name,detail_sheet_id,detail_sheet_name
       ${authority} ${fresh}`).bind(...args).first<Authority>();
     if (!scoped||!stable()) return unverified;
+    const deadline=Math.min(Date.parse(scoped.grant_expires_at),Date.parse(scoped.raw_lease_until));
+    const dispatchWindowOpen=()=>{
+      if(!production)return true;
+      const at=Date.now();
+      return at<deadline&&new Date(at+7*60*60*1000).toISOString().slice(0,7)===scoped.posting_month;
+    };
     const target=resolveCarrierLedgerTarget(sheets,projection);
     if (target.sheetId!==scoped.raw_sheet_id||target.sheet!==scoped.raw_sheet_name) return unverified;
     const budget=new ReviewRequestBudget(32,'invocation');
@@ -210,7 +226,7 @@ export async function dispatchReleaseBRawLedger(env:RawEnv,job:SheetsSyncJob,sel
             WHERE d.round_id=p.round_id AND d.grant_digest=p.grant_digest AND d.ledger_prepare_token=?
               AND d.ledger_request_digest=? AND d.ledger_state='IN_FLIGHT' AND s.dispatch_token=?)`)
           .bind(...args,prepareToken,requestDigest,dispatch).first<{ok:number}>();
-        if (current?.ok!==1||!stable()) throw Error('RELEASE_B_RAW_SEND_NOT_AUTHORIZED');
+        if (current?.ok!==1||!stable()||!dispatchWindowOpen()) throw Error('RELEASE_B_RAW_SEND_NOT_AUTHORIZED');
       },budget,oauth);
     } finally {
       budget.releaseMutation();

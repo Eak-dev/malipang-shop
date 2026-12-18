@@ -900,7 +900,8 @@ test('unknown operations and invalid SHA stop with a fixed code',async()=>{
 
 const issue348Flags=[
   'ISSUE348_ROUND_B_DAILY_PROOF_ENABLED','ISSUE348_ROUND_B_DAILY_READY_ENABLED',
-  'ISSUE348_ROUND_B_RAW_ADMISSION_ENABLED','ISSUE348_ROUND_B_RESERVATION_ENABLED',
+  'ISSUE348_ROUND_B_RAW_ADMISSION_ENABLED','ISSUE348_ROUND_B_RAW_LEDGER_ENABLED',
+  'ISSUE348_ROUND_B_RAW_PAUSE_ENABLED','ISSUE348_ROUND_B_RESERVATION_ENABLED',
   'ISSUE348_ROUND_CLOSE_ENABLED','ISSUE348_ROUND_MIXED_CLOSE_ENABLED',
   'ISSUE348_ROUND_OPEN_ENABLED','ISSUE348_ROUND_ORIGIN_ENABLED','ISSUE348_ROUND_READ_ENABLED',
   'ISSUE348_ROUND_TYPED_STAGES_ENABLED',
@@ -966,7 +967,7 @@ test('#348 round profile stops before Worker deployment on wrong authority, evid
     [{extraBindings:[{type:'d1',name:'DB',database_id:V2}]},{},'CONFIG_DRIFT'],
     [{extraBindings:[{type:'d1',name:'DB',database_id:issue348D1},
       {type:'secret_text',name:'ISSUE348_ROUND_B_DAILY_READY_ENABLED'}]},{},'CONFIG_DRIFT'],
-    [{liveVars:{...issue348Config.vars,ISSUE348_ROUND_B_RAW_PAUSE_ENABLED:'true'}},{},'CONFIG_DRIFT'],
+    [{liveVars:{...issue348Config.vars,ISSUE348_ROUND_B_RAW_PROOF_ENABLED:'true'}},{},'CONFIG_DRIFT'],
     [{liveVars:{...issue348Config.vars,FLAG_A_ENABLED:'true'}},{},'CONFIG_DRIFT'],
   ]){
     const w=issue348World(overrides);

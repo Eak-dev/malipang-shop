@@ -2860,8 +2860,9 @@ test('release B DETAIL ledger leaves the spent attempt inert after revoked autho
   });
 });
 
-async function setupDetailProof(t,{workerd=false,append=false,expired=false,detailItems}={}) {
-  const h=await setupDetailLedger(t,{workerd,append,mode:'LOST',detailItems});
+async function setupDetailProof(t,{workerd=false,append=false,expired=false,detailItems,protectedSpend=false,
+  seedDetailProofGrant=!protectedSpend}={}) {
+  const h=await setupDetailLedger(t,{workerd,append,mode:'LOST',detailItems,protectedSpend,seedDetailLedgerGrant:true});
   assert.deepEqual(await h.dispatch(),{outcome:'RECONCILE'});
   assert.equal(h.posts(),1);
   const spent=await h.read(`SELECT d.*,s.dispatch_token FROM serial_pilot_release_b_detail_ledger_retained d
@@ -2871,7 +2872,7 @@ async function setupDetailProof(t,{workerd=false,append=false,expired=false,deta
   h.sql.exec(readFileSync(new URL('../migrations/0090_issue348_release_b_detail_proof.sql',import.meta.url),'utf8'));
   const {observeReleaseBDetailProof,readReleaseBDetailProof,releaseBDetailProofReaderDigest}=
     require('../dist/sheets/release-b-detail-proof.js');
-  const db=h.db,grantDigest='3'.repeat(64),externalFenceDigest='4'.repeat(64);
+  const db=h.db,grantDigest='3'.repeat(64),externalFenceDigest=protectedSpend?'e'.repeat(64):'4'.repeat(64);
   const worker='75555555-5555-4555-8555-555555555555';
   if(expired) {
     const clock=new DatabaseSync(':memory:');
@@ -2883,6 +2884,7 @@ async function setupDetailProof(t,{workerd=false,append=false,expired=false,deta
   await db.prepare("UPDATE serial_pilot_release_b_detail_ledger_grants SET revoked_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')").run();
   h.env.CF_VERSION_METADATA={id:worker};
   h.env.ISSUE348_ROUND_B_DETAIL_PROOF_ENABLED='true';
+  const detailProofReader=await releaseBDetailProofReaderDigest(email);
   const grant=async (digest=grantDigest,version=worker)=>db.prepare(`INSERT INTO serial_pilot_release_b_detail_proof_grants
     (grant_digest,operation_token,round_id,owner_grant_digest,stage_index,lease_token,plan_digest,pause_digest,
      prepare_token,dispatch_token,request_digest,worker_version,reader_digest,external_fence_digest,approved_at,expires_at)
@@ -2890,8 +2892,8 @@ async function setupDetailProof(t,{workerd=false,append=false,expired=false,deta
       d.ledger_prepare_token,s.dispatch_token,d.ledger_request_digest,?,?,?,
       strftime('%Y-%m-%dT%H:%M:%fZ','now'),strftime('%Y-%m-%dT%H:%M:%fZ','now','+5 minutes')
     FROM serial_pilot_release_b_detail_ledger_retained d JOIN serial_pilot_release_b_detail_ledger_spends s USING(operation_token)`)
-    .bind(digest,version,await releaseBDetailProofReaderDigest(email),externalFenceDigest).run();
-  await grant();
+    .bind(digest,version,detailProofReader,externalFenceDigest).run();
+  if(seedDetailProofGrant)await grant();
 
   const index=spent.ledger_target_row-1;
   let providerReads=0,proofPosts=0,reportRead=false,drift;
@@ -2931,7 +2933,7 @@ async function setupDetailProof(t,{workerd=false,append=false,expired=false,deta
   });
   const selection={...h.selection,grantDigest,externalFenceDigest,prepareToken:spent.ledger_prepare_token,
     dispatchToken:spent.dispatch_token,requestDigest:spent.ledger_request_digest};
-  return {...h,spent,selection,grant,providerReads:()=>providerReads,proofPosts:()=>proofPosts,reportsRead:()=>reportRead,
+  return {...h,spent,selection,grant,detailProofReader,providerReads:()=>providerReads,proofPosts:()=>proofPosts,reportsRead:()=>reportRead,
     observe:(change)=>{
       drift=change;
       reportRead=false;
@@ -2940,6 +2942,57 @@ async function setupDetailProof(t,{workerd=false,append=false,expired=false,deta
     },
     evidence:(servedVersion,key=selection)=>readReleaseBDetailProof(h.env,key,servedVersion)};
 }
+
+test('protected B DETAIL proof verifies the original ordinal and recovers a lost Worker reply',async t=>{
+  const h=await setupDetailProof(t,{protectedSpend:true});
+  const {runBDetailProof}=await import('../scripts/prod-issue348-b-detail-proof.mjs');
+  const {handleAdmin}=require('../dist/admin/handler.js');
+  const hash=value=>createHash('sha256').update(value).digest('hex');
+  const auth='synthetic-private-token-'.repeat(3),scope={round_id:round,spreadsheet_id:'book'};
+  const version=h.env.CF_VERSION_METADATA.id;
+  Object.assign(h.env,{ADMIN_TOKEN:auth,ISSUE348_ROUND_TYPED_STAGES_ENABLED:'true'});
+  let approval,actions=0;
+  const ctx={sha:'a'.repeat(40),version,databaseId:'synthetic-d1',backupCreatedAt:Date.now(),DB:h.db,
+    env:{ORIGIN_FINGERPRINT:'a'.repeat(64),ROUND_ID_SHA256:hash(round),ROUND_B_DETAIL_STAGE_INDEX:'1',
+      ROUND_B_DETAIL_REQUEST_SHA256:h.selection.requestDigest,ORIGIN_WRITER_SHA256:hash(email),
+      ORIGIN_FENCE_SHA256:h.selection.externalFenceDigest,EXPECTED_WORKER_VERSION_SHA256:hash(version),
+      PRODUCTION_CHANGE:'123',DEPLOY_RUN_ID:'456',BACKUP_RUN_ID:'789'},
+    d1:async(sql,params=[])=>{
+      const result=await h.db.prepare(sql).bind(...params.map(String)).all();
+      assert.equal(result.success,true);
+      return result.results;
+    },
+    verifyProfile:async(_version,flags)=>assert.equal(flags.ISSUE348_ROUND_B_DETAIL_PROOF_ENABLED,'true'),
+    getScope:async()=>({workbookSha256:hash('book'),writerSha256:hash(email),bDetailProofReaderSha256:h.detailProofReader}),
+    requireOwnerApproval:async(value)=>assert.equal(value,'Approved #348 B DETAIL proof SHA-256: '+approval),
+    preflightWrite:async()=>{},
+    admin:async body=>{
+      actions++;
+      const reply=await handleAdmin(new Request('https://example.invalid/admin/stable-sync/serial-round-recovery',{
+        method:'POST',headers:{authorization:'Bearer '+auth,'x-malipang-expected-worker-version':version},
+        body:JSON.stringify(body),
+      }),h.env,{});
+      assert.equal((await reply.json()).outcome,'PROOF_RECORDED');
+      throw Error('synthetic Worker reply lost');
+    },
+  };
+  const run=phase=>runBDetailProof({...ctx,phase},scope);
+  const original=await h.state();
+  const prepared=await run('B_PREPARE_DETAIL_PROOF');
+  assert.equal(prepared.status,'B_DETAIL_PROOF_PREPARED');
+  approval=prepared.approvalSha256;
+  assert.equal(h.providerReads(),0);
+  await assert.rejects(run('B_OBSERVE_DETAIL_PROOF'),/ISSUE348_B_DETAIL_PROOF_READBACK_REQUIRED/);
+  const verified=await run('B_DETAIL_PROOF_READ');
+  assert.equal(verified.status,'B_DETAIL_VERIFIED');
+  assert.equal(verified.bDetailStageIndex,1);
+  assert.match(verified.bDetailProofSha256,/^[a-f0-9]{64}$/);
+  assert.deepEqual(await run('B_OBSERVE_DETAIL_PROOF'),verified);
+  assert.equal(actions,1);
+  assert.ok(h.providerReads()>0);
+  assert.equal(h.proofPosts(),0);
+  assert.deepEqual(await h.state(),original);
+});
 
 test('release B DETAIL positive proof atomically verifies the original accepted item without advancing it',async t=>{
   const h=await setupDetailProof(t);
@@ -3020,8 +3073,8 @@ test('release B DETAIL positive proof rolls back receipt and journal when the ca
   assert.deepEqual(await h.state(),h.before);
 });
 
-async function setupDetailReady(t,{workerd=false,mode='LOST',detailItems}={}) {
-  const h=await setupDetailProof(t,{workerd,detailItems});
+async function setupDetailReady(t,{workerd=false,mode='LOST',detailItems,protectedSpend=false,seedDetailReadyGrant=true}={}) {
+  const h=await setupDetailProof(t,{workerd,detailItems,protectedSpend,seedDetailProofGrant:true});
   const verified=await h.observe();
   assert.equal(verified.outcome,'PROOF_RECORDED');
   const proof=await h.read('SELECT * FROM serial_pilot_release_b_detail_proofs');
@@ -3048,7 +3101,7 @@ async function setupDetailReady(t,{workerd=false,mode='LOST',detailItems}={}) {
     h.setNoticeClock(now.stamp);
   }
   const writer='76666666-6666-4666-8666-666666666666',observer='77777777-7777-4777-8777-777777777777';
-  const dispatchGrant='6'.repeat(64),observeGrant='7'.repeat(64),externalFenceDigest='8'.repeat(64);
+  const dispatchGrant='6'.repeat(64),observeGrant='7'.repeat(64),externalFenceDigest=protectedSpend?'e'.repeat(64):'8'.repeat(64);
   const reader=await releaseBDetailReadyReaderDigest(email);
   h.env.CF_VERSION_METADATA={id:writer};
   h.env.ISSUE348_ROUND_B_DETAIL_READY_ENABLED='true';
@@ -3059,7 +3112,7 @@ async function setupDetailReady(t,{workerd=false,mode='LOST',detailItems}={}) {
       ?,?,?,?,?,strftime('%Y-%m-%dT%H:%M:%fZ','now'),strftime('%Y-%m-%dT%H:%M:%fZ','now','+2 minutes')
     FROM serial_pilot_release_b_detail_proof_spent d JOIN serial_pilot_release_b_detail_proofs r USING(operation_token)`)
     .bind(digest,version,reader,externalFenceDigest,action,attempt).run();
-  await issue('DISPATCH',dispatchGrant,writer);
+  if(seedDetailReadyGrant)await issue('DISPATCH',dispatchGrant,writer);
   const pair=[paused,h.spent.pause_stamp],originalCarrier=h.effective[h.spent.ledger_target_row-1][25];
   let posts=0,reads=0,swept=false,drift;
   globalThis.fetch.mock.mockImplementation(async (input,init)=>{
@@ -3118,6 +3171,7 @@ async function setupDetailReady(t,{workerd=false,mode='LOST',detailItems}={}) {
     h.env.CF_VERSION_METADATA={id:observer};
   };
   return {...h,issue,authorizeObserve,revoke,advanceClock,expireLease:()=>advanceClock(20*60*1000),pair,posts:()=>posts,reads:()=>reads,proof,
+    detailReadyReader:reader,detailReadyFence:externalFenceDigest,
     run:(action,change)=>{
       swept=false;
       drift=change;
@@ -3126,6 +3180,67 @@ async function setupDetailReady(t,{workerd=false,mode='LOST',detailItems}={}) {
     },
     history:()=>readReleaseBDetailReady(h.env,select('DISPATCH'),h.env.CF_VERSION_METADATA.id)};
 }
+
+test('protected B DETAIL READY observes one notice spend and recovers the exact next cursor',async t=>{
+  for(const detailItems of [threeDetailItems,[['item_z','2025-01-01']]])await t.test(detailItems.length>1?'next DETAIL':'FINAL',async t=>{
+    const h=await setupDetailReady(t,{protectedSpend:true,detailItems,seedDetailReadyGrant:false});
+    const {runBDetailReady}=await import('../scripts/prod-issue348-b-detail-ready.mjs');
+    const {handleAdmin}=require('../dist/admin/handler.js');
+    const hash=value=>createHash('sha256').update(value).digest('hex');
+    const auth='synthetic-private-token-'.repeat(3),scope={round_id:round,spreadsheet_id:'book'};
+    const version=h.env.CF_VERSION_METADATA.id;
+    Object.assign(h.env,{ADMIN_TOKEN:auth,ISSUE348_ROUND_TYPED_STAGES_ENABLED:'true'});
+    let approval;
+    const actions=[];
+    const ctx={sha:'a'.repeat(40),version,databaseId:'synthetic-d1',backupCreatedAt:Date.now(),
+      env:{ORIGIN_FINGERPRINT:'a'.repeat(64),ROUND_ID_SHA256:hash(round),ROUND_B_DETAIL_STAGE_INDEX:'1',
+        ROUND_B_DETAIL_PROOF_SHA256:h.proof.proof_digest,ORIGIN_WRITER_SHA256:hash(email),ORIGIN_FENCE_SHA256:h.detailReadyFence,
+        EXPECTED_WORKER_VERSION_SHA256:hash(version),PRODUCTION_CHANGE:'123',DEPLOY_RUN_ID:'456',BACKUP_RUN_ID:'789'},
+      d1:async(sql,params=[])=>{
+        const result=await h.db.prepare(sql).bind(...params.map(String)).all();
+        assert.equal(result.success,true);
+        return result.results;
+      },
+      verifyProfile:async(_version,flags)=>assert.equal(flags.ISSUE348_ROUND_B_DETAIL_READY_ENABLED,'true'),
+      getScope:async()=>({workbookSha256:hash('book'),writerSha256:hash(email),bDetailReadyReaderSha256:h.detailReadyReader}),
+      requireOwnerApproval:async(value)=>assert.equal(value,approval),
+      preflightWrite:async()=>{},
+      admin:async body=>{
+        actions.push(body.mode);
+        const reply=await handleAdmin(new Request('https://example.invalid/admin/stable-sync/serial-round-recovery',{
+          method:'POST',headers:{authorization:'Bearer '+auth,'x-malipang-expected-worker-version':version},
+          body:JSON.stringify(body),
+        }),h.env,{});
+        const result=await reply.json();
+        if(body.mode==='OBSERVE'){
+          assert.equal(result.outcome,'READY_RECORDED');
+          throw Error('synthetic Worker reply lost');
+        }
+        return {ok:reply.ok,body:result};
+      },
+    };
+    const run=phase=>runBDetailReady({...ctx,phase},scope);
+    const prepared=await run('B_PREPARE_DETAIL_READY_DISPATCH');
+    assert.equal(prepared.status,'B_DETAIL_READY_PREPARED');
+    approval='Approved #348 B DETAIL READY DISPATCH SHA-256: '+prepared.approvalSha256;
+    const spent=await run('B_DETAIL_READY_DISPATCH');
+    assert.equal(spent.status,'B_DETAIL_READY_NEEDS_OBSERVATION');
+    assert.deepEqual(await run('B_DETAIL_READY_DISPATCH'),spent);
+    await h.expireLease();
+    const observe=await run('B_PREPARE_DETAIL_READY_OBSERVE');
+    assert.equal(observe.status,'B_DETAIL_READY_PREPARED');
+    approval='Approved #348 B DETAIL READY OBSERVE SHA-256: '+observe.approvalSha256;
+    const receipt=await run('B_DETAIL_READY_OBSERVE');
+    assert.equal(receipt.status,'B_DETAIL_READY_RECORDED');
+    assert.equal(receipt.nextStage,detailItems.length>1?'DETAIL':'FINAL');
+    assert.equal(receipt.nextStageIndex,detailItems.length>1?2:null);
+    assert.match(receipt.bDetailReadySha256,/^[a-f0-9]{64}$/);
+    assert.deepEqual(await run('B_DETAIL_READY_READ'),receipt);
+    assert.deepEqual(actions,['DISPATCH','OBSERVE']);
+    assert.equal(h.posts(),1);
+    assert.deepEqual(await h.state(),h.before);
+  });
+});
 
 test('release B DETAIL READY observes a lost paired reply and records the immutable next item cursor',async t=>{
   const h=await setupDetailReady(t);
@@ -3216,6 +3331,67 @@ test('release B DETAIL READY blocks the paired POST when its grant is revoked du
   assert.deepEqual(await h.run('OBSERVE'),{outcome:'RECONCILE'});
   assert.equal(await h.read('SELECT * FROM serial_pilot_release_b_detail_ready_results'),null);
   assert.deepEqual(await h.state(),h.before);
+});
+
+test('protected B DETAIL continuation transfers the held predecessor once and recovers its original lease',async t=>{
+  const h=await setupDetailReady(t,{protectedSpend:true});
+  assert.deepEqual(await h.run('DISPATCH'),{outcome:'RECONCILE'});
+  await h.authorizeObserve();
+  assert.equal((await h.run('OBSERVE')).nextStageIndex,2);
+  const ready=await h.read('SELECT observation_digest,operation_token FROM serial_pilot_release_b_detail_ready_results');
+  const {runBDetailContinuation}=await import('../scripts/prod-issue348-b-detail-continuation.mjs');
+  const {releaseBDetailContinuationReaderDigest}=require('../dist/sheets/release-b-detail-continuation.js');
+  const {handleAdmin}=require('../dist/admin/handler.js');
+  const hash=value=>createHash('sha256').update(value).digest('hex');
+  const auth='synthetic-private-token-'.repeat(3),scope={round_id:round,spreadsheet_id:'book'};
+  const version=h.env.CF_VERSION_METADATA.id;
+  Object.assign(h.env,{ADMIN_TOKEN:auth,ISSUE348_ROUND_TYPED_STAGES_ENABLED:'true',ISSUE348_ROUND_B_DETAIL_CONTINUATION_ENABLED:'true'});
+  await h.expireLease();
+  let approval,actions=0;
+  const ctx={sha:'a'.repeat(40),version,databaseId:'synthetic-d1',backupCreatedAt:Date.now(),
+    env:{ORIGIN_FINGERPRINT:'a'.repeat(64),ROUND_ID_SHA256:hash(round),ROUND_B_DETAIL_STAGE_INDEX:'2',
+      ROUND_B_DETAIL_READY_SHA256:ready.observation_digest,ORIGIN_WRITER_SHA256:hash(email),
+      ORIGIN_FENCE_SHA256:h.detailReadyFence,EXPECTED_WORKER_VERSION_SHA256:hash(version),
+      PRODUCTION_CHANGE:'123',DEPLOY_RUN_ID:'456',BACKUP_RUN_ID:'789'},
+    d1:async(sql,params=[])=>{
+      const result=await h.db.prepare(sql).bind(...params.map(String)).all();
+      assert.equal(result.success,true);
+      return result.results;
+    },
+    verifyProfile:async(_version,flags)=>assert.equal(flags.ISSUE348_ROUND_B_DETAIL_CONTINUATION_ENABLED,'true'),
+    getScope:async()=>({workbookSha256:hash('book'),writerSha256:hash(email),
+      bDetailContinuationReaderSha256:await releaseBDetailContinuationReaderDigest(email)}),
+    requireOwnerApproval:async(value)=>assert.equal(value,'Approved #348 B DETAIL continuation SHA-256: '+approval),
+    preflightWrite:async()=>{},
+    admin:async body=>{
+      actions++;
+      const reply=await handleAdmin(new Request('https://example.invalid/admin/stable-sync/serial-round-recovery',{
+        method:'POST',headers:{authorization:'Bearer '+auth,'x-malipang-expected-worker-version':version},
+        body:JSON.stringify(body),
+      }),h.env,{});
+      const result=await reply.json();
+      assert.equal(result.outcome,'ADMITTED');
+      assert.equal(result.itemId,'item_a');
+      throw Error('synthetic Worker reply lost');
+    },
+  };
+  const run=phase=>runBDetailContinuation({...ctx,phase},scope);
+  const prepared=await run('B_PREPARE_DETAIL_CONTINUATION');
+  assert.equal(prepared.status,'B_DETAIL_CONTINUATION_PREPARED');
+  approval=prepared.approvalSha256;
+  await assert.rejects(run('B_DETAIL_CONTINUATION'),/ISSUE348_B_DETAIL_CONTINUATION_READBACK_REQUIRED/);
+  const receipt=await run('B_DETAIL_CONTINUATION_READ');
+  assert.equal(receipt.status,'B_DETAIL_CONTINUATION_RECORDED');
+  assert.equal(receipt.bDetailStageIndex,2);
+  const row=await h.read('SELECT * FROM serial_pilot_release_b_detail_continuations');
+  assert.equal(row.prior_operation_token,ready.operation_token);
+  assert.notEqual(row.operation_token,ready.operation_token);
+  assert.equal(row.item_id,'item_a');
+  assert.equal(receipt.bDetailContinuationSha256,hash(JSON.stringify(['malipang-348-b-detail-continuation-receipt-v1',
+    round,jobId,ready.observation_digest,row.grant_digest,row.admission_token,row.plan_digest,2,row.operation_token,row.lease_token])));
+  assert.deepEqual(await run('B_DETAIL_CONTINUATION'),receipt);
+  assert.equal(actions,1);
+  assert.equal(h.posts(),1);
 });
 
 test('release B DETAIL continuation admits only the next immutable item and has restart-safe history',async t=>{

@@ -559,6 +559,17 @@ test('protected B reserve requires the round, exact proof, writer and external f
   assert.throws(()=>validateOriginInputs({...detailSend,ROUND_B_DETAIL_STAGE_INDEX:'501'}),/ISSUE348_B_DETAIL_STAGE_PIN_REQUIRED/);
   assert.equal(validateOriginInputs({...detailSend,ROUND_B_DETAIL_PAUSE_SHA256:roundResult}).phase,'B_DETAIL_SEND');
   assert.equal(validateOriginInputs({...b,ORIGIN_PHASE:'B_DETAIL_SEND_READ',MALIPANG_ADMIN_TOKEN:''}).phase,'B_DETAIL_SEND_READ');
+  const detailProof={...b,ORIGIN_PHASE:'B_OBSERVE_DETAIL_PROOF',ORIGIN_CONFIRMATION:'OWNER APPROVES #348 B_OBSERVE_DETAIL_PROOF '+sha.slice(0,7)};
+  assert.throws(()=>validateOriginInputs(detailProof),/ISSUE348_B_DETAIL_REQUEST_PIN_REQUIRED/);
+  assert.equal(validateOriginInputs({...detailProof,ROUND_B_DETAIL_REQUEST_SHA256:roundResult,ROUND_B_DETAIL_STAGE_INDEX:'2'}).phase,'B_OBSERVE_DETAIL_PROOF');
+  assert.equal(validateOriginInputs({...b,ORIGIN_PHASE:'B_DETAIL_PROOF_READ',MALIPANG_ADMIN_TOKEN:''}).phase,'B_DETAIL_PROOF_READ');
+  const detailReady={...b,ORIGIN_PHASE:'B_DETAIL_READY_OBSERVE',ORIGIN_CONFIRMATION:'OWNER APPROVES #348 B_DETAIL_READY_OBSERVE '+sha.slice(0,7)};
+  assert.throws(()=>validateOriginInputs(detailReady),/ISSUE348_B_DETAIL_PROOF_PIN_REQUIRED/);
+  assert.equal(validateOriginInputs({...detailReady,ROUND_B_DETAIL_PROOF_SHA256:roundResult}).phase,'B_DETAIL_READY_OBSERVE');
+  const continuation={...b,ORIGIN_PHASE:'B_DETAIL_CONTINUATION',ORIGIN_CONFIRMATION:'OWNER APPROVES #348 B_DETAIL_CONTINUATION '+sha.slice(0,7)};
+  assert.throws(()=>validateOriginInputs({...continuation,ROUND_B_DETAIL_STAGE_INDEX:'1'}),/ISSUE348_B_DETAIL_STAGE_PIN_REQUIRED/);
+  assert.throws(()=>validateOriginInputs({...continuation,ROUND_B_DETAIL_STAGE_INDEX:'2'}),/ISSUE348_B_DETAIL_READY_PIN_REQUIRED/);
+  assert.equal(validateOriginInputs({...continuation,ROUND_B_DETAIL_STAGE_INDEX:'2',ROUND_B_DETAIL_READY_SHA256:roundResult}).phase,'B_DETAIL_CONTINUATION');
 });
 
 test('workflow guards main and serializes with the protected production operations',()=>{

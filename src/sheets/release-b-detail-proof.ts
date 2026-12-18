@@ -4,6 +4,7 @@ import type { Env, SheetsSyncJob } from '../types';
 import { assertContinuousDailyActivated } from './continuous-daily-route';
 import { InvocationBindingBudget } from './invocation-binding-budget';
 import { captureReleaseBAdoptionProfile } from './release-b-adoption';
+import { hasProtectedBDailySpend } from './release-b-daily-proof';
 import { proveReleaseBDetailProvider, type ReleaseBDetailProviderScope } from './release-b-detail-postimage';
 import { bindReleaseBLeaseScope } from './release-b-queue';
 import { ReviewRequestBudget } from './review-request-budget';
@@ -88,6 +89,7 @@ export async function readReleaseBDetailProof(env:Env,selection:Selection,served
     env.ISSUE348_ROUND_READ_ENABLED==='true';
   if (!key||!book||!pilotUuid.test(servedVersion)||!stable()) return reconcile;
   try {
+    if ((env.APP_ENV==='production'||env.RUNTIME_MODE==='production')&&!await hasProtectedBDailySpend(db,request.roundId)) return reconcile;
     const row=await readReceipt(db,book,request,key);
     return row&&stable()?{...recorded(row.stage_index,row.item_id),proofDigest:row.proof_digest,verifiedByVersion:row.worker_version}:reconcile;
   } catch {
@@ -112,6 +114,7 @@ export async function observeReleaseBDetailProof(env:DetailProofEnv,job:SheetsSy
     const [,,,entity,trace,...tabs]=bound.args;
     const sheets={...env,DB:new InvocationBindingBudget({d1:50,queue:1}).wrapD1(bound.db)};
     const {DB:db,GOOGLE_SPREADSHEET_ID:book}=sheets;
+    if ((env.APP_ENV==='production'||env.RUNTIME_MODE==='production')&&!await hasProtectedBDailySpend(db,request.roundId)) return reconcile;
     const reader=await releaseBDetailProofReaderDigest(email);
     const pins=[book,worker,reader,entity,trace,...tabs,...key];
     const scope=await db.prepare(`SELECT p.* ${authority}`).bind(...pins).first<Scope>();

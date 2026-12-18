@@ -6,6 +6,7 @@ import { assertContinuousDailyActivated } from './continuous-daily-route';
 import { createGoogleOAuthLease, type GoogleOAuthLease } from './google-auth';
 import { InvocationBindingBudget } from './invocation-binding-budget';
 import { captureReleaseBAdoptionProfile } from './release-b-adoption';
+import { hasProtectedBDailySpend } from './release-b-daily-proof';
 import { proveReleaseBDetailProvider, type ReleaseBDetailProviderScope } from './release-b-detail-postimage';
 import { releaseBDetailProofDigest } from './release-b-detail-proof';
 import { bindReleaseBLeaseScope } from './release-b-queue';
@@ -26,6 +27,7 @@ type CursorSource = Next & { detail_preimage_digest:string; notice_sheet_id:numb
 type Scope = ReleaseBDetailProviderScope & CursorSource & {
   next_ready_status:string; ledger_request_digest:string; ledger_prepare_token:string; ledger_dispatch_token:string;
   detail_proof_grant_digest:string; detail_proof_fence:string;
+  posting_month:string; lease_until:string; grant_expires_at:string;
 };
 type Attempt = {
   attempt_token:string; ready_status:string; ready_stamp:string; request_body:string; request_digest:string; dispatch_token:string|null;
@@ -104,6 +106,7 @@ export async function readReleaseBDetailReady(env:Env,selection:Selection,served
     env.ISSUE348_ROUND_READ_ENABLED==='true';
   if (!key||!book||!pilotUuid.test(servedVersion)||!stable()) return reconcile;
   try {
+    if ((env.APP_ENV==='production'||env.RUNTIME_MODE==='production')&&!await hasProtectedBDailySpend(db,request.roundId)) return reconcile;
     const row=await readCursor(db,book,request,key);
     return row&&stable()?{outcome:'READY_HISTORY',...next(row),receiptDigest:row.observation_digest} as const:reconcile;
   } catch {
@@ -129,8 +132,19 @@ export async function transitionReleaseBDetailReady(env:ReadyEnv,job:SheetsSyncJ
     const sheets={...env,DB:new InvocationBindingBudget({d1:50,queue:1}).wrapD1(bound.db)};
     const {DB:db,GOOGLE_SPREADSHEET_ID:book}=sheets,reader=await releaseBDetailReadyReaderDigest(email);
     const pins=[book,version,reader,entity,trace,...tabs,...key,mode];
-    const scope=await db.prepare(`SELECT p.* ${authority}`).bind(...pins).first<Scope>();
+    const production=env.APP_ENV==='production'||env.RUNTIME_MODE==='production';
+    if (production&&!await hasProtectedBDailySpend(db,roundId)) return reconcile;
+    const scope=await db.prepare(`SELECT p.*,(SELECT expires_at FROM serial_pilot_release_b_detail_ready_grants
+      WHERE grant_digest=p.ready_grant_digest) AS grant_expires_at ${authority}`).bind(...pins).first<Scope>();
     if (!scope||!stable()||!await assertContinuousDailyActivated(sheets)||!stable()) return reconcile;
+    const grantUntil=Date.parse(scope.grant_expires_at),leaseUntil=Date.parse(scope.lease_until);
+    const active=()=>{
+      if(!production)return true;
+      const clock=Date.now();
+      return clock<grantUntil&&(mode==='OBSERVE'||clock<leaseUntil)&&
+        new Date(clock+7*60*60*1000).toISOString().slice(0,7)===scope.posting_month;
+    };
+    if (!active()) return reconcile;
     const exact=[...pins,scope.stage_index,scope.item_id,scope.source_revision,scope.source_digest,scope.next_ready_status,
       scope.next_stage,scope.next_stage_index,scope.next_item_id];
     const live=`${authority} ${witnessed}`;
@@ -142,8 +156,8 @@ export async function transitionReleaseBDetailReady(env:ReadyEnv,job:SheetsSyncJ
     const readSource=()=>readReleaseBDetailReadySource(sheets,job,operationToken,
       {roundId,grantDigest,planDigest,proofDigest,mode,worker:version,reader,externalFenceDigest});
     const prove=async (status:string,stamp:string,predicate:string,parameters:readonly string[],oauth:GoogleOAuthLease)=>{
-      const allow=async()=>stable()&&(await db.prepare(`SELECT 1 AS ok ${live} AND ${predicate}`)
-        .bind(...exact,...parameters).first<{ok:number}>())?.ok===1&&stable();
+      const allow=async()=>stable()&&active()&&(await db.prepare(`SELECT 1 AS ok ${live} AND ${predicate}`)
+        .bind(...exact,...parameters).first<{ok:number}>())?.ok===1&&stable()&&active();
       const verified=await proveReleaseBDetailProvider(sheets,scope,{roundId,operationToken,requestDigest:scope.ledger_request_digest,
         notice:{status,stamp},budget,oauthLease:oauth,stable,allow,readSource});
       return !!verified&&verified.preimage===scope.detail_preimage_digest&&await releaseBDetailProofDigest(book,{
@@ -168,7 +182,7 @@ export async function transitionReleaseBDetailReady(env:ReadyEnv,job:SheetsSyncJ
         observation_grant_digest:grantDigest,observer_fence:externalFenceDigest});
       const readApplied=async()=>{
         const cursor=await readCursor(db,book,request,key);
-        return cursor?.observation_digest===proof&&stable();
+        return cursor?.observation_digest===proof&&stable()&&active();
       };
       const recorded={outcome:'READY_RECORDED',...next(scope)} as const;
       if (await readApplied()) return recorded;
@@ -181,7 +195,7 @@ export async function transitionReleaseBDetailReady(env:ReadyEnv,job:SheetsSyncJ
           p.ready_grant_digest,?,${now} ${live} AND ${spentAttempt}`)
         .bind(attempt.attempt_token,attempt.dispatch_token,proof,...exact,...spent);
       oauth.tokenFor(sheets);
-      if (!stable()) return reconcile;
+      if (!stable()||!active()) return reconcile;
       try { await apply.run(); } catch { /* The exact cursor resolves a lost D1 reply. */ }
       return await readApplied()?recorded:reconcile;
     }
@@ -206,14 +220,14 @@ export async function transitionReleaseBDetailReady(env:ReadyEnv,job:SheetsSyncJ
       await batchUpdateSpreadsheetWithReply(sheets,batch,async()=>{
         if (!await prove(paused,scope.pause_stamp,originalAttempt,attempt,oauth)) throw Error('RELEASE_B_DETAIL_READY_PREIMAGE');
         oauth.tokenFor(sheets);
-        if (!stable()||(await spend.first<{dispatch_token:string}>())?.dispatch_token!==dispatch||!stable()) {
+        if (!stable()||!active()||(await spend.first<{dispatch_token:string}>())?.dispatch_token!==dispatch||!stable()) {
           throw Error('RELEASE_B_DETAIL_READY_SPEND_UNVERIFIED');
         }
         const current=await db.prepare(`SELECT 1 AS ok ${live} AND ${originalAttempt}
           AND EXISTS(SELECT 1 FROM serial_pilot_release_b_detail_ready_spends s
             WHERE s.operation_token=p.operation_token AND s.attempt_token=? AND s.dispatch_token=? AND s.request_digest=?)`)
           .bind(...exact,...attempt,attemptToken,dispatch,requestDigest).first<{ok:number}>();
-        if (current?.ok!==1||!stable()) throw Error('RELEASE_B_DETAIL_READY_SPEND_UNVERIFIED');
+        if (current?.ok!==1||!stable()||!active()) throw Error('RELEASE_B_DETAIL_READY_SPEND_UNVERIFIED');
         oauth.tokenFor(sheets);
       },budget,oauth);
     } finally {

@@ -138,13 +138,14 @@ export async function runBFinalClose(ctx,round){
     const issued=await d1(`INSERT INTO serial_pilot_release_b_final_close_grants
       (grant_digest,round_id,owner_grant_digest,stage_index,operation_token,lease_token,admission_token,final_seal_token,
        final_proof_digest,pause_digest,plan_digest,worker_version,reader_digest,external_fence_digest,mode,observer_attempt_token,approved_at,expires_at)
-      SELECT ?,p.round_id,a.owner_grant_digest,a.stage_index,p.operation_token,a.lease_token,p.admission_token,p.seal_token,
+      SELECT ?,p.round_id,g.owner_grant_digest,a.stage_index,p.operation_token,a.lease_token,p.admission_token,p.seal_token,
         p.proof_digest,p.pause_digest,a.plan_digest,?,?,?,?,NULLIF(?,''),${now},
         min(strftime('%Y-%m-%dT%H:%M:%fZ','now','+2 minutes'),?,CASE WHEN ?='DISPATCH' THEN a.lease_until ELSE ? END)
       FROM serial_pilot_release_b_final_proofs p JOIN serial_pilot_release_b_final_admissions a
         ON a.round_id=p.round_id AND a.operation_token=p.operation_token AND a.admission_token=p.admission_token
+      JOIN serial_pilot_release_b_final_admission_grants g ON g.grant_digest=a.grant_digest AND g.round_id=a.round_id
       WHERE p.round_id=? AND p.operation_token=? AND p.admission_token=? AND a.stage_index=CAST(? AS INTEGER)
-        AND a.owner_grant_digest=? AND a.lease_token=? AND a.lease_until=? AND a.plan_digest=?
+        AND g.owner_grant_digest=? AND a.lease_token=? AND a.lease_until=? AND a.plan_digest=?
         AND p.seal_token=? AND p.proof_digest=? AND p.grant_digest=? AND p.pause_digest=? AND p.verified_at=?
         AND ${protectedLineage} AND ${now}<? AND ${monthSql}=? AND (?='OBSERVE' OR a.lease_until>${now})
         AND COALESCE((SELECT grant_digest FROM serial_pilot_release_b_final_close_grants WHERE operation_token=p.operation_token

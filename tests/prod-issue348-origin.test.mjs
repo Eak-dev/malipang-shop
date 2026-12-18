@@ -579,6 +579,9 @@ test('protected B reserve requires the round, exact proof, writer and external f
   const finalProof={...b,ORIGIN_PHASE:'B_OBSERVE_FINAL_PROOF',ORIGIN_CONFIRMATION:'OWNER APPROVES #348 B_OBSERVE_FINAL_PROOF '+sha.slice(0,7)};
   assert.throws(()=>validateOriginInputs(finalProof),/ISSUE348_B_FINAL_PAUSE_PIN_REQUIRED/);
   assert.equal(validateOriginInputs({...finalProof,ROUND_B_FINAL_PAUSE_SHA256:roundResult}).phase,'B_OBSERVE_FINAL_PROOF');
+  const finalClose={...b,ORIGIN_PHASE:'B_FINAL_CLOSE_OBSERVE',ORIGIN_CONFIRMATION:'OWNER APPROVES #348 B_FINAL_CLOSE_OBSERVE '+sha.slice(0,7)};
+  assert.throws(()=>validateOriginInputs(finalClose),/ISSUE348_B_FINAL_PROOF_PIN_REQUIRED/);
+  assert.equal(validateOriginInputs({...finalClose,ROUND_B_FINAL_PROOF_SHA256:roundResult}).phase,'B_FINAL_CLOSE_OBSERVE');
 });
 
 test('workflow guards main and serializes with the protected production operations',()=>{

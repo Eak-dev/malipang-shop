@@ -3903,13 +3903,14 @@ async function setupFinalPause(t,{detail,admittedFinal,partial=false,workerd=fal
     history:()=>readReleaseBFinalPause(h.env,{...selection,grantDigest:writerGrant},h.env.CF_VERSION_METADATA.id)};
 }
 
-for(const workerd of [false,true])test('protected B FINAL operators recover the empty admission, one PAUSE and proof after lost ACKs '+(workerd?'Workerd':'SQLite'),async t=>{
+for(const workerd of [false,true])test('protected B FINAL operators recover the empty admission, PAUSE, proof and close after lost ACKs '+(workerd?'Workerd':'SQLite'),async t=>{
   const h=await setupDetailAdmission(t,{workerd,protectedSpend:true,seedDetailAdmissionGrant:true});
   assert.equal((await h.admit()).outcome,'FINAL_RECORDED');
   const final=await mockFinalAdmission(t,h,'EXPENSE_RAW',{workerd,seedGrant:false});
   const {runBFinalAdmission}=await import('../scripts/prod-issue348-b-final-admission.mjs');
   const {runBFinalPause}=await import('../scripts/prod-issue348-b-final-pause.mjs');
   const {runBFinalProof}=await import('../scripts/prod-issue348-b-final-proof.mjs');
+  const {runBFinalClose}=await import('../scripts/prod-issue348-b-final-close.mjs');
   const {handleAdmin}=require('../dist/admin/handler.js');
   const hash=value=>createHash('sha256').update(value).digest('hex');
   const auth='synthetic-private-token-'.repeat(3),scope={round_id:round,spreadsheet_id:'book'};
@@ -4000,7 +4001,30 @@ for(const workerd of [false,true])test('protected B FINAL operators recover the 
   assert.deepEqual(await pausing.state(),before);
   assert.equal(pausing.posts(),1);
   assert.equal(proving.posts(),0);
-  assert.equal(actions,4);
+  const closing=await setupFinalClose(t,{workerd,provedFinal:proving,seedGrant:false});
+  env.ROUND_B_FINAL_PROOF_SHA256=proved.bFinalProofSha256;
+  loseWorkerAck=false;
+  const toClose=await run(runBFinalClose,'B_PREPARE_FINAL_CLOSE_DISPATCH');
+  assert.equal(toClose.status,'B_FINAL_CLOSE_PREPARED');
+  approval='Approved #348 B FINAL CLOSE DISPATCH SHA-256: '+toClose.approvalSha256;
+  assert.equal((await run(runBFinalClose,'B_FINAL_CLOSE_DISPATCH')).status,'B_FINAL_CLOSE_NEEDS_OBSERVATION');
+  assert.equal((await run(runBFinalClose,'B_FINAL_CLOSE_DISPATCH')).status,'B_FINAL_CLOSE_NEEDS_OBSERVATION');
+  assert.equal(closing.posts(),1);
+  assert.deepEqual(await closing.state(),before);
+  h.env.CF_VERSION_METADATA={id:'75559999-9999-4999-8999-999999999999'};
+  const toCloseObserve=await run(runBFinalClose,'B_PREPARE_FINAL_CLOSE_OBSERVE');
+  assert.equal(toCloseObserve.status,'B_FINAL_CLOSE_PREPARED');
+  approval='Approved #348 B FINAL CLOSE OBSERVE SHA-256: '+toCloseObserve.approvalSha256;
+  loseWorkerAck=true;
+  const closed=await run(runBFinalClose,'B_FINAL_CLOSE_OBSERVE');
+  assert.equal(closed.status,'B_FINAL_CLOSE_RECORDED');
+  assert.match(closed.bFinalCloseSha256,/^[a-f0-9]{64}$/);
+  await assertFinalClosed(closing,{outcome:'FINAL_CLOSED'});
+  h.env.CF_VERSION_METADATA={id:'76669999-9999-4999-8999-999999999999'};
+  assert.deepEqual(await run(runBFinalClose,'B_FINAL_CLOSE_READ'),closed);
+  assert.deepEqual(await run(runBFinalClose,'B_FINAL_CLOSE_OBSERVE'),closed);
+  assert.equal(closing.posts(),1);
+  assert.equal(actions,6);
 });
 
 test('release B FINAL PAUSE observes one exact paired send after a lost reply and preserves the admitted lease',async t=>{
@@ -4421,7 +4445,7 @@ test('release B FINAL proof keeps the original hold when DAILY or source changes
 });
 
 
-async function setupFinalClose(t,{detail,workerd=false,provedFinal,partial=false}={}) {
+async function setupFinalClose(t,{detail,workerd=false,provedFinal,partial=false,seedGrant=true}={}) {
   const h=provedFinal??await setupFinalProof(t,{detail,workerd});
   if(!provedFinal) assert.equal((await h.run()).outcome,'FINAL_PROOF_RECORDED');
   assert.ok(await h.read('SELECT verified FROM serial_pilot_release_b_final_close_integrity'));
@@ -4455,7 +4479,7 @@ async function setupFinalClose(t,{detail,workerd=false,provedFinal,partial=false
       .bind(grant,version,reader,fence,mode,attempt,p.operation_token).run();
   };
   h.env.CF_VERSION_METADATA={id:writer};
-  await issue('DISPATCH',writerGrant,writer);
+  if(seedGrant)await issue('DISPATCH',writerGrant,writer);
   const switchReader=async()=>{
     const attempt=await h.read('SELECT attempt_token FROM serial_pilot_release_b_final_close_attempts');
     await h.db.prepare(`UPDATE serial_pilot_release_b_final_close_grants SET revoked_at=${now} WHERE grant_digest=?`).bind(writerGrant).run();

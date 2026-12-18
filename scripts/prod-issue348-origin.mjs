@@ -25,6 +25,7 @@ import {bDetailContinuationPhases,runBDetailContinuation} from './prod-issue348-
 import {bFinalAdmissionPhases,runBFinalAdmission} from './prod-issue348-b-final-admission.mjs';
 import {bFinalPausePhases,runBFinalPause} from './prod-issue348-b-final-pause.mjs';
 import {bFinalProofPhases,runBFinalProof} from './prod-issue348-b-final-proof.mjs';
+import {bFinalClosePhases,runBFinalClose} from './prod-issue348-b-final-close.mjs';
 import {readProductionJobEvidence,requireVerifiedBackup} from './prod-monthly-report.mjs';
 import {HISTORICAL_BACKUP_MAX_AGE_MS,historicalBackupFresh} from './prod-historical-daily-probe.mjs';
 
@@ -42,7 +43,7 @@ const openPhases=['ROUND_OPEN_READ','ROUND_PREPARE_OPEN','ROUND_OPEN'];
 const bPhases=[...bReservationPhases,...bAdoptionPhases,...bDailyPhases,...bDailyProofPhases,...bDailyReadyPhases,
   ...bRawAdmissionPhases,...bRawPausePhases,...bRawSendPhases,...bRawProofPhases,...bRawReadyPhases,
   ...bDetailAdmissionPhases,...bDetailPausePhases,...bDetailSendPhases,...bDetailProofPhases,...bDetailReadyPhases,...bDetailContinuationPhases,
-  ...bFinalAdmissionPhases,...bFinalPausePhases,...bFinalProofPhases];
+  ...bFinalAdmissionPhases,...bFinalPausePhases,...bFinalProofPhases,...bFinalClosePhases];
 const protectedB=bPhases.filter(phase=>!phase.endsWith('_READ'));
 const protectedPhases=[...originPhases,'ROUND_PREPARE_CLOSE','ROUND_CLOSE','ROUND_PREPARE_OPEN','ROUND_OPEN',...protectedB];
 const writes=['SETTLE','ROUND_CLOSE','ROUND_OPEN',...protectedB.filter(phase=>!phase.startsWith('B_PREPARE_'))];
@@ -115,6 +116,8 @@ export function validateOriginInputs(env){
     !digest.test(env.ROUND_B_FINAL_ADMISSION_SHA256))fail('B_FINAL_ADMISSION_PIN_REQUIRED');
   if(bFinalProofPhases.includes(phase)&&(phase!=='B_FINAL_PROOF_READ'||env.ROUND_B_FINAL_PAUSE_SHA256)&&
     !digest.test(env.ROUND_B_FINAL_PAUSE_SHA256))fail('B_FINAL_PAUSE_PIN_REQUIRED');
+  if(bFinalClosePhases.includes(phase)&&(phase!=='B_FINAL_CLOSE_READ'||env.ROUND_B_FINAL_PROOF_SHA256)&&
+    !digest.test(env.ROUND_B_FINAL_PROOF_SHA256))fail('B_FINAL_PROOF_PIN_REQUIRED');
   if(protectedB.includes(phase)&&(env.EXTERNAL_WRITERS_FENCED!=='true'||
     ![env.ORIGIN_FENCE_SHA256,env.ORIGIN_WRITER_SHA256].every(value=>digest.test(value))))fail('APPROVAL_REQUIRED');
   if(originPhases.includes(phase)&&(env.EXTERNAL_WRITERS_FENCED!=='true'||
@@ -271,7 +274,8 @@ export async function runOrigin(env,send=fetch){
         : bDetailReadyPhases.includes(phase)?runBDetailReady
         : bDetailContinuationPhases.includes(phase)?runBDetailContinuation
         : bFinalAdmissionPhases.includes(phase)?runBFinalAdmission
-        : bFinalPausePhases.includes(phase)?runBFinalPause:runBFinalProof;
+        : bFinalPausePhases.includes(phase)?runBFinalPause
+        : bFinalProofPhases.includes(phase)?runBFinalProof:runBFinalClose;
       return run({phase,sha,version,databaseId:database.database_id,env,d1,DB,admin,
         verifyProfile,getScope,requireOwnerApproval,preflightWrite,backupCreatedAt},selected);
     }
@@ -549,6 +553,7 @@ if(process.argv[1]&&pathToFileURL(process.argv[1]).href===import.meta.url){
     if(result.bFinalAdmissionSha256)console.log('B FINAL admission SHA-256: '+result.bFinalAdmissionSha256);
     if(result.bFinalPauseSha256)console.log('B FINAL PAUSE SHA-256: '+result.bFinalPauseSha256);
     if(result.bFinalProofSha256)console.log('B FINAL proof SHA-256: '+result.bFinalProofSha256);
+    if(result.bFinalCloseSha256)console.log('B FINAL close SHA-256: '+result.bFinalCloseSha256);
     if(result.bDetailStageIndex!==undefined)console.log('B DETAIL stage index: '+result.bDetailStageIndex);
     if(result.nextStage)console.log('Next stage: '+result.nextStage);
     if(result.nextStageIndex!=null)console.log('Next DETAIL stage index: '+result.nextStageIndex);

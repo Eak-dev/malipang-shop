@@ -339,9 +339,10 @@ export async function handleReleaseRoundStage(env:Env,body:Record<string,unknown
   const admitsBFinal=stage==='B_FINAL_ADMIT'&&mode==='RUN';
   const pausesBFinal=stage==='B_FINAL_PAUSE'&&(mode==='DISPATCH'||mode==='OBSERVE');
   const observesBFinal=stage==='B_FINAL_PROOF'&&mode==='OBSERVE';
+  const closesBFinal=stage==='B_FINAL_CLOSE'&&(mode==='DISPATCH'||mode==='OBSERVE');
   const protectedStage=approvedContinuation||observesBDaily||updatesBDailyReady||admitsBRaw||pausesBRaw||sendsBRaw||
     observesBRaw||settlesBRaw||admitsBDetail||pausesBDetail||sendsBDetail||observesBDetail||settlesBDetail||continuesBDetail||
-    admitsBFinal||pausesBFinal||observesBFinal;
+    admitsBFinal||pausesBFinal||observesBFinal||closesBFinal;
   if(production&&mode!=='READ'&&stage!=='B_RESERVE_PREPARE'&&stage!=='B_RESERVE'&&!protectedStage)
     return unavailable();
   if(!book||!version||!pilotUuid.test(version)||!stable())return unavailable();

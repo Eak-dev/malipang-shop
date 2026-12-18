@@ -238,6 +238,8 @@ sequenceDiagram
 
 ### ยืนยัน A ที่พักอยู่ก่อนเปิดรอบ
 
+ก่อนเริ่ม workflow ของ #348 ให้ `prod-release-migrate-deploy` ตรวจ Production Change ที่เปิดอยู่และอนุมัติ SHA เดียวกับ canonical main, รุ่น Worker เดิม, ledger D1 และหลักฐาน backup/restore การเลือก `issue348_round_profile` เปิดเฉพาะค่าที่ workflow รองรับและยืนยันค่าใน Worker รุ่นที่ deploy แล้ว การออก grant และการเริ่มรอบให้ทำต่อใน workflow ของ #348 เมื่อหลักฐานแต่ละขั้นตรงกัน
+
 เส้นทาง release นี้เริ่มจาก A เดิมที่ยังถือ claim ใน REVIEW หลัง Google รับการเขียน DAILY ผู้ดูแลใช้ grant ที่ผูกกับ A, Worker, สมุด, fingerprint และ preimage ตามขั้นตอน Production ที่ได้รับอนุมัติ หากไม่มี A ที่เข้าข่ายให้คงสถานะรอ
 
 [workflow Production ของ A](../../.github/workflows/prod-issue348-origin.yml) ใช้ PREPARE อ่านหลักฐาน SHA และรุ่น Worker จากผล deploy ตรวจ D1, สมุด, ผู้เขียน และ backup แล้วคืน digest สำหรับบันทึกอนุมัติใน Production Change ขั้น SETTLE ใช้ digest เดิมก่อนออก grant หนึ่งใบ ส่วน READBACK อ่านใบรับของ grant เดิมจาก canonical D1 โดยตรงเมื่อผลไม่ชัด

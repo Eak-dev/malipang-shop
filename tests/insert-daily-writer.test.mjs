@@ -5696,6 +5696,71 @@ test('release C leaves the original claim and epoch on drift, expiry, adoption o
  });
 });
 
+for(const engine of ['SQLite','Workerd D1']) test(`protected C park reads the original pause and reconciles one concurrent edge (${engine})`, async t=>{
+ const p=await releaseCParkFixture(t);
+ const api=require('../dist/admin/serial-round-c-reservation.js');
+ const {runCFromPark}=await import('../scripts/prod-issue348-c-from-park.mjs');
+ const {h,sql,b,request}=p;
+ const db=engine==='Workerd D1'?await seededReleaseBWorkerd(t,sql):h.env.DB;
+ h.env.DB=db;
+ Object.assign(h.env,{APP_ENV:'production',RUNTIME_MODE:'production',ISSUE348_ROUND_C_FROM_PARK_ENABLED:'true',
+  STABLE_RECOVERY_GATE_ENABLED:'false',MONTHLY_REPORT_OPERATOR_ENABLED:'true'});
+ const hash=value=>createHash('sha256').update(value).digest('hex');
+ const originalWrites=h.writes(),originalNoticeReads=p.noticeReads();
+ const scope={round_id:request.roundId,spreadsheet_id:'book'};
+ let expected;
+ const ctx={sha:'a'.repeat(40),version:p.worker,databaseId:'fixture-db',backupCreatedAt:Date.now(),
+  env:{ORIGIN_FINGERPRINT:b.incident_fingerprint,ORIGIN_FENCE_SHA256:request.externalFenceDigest,
+    ORIGIN_WRITER_SHA256:hash(h.env.GOOGLE_SERVICE_ACCOUNT_EMAIL),ROUND_B_PROOF_SHA256:b.provider_proof_digest},
+  d1:async(statement,args=[])=>{
+   const result=await db.prepare(statement).bind(...args.map(String)).all();
+   assert.equal(result.success,true);
+   return result.results;
+  },verifyProfile:async()=>{},getScope:async()=>({workbookSha256:hash('book'),writerSha256:hash(h.env.GOOGLE_SERVICE_ACCOUNT_EMAIL)}),
+  requireOwnerApproval:async line=>assert.equal(line,'Approved #348 C from parked B SHA-256: '+expected),
+  preflightWrite:async()=>{},
+  admin:async body=>{
+   if(body.stage==='C_FROM_PARK_PREPARE'){
+    const result=await api.prepareReleaseCPark(h.env,body.selection);
+    return {ok:true,body:{...result,servedVersion:p.worker}};
+   }
+   const received=await Promise.all([api.recordReleaseCPark(h.env,body.selection),api.recordReleaseCPark(h.env,body.selection)]);
+   assert.equal(received.filter(r=>r.outcome==='PARKED_UNADOPTED').length>=1,true,JSON.stringify(received));
+   throw Error('synthetic Worker response lost');
+  }};
+ const pre=await runCFromPark({...ctx,phase:'C_PREPARE_FROM_PARK'},scope);
+ assert.equal(pre.status,'C_FROM_PARK_PREPARED');
+ expected=pre.approvalSha256;
+ await assert.rejects(runCFromPark({...ctx,phase:'C_FROM_PARK',env:{...ctx.env,ROUND_C_PARK_PROOF_SHA256:'0'.repeat(64)}},scope),/PARK_PROOF_DRIFT/);
+ assert.equal((await db.prepare('SELECT count(*) n FROM serial_pilot_release_c_park_grants').first()).n,0);
+ const result=await runCFromPark({...ctx,phase:'C_FROM_PARK',env:{...ctx.env,ROUND_C_PARK_PROOF_SHA256:pre.cParkProofSha256}},scope);
+ assert.equal(result.status,'C_FROM_PARK_RESERVED');
+ assert.equal(p.noticeReads()>originalNoticeReads,true);
+ assert.equal(h.writes(),originalWrites);
+ assert.equal((await db.prepare('SELECT count(*) n FROM serial_pilot_release_c_park_reservations').first()).n,1);
+ assert.equal((await db.prepare('SELECT status FROM sync_jobs WHERE job_id=?').bind(request.bJobId).first()).status,'REVIEW');
+ assert.equal((await db.prepare('SELECT status FROM sync_jobs WHERE job_id=?').bind(request.cJobId).first()).status,'PENDING');
+ assert.deepEqual(await runCFromPark({...ctx,phase:'C_FROM_PARK_READ',version:'74444444-4444-4444-8444-444444444444'},scope),result);
+});
+
+test('protected C park declines to read Sheets while the original B adoption approval is live',async t=>{
+ const {prepareReleaseCPark}=require('../dist/admin/serial-round-c-reservation.js');
+ const p=await releaseCParkFixture(t);
+ const {h,sql,b,request}=p;
+ Object.assign(h.env,{APP_ENV:'production',RUNTIME_MODE:'production',ISSUE348_ROUND_C_FROM_PARK_ENABLED:'true',
+  STABLE_RECOVERY_GATE_ENABLED:'false',MONTHLY_REPORT_OPERATOR_ENABLED:'true'});
+ sql.prepare(`INSERT INTO issue348_b_adoption_approvals
+   (grant_digest,round_id,reservation_grant_digest,spreadsheet_id,job_id,worker_version,expires_at)
+   VALUES(?,?,?,?,?,?,strftime('%Y-%m-%dT%H:%M:%fZ','now','+2 minutes'))`)
+   .run('e'.repeat(64),request.roundId,b.owner_grant_digest,b.spreadsheet_id,b.job_id,b.worker_version);
+ const before=releaseCParkSnapshot(sql),reads=p.noticeReads(),oauth=p.oauth.mock.callCount();
+ assert.deepEqual(await prepareReleaseCPark(h.env,{roundId:request.roundId,fingerprint:request.fingerprint,bJobId:request.bJobId,
+  cJobId:request.cJobId,bProofDigest:b.provider_proof_digest,externalFenceDigest:request.externalFenceDigest}),{outcome:'RECONCILE'});
+ assert.equal(p.noticeReads(),reads);
+ assert.equal(p.oauth.mock.callCount(),oauth);
+ assert.deepEqual(releaseCParkSnapshot(sql),before);
+});
+
 test('release C has an exact Workerd receipt after a lost response and fences stale queue and B permit writes', async t => {
  const {recordReleaseCPark,readReleaseCPark}=require('../dist/admin/serial-round-c-reservation.js');
  const worker=require('../dist/index.js').default;

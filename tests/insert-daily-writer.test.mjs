@@ -6405,7 +6405,8 @@ test('scoped origin binds the live workbook and writer to the authenticated Work
   bFinalCloseObserveReaderSha256:await require('../dist/sheets/release-b-final-close.js').releaseBFinalCloseReaderDigest(email,'OBSERVE'),
   cAfterBReaderSha256:await require('../dist/admin/serial-round-c-after-b.js').releaseCAfterBReaderDigest(email),
   cInitialPauseDispatchReaderSha256:await require('../dist/sheets/release-c-pause.js').releaseCPauseReaderDigest(email,'DISPATCH'),
-  cInitialPauseObserveReaderSha256:await require('../dist/sheets/release-c-pause.js').releaseCPauseReaderDigest(email,'OBSERVE')});
+  cInitialPauseObserveReaderSha256:await require('../dist/sheets/release-c-pause.js').releaseCPauseReaderDigest(email,'OBSERVE'),
+  cDailyWriterSha256:await require('../dist/sheets/release-b-queue.js').releaseBWriterDigest(email)});
  assert.equal((await f.call({action},{authorization:'Bearer wrong'})).status,401);
  assert.equal((await f.call({action},{'x-malipang-expected-worker-version':'11111111-2222-4333-8444-555555555555'})).status,409);
  assert.equal((await f.call({action,unexpected:true})).outcome,'INVALID');

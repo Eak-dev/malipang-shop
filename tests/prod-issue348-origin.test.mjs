@@ -582,6 +582,17 @@ test('protected B reserve requires the round, exact proof, writer and external f
   const finalClose={...b,ORIGIN_PHASE:'B_FINAL_CLOSE_OBSERVE',ORIGIN_CONFIRMATION:'OWNER APPROVES #348 B_FINAL_CLOSE_OBSERVE '+sha.slice(0,7)};
   assert.throws(()=>validateOriginInputs(finalClose),/ISSUE348_B_FINAL_PROOF_PIN_REQUIRED/);
   assert.equal(validateOriginInputs({...finalClose,ROUND_B_FINAL_PROOF_SHA256:roundResult}).phase,'B_FINAL_CLOSE_OBSERVE');
+  const completedB={...b,ORIGIN_PHASE:'C_FROM_COMPLETED_B',ORIGIN_CONFIRMATION:'OWNER APPROVES #348 C_FROM_COMPLETED_B '+sha.slice(0,7)};
+  assert.throws(()=>validateOriginInputs(completedB),/ISSUE348_C_COMPLETED_B_PIN_REQUIRED/);
+  assert.equal(validateOriginInputs({...completedB,ROUND_C_COMPLETED_B_SHA256:roundResult}).phase,'C_FROM_COMPLETED_B');
+  const cPause={...b,ORIGIN_PHASE:'C_INITIAL_PAUSE_OBSERVE',ORIGIN_CONFIRMATION:'OWNER APPROVES #348 C_INITIAL_PAUSE_OBSERVE '+sha.slice(0,7)};
+  assert.throws(()=>validateOriginInputs(cPause),/ISSUE348_C_RESERVATION_PIN_REQUIRED/);
+  assert.equal(validateOriginInputs({...cPause,ROUND_C_RESERVATION_SHA256:roundResult}).phase,'C_INITIAL_PAUSE_OBSERVE');
+  const parkedB={...b,ORIGIN_PHASE:'C_FROM_PARK',ORIGIN_CONFIRMATION:'OWNER APPROVES #348 C_FROM_PARK '+sha.slice(0,7)};
+  assert.throws(()=>validateOriginInputs({...parkedB,ROUND_B_PROOF_SHA256:''}),/ISSUE348_C_FROM_PARK_B_PROOF_PIN_REQUIRED/);
+  assert.throws(()=>validateOriginInputs({...parkedB,ROUND_B_PROOF_SHA256:roundResult}),/ISSUE348_C_FROM_PARK_PROOF_PIN_REQUIRED/);
+  assert.equal(validateOriginInputs({...parkedB,ROUND_B_PROOF_SHA256:roundResult,
+    ROUND_C_PARK_PROOF_SHA256:roundResult}).phase,'C_FROM_PARK');
 });
 
 test('workflow guards main and serializes with the protected production operations',()=>{

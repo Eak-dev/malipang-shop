@@ -15,8 +15,8 @@ import { observeReleaseCDailyProof, readReleaseCDailyProof } from '../sheets/rel
 import { readReleaseCDailyReady, transitionReleaseCDailyReady } from '../sheets/release-c-daily-ready';
 import { readReleaseCPause, transitionReleaseCPause } from '../sheets/release-c-pause';
 import { prepareReleaseBReservation, reserveReleaseRoundB } from './serial-round-b-reservation';
-import { readReleaseCAfterB, reserveReleaseCAfterB } from './serial-round-c-after-b';
-import { readOriginalReleaseCPark, recordReleaseCPark } from './serial-round-c-reservation';
+import { prepareReleaseCAfterB, readReleaseCAfterB, reserveReleaseCAfterB } from './serial-round-c-after-b';
+import { prepareReleaseCPark, readOriginalReleaseCPark, recordReleaseCPark } from './serial-round-c-reservation';
 import { admitReleaseBRaw, readReleaseBRawAdmission } from '../sheets/release-b-raw-admission';
 import { transitionReleaseBRawPause } from '../sheets/release-b-raw-pause';
 import { dispatchReleaseBRawLedger, readReleaseBRawLedger } from '../sheets/release-b-raw-ledger';
@@ -261,12 +261,18 @@ const stages:Record<string,Stage>={
       grantDigest:'sha',externalFenceDigest:'sha'},
     {RUN:continueReleaseCRecurringDetail,
       READ:(env,_job,selection,version)=>readReleaseCRecurringDetailContinuation(env,selection,version)}),
+  C_FROM_PARK_PREPARE:stage<Parameters<typeof prepareReleaseCPark>[1]>(1,
+    {roundId:'uuid',fingerprint:'sha',bJobId:'job',cJobId:'job',bProofDigest:'sha',externalFenceDigest:'sha'},
+    {OBSERVE:(env,_job,selection)=>prepareReleaseCPark(env,selection)}),
   C_FROM_PARK:stage<Parameters<typeof recordReleaseCPark>[1]>(1,
     {roundId:'uuid',fingerprint:'sha',bJobId:'job',cJobId:'job',grantDigest:'sha',proofDigest:'sha',
       externalFenceDigest:'sha',pauseStyleDigest:'sha'},
     {RUN:(env,_job,selection)=>recordReleaseCPark(env,selection),READ:(env,_job,selection)=>readOriginalReleaseCPark(env,selection)}),
   C_PARK_ADOPT:stage<Parameters<typeof adoptReleaseC>[2]>(1,
     {roundId:'uuid',fingerprint:'sha',jobId:'job',grantDigest:'sha',externalFenceDigest:'sha'},{RUN:adoptReleaseC}),
+  C_FROM_COMPLETED_B_PREPARE:stage<Parameters<typeof prepareReleaseCAfterB>[2]>(0,
+    {roundId:'uuid',fingerprint:'sha',bJobId:'job',bCloseToken:'uuid',bCloseDigest:'sha',cJobId:'job',externalFenceDigest:'sha'},
+    {OBSERVE:prepareReleaseCAfterB}),
   C_FROM_COMPLETED_B:stage<Parameters<typeof reserveReleaseCAfterB>[2]>(0,afterB,
     {RUN:reserveReleaseCAfterB,READ:(env,_job,selection,version)=>readReleaseCAfterB(env,selection,version)}),
   C_INITIAL_PAUSE:stage<Parameters<typeof transitionReleaseCPause>[2]>(1,cPause,
@@ -340,9 +346,13 @@ export async function handleReleaseRoundStage(env:Env,body:Record<string,unknown
   const pausesBFinal=stage==='B_FINAL_PAUSE'&&(mode==='DISPATCH'||mode==='OBSERVE');
   const observesBFinal=stage==='B_FINAL_PROOF'&&mode==='OBSERVE';
   const closesBFinal=stage==='B_FINAL_CLOSE'&&(mode==='DISPATCH'||mode==='OBSERVE');
+  const reservesCAfterB=(stage==='C_FROM_COMPLETED_B'&&mode==='RUN')||
+    (stage==='C_FROM_COMPLETED_B_PREPARE'&&mode==='OBSERVE');
+  const pausesCAfterB=stage==='C_INITIAL_PAUSE'&&(mode==='DISPATCH'||mode==='OBSERVE');
+  const reservesCFromPark=(stage==='C_FROM_PARK'&&mode==='RUN')||(stage==='C_FROM_PARK_PREPARE'&&mode==='OBSERVE');
   const protectedStage=approvedContinuation||observesBDaily||updatesBDailyReady||admitsBRaw||pausesBRaw||sendsBRaw||
     observesBRaw||settlesBRaw||admitsBDetail||pausesBDetail||sendsBDetail||observesBDetail||settlesBDetail||continuesBDetail||
-    admitsBFinal||pausesBFinal||observesBFinal||closesBFinal;
+    admitsBFinal||pausesBFinal||observesBFinal||closesBFinal||reservesCAfterB||pausesCAfterB||reservesCFromPark;
   if(production&&mode!=='READ'&&stage!=='B_RESERVE_PREPARE'&&stage!=='B_RESERVE'&&!protectedStage)
     return unavailable();
   if(!book||!version||!pilotUuid.test(version)||!stable())return unavailable();

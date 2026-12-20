@@ -5698,13 +5698,14 @@ test('release C leaves the original claim and epoch on drift, expiry, adoption o
 
 for(const engine of ['SQLite','Workerd D1']) test(`protected C park reads the original pause and reconciles one concurrent edge (${engine})`, async t=>{
  const p=await releaseCParkFixture(t);
- const api=require('../dist/admin/serial-round-c-reservation.js');
+ const {handleAdmin}=require('../dist/admin/handler.js');
+ const adminToken='synthetic-private-token-'.repeat(3);
  const {runCFromPark}=await import('../scripts/prod-issue348-c-from-park.mjs');
  const {h,sql,b,request}=p;
  const db=engine==='Workerd D1'?await seededReleaseBWorkerd(t,sql):h.env.DB;
  h.env.DB=db;
  Object.assign(h.env,{APP_ENV:'production',RUNTIME_MODE:'production',ISSUE348_ROUND_C_FROM_PARK_ENABLED:'true',
-  STABLE_RECOVERY_GATE_ENABLED:'false',MONTHLY_REPORT_OPERATOR_ENABLED:'true'});
+  ADMIN_TOKEN:adminToken,ISSUE348_ROUND_TYPED_STAGES_ENABLED:'true',STABLE_RECOVERY_GATE_ENABLED:'false',MONTHLY_REPORT_OPERATOR_ENABLED:'true'});
  const hash=value=>createHash('sha256').update(value).digest('hex');
  const originalWrites=h.writes(),originalNoticeReads=p.noticeReads();
  const scope={round_id:request.roundId,spreadsheet_id:'book'};
@@ -5720,12 +5721,16 @@ for(const engine of ['SQLite','Workerd D1']) test(`protected C park reads the or
   requireOwnerApproval:async line=>assert.equal(line,'Approved #348 C from parked B SHA-256: '+expected),
   preflightWrite:async()=>{},
   admin:async body=>{
-   if(body.stage==='C_FROM_PARK_PREPARE'){
-    const result=await api.prepareReleaseCPark(h.env,body.selection);
-    return {ok:true,body:{...result,servedVersion:p.worker}};
-   }
-   const received=await Promise.all([api.recordReleaseCPark(h.env,body.selection),api.recordReleaseCPark(h.env,body.selection)]);
-   assert.equal(received.filter(r=>r.outcome==='PARKED_UNADOPTED').length>=1,true,JSON.stringify(received));
+   const invoke=async()=>{
+    const response=await handleAdmin(new Request('https://example.invalid/admin/stable-sync/serial-round-recovery',{
+     method:'POST',headers:{authorization:'Bearer '+adminToken,'x-malipang-expected-worker-version':p.worker},
+     body:JSON.stringify(body),
+    }),h.env,{});
+    return {ok:response.ok,body:await response.json()};
+   };
+   if(body.stage==='C_FROM_PARK_PREPARE')return invoke();
+   const received=await Promise.all([invoke(),invoke()]);
+   assert.ok(received.some(result=>result.ok&&result.body.outcome==='PARKED_UNADOPTED'),JSON.stringify(received));
    throw Error('synthetic Worker response lost');
   }};
  const pre=await runCFromPark({...ctx,phase:'C_PREPARE_FROM_PARK'},scope);
@@ -6373,6 +6378,7 @@ test('scoped origin refuses a direct receipt after the reviewed failure resolves
 
 test('scoped origin binds the live workbook and writer to the authenticated Worker without reads from Sheets',async t=>{
  const f=await scopedOriginFixture(t);
+ const email=f.h.env.GOOGLE_SERVICE_ACCOUNT_EMAIL;
  const action='READ_SCOPED_ORIGIN_SCOPE';
  const result=await f.call({action});
  assert.deepEqual(result,{status:200,ok:true,outcome:'SCOPE_VERIFIED',servedVersion:f.version,
@@ -6390,7 +6396,16 @@ test('scoped origin binds the live workbook and writer to the authenticated Work
   bDetailLedgerWriterSha256:await require('../dist/sheets/release-b-detail-ledger.js').releaseBDetailLedgerWriterDigest(f.h.env.GOOGLE_SERVICE_ACCOUNT_EMAIL),
   bDetailProofReaderSha256:await require('../dist/sheets/release-b-detail-proof.js').releaseBDetailProofReaderDigest(f.h.env.GOOGLE_SERVICE_ACCOUNT_EMAIL),
   bDetailReadyReaderSha256:await require('../dist/sheets/release-b-detail-ready.js').releaseBDetailReadyReaderDigest(f.h.env.GOOGLE_SERVICE_ACCOUNT_EMAIL),
-  bDetailContinuationReaderSha256:await require('../dist/sheets/release-b-detail-continuation.js').releaseBDetailContinuationReaderDigest(f.h.env.GOOGLE_SERVICE_ACCOUNT_EMAIL)});
+  bDetailContinuationReaderSha256:await require('../dist/sheets/release-b-detail-continuation.js').releaseBDetailContinuationReaderDigest(f.h.env.GOOGLE_SERVICE_ACCOUNT_EMAIL),
+  bFinalAdmissionReaderSha256:await require('../dist/sheets/release-b-final-admission.js').releaseBFinalAdmissionReaderDigest(email),
+  bFinalPauseDispatchReaderSha256:await require('../dist/sheets/release-b-final-pause.js').releaseBFinalPauseReaderDigest(email,'DISPATCH'),
+  bFinalPauseObserveReaderSha256:await require('../dist/sheets/release-b-final-pause.js').releaseBFinalPauseReaderDigest(email,'OBSERVE'),
+  bFinalProofReaderSha256:await require('../dist/sheets/release-b-final-proof.js').releaseBFinalProofReaderDigest(email),
+  bFinalCloseDispatchReaderSha256:await require('../dist/sheets/release-b-final-close.js').releaseBFinalCloseReaderDigest(email,'DISPATCH'),
+  bFinalCloseObserveReaderSha256:await require('../dist/sheets/release-b-final-close.js').releaseBFinalCloseReaderDigest(email,'OBSERVE'),
+  cAfterBReaderSha256:await require('../dist/admin/serial-round-c-after-b.js').releaseCAfterBReaderDigest(email),
+  cInitialPauseDispatchReaderSha256:await require('../dist/sheets/release-c-pause.js').releaseCPauseReaderDigest(email,'DISPATCH'),
+  cInitialPauseObserveReaderSha256:await require('../dist/sheets/release-c-pause.js').releaseCPauseReaderDigest(email,'OBSERVE')});
  assert.equal((await f.call({action},{authorization:'Bearer wrong'})).status,401);
  assert.equal((await f.call({action},{'x-malipang-expected-worker-version':'11111111-2222-4333-8444-555555555555'})).status,409);
  assert.equal((await f.call({action,unexpected:true})).outcome,'INVALID');

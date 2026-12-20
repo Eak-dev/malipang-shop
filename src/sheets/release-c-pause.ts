@@ -7,6 +7,7 @@ import { assertContinuousDailyActivated } from './continuous-daily-route';
 import { createGoogleOAuthLease } from './google-auth';
 import { InvocationBindingBudget } from './invocation-binding-budget';
 import { captureReleaseBAdoptionProfile } from './release-b-adoption';
+import { hasProtectedBDailySpend } from './release-b-daily-proof';
 import { proveScopedFinalProvider } from './release-final-postimage';
 import { bindReleaseBLeaseScope } from './release-b-queue';
 import { ReviewRequestBudget } from './review-request-budget';
@@ -123,7 +124,11 @@ export async function readReleaseCPause(env:Env,selection:ReleaseCPauseSelection
     env.ISSUE348_ROUND_READ_ENABLED==='true';
   if(!key||!book||!pilotUuid.test(servedVersion)||!stable()) return reconcile;
   try {
+    const protectedStage=env.APP_ENV==='production'||env.RUNTIME_MODE==='production';
+    if(protectedStage&&!await hasProtectedBDailySpend(db,request.roundId)) return reconcile;
     const p=await loadHistory(db,book,key);
+    if(protectedStage&&p&&(p.successor_fence!==p.close_observer_fence||p.c_pause_dispatch_fence!==p.successor_fence||
+      p.c_pause_observer_fence!==p.successor_fence||request.externalFenceDigest!==p.successor_fence)) return reconcile;
     return p&&await verifyReleaseCPauseEvidence(book,request,p)&&stable()?receipt(p):reconcile;
   } catch {
     return reconcile;
@@ -146,8 +151,11 @@ export async function transitionReleaseCPause(env:PauseEnv,cJob:SheetsSyncJob,se
     const sheets={...env,DB:new InvocationBindingBudget({d1:50,queue:1}).wrapD1(bound.db)};
     const {DB:db,GOOGLE_SPREADSHEET_ID:book}=sheets,reader=await releaseCPauseReaderDigest(email,mode);
     const pins=[book,version,reader,entity,trace,...tabs,...key,mode];
+    const protectedStage=env.APP_ENV==='production'||env.RUNTIME_MODE==='production';
+    if(protectedStage&&(!await hasProtectedBDailySpend(db,request.roundId)||!stable())) return reconcile;
     const p=await db.prepare(`SELECT p.* ${authority}`).bind(...pins).first<Scope>();
-    if(!p||!stable()||!await assertContinuousDailyActivated(sheets)||!stable()) return reconcile;
+    if(!p||!stable()||(protectedStage&&(p.successor_fence!==request.externalFenceDigest||
+      p.close_observer_fence!==request.externalFenceDigest))||!await assertContinuousDailyActivated(sheets)||!stable()) return reconcile;
 
     const live=`${authority} ${witness}`;
     const args=[...pins,p.c_source_revision,p.source_digest,p.provider_digest,p.recorded_ready_status,p.recorded_ready_stamp,

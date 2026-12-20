@@ -11,6 +11,8 @@ import { releaseBDetailLedgerWriterDigest } from '../sheets/release-b-detail-led
 import { releaseBDetailProofReaderDigest } from '../sheets/release-b-detail-proof';
 import { releaseBDetailReadyReaderDigest } from '../sheets/release-b-detail-ready';
 import { releaseBFinalAdmissionReaderDigest } from '../sheets/release-b-final-admission';
+import { releaseCAfterBReaderDigest } from './serial-round-c-after-b';
+import { releaseCPauseReaderDigest } from '../sheets/release-c-pause';
 import { releaseBFinalCloseReaderDigest } from '../sheets/release-b-final-close';
 import { releaseBFinalProofReaderDigest } from '../sheets/release-b-final-proof';
 import { releaseBFinalPauseReaderDigest } from '../sheets/release-b-final-pause';
@@ -105,7 +107,8 @@ export async function handleReleaseRoundOrigin(env: Env, body: Record<string, un
       bDetailAdmissionReaderSha256,bDetailPauseReaderSha256,bDetailLedgerWriterSha256,bDetailProofReaderSha256,
       bDetailReadyReaderSha256,bDetailContinuationReaderSha256,bFinalAdmissionReaderSha256,
       bFinalPauseDispatchReaderSha256,bFinalPauseObserveReaderSha256,bFinalProofReaderSha256,
-      bFinalCloseDispatchReaderSha256,bFinalCloseObserveReaderSha256] = await Promise.all([
+      bFinalCloseDispatchReaderSha256,bFinalCloseObserveReaderSha256,cAfterBReaderSha256,
+      cInitialPauseDispatchReaderSha256,cInitialPauseObserveReaderSha256] = await Promise.all([
       dailyFailedPayloadDigest(env.GOOGLE_SPREADSHEET_ID),
       dailyFailedPayloadDigest(env.GOOGLE_SERVICE_ACCOUNT_EMAIL),
       releaseBDailyReaderDigest(env.GOOGLE_SERVICE_ACCOUNT_EMAIL),
@@ -127,13 +130,17 @@ export async function handleReleaseRoundOrigin(env: Env, body: Record<string, un
       releaseBFinalProofReaderDigest(env.GOOGLE_SERVICE_ACCOUNT_EMAIL),
       releaseBFinalCloseReaderDigest(env.GOOGLE_SERVICE_ACCOUNT_EMAIL,'DISPATCH'),
       releaseBFinalCloseReaderDigest(env.GOOGLE_SERVICE_ACCOUNT_EMAIL,'OBSERVE'),
+      releaseCAfterBReaderDigest(env.GOOGLE_SERVICE_ACCOUNT_EMAIL),
+      releaseCPauseReaderDigest(env.GOOGLE_SERVICE_ACCOUNT_EMAIL,'DISPATCH'),
+      releaseCPauseReaderDigest(env.GOOGLE_SERVICE_ACCOUNT_EMAIL,'OBSERVE'),
     ]);
     return reply(200, 'SCOPE_VERIFIED', {workbookSha256, writerSha256, bDailyReaderSha256, bDailyReadyReaderSha256,
       bRawReaderSha256,bRawPauseReaderSha256,bRawLedgerWriterSha256,bRawProofReaderSha256,bRawReadyReaderSha256,
       bDetailAdmissionReaderSha256,bDetailPauseReaderSha256,bDetailLedgerWriterSha256,bDetailProofReaderSha256,
       bDetailReadyReaderSha256,bDetailContinuationReaderSha256,bFinalAdmissionReaderSha256,
       bFinalPauseDispatchReaderSha256,bFinalPauseObserveReaderSha256,bFinalProofReaderSha256,
-      bFinalCloseDispatchReaderSha256,bFinalCloseObserveReaderSha256});
+      bFinalCloseDispatchReaderSha256,bFinalCloseObserveReaderSha256,cAfterBReaderSha256,
+      cInitialPauseDispatchReaderSha256,cInitialPauseObserveReaderSha256});
   }
   const operation = parse(body);
   if (!operation) return reply(400, 'INVALID');

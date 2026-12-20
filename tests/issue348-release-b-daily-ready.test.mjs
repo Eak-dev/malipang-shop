@@ -3903,7 +3903,7 @@ async function setupFinalPause(t,{detail,admittedFinal,partial=false,workerd=fal
     history:()=>readReleaseBFinalPause(h.env,{...selection,grantDigest:writerGrant},h.env.CF_VERSION_METADATA.id)};
 }
 
-for(const workerd of [false,true])test('protected B FINAL operators recover the empty admission, PAUSE, proof and close after lost ACKs '+(workerd?'Workerd':'SQLite'),async t=>{
+for(const workerd of [false,true])test('protected B FINAL and C startup recover original receipts after lost ACKs '+(workerd?'Workerd':'SQLite'),async t=>{
   const h=await setupDetailAdmission(t,{workerd,protectedSpend:true,seedDetailAdmissionGrant:true});
   assert.equal((await h.admit()).outcome,'FINAL_RECORDED');
   const final=await mockFinalAdmission(t,h,'EXPENSE_RAW',{workerd,seedGrant:false});
@@ -3911,6 +3911,8 @@ for(const workerd of [false,true])test('protected B FINAL operators recover the 
   const {runBFinalPause}=await import('../scripts/prod-issue348-b-final-pause.mjs');
   const {runBFinalProof}=await import('../scripts/prod-issue348-b-final-proof.mjs');
   const {runBFinalClose}=await import('../scripts/prod-issue348-b-final-close.mjs');
+  const {runCAfterB}=await import('../scripts/prod-issue348-c-after-b.mjs');
+  const {runCInitialPause}=await import('../scripts/prod-issue348-c-initial-pause.mjs');
   const {handleAdmin}=require('../dist/admin/handler.js');
   const hash=value=>createHash('sha256').update(value).digest('hex');
   const auth='synthetic-private-token-'.repeat(3),scope={round_id:round,spreadsheet_id:'book'};
@@ -3949,7 +3951,7 @@ for(const workerd of [false,true])test('protected B FINAL operators recover the 
         actions++;
         const reply=await request(body,version);
         assert.ok(reply.ok,JSON.stringify(reply.body));
-        if(loseWorkerAck)throw Error('synthetic committed Worker reply lost');
+        if(loseWorkerAck&&body.stage!=='C_FROM_COMPLETED_B_PREPARE')throw Error('synthetic committed Worker reply lost');
         return reply;
       },
     },scope);
@@ -4025,6 +4027,42 @@ for(const workerd of [false,true])test('protected B FINAL operators recover the 
   assert.deepEqual(await run(runBFinalClose,'B_FINAL_CLOSE_OBSERVE'),closed);
   assert.equal(closing.posts(),1);
   assert.equal(actions,6);
+
+  const reserving=await setupCAfterB(t,{workerd,closedB:closing,seedGrant:false});
+  env.ROUND_C_COMPLETED_B_SHA256=closed.bFinalCloseSha256;
+  loseWorkerAck=false;
+  const toReserve=await run(runCAfterB,'C_PREPARE_FROM_COMPLETED_B');
+  assert.equal(toReserve.status,'C_AFTER_B_PREPARED');
+  approval='Approved #348 C reservation after completed B SHA-256: '+toReserve.approvalSha256;
+  loseWorkerAck=true;
+  await assert.rejects(run(runCAfterB,'C_FROM_COMPLETED_B'),/ISSUE348_C_AFTER_B_READBACK_REQUIRED/);
+  const reserved=await run(runCAfterB,'C_FROM_COMPLETED_B_READ');
+  assert.equal(reserved.status,'C_RESERVED');
+  assert.match(reserved.cReservationSha256,/^[a-f0-9]{64}$/);
+  assert.deepEqual(await run(runCAfterB,'C_FROM_COMPLETED_B'),reserved);
+  assert.equal(reserving.posts(),1);
+  assert.equal((await reserving.state())[0].status,'PENDING');
+
+  const pausingC=await setupCPause(t,{workerd,reservedC:reserving,seedGrant:false});
+  env.ROUND_C_RESERVATION_SHA256=reserved.cReservationSha256;
+  loseWorkerAck=false;
+  const toPauseC=await run(runCInitialPause,'C_PREPARE_INITIAL_PAUSE_DISPATCH');
+  assert.equal(toPauseC.status,'C_INITIAL_PAUSE_PREPARED');
+  approval='Approved #348 C INITIAL PAUSE DISPATCH SHA-256: '+toPauseC.approvalSha256;
+  assert.equal((await run(runCInitialPause,'C_INITIAL_PAUSE_DISPATCH')).status,'C_INITIAL_PAUSE_SPEND_HELD');
+  assert.equal((await run(runCInitialPause,'C_INITIAL_PAUSE_DISPATCH')).status,'C_INITIAL_PAUSE_SPEND_HELD');
+  assert.equal(pausingC.posts(),2);
+  h.env.CF_VERSION_METADATA={id:pausingC.observer};
+  const toPauseCObserve=await run(runCInitialPause,'C_PREPARE_INITIAL_PAUSE_OBSERVE');
+  assert.equal(toPauseCObserve.status,'C_INITIAL_PAUSE_PREPARED');
+  approval='Approved #348 C INITIAL PAUSE OBSERVE SHA-256: '+toPauseCObserve.approvalSha256;
+  loseWorkerAck=true;
+  const observedC=await run(runCInitialPause,'C_INITIAL_PAUSE_OBSERVE');
+  assert.equal(observedC.status,'C_INITIAL_PAUSE_RECORDED');
+  assert.match(observedC.cInitialPauseSha256,/^[a-f0-9]{64}$/);
+  assert.deepEqual(await run(runCInitialPause,'C_INITIAL_PAUSE_READ'),observedC);
+  assert.deepEqual(await pausingC.state(),pausingC.before);
+  assert.equal(pausingC.posts(),2);
 });
 
 test('release B FINAL PAUSE observes one exact paired send after a lost reply and preserves the admitted lease',async t=>{
@@ -4632,7 +4670,7 @@ test('release B FINAL close rolls back job, operation and epoch if claim deletio
   assert.equal(h.posts(),1);
 });
 
-async function setupCAfterB(t,{workerd=false,detail,closedB}={}) {
+async function setupCAfterB(t,{workerd=false,detail,closedB,seedGrant=true}={}) {
   const h=closedB??await setupFinalClose(t,{detail,workerd});
   if(!closedB){
     assert.deepEqual(await h.run('DISPATCH'),{outcome:'RECONCILE'});
@@ -4653,7 +4691,7 @@ async function setupCAfterB(t,{workerd=false,detail,closedB}={}) {
   const reader=await releaseCAfterBReaderDigest(email);
   h.env.CF_VERSION_METADATA={id:version};
   h.env.ISSUE348_ROUND_C_AFTER_B_ENABLED='true';
-  await h.db.prepare(`INSERT INTO serial_pilot_release_c_after_b_grants
+  if(seedGrant)await h.db.prepare(`INSERT INTO serial_pilot_release_c_after_b_grants
     (grant_digest,round_id,b_close_token,b_close_digest,c_job_id,c_expense_id,c_trace_id,c_updated_at,c_source_revision,c_source_digest,
      worker_version,reader_digest,external_fence_digest,approved_at,expires_at)
     SELECT ?,p.round_id,p.close_token,p.close_digest,p.c_job_id,p.c_expense_id,p.c_trace_id,p.c_updated_at,p.source_revision,?,?,?,?,
@@ -4767,9 +4805,9 @@ test('release C cannot reserve a successor already present in the sealed B repor
   assert.deepEqual(await h.state(),original);
 });
 
-async function setupCPause(t,{workerd=false,detail,partial=false,writerExpires=false}={}){
-  const h=await setupCAfterB(t,{workerd,detail});
-  assert.equal((await h.run()).outcome,'C_RESERVED');
+async function setupCPause(t,{workerd=false,detail,partial=false,writerExpires=false,reservedC,seedGrant=true}={}){
+  const h=reservedC??await setupCAfterB(t,{workerd,detail});
+  if(!reservedC)assert.equal((await h.run()).outcome,'C_RESERVED');
   const before=await h.state();
   assert.ok(await h.read('SELECT verified FROM serial_pilot_release_c_pause_integrity'));
   const p=await h.read('SELECT * FROM serial_pilot_release_c_after_b_lineage');
@@ -4805,7 +4843,7 @@ async function setupCPause(t,{workerd=false,detail,partial=false,writerExpires=f
   };
   h.env.ISSUE348_ROUND_C_PAUSE_ENABLED='true';
   h.env.CF_VERSION_METADATA={id:writer};
-  await issue('DISPATCH',writerGrant,writer);
+  if(seedGrant)await issue('DISPATCH',writerGrant,writer);
   const revokeWriter=()=>h.db.prepare(`UPDATE serial_pilot_release_c_pause_grants SET revoked_at=${now} WHERE grant_digest=?`).bind(writerGrant).run();
   const switchReader=async()=>{
     const a=await h.read('SELECT attempt_token FROM serial_pilot_release_c_pause_attempts');

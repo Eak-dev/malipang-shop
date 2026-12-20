@@ -26,6 +26,9 @@ import {bFinalAdmissionPhases,runBFinalAdmission} from './prod-issue348-b-final-
 import {bFinalPausePhases,runBFinalPause} from './prod-issue348-b-final-pause.mjs';
 import {bFinalProofPhases,runBFinalProof} from './prod-issue348-b-final-proof.mjs';
 import {bFinalClosePhases,runBFinalClose} from './prod-issue348-b-final-close.mjs';
+import {cAfterBPhases,runCAfterB} from './prod-issue348-c-after-b.mjs';
+import {cInitialPausePhases,runCInitialPause} from './prod-issue348-c-initial-pause.mjs';
+import {cFromParkPhases,runCFromPark} from './prod-issue348-c-from-park.mjs';
 import {readProductionJobEvidence,requireVerifiedBackup} from './prod-monthly-report.mjs';
 import {HISTORICAL_BACKUP_MAX_AGE_MS,historicalBackupFresh} from './prod-historical-daily-probe.mjs';
 
@@ -44,9 +47,10 @@ const bPhases=[...bReservationPhases,...bAdoptionPhases,...bDailyPhases,...bDail
   ...bRawAdmissionPhases,...bRawPausePhases,...bRawSendPhases,...bRawProofPhases,...bRawReadyPhases,
   ...bDetailAdmissionPhases,...bDetailPausePhases,...bDetailSendPhases,...bDetailProofPhases,...bDetailReadyPhases,...bDetailContinuationPhases,
   ...bFinalAdmissionPhases,...bFinalPausePhases,...bFinalProofPhases,...bFinalClosePhases];
-const protectedB=bPhases.filter(phase=>!phase.endsWith('_READ'));
-const protectedPhases=[...originPhases,'ROUND_PREPARE_CLOSE','ROUND_CLOSE','ROUND_PREPARE_OPEN','ROUND_OPEN',...protectedB];
-const writes=['SETTLE','ROUND_CLOSE','ROUND_OPEN',...protectedB.filter(phase=>!phase.startsWith('B_PREPARE_'))];
+const roundOperators=[...bPhases,...cAfterBPhases,...cInitialPausePhases,...cFromParkPhases];
+const protectedOperators=roundOperators.filter(phase=>!phase.endsWith('_READ'));
+const protectedPhases=[...originPhases,'ROUND_PREPARE_CLOSE','ROUND_CLOSE','ROUND_PREPARE_OPEN','ROUND_OPEN',...protectedOperators];
+const writes=['SETTLE','ROUND_CLOSE','ROUND_OPEN',...protectedOperators.filter(phase=>!/^[BC]_PREPARE_/.test(phase))];
 
 function scopedRoundId(workbook,fingerprint,preimage){
   const bits=hash(JSON.stringify(['malipang-348-round-open-id-v1',workbook,fingerprint,preimage])).slice(0,32);
@@ -61,11 +65,11 @@ export function originApprovalDigest(env,databaseId,workbookSha256){
 
 export function validateOriginInputs(env){
   const {ORIGIN_PHASE:phase,EXPECTED_SHA:sha}=env;
-  if(!['INSPECT','READBACK',...originPhases,...roundPhases,...openPhases,...bPhases].includes(phase)||!/^[a-f0-9]{40}$/.test(sha)||
+  if(!['INSPECT','READBACK',...originPhases,...roundPhases,...openPhases,...roundOperators].includes(phase)||!/^[a-f0-9]{40}$/.test(sha)||
      sha!==env.GITHUB_SHA||env.GITHUB_REF!=='refs/heads/main'||env.GITHUB_REPOSITORY?.toLowerCase()!==repository||
      env.GITHUB_RUN_ATTEMPT!=='1'||!digest.test(env.EXPECTED_WORKER_VERSION_SHA256))fail('PIN_REQUIRED');
   if(phase!=='INSPECT'&&!digest.test(env.ORIGIN_FINGERPRINT))fail('FINGERPRINT_REQUIRED');
-  if([...roundPhases,...bPhases].includes(phase)&&!digest.test(env.ROUND_ID_SHA256))fail('ROUND_PIN_REQUIRED');
+  if([...roundPhases,...roundOperators].includes(phase)&&!digest.test(env.ROUND_ID_SHA256))fail('ROUND_PIN_REQUIRED');
   if(protectedPhases.includes(phase)&&(!number.test(env.PRODUCTION_CHANGE)||!number.test(env.DEPLOY_RUN_ID)||
      !number.test(env.BACKUP_RUN_ID)||env.OWNER_SUPERVISING!=='true'))fail('APPROVAL_REQUIRED');
   if(writes.includes(phase)&&
@@ -118,7 +122,17 @@ export function validateOriginInputs(env){
     !digest.test(env.ROUND_B_FINAL_PAUSE_SHA256))fail('B_FINAL_PAUSE_PIN_REQUIRED');
   if(bFinalClosePhases.includes(phase)&&(phase!=='B_FINAL_CLOSE_READ'||env.ROUND_B_FINAL_PROOF_SHA256)&&
     !digest.test(env.ROUND_B_FINAL_PROOF_SHA256))fail('B_FINAL_PROOF_PIN_REQUIRED');
-  if(protectedB.includes(phase)&&(env.EXTERNAL_WRITERS_FENCED!=='true'||
+  if(cAfterBPhases.includes(phase)&&(phase!=='C_FROM_COMPLETED_B_READ'||env.ROUND_C_COMPLETED_B_SHA256)&&
+    !digest.test(env.ROUND_C_COMPLETED_B_SHA256))fail('C_COMPLETED_B_PIN_REQUIRED');
+  if(cInitialPausePhases.includes(phase)&&(phase!=='C_INITIAL_PAUSE_READ'||env.ROUND_C_RESERVATION_SHA256)&&
+    !digest.test(env.ROUND_C_RESERVATION_SHA256))fail('C_RESERVATION_PIN_REQUIRED');
+  if(cFromParkPhases.includes(phase)){
+    if((phase!=='C_FROM_PARK_READ'||env.ROUND_B_PROOF_SHA256)&&!digest.test(env.ROUND_B_PROOF_SHA256))
+      fail('C_FROM_PARK_B_PROOF_PIN_REQUIRED');
+    if((phase==='C_FROM_PARK'||env.ROUND_C_PARK_PROOF_SHA256)&&!digest.test(env.ROUND_C_PARK_PROOF_SHA256))
+      fail('C_FROM_PARK_PROOF_PIN_REQUIRED');
+  }
+  if(protectedOperators.includes(phase)&&(env.EXTERNAL_WRITERS_FENCED!=='true'||
     ![env.ORIGIN_FENCE_SHA256,env.ORIGIN_WRITER_SHA256].every(value=>digest.test(value))))fail('APPROVAL_REQUIRED');
   if(originPhases.includes(phase)&&(env.EXTERNAL_WRITERS_FENCED!=='true'||
      ![env.ORIGIN_PREIMAGE_SHA256,env.ORIGIN_FENCE_SHA256,env.ORIGIN_WRITER_SHA256].every(value=>digest.test(value))))fail('APPROVAL_REQUIRED');
@@ -246,7 +260,7 @@ export async function runOrigin(env,send=fetch){
     if(!historicalBackupFresh(backupCreatedAt))fail('BACKUP_EXPIRED');
   };
 
-  if([...roundPhases,...bPhases].includes(phase)){
+  if([...roundPhases,...roundOperators].includes(phase)){
     const matches=await d1(`SELECT s.round_id, s.spreadsheet_id, r.state FROM serial_pilot_release_round_scopes s
       JOIN serial_pilot_rounds r ON r.round_id=s.round_id AND r.state IN ('OPEN','CLOSED')
       WHERE s.fingerprint=? ORDER BY s.round_id LIMIT 101`,[fingerprint]);
@@ -255,7 +269,7 @@ export async function runOrigin(env,send=fetch){
     if(matched.length===0)return {status:'ROUND_NOT_OBSERVED'};
     if(matched.length!==1||!matched[0].spreadsheet_id)fail('ROUND_UNVERIFIED');
     const selected=matched[0],scope=[selected.round_id,selected.spreadsheet_id,fingerprint];
-    if(bPhases.includes(phase)){
+    if(roundOperators.includes(phase)){
       const run=phase==='B_RESERVE_ADOPT'?runBReserveAndAdopt
         : bReservationPhases.includes(phase)?runBReservation
         : bAdoptionPhases.includes(phase)?runBAdoption
@@ -275,7 +289,10 @@ export async function runOrigin(env,send=fetch){
         : bDetailContinuationPhases.includes(phase)?runBDetailContinuation
         : bFinalAdmissionPhases.includes(phase)?runBFinalAdmission
         : bFinalPausePhases.includes(phase)?runBFinalPause
-        : bFinalProofPhases.includes(phase)?runBFinalProof:runBFinalClose;
+        : bFinalProofPhases.includes(phase)?runBFinalProof
+        : bFinalClosePhases.includes(phase)?runBFinalClose
+        : cAfterBPhases.includes(phase)?runCAfterB
+        : cInitialPausePhases.includes(phase)?runCInitialPause:runCFromPark;
       return run({phase,sha,version,databaseId:database.database_id,env,d1,DB,admin,
         verifyProfile,getScope,requireOwnerApproval,preflightWrite,backupCreatedAt},selected);
     }
@@ -554,6 +571,12 @@ if(process.argv[1]&&pathToFileURL(process.argv[1]).href===import.meta.url){
     if(result.bFinalPauseSha256)console.log('B FINAL PAUSE SHA-256: '+result.bFinalPauseSha256);
     if(result.bFinalProofSha256)console.log('B FINAL proof SHA-256: '+result.bFinalProofSha256);
     if(result.bFinalCloseSha256)console.log('B FINAL close SHA-256: '+result.bFinalCloseSha256);
+    if(result.bJobSha256)console.log('B job SHA-256: '+result.bJobSha256);
+    if(result.cParkProofSha256)console.log('C parked-B source proof SHA-256: '+result.cParkProofSha256);
+    if(result.cParkSha256)console.log('C parked-B reservation SHA-256: '+result.cParkSha256);
+    if(result.cJobSha256)console.log('C job SHA-256: '+result.cJobSha256);
+    if(result.cReservationSha256)console.log('C reservation SHA-256: '+result.cReservationSha256);
+    if(result.cInitialPauseSha256)console.log('C initial PAUSE SHA-256: '+result.cInitialPauseSha256);
     if(result.bDetailStageIndex!==undefined)console.log('B DETAIL stage index: '+result.bDetailStageIndex);
     if(result.nextStage)console.log('Next stage: '+result.nextStage);
     if(result.nextStageIndex!=null)console.log('Next DETAIL stage index: '+result.nextStageIndex);

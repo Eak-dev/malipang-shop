@@ -26,6 +26,7 @@ const reportViews=[
 
 const fullDailyCarrierFixtures=new WeakSet();
 const successorDetailFixtures=new WeakMap();
+const protectedCAdoptionFixtures=new WeakSet();
 
 async function setup(t,mode='ack',workerd=false,reports,detailItems,protectedSpend=false,seedReadyGrant=!protectedSpend) {
   const before=[[],[],Array(7).fill(null).concat('เงินโอน')];
@@ -3816,7 +3817,8 @@ test('release B FINAL admission fails closed if the scoped D1 apply is inert',as
 });
 
 async function setupFinalPause(t,{detail,admittedFinal,partial=false,workerd=false,seedGrant=true}={}) {
-  const h=detail??await setupDetailAdmission(t,{workerd});
+  const h=detail??await setupDetailAdmission(t,{workerd,protectedSpend:protectedCAdoptionFixtures.has(t),
+    seedDetailAdmissionGrant:true});
   if(!detail&&!admittedFinal) assert.equal((await h.admit()).outcome,'FINAL_RECORDED');
   const final=admittedFinal?.final??await mockFinalAdmission(t,h,detail?'DETAIL':'EXPENSE_RAW',{workerd});
   const admission=admittedFinal?.admission??await final.admit();
@@ -4863,7 +4865,7 @@ async function setupCPause(t,{workerd=false,detail,partial=false,writerExpires=f
     const result=await run(mode,{}, {...h.env,DB:budget.wrapD1(h.db)});
     return {result,budget:budget.snapshot()};
   };
-  return {...h,before,p,issue,switchReader,revokeWriter,writer,observer,writerGrant,readerGrant,run,metered,
+  return {...h,before,p,issue,switchReader,revokeWriter,writer,observer,writerGrant,readerGrant,run,metered,advanceTime,
     history:(grantDigest=writerGrant)=>readReleaseCPause(h.env,{...selection,grantDigest},h.env.CF_VERSION_METADATA.id)};
 }
 
@@ -4963,7 +4965,7 @@ test('release C PAUSE keeps the original spend and sends nothing when revocation
   assert.deepEqual(await h.state(),h.before);
 });
 
-async function setupCCompletedAdoption(t,{workerd=false,detail}={}){
+async function setupCCompletedAdoption(t,{workerd=false,detail,seedAdoptionGrant=true}={}){
   const h=await setupCPause(t,{workerd,detail});
   assert.deepEqual(await h.run('DISPATCH'),{outcome:'RECONCILE'});
   await h.switchReader();
@@ -4975,7 +4977,7 @@ async function setupCCompletedAdoption(t,{workerd=false,detail}={}){
   const {InvocationBindingBudget}=require('../dist/sheets/invocation-binding-budget.js');
   const now="strftime('%Y-%m-%dT%H:%M:%fZ','now')";
   const at=workerd?Date.now():Date.parse((await h.read(`SELECT ${now} AS at`)).at);
-  if(!workerd)t.mock.method(Date,'now',()=>at);
+  const clock=workerd?null:t.mock.method(Date,'now',()=>at);
   const writerDigest=await releaseBWriterDigest(email);
   const version='79994444-4444-4444-8444-444444444444',grant='9c'.repeat(32),fence='9d'.repeat(32);
   const cJob={kind:'SHEETS_SYNC',entityType:'EXPENSE',entityKey:'exp_c',entityVersion:1,traceId:'trace-c'};
@@ -4994,7 +4996,7 @@ async function setupCCompletedAdoption(t,{workerd=false,detail}={}){
   const pace=seconds=>h.db.prepare("UPDATE stable_sheet_pacing SET last_admission_ms=?,window_minute=? WHERE spreadsheet_id='book'")
     .bind(at-seconds*1000,Math.floor((at-seconds*1000)/60000)).run();
   await pace(150);
-  await issue();
+  if(seedAdoptionGrant)await issue();
   const pacing=()=>h.read("SELECT * FROM stable_sheet_pacing WHERE spreadsheet_id='book'");
   const run=(overrides={},env=h.env)=>adoptReleaseCAfterB(env,cJob,{...selection,...overrides});
   const metered=async()=>{
@@ -5002,7 +5004,7 @@ async function setupCCompletedAdoption(t,{workerd=false,detail}={}){
     const result=await run({}, {...h.env,DB:budget.wrapD1(h.env.DB)});
     return {result,budget:budget.snapshot()};
   };
-  return {...h,pause,pacing,pace,issue,revoke,run,metered,adoptionVersion:version,
+  return {...h,pause,pacing,pace,issue,revoke,run,metered,adoptionVersion:version,cJob,adoptionWriter:writerDigest,adoptionClock:clock,
     readPause:h.history,history:()=>readReleaseCAfterBAdoption(h.env,selection,h.env.CF_VERSION_METADATA.id)};
 }
 
@@ -5119,6 +5121,126 @@ test('release C completed-B adoption retains a revoked committed lease for histo
   assert.equal((await h.history()).outcome,'C_ADOPTION_RECORDED');
   assert.equal((await h.state())[0].status,'PROCESSING');
   assert.deepEqual(await h.run(),{outcome:'RECONCILE'});
+});
+
+test('Production C completed-B adoption rejects legacy B DAILY history before a provider read',async t=>{
+  const h=await setupCCompletedAdoption(t);
+  Object.assign(h.env,{APP_ENV:'production',RUNTIME_MODE:'production',STABLE_RECOVERY_GATE_ENABLED:'false',
+    MONTHLY_REPORT_OPERATOR_ENABLED:'true'});
+  const reads=h.reads(),posts=h.posts();
+  assert.deepEqual(await h.run(),{outcome:'RECONCILE'});
+  assert.equal(h.reads(),reads);
+  assert.equal(h.posts(),posts);
+  assert.deepEqual(await h.state(),h.before);
+});
+
+test('protected completed-B C adoption returns one Workerd lease receipt through lost ACK and replacement reads',async t=>{
+  const {runCAfterBAdoption}=await import('../scripts/prod-issue348-c-after-b-adoption.mjs');
+  const {adoptReleaseCAfterB}=require('../dist/sheets/release-c-after-b-adoption.js');
+  protectedCAdoptionFixtures.add(t);
+  const h=await setupCCompletedAdoption(t,{seedAdoptionGrant:false});
+  const pause=h.pause,version=h.adoptionVersion;
+  assert.equal((await h.read('SELECT count(*) AS n FROM issue348_b_daily_dispatch_approval_uses')).n,1);
+  const db=await workerdFixture(t,h.sql);
+  h.adoptionClock.mock.restore();
+  // SQLite rehearses the earlier B pacing gap with an advanced clock. Align
+  // its immutable PAUSE receipt with Workerd's clock before issuing a grant.
+  const resumeIn=Date.parse(pause.c_pause_verified_at)-Date.now()+50;
+  assert.ok(resumeIn<95_000);
+  if(resumeIn>0)await new Promise(resolve=>setTimeout(resolve,resumeIn));
+  assert.equal((await db.prepare(`SELECT ?<=strftime('%Y-%m-%dT%H:%M:%fZ','now') AS ready`)
+    .bind(pause.c_pause_verified_at).first()).ready,1);
+  h.env.DB={
+    prepare(sql){
+      const instrument=stmt=>({
+        bind(...args){return instrument(stmt.bind(...args));},
+        async first(...args){try{return await stmt.first(...args);}catch(error){t.diagnostic('Worker D1: '+error.message);throw error;}},
+        async all(){try{return await stmt.all();}catch(error){t.diagnostic('Worker D1: '+error.message);throw error;}},
+        run:()=>stmt.run(),
+        statement:stmt,
+      });
+      return instrument(db.prepare(sql));
+    },
+    async batch(statements){
+      try{return await db.batch(statements.map(statement=>statement.statement));}
+      catch(error){t.diagnostic('Worker batch: '+error.message);throw error;}
+    },
+  };
+  const hash=value=>createHash('sha256').update(value).digest('hex');
+  const scope={round_id:round,spreadsheet_id:'book'};
+  const actions=[],writes=[];
+  let approved,loseAck=true,queryDb=db;
+  const ctx={
+    sha:'a'.repeat(40),version,databaseId:'synthetic-d1',backupCreatedAt:Date.now(),DB:db,
+    env:{ORIGIN_FINGERPRINT:pause.incident_fingerprint,ROUND_ID_SHA256:hash(round),
+      ROUND_C_INITIAL_PAUSE_SHA256:pause.c_pause_digest,ORIGIN_WRITER_SHA256:hash(email),
+      ORIGIN_FENCE_SHA256:pause.c_pause_observer_fence,EXPECTED_WORKER_VERSION_SHA256:hash(version),
+      PRODUCTION_CHANGE:'123',DEPLOY_RUN_ID:'456',BACKUP_RUN_ID:'789'},
+    d1:async(sql,params=[])=>{
+      if(sql.includes('INSERT INTO'))writes.push('GRANT');
+      try{
+        const result=await queryDb.prepare(sql).bind(...params.map(String)).all();
+        assert.equal(result.success,true);
+        return result.results;
+      }catch(error){t.diagnostic('Operator D1: '+error.message);throw error;}
+    },
+    verifyProfile:async(id,flags)=>{
+      assert.equal(id,version);
+      assert.equal(flags.ISSUE348_ROUND_C_AFTER_B_ADOPTION_ENABLED,'true');
+    },
+    getScope:async()=>({workbookSha256:hash('book'),writerSha256:hash(email),cAfterBAdoptionWriterSha256:h.adoptionWriter}),
+    requireOwnerApproval:async value=>assert.equal(value,'Approved #348 C adoption SHA-256: '+approved),
+    preflightWrite:async()=>{},
+    admin:async body=>{
+      actions.push(body.stage);
+      assert.equal(body.mode,'RUN');
+      assert.equal(body.jobId,successorJobId);
+      assert.equal(body.selection.pauseDigest,pause.c_pause_digest);
+      const result=await adoptReleaseCAfterB(h.env,h.cJob,body.selection);
+      t.diagnostic('Worker outcome: '+result.outcome);
+      assert.equal(result.outcome,'C_ADOPTED');
+      if(loseAck){loseAck=false;throw Error('synthetic Worker ACK lost');}
+      return {ok:true,body:{...result,servedVersion:version}};
+    },
+  };
+  const posts=h.posts();
+  await assert.rejects(runCAfterBAdoption({...ctx,phase:'C_PREPARE_ADOPTION',
+    env:{...ctx.env,ROUND_C_INITIAL_PAUSE_SHA256:'9'.repeat(64)}},scope),/PAUSE|NOT_READY/);
+  await assert.rejects(runCAfterBAdoption({...ctx,phase:'C_PREPARE_ADOPTION',
+    env:{...ctx.env,ORIGIN_FENCE_SHA256:'8'.repeat(64)}},scope),/NOT_READY/);
+  const rollover=32*24*60*60;
+  queryDb=h.db;
+  h.advanceTime(rollover);
+  await assert.rejects(runCAfterBAdoption({...ctx,phase:'C_PREPARE_ADOPTION'},scope),/NOT_READY/);
+  h.advanceTime(-rollover);
+  queryDb=db;
+  assert.deepEqual(writes,[]);
+  const prepared=await runCAfterBAdoption({...ctx,phase:'C_PREPARE_ADOPTION'},scope);
+  assert.equal(prepared.status,'C_ADOPTION_PREPARED');
+  approved=prepared.approvalSha256;
+  assert.deepEqual(writes,[]);
+  const result=await runCAfterBAdoption({...ctx,phase:'C_ADOPT'},scope).catch(async error=>{
+    const [grant,adopted]=await Promise.all(['grants','adoptions'].map(table=>
+      db.prepare('SELECT count(*) AS n FROM serial_pilot_release_c_after_b_adoption'+(table==='grants'?'_grants':'s')).first()));
+    t.diagnostic(`Grant rows ${grant.n}, adoption rows ${adopted.n}, Worker calls ${actions.length}`);
+    throw error;
+  });
+  assert.equal(result.status,'C_ADOPTION_RECORDED');
+  assert.match(result.cAdoptionSha256,/^[a-f0-9]{64}$/);
+  assert.deepEqual(actions,['C_COMPLETED_B_ADOPT']);
+  assert.deepEqual(writes,['GRANT']);
+  const historical=await runCAfterBAdoption({...ctx,version:h.observer,phase:'C_ADOPTION_READ'},scope);
+  assert.deepEqual(historical,result);
+  assert.deepEqual(await runCAfterBAdoption({...ctx,phase:'C_ADOPT'},scope),result);
+  assert.equal(h.posts(),posts);
+  const row=await db.prepare('SELECT * FROM serial_pilot_release_c_after_b_adoptions').first();
+  assert.equal(row.adoption_digest,result.cAdoptionSha256);
+  assert.equal(row.pause_digest,pause.c_pause_digest);
+  assert.ok(row.lease_token);
+  assert.ok(!JSON.stringify(result).includes(row.lease_token));
+  assert.equal((await db.prepare('SELECT count(*) AS n FROM serial_pilot_release_c_after_b_adoptions').first()).n,1);
+  assert.equal((await db.prepare('SELECT attempt_count FROM sync_jobs WHERE job_id=?').bind(successorJobId).first()).attempt_count,1);
+  assert.equal(h.queue.length,0);
 });
 
 async function setupCParkedExecution(t,{workerd=false}={}){

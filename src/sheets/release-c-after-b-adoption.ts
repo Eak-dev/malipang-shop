@@ -5,6 +5,7 @@ import { assertContinuousDailyActivated } from './continuous-daily-route';
 import { createGoogleOAuthLease } from './google-auth';
 import { InvocationBindingBudget } from './invocation-binding-budget';
 import { captureReleaseBAdoptionProfile } from './release-b-adoption';
+import { hasProtectedBDailySpend, protectedBDailySpend } from './release-b-daily-proof';
 import { proveScopedFinalProvider } from './release-final-postimage';
 import { bindReleaseBLeaseScope } from './release-b-queue';
 import { verifyReleaseCPauseEvidence, type ReleaseCPauseEvidence, type ReleaseCPauseSelection } from './release-c-pause';
@@ -42,6 +43,7 @@ const witness=`AND p.c_source_revision=? AND p.source_digest=? AND p.provider_di
 const adoptedKeyWhere=`a.round_id=? AND a.incident_fingerprint=? AND a.b_job_id=? AND a.close_token=? AND a.close_digest=?
   AND a.c_job_id=? AND a.c_claim_token=? AND a.c_epoch_id=? AND a.c_source_digest=? AND a.receipt_digest=? AND a.pause_digest=?
   AND a.grant_digest=? AND a.external_fence_digest=?`;
+const production=(env:Env)=>env.APP_ENV==='production'||env.RUNTIME_MODE==='production';
 const expectOne="SELECT CASE WHEN changes()=1 THEN 1 ELSE json_extract('invalid-json','$') END AS ok";
 
 function selectionKey(request:Selection) {
@@ -83,17 +85,20 @@ function receipt(a:ReleaseCAfterBAdoptionEvidence) {
 
 /** Observe historical completion without disclosing a reusable lease capability. */
 export async function readReleaseCAfterBAdoption(env:Env,selection:Selection,servedVersion:string) {
-  const request={...selection},key=selectionKey(request),{DB:db,GOOGLE_SPREADSHEET_ID:book}=env;
+  const request={...selection},key=selectionKey(request),{DB:db,GOOGLE_SPREADSHEET_ID:book}=env,prod=production(env);
   const stable=()=>env.DB===db&&env.GOOGLE_SPREADSHEET_ID===book&&env.CF_VERSION_METADATA?.id===servedVersion&&
-    env.ISSUE348_ROUND_READ_ENABLED==='true';
+    env.ISSUE348_ROUND_READ_ENABLED==='true'&&production(env)===prod;
   if(!key||!book||!pilotUuid.test(servedVersion)||!stable()) return reconcile;
   try {
+    if(prod&&!await hasProtectedBDailySpend(db,request.roundId)) return reconcile;
     const a=await db.prepare(`SELECT a.* FROM serial_pilot_release_c_after_b_adoption_lineage a
       WHERE a.spreadsheet_id=? AND ${adoptedKeyWhere} AND ${integrity}`).bind(book,...key).first<ReleaseCAfterBAdoptionEvidence>();
     if(!a||!stable()) return reconcile;
     const p=await db.prepare(`SELECT p.* FROM serial_pilot_release_c_pause_positive p WHERE p.spreadsheet_id=? AND ${keyWhere}
       AND ${integrity}`).bind(book,...key.slice(0,-2)).first<ReleaseCPauseEvidence>();
-    return p&&await verifyReleaseCAfterBAdoptionEvidence(book,request,a,p)&&stable()?receipt(a):reconcile;
+    return p&&(!prod||p.c_pause_observer_fence===request.externalFenceDigest&&
+      p.c_pause_dispatch_fence===request.externalFenceDigest)&&
+      await verifyReleaseCAfterBAdoptionEvidence(book,request,a,p)&&stable()?receipt(a):reconcile;
   } catch {
     return reconcile;
   }
@@ -104,22 +109,25 @@ export async function adoptReleaseCAfterB(env:AdoptionEnv,cJob:SheetsSyncJob,sel
   try {
     const request={...selection},key=selectionKey(request),version=env.CF_VERSION_METADATA?.id;
     if(!key||!version||!pilotUuid.test(version)||cJob.kind!=='SHEETS_SYNC') return reconcile;
+    const prod=production(env);
     const profile=captureReleaseBAdoptionProfile(env);
     if(!profile||env.ISSUE348_ROUND_C_AFTER_B_ADOPTION_ENABLED!=='true') return reconcile;
     const bound=await bindReleaseBLeaseScope(env,cJob);
     if(!bound) return reconcile;
     const stable=()=>bound.stable()&&profile()&&env.CF_VERSION_METADATA?.id===version&&
-      env.ISSUE348_ROUND_C_AFTER_B_ADOPTION_ENABLED==='true';
+      env.ISSUE348_ROUND_C_AFTER_B_ADOPTION_ENABLED==='true'&&production(env)===prod;
     const writer=bound.args[2];
     if(typeof writer!=='string') return reconcile;
     const sheets={...env,DB:new InvocationBindingBudget({d1:50,queue:1}).wrapD1(bound.db)};
     const {DB:db,GOOGLE_SPREADSHEET_ID:book}=sheets;
-    const pins=[...bound.args,...key];
-    const p=await db.prepare(`SELECT p.* ${authority}`).bind(...pins).first<Scope>();
+    if(prod&&!await hasProtectedBDailySpend(db,request.roundId)) return reconcile;
+    const pins=[...bound.args,...key,...(prod?[request.externalFenceDigest,request.externalFenceDigest]:[])];
+    const scoped=authority+(prod?' AND p.c_pause_observer_fence=? AND p.c_pause_dispatch_fence=?':'');
+    const p=await db.prepare(`SELECT p.* ${scoped}`).bind(...pins).first<Scope>();
     if(!p||!stable()||!await assertContinuousDailyActivated(sheets)||!stable()) return reconcile;
     const args=[...pins,p.c_source_revision,p.source_digest,p.provider_digest,p.c_pause_stamp,p.notice_style_digest,
       p.origin_notice_identity,p.c_pause_attempt_token,p.c_pause_request_digest];
-    const live=`${authority} ${witness}`;
+    const live=`${scoped} ${witness}`;
     const allow=async()=>stable()&&(await db.prepare(`SELECT 1 AS ok ${live}`).bind(...args).first<{ok:number}>())?.ok===1&&stable();
     const binding={...request,worker:version,writer};
     const bJob:SheetsSyncJob={kind:'SHEETS_SYNC',entityType:'EXPENSE',entityKey:p.expense_id,entityVersion:p.source_version,traceId:p.trace_id};
@@ -148,11 +156,19 @@ export async function adoptReleaseCAfterB(env:AdoptionEnv,cJob:SheetsSyncJob,sel
     const savedDigest=await adoptionDigest(book,request,p,version,writer,lease,at,total);
     const statements=[
       ...pacing,db.prepare(expectOne),
+      // Materialize the exact authorization separately from the INSERT so
+      // Workerd need not expand the authority again inside the INSERT trigger.
+      db.prepare(`WITH witnessed AS MATERIALIZED (SELECT 1 ${live} LIMIT 2)
+        SELECT CASE WHEN (SELECT count(*) FROM witnessed)=1 THEN 1 ELSE json_extract('invalid-json','$') END AS ok`).bind(...args),
+      ...(prod?[db.prepare(`SELECT CASE WHEN EXISTS(SELECT 1 FROM serial_pilot_release_b_daily_dispatches b
+        WHERE b.round_id=? AND ${protectedBDailySpend}) THEN 1 ELSE json_extract('invalid-json','$') END AS ok`)
+        .bind(request.roundId)]:[]),
       db.prepare(`INSERT INTO serial_pilot_release_c_after_b_adoptions
         (round_id,grant_digest,c_job_id,c_claim_token,c_epoch_id,pause_digest,lease_token,adopted_at,lease_until,
          pacing_admitted_ms,pacing_total_admissions,adoption_digest)
-        SELECT p.round_id,p.adoption_grant_digest,p.c_job_id,p.c_claim_token,p.c_epoch_id,p.c_pause_digest,?,${now},
-          strftime('%Y-%m-%dT%H:%M:%fZ','now','+15 minutes'),?,?,? ${live}`).bind(lease,at,total,savedDigest,...args),
+        VALUES(?,?,?,?,?,?,?,${now},strftime('%Y-%m-%dT%H:%M:%fZ','now','+15 minutes'),?,?,?)`)
+        .bind(request.roundId,request.grantDigest,request.cJobId,request.cClaimToken,request.cEpochId,
+          request.pauseDigest,lease,at,total,savedDigest),
       db.prepare(expectOne),
     ];
     oauth.tokenFor(sheets);

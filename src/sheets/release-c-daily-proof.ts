@@ -10,6 +10,7 @@ import { createGoogleOAuthLease, type GoogleOAuthLease } from './google-auth';
 import { InvocationBindingBudget } from './invocation-binding-budget';
 import { publicationSnapshotRange, type PublicationBatchSnapshot } from './publication-batch-snapshot';
 import { captureReleaseBAdoptionProfile } from './release-b-adoption';
+import { protectedBDailySpend } from './release-b-daily-proof';
 import { bindReleaseBLeaseScope } from './release-b-queue';
 import { verifyReleaseCExecutionEvidence, type ReleaseCExecutionEvidence } from './release-c-execution-evidence';
 import { releaseCDailyRequestDigest } from './release-c-daily-provider';
@@ -49,6 +50,29 @@ const live=`FROM serial_pilot_release_c_daily_proof_authority a WHERE a.spreadsh
 const witness=`AND a.c_claim_token=? AND a.c_epoch_id=? AND a.c_source_revision=? AND a.c_source_digest=? AND a.pause_digest=?
   AND a.c_pause_stamp=? AND a.origin_notice_identity=? AND a.notice_style_digest=? AND a.journal_rowid=? AND a.prepare_token=?
   AND a.pacing_admitted_ms=? AND a.pacing_total_admissions=?`;
+const protectedOrigin=`SELECT 1 AS ok FROM serial_pilot_release_c_after_b_adoptions adoption
+  JOIN serial_pilot_release_c_after_b_adoption_grants origin ON origin.grant_digest=adoption.grant_digest
+    AND origin.round_id=adoption.round_id AND origin.external_fence_digest=?
+  JOIN serial_pilot_release_c_daily_preparations d ON d.round_id=adoption.round_id AND d.adoption_digest=adoption.adoption_digest
+    AND d.lease_token=adoption.lease_token AND d.c_claim_token=adoption.c_claim_token
+  JOIN serial_pilot_release_c_daily_dispatches s ON s.round_id=d.round_id AND s.prepare_token=d.prepare_token
+    AND s.request_digest=d.request_digest
+  JOIN serial_pilot_release_c_daily_grants writer ON writer.grant_digest=d.grant_digest AND writer.round_id=d.round_id
+    AND writer.adoption_digest=d.adoption_digest AND writer.lease_token=d.lease_token AND writer.external_fence_digest=?
+  WHERE adoption.round_id=? AND adoption.c_job_id=? AND adoption.adoption_digest=? AND adoption.lease_token=?
+    AND s.dispatch_token=? AND s.request_digest=?
+    AND (adoption.park_bridge_digest IS NOT NULL OR EXISTS(SELECT 1 FROM serial_pilot_release_b_daily_dispatches b
+      WHERE b.round_id=adoption.round_id AND ${protectedBDailySpend}))`;
+const writerInactive=`AND (writer.revoked_at<=${now} OR writer.expires_at<=${now})`;
+const requireProtectedOrigin=`SELECT CASE WHEN EXISTS(${protectedOrigin} ${writerInactive})
+  THEN 1 ELSE json_extract('invalid-json','$') END AS ok`;
+function productionOriginArgs(request:Selection) {
+  return [request.externalFenceDigest,request.externalFenceDigest,request.roundId,request.cJobId,request.adoptionDigest,request.leaseToken,
+    request.dispatchToken,request.requestDigest];
+}
+function productionProof(env:Env) {
+  return env.APP_ENV==='production'||env.RUNTIME_MODE==='production';
+}
 type SheetMeta=PublicationBatchSnapshot['metadata'][number];
 const hash=(data:readonly unknown[])=>sha256Hex(new TextEncoder().encode(JSON.stringify(data)).buffer);
 
@@ -102,6 +126,8 @@ export async function readReleaseCDailyProof(env:Env,selection:Selection,servedV
   if(!key||!book||!pilotUuid.test(servedVersion)||!stable())return reconcile;
   try {
     const p=await loadHistory(db,book,key);
+    if(productionProof(env)&&!(await db.prepare(protectedOrigin)
+      .bind(...productionOriginArgs(request)).first<{ok:number}>())?.ok)return reconcile;
     return p&&await verifyReleaseCDailyProofEvidence(book,request,p)&&stable()?receipt(p):reconcile;
   } catch {
     return reconcile;
@@ -125,33 +151,52 @@ export async function observeReleaseCDailyProof(env:ProofEnv,job:SheetsSyncJob,s
     const pins=[book,worker,reader,...physical,...key];
     const p=await db.prepare(`SELECT a.* ${live}`).bind(...pins).first<ProofScope>();
     if(!p||!stable())return reconcile;
+    const production=productionProof(env),originArgs=productionOriginArgs(request);
+    const lineage=()=>db.prepare(protectedOrigin).bind(...originArgs).first<{ok:number}>();
+    const grant=production?await db.prepare(`SELECT expires_at FROM serial_pilot_release_c_daily_proof_grants
+      WHERE grant_digest=? AND round_id=? AND dispatch_token=? AND request_digest=? AND revoked_at IS NULL`)
+      .bind(request.grantDigest,request.roundId,request.dispatchToken,request.requestDigest).first<{expires_at:string}>():null;
+    const deadline=grant?Date.parse(grant.expires_at):NaN;
+    // A settled 0100 spend can be observed after the original C lease clock ends.
+    const active=()=>{
+      const clock=Date.now();
+      return stable()&&(!production||(clock<deadline&&new Date(clock+7*60*60*1000).toISOString().slice(0,7)===p.posting_month));
+    };
+    if(!active()||(production&&!(await db.prepare(`${protectedOrigin} ${writerInactive}`)
+      .bind(...originArgs).first<{ok:number}>())?.ok)||!active())return reconcile;
     const target=await assertContinuousDailyActivated(sheets);
-    if(target?.sheetId!==p.daily_sheet_id||target.sheet!==p.daily_sheet_name||p.notice_sheet_name!=='รายวัน'||!stable())return reconcile;
+    if(target?.sheetId!==p.daily_sheet_id||target.sheet!==p.daily_sheet_name||p.notice_sheet_name!=='รายวัน'||!active())return reconcile;
 
-    if(!await verifyReleaseCExecutionEvidence(db,book,p)||!stable())return reconcile;
+    if(!await verifyReleaseCExecutionEvidence(db,book,p)||!active())return reconcile;
     const readSource=()=>readReleaseCDailyProofSource(sheets,job,p.c_claim_token,{...request,worker:version,reader});
     const source=await readSource();
-    if(!source||source.revision!==p.c_source_revision||source.digest!==p.c_source_digest||!stable())return reconcile;
+    if(!source||source.revision!==p.c_source_revision||source.digest!==p.c_source_digest||!active())return reconcile;
 
     const args=[...pins,p.c_claim_token,p.c_epoch_id,p.c_source_revision,p.c_source_digest,p.pause_digest,p.c_pause_stamp,
       p.origin_notice_identity,p.notice_style_digest,p.journal_rowid,p.prepare_token,p.pacing_admitted_ms,p.pacing_total_admissions];
-    const authorize=async()=>stable()&&(await db.prepare(`SELECT 1 AS ok ${live} ${witness}`)
-      .bind(...args).first<{ok:number}>())?.ok===1&&stable();
+    const authorize=async()=>active()&&(await db.prepare(`SELECT 1 AS ok ${live} ${witness}`)
+      .bind(...args).first<{ok:number}>())?.ok===1&&active();
     const budget=new ReviewRequestBudget(32,'invocation'),oauth=await createGoogleOAuthLease(sheets,budget,60000);
-    const image=await proveReleaseCDailyPhysical(sheets,job,p,source,target,{budget,oauth,authorize,stable,readSource},
+    const image=await proveReleaseCDailyPhysical(sheets,job,p,source,target,{budget,oauth,authorize,stable:active,readSource},
       {status:pause,stamp:p.c_pause_stamp});
-    if(!image||!stable())return reconcile;
+    if(!image||!active())return reconcile;
     const seal=await positiveDigest(book,request,p,image);
     oauth.tokenFor(sheets);
-    if(!stable())return reconcile;
+    if(!active())return reconcile;
 
     try {
-      await db.prepare(`INSERT INTO serial_pilot_release_c_daily_proofs
+      const insert=db.prepare(`INSERT INTO serial_pilot_release_c_daily_proofs
         (round_id,grant_digest,dispatch_token,request_digest,journal_rowid,preimage_digest,proof_digest,verified_at)
         VALUES (?,?,?,?,?,?,?,${now}) RETURNING proof_digest`)
-        .bind(p.round_id,request.grantDigest,p.dispatch_token,p.request_digest,p.journal_rowid,image,seal).first();
+        .bind(p.round_id,request.grantDigest,p.dispatch_token,p.request_digest,p.journal_rowid,image,seal);
+      if(production){
+        const exact=db.prepare(`WITH live_witness AS MATERIALIZED (SELECT 1 ${live} ${witness})
+          SELECT CASE WHEN EXISTS(SELECT 1 FROM live_witness) THEN 1 ELSE json_extract('invalid-json','$') END AS ok`).bind(...args);
+        await db.batch([db.prepare(requireProtectedOrigin).bind(...originArgs),exact,insert]);
+      }else await insert.first();
     } catch { /* Only the exact applied receipt resolves a lost acknowledgement. */ }
     const applied=await loadHistory(db,book,key);
+    if(production&&!(await lineage())?.ok)return reconcile;
     return applied?.proof_digest===seal&&await verifyReleaseCDailyProofEvidence(book,request,applied)&&stable()?receipt(applied):reconcile;
   } catch {
     return reconcile;

@@ -5838,10 +5838,17 @@ test('release C has an exact Workerd receipt after a lost response and fences st
  assert.deepEqual([p.oauth.mock.callCount(),h.writes(),h.queue.length],[oauth,writes,queue]);
 });
 
-async function releaseCAdoptionFixture(t) {
+async function releaseCAdoptionFixture(t,{protectedPark=false}={}) {
  const p=await releaseCParkFixture(t);
+ const {prepareReleaseCPark,recordReleaseCPark}=require('../dist/admin/serial-round-c-reservation.js');
+ if(protectedPark){
+  Object.assign(p.h.env,{APP_ENV:'production',RUNTIME_MODE:'production',STABLE_RECOVERY_GATE_ENABLED:'false',
+   MONTHLY_REPORT_OPERATOR_ENABLED:'true',ISSUE348_ROUND_C_FROM_PARK_ENABLED:'true'});
+  const proof=await prepareReleaseCPark(p.h.env,{...p.request,bProofDigest:p.b.provider_proof_digest});
+  assert.equal(proof.outcome,'PREPARED');
+  p.request.proofDigest=proof.proofDigest;
+ }
  p.grant();
- const {recordReleaseCPark}=require('../dist/admin/serial-round-c-reservation.js');
  const parkReceipt=await recordReleaseCPark(p.h.env,p.request);
  assert.equal(parkReceipt.outcome,'PARKED_UNADOPTED');
  const edge=p.sql.prepare('SELECT * FROM serial_pilot_release_c_park_reservations').get();
@@ -6095,6 +6102,73 @@ for(const useWorkerd of [false,true])test(`release parked-B C bridge verifies on
   read("SELECT * FROM stable_sheet_pacing WHERE spreadsheet_id='book'"),
  ]),before);
  assert.deepEqual([h.writes(),h.queue.length],[physical.writes,physical.queued]);
+});
+
+for(const useWorkerd of [false,true])test(`protected C park bridge pins the real 0078 edge and resolves a lost acknowledgement (${useWorkerd?'Workerd':'SQLite'})`,async t=>{
+ const {adoptReleaseC}=require('../dist/sheets/release-c-adoption.js');
+ const api=require('../dist/sheets/release-c-park-bridge.js');
+ const {runCFromPark}=await import('../scripts/prod-issue348-c-from-park.mjs');
+ const {runCParkBridge}=await import('../scripts/prod-issue348-c-park-bridge.mjs');
+ const p=await releaseCAdoptionFixture(t,{protectedPark:true});
+ p.grant();
+ const {h,sql,edge,job}=p;
+ if(useWorkerd)h.env.DB=await seededReleaseBWorkerd(t,sql);
+ const adopted=await adoptReleaseC(h.env,job,p.selection);
+ assert.equal(adopted.outcome,'ADOPTED');
+ const db=h.env.DB,read=(query,...args)=>db.prepare(query).bind(...args).first();
+ const d1=async(query,params=[])=>{
+  const result=await db.prepare(query).bind(...params.map(String)).all();
+  assert.equal(result.success,true);
+  return result.results;
+ };
+ const snapshot=()=>Promise.all([
+  read('SELECT * FROM sync_jobs WHERE job_id=?',p.b.job_id),
+  read('SELECT * FROM sync_jobs WHERE job_id=?',edge.c_job_id),
+  read('SELECT * FROM stable_workbook_claims WHERE operation_token=?',edge.c_claim_token),
+  read('SELECT * FROM stable_recovery_operations WHERE operation_token=?',edge.c_claim_token),
+  read("SELECT * FROM stable_sheet_pacing WHERE spreadsheet_id='book'"),
+ ]);
+ const current='30777777-7777-4777-8777-777777777777',replacement='30777777-6666-4666-8666-666666666666';
+ Object.assign(h.env,{CF_VERSION_METADATA:{id:current},ISSUE348_ROUND_C_PARK_BRIDGE_ENABLED:'true',ISSUE348_ROUND_READ_ENABLED:'true'});
+ const scope={round_id:edge.round_id,spreadsheet_id:'book'},writer=h.env.GOOGLE_SERVICE_ACCOUNT_EMAIL;
+ const hash=value=>createHash('sha256').update(value).digest('hex');
+ const fingerprint=p.b.incident_fingerprint,bPin=p.b.provider_proof_digest;
+ const park=await runCFromPark({phase:'C_FROM_PARK_READ',env:{ORIGIN_FINGERPRINT:fingerprint,ROUND_B_PROOF_SHA256:bPin},d1},scope);
+ assert.equal(park.status,'C_FROM_PARK_RESERVED');
+ const before=await snapshot(),writes=h.writes(),queued=h.queue.length,reads=p.noticeReads();
+ let expected,commits=0,selection;
+ const ctx={sha:'a'.repeat(40),version:current,databaseId:'fixture-db',backupCreatedAt:Date.now(),d1,
+  env:{ORIGIN_FINGERPRINT:fingerprint,ORIGIN_FENCE_SHA256:'44'.repeat(32),ORIGIN_WRITER_SHA256:hash(writer),
+   ROUND_B_PROOF_SHA256:bPin,ROUND_C_PARK_SHA256:park.cParkSha256},
+  verifyProfile:async()=>{},getScope:async()=>({workbookSha256:hash('book'),writerSha256:hash(writer),
+   cParkBridgeReaderSha256:await api.releaseCParkBridgeReaderDigest(writer)}),
+  requireOwnerApproval:async line=>assert.equal(line,'Approved #348 C park bridge SHA-256: '+expected),preflightWrite:async()=>{},
+  admin:async request=>{
+   if(request.mode==='OBSERVE')return {ok:true,body:{...await api.prepareReleaseCParkBridge(h.env,job,request.selection),servedVersion:current}};
+   selection=request.selection;
+   const receipt=await api.bridgeReleaseCParkedAdoption(h.env,job,selection);
+   assert.equal(receipt.outcome,'C_PARK_BRIDGE_RECORDED');
+   commits++;
+   throw Error('synthetic committed Worker reply lost');
+  }};
+ const prepared=await runCParkBridge({...ctx,phase:'C_PREPARE_PARK_BRIDGE'},scope);
+ assert.equal(prepared.status,'C_PARK_BRIDGE_PREPARED');
+ assert.equal(p.noticeReads(),reads);
+ expected=prepared.approvalSha256;
+ await assert.rejects(runCParkBridge({...ctx,phase:'C_PARK_BRIDGE',env:{...ctx.env,ROUND_C_PARK_SHA256:'0'.repeat(64)}},scope),/PARK_RECEIPT_DRIFT/);
+ const recorded=await runCParkBridge({...ctx,phase:'C_PARK_BRIDGE'},scope);
+ assert.equal(recorded.status,'C_PARK_BRIDGE_RECORDED');
+ assert.equal(recorded.cParkBridgeSha256,(await read('SELECT receipt_digest FROM serial_pilot_release_c_park_bridges')).receipt_digest);
+ assert.deepEqual(await runCParkBridge({...ctx,phase:'C_PARK_BRIDGE'},scope),recorded);
+ assert.equal((await read('SELECT count(*) AS n FROM serial_pilot_release_c_park_bridges')).n,1);
+ assert.equal(commits,1);
+ assert.ok(p.noticeReads()>reads);
+ assert.deepEqual(await snapshot(),before);
+ assert.deepEqual([h.writes(),h.queue.length],[writes,queued]);
+ h.env.CF_VERSION_METADATA={id:replacement};
+ assert.deepEqual(await runCParkBridge({...ctx,version:replacement,phase:'C_PARK_BRIDGE_READ'},scope),recorded);
+ assert.equal((await api.readReleaseCParkBridge(h.env,selection,replacement)).receiptDigest,recorded.cParkBridgeSha256);
+ assert.deepEqual(await api.readReleaseCParkBridge(h.env,{...selection,bProofDigest:'0'.repeat(64)},replacement),{outcome:'RECONCILE'});
 });
 
 test('production scoped stage authenticates the exact round member and recovers the original B lease',async t=>{

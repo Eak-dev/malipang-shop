@@ -1,4 +1,5 @@
 import { isPilotJobId, pilotUuid } from '../admin/serial-pilot-identity';
+import { cParkReceiptSql, cParkWitnessSql, hasOriginalBParkProof, releaseCParkProofDigest } from '../admin/serial-round-c-reservation';
 import { sha256Hex } from '../shared/ids';
 import type { Env, SheetsSyncJob } from '../types';
 import { withProviderReadAuthority } from './approved-sheet-read';
@@ -16,22 +17,31 @@ type BridgeEnv=Env&{ISSUE348_ROUND_C_PARK_BRIDGE_ENABLED?:string};
 export type ReleaseCParkBridgeSelection={
   roundId:string;cJobId:string;claimToken:string;leaseToken:string;grantDigest:string;externalFenceDigest:string;
 };
-type Selection=ReleaseCParkBridgeSelection;
+export type ReleaseCParkBridgePinnedSelection=ReleaseCParkBridgeSelection&{bProofDigest:string;cParkReceiptDigest:string};
+export type ReleaseCParkBridgePreview=Omit<ReleaseCParkBridgePinnedSelection,'grantDigest'|'externalFenceDigest'>;
+type Selection=ReleaseCParkBridgeSelection&Partial<Pick<ReleaseCParkBridgePinnedSelection,'bProofDigest'|'cParkReceiptDigest'>>;
+type Preview=Omit<Selection,'grantDigest'|'externalFenceDigest'>;
+type Predecessor={
+  round_id:string;incident_fingerprint:string;b_job_id:string;c_job_id:string;c_claim_token:string;c_epoch_id:string;
+  parked_at:string;park_grant_digest:string;park_proof_digest:string;pause_style_digest:string;
+};
 type Witness={
   c_epoch_id:string;c_source_revision:number;c_source_digest:string;pacing_total_admissions:number;
   parked_at:string;adopted_at:string;lease_until:string;park_grant_digest:string;park_proof_digest:string;adoption_grant_digest:string;
 };
-type Scope=Witness&{
+type Scope=Witness&Predecessor&{
   origin_notice_identity:string;origin_notice_stamp:string;pause_style_digest:string;
   notice_sheet_id:number;notice_sheet_name:string;daily_sheet_id:number;daily_sheet_name:string;
   raw_sheet_id:number;raw_sheet_name:string;detail_sheet_id:number;detail_sheet_name:string;
+  posting_month:string;grant_expires_at:string;
 };
-type Stored=Witness&{receipt_token:string;receipt_digest:string;worker_version:string;reader_digest:string;recorded_at:string};
+type Stored=Witness&Predecessor&{receipt_token:string;receipt_digest:string;worker_version:string;reader_digest:string;recorded_at:string};
 
 const reconcile={outcome:'RECONCILE'} as const;
 const sha=/^[a-f0-9]{64}$/;
 const hash=(value:string)=>sha256Hex(new TextEncoder().encode(value).buffer);
 const integrity='EXISTS(SELECT 1 FROM serial_pilot_release_c_park_bridge_integrity)';
+const production=(env:Env)=>env.APP_ENV==='production'||env.RUNTIME_MODE==='production';
 const keySql=`p.spreadsheet_id=? AND p.round_id=? AND p.c_job_id=? AND p.c_claim_token=? AND p.lease_token=?
  AND p.grant_digest=? AND p.external_fence_digest=?`;
 const authority=`FROM serial_pilot_release_c_park_bridge_authority p WHERE ${keySql}
@@ -57,15 +67,67 @@ export function releaseCParkBridgeReaderDigest(email:string){
   return hash(JSON.stringify(['MP348_RELEASE_C_PARK_BRIDGE_READER_V1',email]));
 }
 
+export async function readReleaseCParkBridgePredecessor(db:D1Database,book:string,p:Predecessor){
+  const w=await db.prepare(`${cParkWitnessSql} AND b.job_id=? AND j.job_id=?`)
+    .bind(p.round_id,book,p.incident_fingerprint,p.b_job_id,p.c_job_id).first<Parameters<typeof hasOriginalBParkProof>[0]>();
+  if(!w||p.pause_style_digest!==w.notice_style_digest||!await hasOriginalBParkProof(w))return null;
+  const grant=await db.prepare(`SELECT external_fence_digest FROM serial_pilot_release_c_park_grants
+    WHERE grant_digest=? AND round_id=? AND c_job_id=? AND proof_digest=?`)
+    .bind(p.park_grant_digest,p.round_id,p.c_job_id,p.park_proof_digest).first<{external_fence_digest:string}>();
+  if(!grant||!sha.test(grant.external_fence_digest)||await releaseCParkProofDigest(w,grant.external_fence_digest)!==p.park_proof_digest)return null;
+  const edge=await db.prepare(cParkReceiptSql(false)).bind(p.round_id,book,p.incident_fingerprint,p.b_job_id,p.c_job_id,
+    p.park_grant_digest,p.park_proof_digest,grant.external_fence_digest,p.pause_style_digest)
+    .first<{c_claim_token:string;c_epoch_id:string;reservedAt:string;reservedByVersion:string}>();
+  if(!edge||edge.c_claim_token!==p.c_claim_token||edge.c_epoch_id!==p.c_epoch_id||edge.reservedAt!==p.parked_at||
+    edge.reservedByVersion!==w.worker_version)return null;
+  const cParkReceiptDigest=await hash(JSON.stringify(['MP348_RELEASE_C_FROM_PARK_RECEIPT_V1',p.round_id,book,p.incident_fingerprint,
+    w.provider_proof_digest,w.job_id,w.claim_token,p.c_job_id,p.c_claim_token,p.c_epoch_id,p.park_grant_digest,p.park_proof_digest,
+    grant.external_fence_digest,p.parked_at]));
+  return {bProofDigest:w.provider_proof_digest,cParkReceiptDigest};
+}
+
+async function protectsPredecessor(db:D1Database,book:string,p:Predecessor,request:Preview){
+  if(!request.bProofDigest||!request.cParkReceiptDigest||!sha.test(request.bProofDigest)||!sha.test(request.cParkReceiptDigest))return false;
+  const edge=await readReleaseCParkBridgePredecessor(db,book,p);
+  return edge?.bProofDigest===request.bProofDigest&&edge.cParkReceiptDigest===request.cParkReceiptDigest;
+}
+
+/** Read only the adopted C source fingerprint used by the separately approved bridge grant. */
+export async function prepareReleaseCParkBridge(env:BridgeEnv,job:SheetsSyncJob,selection:ReleaseCParkBridgePreview){
+  try{
+    const request={...selection},profile=captureReleaseBAdoptionProfile(env),bound=await bindReleaseBLeaseScope(env,job);
+    if(!profile||!bound||![request.roundId,request.claimToken,request.leaseToken].every(value=>pilotUuid.test(value))||
+      !isPilotJobId(request.cJobId,false)||request.claimToken===request.leaseToken)return reconcile;
+    const {db}=bound,[book,,,entity,trace]=bound.args;
+    if(typeof book!=='string')return reconcile;
+    const stable=()=>bound.stable()&&profile()&&env.ISSUE348_ROUND_C_PARK_BRIDGE_ENABLED==='true';
+    const candidate=db.prepare(`SELECT p.* FROM serial_pilot_release_c_park_bridge_scope p
+      WHERE p.spreadsheet_id=? AND p.round_id=? AND p.c_job_id=? AND p.c_claim_token=? AND p.lease_token=?
+        AND p.c_expense_id=? AND p.c_trace_id=? AND ${integrity}`).bind(book,request.roundId,request.cJobId,request.claimToken,request.leaseToken,entity,trace);
+    if(!stable())return reconcile;
+    const p=await candidate.first<Predecessor & {c_source_revision:number}>();
+    if(!p||!await protectsPredecessor(db,book,p,request))return reconcile;
+    const source=await readStableExpenseSource(env,job,request.leaseToken,request.claimToken);
+    return stable()&&source?.revision===p.c_source_revision&&JSON.stringify(await candidate.first())===JSON.stringify(p)&&stable()
+      ? {outcome:'PREPARED',sourceDigest:source.digest} as const:reconcile;
+  }catch{return reconcile;}
+}
+
 function receiptDigest(book:string,key:NonNullable<ReturnType<typeof selectionKey>>,record:Witness,token:string,worker:string,reader:string){
   return hash(JSON.stringify(['MP348_RELEASE_C_PARK_BRIDGE_V1',book,...key,...witnesses(record),token,worker,reader]));
+}
+
+export async function matchesReleaseCParkBridgeReceipt(book:string,request:Selection,p:Stored){
+  const key=selectionKey(request);
+  return !!key&&pilotUuid.test(p.receipt_token)&&pilotUuid.test(p.worker_version)&&sha.test(p.reader_digest)&&
+    await receiptDigest(book,key,p,p.receipt_token,p.worker_version,p.reader_digest)===p.receipt_digest;
 }
 
 async function loadReceipt(db:D1Database,book:string,key:NonNullable<ReturnType<typeof selectionKey>>){
   const receipt=await db.prepare(`SELECT p.* FROM serial_pilot_release_c_park_bridge_receipts p WHERE ${keySql} AND ${integrity}`)
     .bind(book,...key).first<Stored>();
-  return receipt&&pilotUuid.test(receipt.receipt_token)&&pilotUuid.test(receipt.worker_version)&&sha.test(receipt.reader_digest)&&
-    await receiptDigest(book,key,receipt,receipt.receipt_token,receipt.worker_version,receipt.reader_digest)===receipt.receipt_digest?receipt:null;
+  const [roundId,cJobId,claimToken,leaseToken,grantDigest,externalFenceDigest]=key;
+  return receipt&&await matchesReleaseCParkBridgeReceipt(book,{roundId,cJobId,claimToken,leaseToken,grantDigest,externalFenceDigest},receipt)?receipt:null;
 }
 
 function summary(receipt:Stored){
@@ -73,13 +135,14 @@ function summary(receipt:Stored){
 }
 
 export async function readReleaseCParkBridge(env:Env,selection:Selection,servedVersion:string){
-  const key=selectionKey(selection),{DB:db,GOOGLE_SPREADSHEET_ID:book}=env;
+  const request={...selection},key=selectionKey(request),{DB:db,GOOGLE_SPREADSHEET_ID:book}=env;
+  const isProduction=production(env);
   const stable=()=>env.DB===db&&env.GOOGLE_SPREADSHEET_ID===book&&env.CF_VERSION_METADATA?.id===servedVersion&&
-    env.ISSUE348_ROUND_READ_ENABLED==='true';
+    production(env)===isProduction&&env.ISSUE348_ROUND_READ_ENABLED==='true';
   if(!key||!book||!pilotUuid.test(servedVersion)||!stable())return reconcile;
   try{
     const receipt=await loadReceipt(db,book,key);
-    return receipt&&stable()?summary(receipt):reconcile;
+    return receipt&&(!isProduction||await protectsPredecessor(db,book,receipt,request))&&stable()?summary(receipt):reconcile;
   }catch{return reconcile;}
 }
 
@@ -92,7 +155,8 @@ export async function bridgeReleaseCParkedAdoption(env:BridgeEnv,job:SheetsSyncJ
       job.kind!=='SHEETS_SYNC')return reconcile;
     const profile=captureReleaseBAdoptionProfile(env),bound=await bindReleaseBLeaseScope(env,job);
     if(!profile||!bound)return reconcile;
-    const stable=()=>bound.stable()&&profile()&&env.CF_VERSION_METADATA?.id===worker&&env.GOOGLE_SERVICE_ACCOUNT_EMAIL===email&&
+    const isProduction=production(env);
+    const stable=()=>bound.stable()&&profile()&&production(env)===isProduction&&env.CF_VERSION_METADATA?.id===worker&&env.GOOGLE_SERVICE_ACCOUNT_EMAIL===email&&
       env.ISSUE348_ROUND_C_PARK_BRIDGE_ENABLED==='true';
     if(!stable())return reconcile;
     const db=new InvocationBindingBudget({d1:50,queue:1}).wrapD1(bound.db),sheets={...env,DB:db};
@@ -102,16 +166,25 @@ export async function bridgeReleaseCParkedAdoption(env:BridgeEnv,job:SheetsSyncJ
     const args=[book,...key,entity,trace,...tabs,worker,reader];
     const record=async()=>{
       const receipt=await loadReceipt(db,book,key);
-      return receipt&&receipt.worker_version===worker&&receipt.reader_digest===reader&&stable()?summary(receipt):null;
+      return receipt&&receipt.worker_version===worker&&receipt.reader_digest===reader&&
+        (!isProduction||await protectsPredecessor(db,book,receipt,request))&&stable()?summary(receipt):null;
     };
     const known=await record();
     if(known)return known;
     if(!(await db.prepare(`SELECT 1 AS ok WHERE ${integrity}`).first<{ok:number}>())?.ok||!stable())return reconcile;
-    const scope=await db.prepare(`SELECT p.* ${authority}`).bind(...args).first<Scope>();
-    if(!scope||!stable()||!await assertContinuousDailyActivated(sheets)||!stable())return reconcile;
+    const scope=await db.prepare(`SELECT p.*,(SELECT expires_at FROM serial_pilot_release_c_park_bridge_grants
+      WHERE grant_digest=p.grant_digest) AS grant_expires_at ${authority}`).bind(...args).first<Scope>();
+    if(!scope||!stable()||(isProduction&&!await protectsPredecessor(db,book,scope,request))||!await assertContinuousDailyActivated(sheets)||!stable())return reconcile;
+    const active=()=>{
+      if(!stable())return false;
+      if(!isProduction)return true;
+      const now=Date.now();
+      return now<Math.min(Date.parse(scope.lease_until),Date.parse(scope.grant_expires_at))&&
+        new Date(now+7*60*60*1000).toISOString().slice(0,7)===scope.posting_month;
+    };
     const live=`${authority} ${witnessed}`,pins=[...args,...witnesses(scope)];
-    const authorize=async()=>stable()&&(await db.prepare(`SELECT 1 AS ok ${live}`)
-      .bind(...pins).first<{ok:number}>())?.ok===1&&stable();
+    const authorize=async()=>active()&&(await db.prepare(`SELECT 1 AS ok ${live}`)
+      .bind(...pins).first<{ok:number}>())?.ok===1&&active();
     const readSource=()=>readStableExpenseSource(sheets,job,request.leaseToken,request.claimToken);
     const source=await readSource();
     if(!source||source.revision!==scope.c_source_revision||source.digest!==scope.c_source_digest||!await authorize())return reconcile;
@@ -131,9 +204,9 @@ export async function bridgeReleaseCParkedAdoption(env:BridgeEnv,job:SheetsSyncJ
     if(!latest||latest.revision!==source.revision||latest.digest!==source.digest||latest.fingerprint!==source.fingerprint||
       await matches()!==scope.pause_style_digest||!await authorize())return reconcile;
     oauth.tokenFor(sheets);
-    if(!stable())return reconcile;
+    if(!active())return reconcile;
     const token=crypto.randomUUID(),digest=await receiptDigest(book,key,scope,token,worker,reader);
-    if(!stable())return reconcile;
+    if(!active())return reconcile;
     const apply=db.prepare(`INSERT INTO serial_pilot_release_c_park_bridges
       (round_id,grant_digest,receipt_token,receipt_digest,pacing_total_admissions,recorded_at)
       SELECT p.round_id,p.grant_digest,?,?,p.pacing_total_admissions,strftime('%Y-%m-%dT%H:%M:%fZ','now') ${live}`).bind(token,digest,...pins);

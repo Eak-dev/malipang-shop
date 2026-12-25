@@ -596,6 +596,15 @@ test('protected B reserve requires the round, exact proof, writer and external f
   const cDaily={...b,ORIGIN_PHASE:'C_DAILY_SEND',ORIGIN_CONFIRMATION:'OWNER APPROVES #348 C_DAILY_SEND '+sha.slice(0,7)};
   assert.throws(()=>validateOriginInputs(cDaily),/ISSUE348_C_ADOPTION_PIN_REQUIRED/);
   assert.equal(validateOriginInputs({...cDaily,ROUND_C_ADOPTION_SHA256:roundResult}).phase,'C_DAILY_SEND');
+  for(const [phase,key] of [['C_ADOPT','ROUND_C_INITIAL_PAUSE_SHA256'],['C_PARK_ADOPTION','ROUND_C_PARK_SHA256'],['C_PARK_BRIDGE','ROUND_C_PARK_SHA256'],
+    ['C_OBSERVE_DAILY_PROOF','ROUND_C_DAILY_REQUEST_SHA256'],
+    ['C_PREPARE_DAILY_READY_DISPATCH','ROUND_C_DAILY_PROOF_SHA256'],['C_DAILY_READY_DISPATCH','ROUND_C_DAILY_PROOF_SHA256'],
+    ['C_PREPARE_DAILY_READY_OBSERVE','ROUND_C_DAILY_PROOF_SHA256'],['C_DAILY_READY_OBSERVE','ROUND_C_DAILY_PROOF_SHA256'],
+    ['C_PREPARE_RAW_ADMISSION','ROUND_C_DAILY_READY_SHA256'],['C_RAW_ADMISSION','ROUND_C_DAILY_READY_SHA256']]){
+    const input={...b,ORIGIN_PHASE:phase,ORIGIN_CONFIRMATION:'OWNER APPROVES #348 '+phase+' '+sha.slice(0,7),ROUND_B_PROOF_SHA256:roundResult};
+    assert.throws(()=>validateOriginInputs({...input,[key]:''}),/PIN_REQUIRED/);
+    assert.equal(validateOriginInputs({...input,[key]:roundResult}).phase,phase);
+  }
 });
 
 test('workflow guards main and serializes with the protected production operations',()=>{

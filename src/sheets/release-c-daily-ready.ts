@@ -6,6 +6,7 @@ import { assertContinuousDailyActivated } from './continuous-daily-route';
 import { createGoogleOAuthLease } from './google-auth';
 import { InvocationBindingBudget } from './invocation-binding-budget';
 import { captureReleaseBAdoptionProfile } from './release-b-adoption';
+import { protectedBDailySpend } from './release-b-daily-proof';
 import { bindReleaseBLeaseScope } from './release-b-queue';
 import { proveReleaseCDailyPhysical, verifyReleaseCDailyProofEvidence, type ReleaseCDailyProofEvidence } from './release-c-daily-proof';
 import { ReviewRequestBudget } from './review-request-budget';
@@ -46,6 +47,32 @@ const original=`EXISTS(SELECT 1 FROM serial_pilot_release_c_daily_ready_attempts
 const spent=`EXISTS(SELECT 1 FROM serial_pilot_release_c_daily_ready_spent s WHERE s.round_id=a.round_id AND s.proof_digest=a.proof_digest
   AND s.adoption_digest=a.adoption_digest AND s.lease_token=a.lease_token AND s.ready_status=a.next_ready_status
   AND s.attempt_token=? AND s.dispatch_token=? AND s.request_digest=?)`;
+
+// Bind the original 0099 handoff, 0100 spend and 0101 proof to one fence.
+// A verified parked bridge precedes B DAILY and therefore has no B spend.
+export const protectedCDailyReadyOrigin=`SELECT 1 AS ok FROM serial_pilot_release_c_after_b_adoptions adoption
+  JOIN serial_pilot_release_c_after_b_adoption_grants origin ON origin.grant_digest=adoption.grant_digest
+    AND origin.round_id=adoption.round_id AND origin.external_fence_digest=?
+  JOIN serial_pilot_release_c_daily_preparations d ON d.round_id=adoption.round_id AND d.adoption_digest=adoption.adoption_digest
+    AND d.lease_token=adoption.lease_token AND d.c_claim_token=adoption.c_claim_token
+  JOIN serial_pilot_release_c_daily_dispatches s ON s.round_id=d.round_id AND s.prepare_token=d.prepare_token
+    AND s.request_digest=d.request_digest
+  JOIN serial_pilot_release_c_daily_grants writer ON writer.grant_digest=d.grant_digest AND writer.round_id=d.round_id
+    AND writer.adoption_digest=d.adoption_digest AND writer.lease_token=d.lease_token AND writer.external_fence_digest=?
+  JOIN serial_pilot_release_c_daily_proofs p ON p.round_id=d.round_id AND p.dispatch_token=s.dispatch_token
+    AND p.request_digest=s.request_digest
+  JOIN serial_pilot_release_c_daily_proof_grants proof ON proof.grant_digest=p.grant_digest AND proof.round_id=p.round_id
+    AND proof.dispatch_token=p.dispatch_token AND proof.request_digest=p.request_digest AND proof.external_fence_digest=?
+  WHERE adoption.round_id=? AND adoption.c_job_id=? AND adoption.adoption_digest=? AND adoption.lease_token=? AND p.proof_digest=?
+    AND (adoption.park_bridge_digest IS NOT NULL OR EXISTS(SELECT 1 FROM serial_pilot_release_b_daily_dispatches b
+      WHERE b.round_id=adoption.round_id AND ${protectedBDailySpend}))`;
+export const priorCDailyGrantsInactive=`AND (writer.revoked_at<=${now} OR writer.expires_at<=${now})
+  AND (proof.revoked_at<=${now} OR proof.expires_at<=${now})`;
+const productionReady=(env:Env)=>env.APP_ENV==='production'||env.RUNTIME_MODE==='production';
+function originArgs(request:Selection) {
+  const fence=request.externalFenceDigest;
+  return [fence,fence,fence,request.roundId,request.cJobId,request.adoptionDigest,request.leaseToken,request.proofDigest];
+}
 
 function selectionKey(request:Selection) {
   const {roundId,cJobId,adoptionDigest,leaseToken,proofDigest,grantDigest,externalFenceDigest}=request;
@@ -114,11 +141,14 @@ function loadHistory(db:D1Database,book:string,key:NonNullable<ReturnType<typeof
 /** Historical notice evidence never claims that the RAW cursor is still available. */
 export async function readReleaseCDailyReady(env:Env,selection:Selection,servedVersion:string) {
   const request={...selection},key=selectionKey(request),{DB:db,GOOGLE_SPREADSHEET_ID:book}=env;
+  const production=productionReady(env);
   const stable=()=>env.DB===db&&env.GOOGLE_SPREADSHEET_ID===book&&env.CF_VERSION_METADATA?.id===servedVersion&&
-    env.ISSUE348_ROUND_READ_ENABLED==='true';
+    env.ISSUE348_ROUND_READ_ENABLED==='true'&&productionReady(env)===production;
   if(!key||!book||!pilotUuid.test(servedVersion)||!stable())return reconcile;
   try {
     const p=await loadHistory(db,book,key);
+    if(production&&(!p||p.c_ready_dispatch_fence!==request.externalFenceDigest||p.c_ready_observer_fence!==request.externalFenceDigest||
+      !(await db.prepare(protectedCDailyReadyOrigin).bind(...originArgs(request)).first<{ok:number}>())?.ok))return reconcile;
     return p&&await verifyReleaseCDailyReadyEvidence(book,request,p)&&stable()?
       {outcome:'C_DAILY_READY_HISTORY',...receipt(p)} as const:reconcile;
   } catch {
@@ -136,13 +166,26 @@ export async function transitionReleaseCDailyReady(env:ReadyEnv,job:SheetsSyncJo
     if(!profile||env.ISSUE348_ROUND_C_DAILY_READY_ENABLED!=='true')return reconcile;
     const bound=await bindReleaseBLeaseScope(env,job);
     if(!bound)return reconcile;
-    const stable=()=>bound.stable()&&profile()&&env.CF_VERSION_METADATA?.id===version&&env.ISSUE348_ROUND_C_DAILY_READY_ENABLED==='true';
+    const production=productionReady(env);
+    const profileStable=()=>bound.stable()&&profile()&&env.CF_VERSION_METADATA?.id===version&&
+      env.ISSUE348_ROUND_C_DAILY_READY_ENABLED==='true'&&productionReady(env)===production;
     const [,,,...physical]=bound.args;
     const sheets={...env,DB:new InvocationBindingBudget({d1:50,queue:1}).wrapD1(bound.db)};
     const {DB:db,GOOGLE_SPREADSHEET_ID:book}=sheets,reader=await releaseCDailyReadyReaderDigest(email,mode);
     const pins=[book,version,reader,...physical,...key,mode];
     const p=await db.prepare(`SELECT a.* ${authority} ${mode==='DISPATCH'?`AND ${fresh}`:''}`).bind(...pins).first<Scope>();
-    if(!p||!stable()||!await priorProof(book,p))return reconcile;
+    if(!p||!profileStable()||!await priorProof(book,p))return reconcile;
+    const lineage=protectedCDailyReadyOrigin+' '+priorCDailyGrantsInactive;
+    const origin=originArgs(request);
+    const expiry=production?await db.prepare(`SELECT expires_at FROM serial_pilot_release_c_daily_ready_grants
+      WHERE round_id=? AND grant_digest=? AND mode=? AND revoked_at IS NULL`).bind(request.roundId,request.grantDigest,mode)
+      .first<{expires_at:string}>():null;
+    const deadline=expiry?Date.parse(expiry.expires_at):NaN;
+    const stable=()=>{
+      const at=Date.now();
+      return profileStable()&&(!production||(at<deadline&&new Date(at+7*3600000).toISOString().slice(0,7)===p.posting_month));
+    };
+    if(!stable()||production&&!(await db.prepare(lineage).bind(...origin).first<{ok:number}>())?.ok||!stable())return reconcile;
     const target=await assertContinuousDailyActivated(sheets);
     if(target?.sheetId!==p.daily_sheet_id||target.sheet!==p.daily_sheet_name||p.notice_sheet_name!=='รายวัน'||!stable())return reconcile;
     const live=`${authority} ${witness}`;
@@ -150,6 +193,18 @@ export async function transitionReleaseCDailyReady(env:ReadyEnv,job:SheetsSyncJo
       p.preimage_digest,p.next_ready_status];
     const allow=async(predicate:string,values:string[])=>stable()&&
       (await db.prepare(`SELECT 1 AS ok ${live} AND ${predicate}`).bind(...args,...values).first<{ok:number}>())?.ok===1&&stable();
+    const apply=async<T>(statement:D1PreparedStatement,predicate:string,values:string[])=>{
+      if(!production)return statement.first<T>();
+      // Recheck the immutable authority and the live monthly witness in the same
+      // transaction. Expanding these joins into the 0102 triggers exceeds D1 depth.
+      const ancestor=db.prepare(`SELECT CASE WHEN EXISTS(${lineage}) THEN 1 ELSE json_extract('invalid-json','$') END AS ok`)
+        .bind(...origin);
+      const exact=db.prepare(`WITH witness AS MATERIALIZED (SELECT 1 ${live} AND ${predicate})
+        SELECT CASE WHEN EXISTS(SELECT 1 FROM witness) THEN 1 ELSE json_extract('invalid-json','$') END AS ok`)
+        .bind(...args,...values);
+      const result=await db.batch<T>([ancestor,exact,statement]);
+      return result[2]?.results?.[0];
+    };
     const readSource=()=>readReleaseCDailyReadySource(sheets,job,p.c_claim_token,{...request,worker:version,reader,mode});
     const budget=new ReviewRequestBudget(34,'invocation'),oauth=await createGoogleOAuthLease(sheets,budget,60000);
     const prove=async(status:string,stamp:string,predicate:string,values:string[])=>{
@@ -162,17 +217,18 @@ export async function transitionReleaseCDailyReady(env:ReadyEnv,job:SheetsSyncJo
     if(mode==='OBSERVE'){
       const s=await db.prepare(`SELECT * FROM serial_pilot_release_c_daily_ready_spent WHERE round_id=? AND attempt_token=?`)
         .bind(request.roundId,p.observer_attempt_token).first<Spend>();
-      if(!s||s.ready_status!==p.next_ready_status||!await verifyIntent(book,request,p,s)||
+      if(!s||s.ready_status!==p.next_ready_status||production&&s.dispatch_fence!==request.externalFenceDigest||!await verifyIntent(book,request,p,s)||
         !await prove(s.ready_status,s.ready_stamp,`a.observer_attempt_token=? AND ${spent}`,
           [s.attempt_token,s.attempt_token,s.dispatch_token,s.request_digest]))return reconcile;
       const observed=await readyDigest(book,request,p,s);
       oauth.tokenFor(sheets);
       if(!stable())return reconcile;
       try {
-        await db.prepare(`INSERT INTO serial_pilot_release_c_daily_ready_results
+        await apply(db.prepare(`INSERT INTO serial_pilot_release_c_daily_ready_results
           (round_id,attempt_token,dispatch_token,observation_grant_digest,ready_digest,next_stage,verified_at)
           VALUES (?,?,?,?,?,'EXPENSE_RAW',${now}) RETURNING ready_digest`)
-          .bind(request.roundId,s.attempt_token,s.dispatch_token,request.grantDigest,observed).first();
+          .bind(request.roundId,s.attempt_token,s.dispatch_token,request.grantDigest,observed),`a.observer_attempt_token=? AND ${spent}`,
+          [s.attempt_token,s.attempt_token,s.dispatch_token,s.request_digest]);
       } catch { /* Only the exact applied cursor resolves an uncertain D1 response. */ }
       const applied=await loadHistory(db,book,key,true);
       return applied?.c_ready_digest===observed&&await verifyReleaseCDailyReadyEvidence(book,request,applied)&&stable()?
@@ -187,10 +243,10 @@ export async function transitionReleaseCDailyReady(env:ReadyEnv,job:SheetsSyncJo
       const requests=requestsFor(p,p.next_ready_status,stamp),body=JSON.stringify({requests}),digest=await requestDigest(book,request,p,body);
       const attempt=crypto.randomUUID(),dispatch=crypto.randomUUID();
       if(!stable())return reconcile;
-      const stored=await db.prepare(`INSERT INTO serial_pilot_release_c_daily_ready_attempts
+      const stored=await apply<{attempt_token:string}>(db.prepare(`INSERT INTO serial_pilot_release_c_daily_ready_attempts
         (round_id,grant_digest,attempt_token,ready_status,ready_stamp,request_body,request_digest,prepared_at)
         VALUES (?,?,?,?,?,?,?,${now}) RETURNING attempt_token`)
-        .bind(request.roundId,request.grantDigest,attempt,p.next_ready_status,stamp,body,digest).first<{attempt_token:string}>();
+        .bind(request.roundId,request.grantDigest,attempt,p.next_ready_status,stamp,body,digest),fresh,[]);
       if(stored?.attempt_token!==attempt||!stable())return reconcile;
       const spend=db.prepare(`INSERT INTO serial_pilot_release_c_daily_ready_spends
         (round_id,attempt_token,dispatch_token,request_digest,started_at)
@@ -198,7 +254,7 @@ export async function transitionReleaseCDailyReady(env:ReadyEnv,job:SheetsSyncJo
       await batchUpdateSpreadsheetWithReply(sheets,requests,async()=>{
         if(!await prove(pause,p.c_pause_stamp,original,[attempt,digest]))throw Error('C_DAILY_READY_PREIMAGE');
         oauth.tokenFor(sheets);
-        if(!stable()||(await spend.first<{dispatch_token:string}>())?.dispatch_token!==dispatch||!stable()||
+        if(!stable()||(await apply<{dispatch_token:string}>(spend,original,[attempt,digest]))?.dispatch_token!==dispatch||!stable()||
           !await allow(`${original} AND ${spent}`,[attempt,digest,attempt,dispatch,digest]))throw Error('C_DAILY_READY_SPEND');
         oauth.tokenFor(sheets);
       },budget,oauth);

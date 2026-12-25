@@ -11,6 +11,10 @@ import { releaseBDetailLedgerWriterDigest } from '../sheets/release-b-detail-led
 import { releaseBDetailProofReaderDigest } from '../sheets/release-b-detail-proof';
 import { releaseBDetailReadyReaderDigest } from '../sheets/release-b-detail-ready';
 import { releaseBFinalAdmissionReaderDigest } from '../sheets/release-b-final-admission';
+import { releaseCParkBridgeReaderDigest } from '../sheets/release-c-park-bridge';
+import { releaseCDailyReadyReaderDigest } from '../sheets/release-c-daily-ready';
+import { releaseCRawAdmissionReaderDigest } from '../sheets/release-c-raw-admission';
+import { releaseCDailyProofReaderDigest } from '../sheets/release-c-daily-proof';
 import { releaseBWriterDigest } from '../sheets/release-b-queue';
 import { releaseCAfterBReaderDigest } from './serial-round-c-after-b';
 import { releaseCPauseReaderDigest } from '../sheets/release-c-pause';
@@ -109,7 +113,8 @@ export async function handleReleaseRoundOrigin(env: Env, body: Record<string, un
       bDetailReadyReaderSha256,bDetailContinuationReaderSha256,bFinalAdmissionReaderSha256,
       bFinalPauseDispatchReaderSha256,bFinalPauseObserveReaderSha256,bFinalProofReaderSha256,
       bFinalCloseDispatchReaderSha256,bFinalCloseObserveReaderSha256,cAfterBReaderSha256,
-      cInitialPauseDispatchReaderSha256,cInitialPauseObserveReaderSha256,cDailyWriterSha256] = await Promise.all([
+      cInitialPauseDispatchReaderSha256,cInitialPauseObserveReaderSha256,cDailyWriterSha256,cDailyProofReaderSha256,
+      cDailyReadyDispatchReaderSha256,cDailyReadyObserveReaderSha256,cRawReaderSha256,cParkBridgeReaderSha256] = await Promise.all([
       dailyFailedPayloadDigest(env.GOOGLE_SPREADSHEET_ID),
       dailyFailedPayloadDigest(env.GOOGLE_SERVICE_ACCOUNT_EMAIL),
       releaseBDailyReaderDigest(env.GOOGLE_SERVICE_ACCOUNT_EMAIL),
@@ -135,6 +140,11 @@ export async function handleReleaseRoundOrigin(env: Env, body: Record<string, un
       releaseCPauseReaderDigest(env.GOOGLE_SERVICE_ACCOUNT_EMAIL,'DISPATCH'),
       releaseCPauseReaderDigest(env.GOOGLE_SERVICE_ACCOUNT_EMAIL,'OBSERVE'),
       releaseBWriterDigest(env.GOOGLE_SERVICE_ACCOUNT_EMAIL),
+      releaseCDailyProofReaderDigest(env.GOOGLE_SERVICE_ACCOUNT_EMAIL),
+      releaseCDailyReadyReaderDigest(env.GOOGLE_SERVICE_ACCOUNT_EMAIL,'DISPATCH'),
+      releaseCDailyReadyReaderDigest(env.GOOGLE_SERVICE_ACCOUNT_EMAIL,'OBSERVE'),
+      releaseCRawAdmissionReaderDigest(env.GOOGLE_SERVICE_ACCOUNT_EMAIL),
+      releaseCParkBridgeReaderDigest(env.GOOGLE_SERVICE_ACCOUNT_EMAIL),
     ]);
     return reply(200, 'SCOPE_VERIFIED', {workbookSha256, writerSha256, bDailyReaderSha256, bDailyReadyReaderSha256,
       bRawReaderSha256,bRawPauseReaderSha256,bRawLedgerWriterSha256,bRawProofReaderSha256,bRawReadyReaderSha256,
@@ -142,7 +152,9 @@ export async function handleReleaseRoundOrigin(env: Env, body: Record<string, un
       bDetailReadyReaderSha256,bDetailContinuationReaderSha256,bFinalAdmissionReaderSha256,
       bFinalPauseDispatchReaderSha256,bFinalPauseObserveReaderSha256,bFinalProofReaderSha256,
       bFinalCloseDispatchReaderSha256,bFinalCloseObserveReaderSha256,cAfterBReaderSha256,
-      cInitialPauseDispatchReaderSha256,cInitialPauseObserveReaderSha256,cDailyWriterSha256});
+      cInitialPauseDispatchReaderSha256,cInitialPauseObserveReaderSha256,cDailyWriterSha256,cDailyProofReaderSha256,cAfterBAdoptionWriterSha256:cDailyWriterSha256,
+      cDailyReadyDispatchReaderSha256,cDailyReadyObserveReaderSha256,cRawReaderSha256,
+      cParkAdoptionWriterSha256:cDailyWriterSha256,cParkBridgeReaderSha256});
   }
   const operation = parse(body);
   if (!operation) return reply(400, 'INVALID');

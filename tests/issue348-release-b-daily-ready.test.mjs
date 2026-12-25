@@ -27,6 +27,7 @@ const reportViews=[
 const fullDailyCarrierFixtures=new WeakSet();
 const successorDetailFixtures=new WeakMap();
 const protectedCAdoptionFixtures=new WeakSet();
+const protectedCDailyFences=new WeakMap();
 
 async function setup(t,mode='ack',workerd=false,reports,detailItems,protectedSpend=false,seedReadyGrant=!protectedSpend) {
   const before=[[],[],Array(7).fill(null).concat('เงินโอน')];
@@ -3698,7 +3699,7 @@ async function mockFinalAdmission(t,h,stage,{workerd=false,drift,seedGrant=true}
     h.sql.function('strftime',{varargs:true},(...values)=>clock.prepare(
       `SELECT strftime(${values.map(()=>'?').join(',')}) AS value`).get(...values.map(value=>value==='now'?after:value)).value);
   } else await h.advanceClock(90_000);
-  const version='79797979-7979-4979-8979-797979797979',grantDigest='a7'.repeat(32),externalFenceDigest='b7'.repeat(32);
+  const version='79797979-7979-4979-8979-797979797979',grantDigest='a7'.repeat(32),externalFenceDigest=protectedCAdoptionFixtures.has(t)?h.selection.externalFenceDigest:'b7'.repeat(32);
   h.env.CF_VERSION_METADATA={id:version};
   h.env.ISSUE348_ROUND_B_FINAL_ADMISSION_ENABLED='true';
   const reader=await releaseBFinalAdmissionReaderDigest(email);
@@ -3827,7 +3828,7 @@ async function setupFinalPause(t,{detail,admittedFinal,partial=false,workerd=fal
   const {transitionReleaseBFinalPause,readReleaseBFinalPause,releaseBFinalPauseReaderDigest}=
     require('../dist/sheets/release-b-final-pause.js');
   const version='74747474-7474-4474-8474-747474747474',observer='75757575-7575-4575-8575-757575757575';
-  const writerGrant='c9'.repeat(32),observerGrant='d9'.repeat(32),externalFenceDigest='e9'.repeat(32);
+  const writerGrant='c9'.repeat(32),observerGrant='d9'.repeat(32),externalFenceDigest=protectedCAdoptionFixtures.has(t)?final.selection.externalFenceDigest:'e9'.repeat(32);
   h.env.ISSUE348_ROUND_B_FINAL_PAUSE_ENABLED='true';
   h.env.CF_VERSION_METADATA={id:version};
   const now="strftime('%Y-%m-%dT%H:%M:%fZ','now')";
@@ -4164,7 +4165,7 @@ async function setupFinalProof(t,{workerd=false,detail,pausedFinal,seedGrant=tru
   const manifest=await h.read('SELECT projection_manifest FROM serial_pilot_release_b_final_proof_manifests WHERE operation_token=?',p.operation_token);
   assert.ok(manifest);
   assert.deepEqual(JSON.parse(manifest.projection_manifest).map(m=>m[2]),['DAILY','EXPENSE_RAW',...Array(p.item_count).fill('DETAIL')]);
-  const grantDigest='9d'.repeat(32),externalFenceDigest='9e'.repeat(32),version='79999999-9999-4999-8999-999999999999';
+  const grantDigest='9d'.repeat(32),externalFenceDigest=protectedCAdoptionFixtures.has(t)?h.selection.externalFenceDigest:'9e'.repeat(32),version='79999999-9999-4999-8999-999999999999';
   h.env.ISSUE348_ROUND_B_FINAL_PROOF_ENABLED='true';
   h.env.CF_VERSION_METADATA={id:version};
   h.env.SHEET_EXPENSE_RAW='V52_EXPENSE_RAW';
@@ -4493,7 +4494,7 @@ async function setupFinalClose(t,{detail,workerd=false,provedFinal,partial=false
   const p=await h.read('SELECT * FROM serial_pilot_release_b_final_proof_lineage');
   assert.ok(p);
   const writer='74449999-9999-4999-8999-999999999999',observer='75559999-9999-4999-8999-999999999999';
-  const writerGrant='8c'.repeat(32),readerGrant='8d'.repeat(32),fence='8e'.repeat(32);
+  const writerGrant='8c'.repeat(32),readerGrant='8d'.repeat(32),fence=protectedCAdoptionFixtures.has(t)?h.selection.externalFenceDigest:'8e'.repeat(32);
   const stableNotice=require('../dist/sheets/stable-edit-notice.js');
   const now="strftime('%Y-%m-%dT%H:%M:%fZ','now')";
   if(workerd){
@@ -4687,7 +4688,7 @@ async function setupCAfterB(t,{workerd=false,detail,closedB,seedGrant=true}={}) 
   const cJob={kind:'SHEETS_SYNC',entityType:'EXPENSE',entityKey:'exp_c',entityVersion:1,traceId:'trace-c'};
   const cSource=await readReleaseCAfterBCandidateSource(h.env,cJob,b.close_token,{roundId:round,closeDigest:b.close_digest,cJobId:successorJobId});
   assert.ok(cSource);
-  const grantDigest='c4'.repeat(32),externalFenceDigest='c5'.repeat(32),version='79998888-8888-4888-8888-888888888888';
+  const grantDigest='c4'.repeat(32),externalFenceDigest=protectedCAdoptionFixtures.has(t)?h.selection.externalFenceDigest:'c5'.repeat(32),version='79998888-8888-4888-8888-888888888888';
   const selection={roundId:round,fingerprint:b.incident_fingerprint,bJobId:jobId,bCloseToken:b.close_token,bCloseDigest:b.close_digest,
     cJobId:successorJobId,cSourceDigest:cSource.digest,grantDigest,externalFenceDigest};
   const reader=await releaseCAfterBReaderDigest(email);
@@ -4818,7 +4819,7 @@ async function setupCPause(t,{workerd=false,detail,partial=false,writerExpires=f
   const {InvocationBindingBudget}=require('../dist/sheets/invocation-binding-budget.js');
   const now="strftime('%Y-%m-%dT%H:%M:%fZ','now')";
   const writer='74447777-7777-4777-8777-777777777777',observer='75557777-7777-4777-8777-777777777777';
-  const writerGrant='e1'.repeat(32),readerGrant='e2'.repeat(32),fence='e3'.repeat(32);
+  const writerGrant='e1'.repeat(32),readerGrant='e2'.repeat(32),fence=protectedCAdoptionFixtures.has(t)?h.selection.externalFenceDigest:'e3'.repeat(32);
   let advanceTime;
   if(workerd){
     if(stableNoticeTimestamp()===p.recorded_ready_stamp) await new Promise(resolve=>setTimeout(resolve,1050-Date.now()%1000));
@@ -4979,7 +4980,7 @@ async function setupCCompletedAdoption(t,{workerd=false,detail,seedAdoptionGrant
   const at=workerd?Date.now():Date.parse((await h.read(`SELECT ${now} AS at`)).at);
   const clock=workerd?null:t.mock.method(Date,'now',()=>at);
   const writerDigest=await releaseBWriterDigest(email);
-  const version='79994444-4444-4444-8444-444444444444',grant='9c'.repeat(32),fence='9d'.repeat(32);
+  const version='79994444-4444-4444-8444-444444444444',grant='9c'.repeat(32),fence=protectedCAdoptionFixtures.has(t)?h.selection.externalFenceDigest:'9d'.repeat(32);
   const cJob={kind:'SHEETS_SYNC',entityType:'EXPENSE',entityKey:'exp_c',entityVersion:1,traceId:'trace-c'};
   h.env.CF_VERSION_METADATA={id:version};
   h.env.ISSUE348_ROUND_C_AFTER_B_ADOPTION_ENABLED='true';
@@ -5136,10 +5137,12 @@ test('Production C completed-B adoption rejects legacy B DAILY history before a 
 
 test('protected completed-B C adoption returns one Workerd lease receipt through lost ACK and replacement reads',async t=>{
   const {runCAfterBAdoption}=await import('../scripts/prod-issue348-c-after-b-adoption.mjs');
-  const {adoptReleaseCAfterB}=require('../dist/sheets/release-c-after-b-adoption.js');
+  const {handleAdmin}=require('../dist/admin/handler.js');
+  const auth='synthetic-private-token-'.repeat(3);
   protectedCAdoptionFixtures.add(t);
   const h=await setupCCompletedAdoption(t,{seedAdoptionGrant:false});
   const pause=h.pause,version=h.adoptionVersion;
+  Object.assign(h.env,{ADMIN_TOKEN:auth,ISSUE348_ROUND_TYPED_STAGES_ENABLED:'true'});
   assert.equal((await h.read('SELECT count(*) AS n FROM issue348_b_daily_dispatch_approval_uses')).n,1);
   const db=await workerdFixture(t,h.sql);
   h.adoptionClock.mock.restore();
@@ -5196,11 +5199,15 @@ test('protected completed-B C adoption returns one Workerd lease receipt through
       assert.equal(body.mode,'RUN');
       assert.equal(body.jobId,successorJobId);
       assert.equal(body.selection.pauseDigest,pause.c_pause_digest);
-      const result=await adoptReleaseCAfterB(h.env,h.cJob,body.selection);
-      t.diagnostic('Worker outcome: '+result.outcome);
+      const reply=await handleAdmin(new Request('https://example.invalid/admin/stable-sync/serial-round-recovery',{
+        method:'POST',headers:{authorization:'Bearer '+auth,'x-malipang-expected-worker-version':version},
+        body:JSON.stringify(body),
+      }),h.env,{});
+      const result=await reply.json();
+      assert.equal(reply.status,200,JSON.stringify(result));
       assert.equal(result.outcome,'C_ADOPTED');
       if(loseAck){loseAck=false;throw Error('synthetic Worker ACK lost');}
-      return {ok:true,body:{...result,servedVersion:version}};
+      return {ok:true,body:result};
     },
   };
   const posts=h.posts();
@@ -5334,7 +5341,7 @@ async function setupCParkedExecution(t,{workerd=false}={}){
     operationToken:native.c_claim_token,receiptDigest:bridge.receiptDigest})};
 }
 
-async function setupCDaily(t,{detail,workerd=false,parked=false}={}){
+async function setupCDaily(t,{detail,workerd=false,parked=false,seedGrant=true}={}){
   const h=parked?await setupCParkedExecution(t,{workerd}):await setupCCompletedAdoption(t,{detail,workerd});
   const adopted=await h.run();
   assert.equal(adopted.outcome,'C_ADOPTED');
@@ -5342,7 +5349,7 @@ async function setupCDaily(t,{detail,workerd=false,parked=false}={}){
   const {dispatchReleaseCDaily}=require('../dist/sheets/release-c-daily-provider.js');
   const {releaseBWriterDigest}=require('../dist/sheets/release-b-queue.js');
   const {InvocationBindingBudget}=require('../dist/sheets/invocation-binding-budget.js');
-  const worker='74441111-1111-4111-8111-111111111111',grant='fd'.repeat(32),fence='fe'.repeat(32);
+  const worker='74441111-1111-4111-8111-111111111111',grant='fd'.repeat(32),fence=protectedCDailyFences.get(t)??'fe'.repeat(32);
   const now="strftime('%Y-%m-%dT%H:%M:%fZ','now')";
   h.env.CF_VERSION_METADATA={id:worker};
   h.env.ISSUE348_ROUND_C_DAILY_ENABLED='true';
@@ -5355,7 +5362,7 @@ async function setupCDaily(t,{detail,workerd=false,parked=false}={}){
       FROM serial_pilot_release_c_after_b_adoption_lineage p WHERE p.round_id=?`)
       .bind(grantDigest,version,await releaseBWriterDigest(email),fence,round).run();
   };
-  await issue();
+  if(seedGrant)await issue();
   const before=await h.state();
   const pacing=await h.pacing();
   const revoke=()=>h.db.prepare(`UPDATE serial_pilot_release_c_daily_grants SET revoked_at=${now} WHERE grant_digest=?`).bind(grant).run();
@@ -5459,20 +5466,20 @@ test('release C DAILY rechecks the current grant after a spend and retains the o
   assert.equal(h.posts(),posts);
 });
 
-async function setupCDailyProof(t,{detail,workerd=false,age=false,parked=false}={}){
+async function setupCDailyProof(t,{detail,workerd=false,age=false,parked=false,dispatched}={}){
   fullDailyCarrierFixtures.add(t);
-  const h=await setupCDaily(t,{detail,workerd,parked});
-  assert.deepEqual(await h.run(),{outcome:'RECONCILE'});
+  const h=dispatched??await setupCDaily(t,{detail,workerd,parked});
+  if(!dispatched)assert.deepEqual(await h.run(),{outcome:'RECONCILE'});
   await assertCDailyRetained(h,true);
   const spent=await h.read('SELECT * FROM serial_pilot_release_c_daily_spent');
   assert.equal((await h.read('SELECT verified FROM serial_pilot_release_c_daily_proof_integrity'))?.verified,1);
-  await h.revoke();
+  if(!dispatched)await h.revoke();
   h.mockCarrier?.mock.restore();
   h.mockFormats?.mock.restore();
   const {observeReleaseCDailyProof,readReleaseCDailyProof,releaseCDailyProofReaderDigest}=require('../dist/sheets/release-c-daily-proof.js');
   const {InvocationBindingBudget}=require('../dist/sheets/invocation-binding-budget.js');
   const worker='78881111-1111-4111-8111-111111111111',replacement='79991111-1111-4111-8111-111111111111';
-  const grant='de'.repeat(32),fence='df'.repeat(32),now="strftime('%Y-%m-%dT%H:%M:%fZ','now')";
+  const grant='de'.repeat(32),fence=protectedCDailyFences.get(t)??'df'.repeat(32),now="strftime('%Y-%m-%dT%H:%M:%fZ','now')";
   if(age){
     const clock=new DatabaseSync(':memory:');
     t.after(()=>clock.close());
@@ -5492,7 +5499,7 @@ async function setupCDailyProof(t,{detail,workerd=false,age=false,parked=false}=
     FROM serial_pilot_release_c_daily_spent p WHERE p.round_id=?`)
     .bind(grantDigest,requestDigest,version,reader,fence,round).run();
   const revokeProof=()=>h.db.prepare(`UPDATE serial_pilot_release_c_daily_proof_grants SET revoked_at=${now} WHERE grant_digest=?`).bind(grant).run();
-  await issue();
+  if(!dispatched)await issue();
   const selection={roundId:round,cJobId:successorJobId,adoptionDigest:spent.adoption_digest,leaseToken:spent.lease_token,
     dispatchToken:spent.dispatch_token,requestDigest:spent.request_digest,grantDigest:grant,externalFenceDigest:fence};
   const cJob={kind:'SHEETS_SYNC',entityType:'EXPENSE',entityKey:'exp_c',entityVersion:1,traceId:'trace-c'};
@@ -5519,6 +5526,82 @@ async function assertCDailyVerified(h,result){
   assert.equal(await h.read("SELECT entity_id FROM stable_projection_writes WHERE entity_id='exp_c' AND projection<>'DAILY'"),null);
   assert.equal(h.queue.length,0);
 }
+
+test('protected parked C DAILY recovers the exact spend and verifies once through the authenticated Worker after ACK loss',async t=>{
+  fullDailyCarrierFixtures.add(t);
+  const h=await setupCDaily(t,{workerd:true,parked:true,seedGrant:false});
+  const {runCDailySend}=await import('../scripts/prod-issue348-c-daily-send.mjs');
+  const {runCDailyProof}=await import('../scripts/prod-issue348-c-daily-proof.mjs');
+  const {handleAdmin}=require('../dist/admin/handler.js');
+  const auth='synthetic-private-token-'.repeat(3),hash=value=>createHash('sha256').update(value).digest('hex');
+  const d1=async(sql,parameters=[])=>{
+    const r=await h.db.prepare(sql).bind(...parameters.map(String)).all();
+    assert.equal(r.success,true);
+    return r.results;
+  };
+  const origin=await h.read('SELECT * FROM serial_pilot_release_c_after_b_adoption_lineage');
+  const roundScope={round_id:round,spreadsheet_id:'book'};
+  const environment={ORIGIN_FINGERPRINT:origin.incident_fingerprint,ORIGIN_FENCE_SHA256:origin.external_fence_digest,
+    ORIGIN_WRITER_SHA256:hash(email),ROUND_C_ADOPTION_SHA256:origin.adoption_digest,ROUND_ID_SHA256:hash(round),
+    PRODUCTION_CHANGE:'123',DEPLOY_RUN_ID:'456',BACKUP_RUN_ID:'789'};
+  Object.assign(h.env,{ADMIN_TOKEN:auth,APP_ENV:'production',RUNTIME_MODE:'production',
+    ISSUE348_ROUND_TYPED_STAGES_ENABLED:'true',ISSUE348_ROUND_READ_ENABLED:'true',ISSUE348_ROUND_ORIGIN_ENABLED:'true',
+    STABLE_PHASE1_ENABLED:'true',STABLE_CANCELLATION_PREIMAGE_ENABLED:'true',STABLE_SHEETS_PACING_ENABLED:'true',
+    CONTINUOUS_DAILY_ENABLED:'true',STABLE_RECOVERY_GATE_ENABLED:'false',MONTHLY_REPORT_OPERATOR_ENABLED:'true'});
+  let approval;
+  const stages=[];
+  const run=async(fn,phase)=>{
+    const version=h.env.CF_VERSION_METADATA.id;
+    const send=async body=>{
+      const response=await handleAdmin(new Request('https://test.invalid/admin/stable-sync/serial-round-recovery',{
+        method:'POST',headers:{authorization:'Bearer '+auth,'x-malipang-expected-worker-version':version},
+        body:JSON.stringify(body),
+      }),h.env,{});
+      return {ok:response.ok,body:await response.json()};
+    };
+    return fn({phase,sha:'a'.repeat(40),version,databaseId:'synthetic-db',backupCreatedAt:Date.now(),
+      env:{...environment,EXPECTED_WORKER_VERSION_SHA256:hash(version)},d1,
+      getScope:async()=>{
+        const answer=await send({action:'READ_SCOPED_ORIGIN_SCOPE'});
+        assert.equal(answer.body.outcome,'SCOPE_VERIFIED');
+        return answer.body;
+      },
+      verifyProfile:async()=>{},requireOwnerApproval:async value=>assert.equal(value,approval),preflightWrite:async()=>{},
+      admin:async body=>{
+        stages.push(body.stage);
+        const response=await send(body);
+        assert.equal(response.ok,true,JSON.stringify(response.body));
+        if(body.stage==='C_DAILY_PROOF')throw Error('synthetic Worker reply lost');
+        return response;
+      },
+    },roundScope);
+  };
+  const posts=h.posts();
+  const prepared=await run(runCDailySend,'C_PREPARE_DAILY_SEND');
+  assert.equal(prepared.status,'C_DAILY_SEND_PREPARED');
+  approval='Approved #348 C DAILY send SHA-256: '+prepared.approvalSha256;
+  const sent=await run(runCDailySend,'C_DAILY_SEND');
+  assert.equal(sent.status,'C_DAILY_SEND_NEEDS_PROOF');
+  assert.equal(sent.cDailyRequestSha256,(await h.read('SELECT request_digest FROM serial_pilot_release_c_daily_spent')).request_digest);
+  assert.deepEqual(await run(runCDailySend,'C_DAILY_SEND'),sent);
+  assert.equal(h.posts(),posts+1);
+  await assertCDailyRetained(h,true);
+  const proof=await setupCDailyProof(t,{workerd:true,dispatched:h});
+  environment.ROUND_C_DAILY_REQUEST_SHA256=sent.cDailyRequestSha256;
+  const preview=await run(runCDailyProof,'C_PREPARE_DAILY_PROOF');
+  assert.equal(preview.status,'C_DAILY_PROOF_PREPARED');
+  approval='Approved #348 C DAILY proof SHA-256: '+preview.approvalSha256;
+  const receipt=await run(runCDailyProof,'C_OBSERVE_DAILY_PROOF');
+  assert.equal(receipt.status,'C_DAILY_VERIFIED');
+  await assertCDailyVerified(proof,{outcome:'C_DAILY_VERIFIED',proofDigest:receipt.cDailyProofSha256});
+  h.env.CF_VERSION_METADATA={id:proof.replacement};
+  const reads=h.reads();
+  assert.deepEqual(await run(runCDailyProof,'C_DAILY_PROOF_READ'),receipt);
+  assert.deepEqual(await run(runCDailySend,'C_DAILY_SEND_READ'),sent);
+  assert.equal(h.reads(),reads);
+  assert.equal(h.posts(),posts+1);
+  assert.deepEqual(stages,['C_DAILY_SEND','C_DAILY_PROOF']);
+});
 
 test('release C DAILY proof seals only the original positive posting',async t=>{
   const h=await setupCDailyProof(t),posts=h.posts(),reads=h.reads();
@@ -5576,7 +5659,7 @@ test('release C DAILY proof remains read-only with the original expired lease an
   assert.equal(h.posts(),posts);
 });
 
-async function setupCDailyReady(t,{detail,workerd=false,partial=false,parked=false}={}){
+async function setupCDailyReady(t,{detail,workerd=false,partial=false,parked=false,seedReadyGrant=true}={}){
   const h=await setupCDailyProof(t,{detail,workerd,parked});
   await assertCDailyVerified(h,await h.run());
   await h.revokeProof();
@@ -5586,7 +5669,7 @@ async function setupCDailyReady(t,{detail,workerd=false,partial=false,parked=fal
   const {InvocationBindingBudget}=require('../dist/sheets/invocation-binding-budget.js');
   const {stableNoticeTimestamp}=require('../dist/sheets/stable-edit-notice.js');
   const writer='74442222-2222-4222-8222-222222222222',observer='75552222-2222-4222-8222-222222222222';
-  const writerGrant='9a'.repeat(32),readerGrant='9b'.repeat(32),fence='ac'.repeat(32);
+  const writerGrant='9a'.repeat(32),readerGrant='9b'.repeat(32),fence=protectedCDailyFences.get(t)??'ac'.repeat(32);
   const now="strftime('%Y-%m-%dT%H:%M:%fZ','now')";
   if(workerd){
     if(stableNoticeTimestamp()===proof.c_pause_stamp)await new Promise(resolve=>setTimeout(resolve,1050-Date.now()%1000));
@@ -5608,7 +5691,7 @@ async function setupCDailyReady(t,{detail,workerd=false,partial=false,parked=fal
     FROM serial_pilot_release_c_daily_proof_positive a WHERE a.round_id=?`)
     .bind(grant,version,await releaseCDailyReadyReaderDigest(email,mode),fence,mode,attempt,round).run();
   const revoke=grant=>h.db.prepare(`UPDATE serial_pilot_release_c_daily_ready_grants SET revoked_at=${now} WHERE grant_digest=?`).bind(grant).run();
-  await issue('DISPATCH',writerGrant,writer);
+  if(seedReadyGrant)await issue('DISPATCH',writerGrant,writer);
   const chooseObserver=async()=>{
     const original=await h.read('SELECT attempt_token FROM serial_pilot_release_c_daily_ready_spent');
     await revoke(writerGrant);
@@ -5650,6 +5733,124 @@ async function assertCDailyReady(h,result){
   assert.deepEqual(await h.pacing(),h.pacingBefore);
   assert.equal(h.queue.length,0);
 }
+
+test('protected C DAILY READY refuses a completed-B chain without its approved 0129 DAILY spend',async t=>{
+  protectedCDailyFences.set(t,'9d'.repeat(32));
+  const h=await setupCDailyReady(t),posts=h.posts(),reads=h.reads();
+  assert.equal(h.proof.proof_fence,h.proof.daily_fence);
+  assert.equal(h.proof.proof_fence,h.proof.external_fence_digest);
+  Object.assign(h.env,{APP_ENV:'production',RUNTIME_MODE:'production'});
+  assert.deepEqual(await h.run('DISPATCH'),{outcome:'RECONCILE'});
+  assert.equal(h.reads(),reads);
+  assert.equal(h.posts(),posts);
+  assert.equal(await h.read('SELECT attempt_token FROM serial_pilot_release_c_daily_ready_attempts'),null);
+});
+
+for(const [parked,workerd,label] of [[true,true,'Workerd parked'],[false,false,'SQLite completed B']])
+test('protected C DAILY READY '+label+' pins proof and reconciles one dispatch after lost ACKs',async t=>{
+  const {runCDailyReady}=await import('../scripts/prod-issue348-c-daily-ready.mjs');
+  const {transitionReleaseCDailyReady,releaseCDailyReadyReaderDigest}=require('../dist/sheets/release-c-daily-ready.js');
+  if(!parked)protectedCAdoptionFixtures.add(t);
+  protectedCDailyFences.set(t,parked?'af'.repeat(32):'e'.repeat(64));
+  const h=await setupCDailyReady(t,{parked,workerd,seedReadyGrant:false});
+  const {proof}=h;
+  assert.equal(proof.close_token===null,parked);
+  assert.equal((await h.read('SELECT count(*) AS n FROM issue348_b_daily_dispatch_approval_uses')).n,parked?0:1);
+  const reader=await releaseCDailyReadyReaderDigest(email,'OBSERVE');
+  const writer=await releaseCDailyReadyReaderDigest(email,'DISPATCH');
+  assert.notEqual(writer,reader);
+  const hash=value=>createHash('sha256').update(value).digest('hex');
+  const scope={round_id:round,spreadsheet_id:'book'};
+  const fence=proof.proof_fence,actions=[],approvals=[];
+  const cJob={kind:'SHEETS_SYNC',entityType:'EXPENSE',entityKey:'exp_c',entityVersion:1,traceId:'trace-c'};
+  const version='74442222-2222-4222-8222-222222222222';
+  Object.assign(h.env,{APP_ENV:'production',RUNTIME_MODE:'production',ISSUE348_ROUND_C_DAILY_READY_ENABLED:'true',
+    CF_VERSION_METADATA:{id:version},ISSUE348_ROUND_READ_ENABLED:'true'});
+  let approved,historical=false;
+  const ctx={sha:'a'.repeat(40),version,databaseId:'mock-d1',backupCreatedAt:Date.now(),DB:h.db,
+    env:{ORIGIN_FINGERPRINT:proof.incident_fingerprint,ROUND_ID_SHA256:hash(round),ROUND_C_DAILY_PROOF_SHA256:proof.proof_digest,
+      ORIGIN_WRITER_SHA256:hash(email),ORIGIN_FENCE_SHA256:fence,EXPECTED_WORKER_VERSION_SHA256:hash(version),
+      PRODUCTION_CHANGE:'123',DEPLOY_RUN_ID:'456',BACKUP_RUN_ID:'789'},
+    d1:async(sql,params=[])=>{
+      const query=historical?sql.replaceAll("strftime('%Y-%m','now','+7 hours')","strftime('%Y-%m','now','+7 hours','+1 month')"):sql;
+      const result=await h.db.prepare(query).bind(...params.map(String)).all();
+      assert.equal(result.success,true);
+      return result.results;
+    },
+    verifyProfile:async(id,flags)=>{
+      assert.equal(id,version);
+      assert.equal(flags.ISSUE348_ROUND_C_DAILY_READY_ENABLED,'true');
+    },
+    getScope:async()=>({workbookSha256:hash('book'),writerSha256:hash(email),
+      cDailyReadyDispatchReaderSha256:writer,cDailyReadyObserveReaderSha256:reader}),
+    requireOwnerApproval:async value=>assert.equal(value,'Approved #348 C DAILY READY '+approvals.at(-1)+' SHA-256: '+approved),
+    preflightWrite:async()=>{},
+    admin:async request=>{
+      assert.equal(request.stage,'C_DAILY_READY');
+      assert.equal(request.jobId,successorJobId);
+      assert.equal(request.selection.proofDigest,proof.proof_digest);
+      actions.push(request.mode);
+      const body=await transitionReleaseCDailyReady(h.env,cJob,request.selection,request.mode);
+      assert.equal(body.outcome,request.mode==='DISPATCH'?'RECONCILE':'C_DAILY_READY_RECORDED');
+      if(request.mode==='OBSERVE'||parked)throw Error('synthetic admin ACK lost');
+      return {ok:true,body:{...body,servedVersion:version}};
+    },
+  };
+  const run=(phase,extra={})=>runCDailyReady({...ctx,phase,...extra},scope);
+  const posts=h.posts();
+  for(const [name,value] of [['ROUND_C_DAILY_PROOF_SHA256','1'.repeat(64)],['ORIGIN_FENCE_SHA256','2'.repeat(64)]])
+    await assert.rejects(run('C_PREPARE_DAILY_READY_DISPATCH',{env:{...ctx.env,[name]:value}}),/PROOF|FENCE|SCOPE|LINEAGE/);
+  await assert.rejects(run('C_PREPARE_DAILY_READY_DISPATCH',{getScope:async()=>({
+    ...await ctx.getScope(),cDailyReadyObserveReaderSha256:writer})}),/SCOPE_DRIFT/);
+  historical=true;
+  assert.equal((await run('C_PREPARE_DAILY_READY_DISPATCH')).status,'C_DAILY_READY_HISTORICAL_RECONCILE');
+  historical=false;
+  assert.equal((await run('C_DAILY_READY_OBSERVE')).status,'C_DAILY_READY_NOT_OBSERVED');
+  const first=await run('C_PREPARE_DAILY_READY_DISPATCH');
+  assert.equal(first.status,'C_DAILY_READY_PREPARED');
+  approved=first.approvalSha256;
+  approvals.push('DISPATCH');
+  assert.deepEqual(actions,[]);
+  await assert.rejects(run('C_DAILY_READY_DISPATCH',{backupCreatedAt:Date.now()-3600001}),/BACKUP_EXPIRED/);
+  assert.equal((await h.read('SELECT count(*) AS n FROM serial_pilot_release_c_daily_ready_grants')).n,0);
+  const spent=await run('C_DAILY_READY_DISPATCH');
+  assert.equal(spent.status,'C_DAILY_READY_NEEDS_OBSERVATION');
+  assert.deepEqual(await run('C_DAILY_READY_DISPATCH'),spent);
+  assert.equal(h.posts(),posts+1);
+  assert.deepEqual(actions,['DISPATCH']);
+  if(parked){
+    // A lost dispatch ACK leaves the writer approved until separately retired.
+    assert.equal((await run('C_PREPARE_DAILY_READY_OBSERVE')).status,'C_DAILY_READY_APPROVAL_PENDING');
+    await h.revoke(approved);
+  }
+  const second=await run('C_PREPARE_DAILY_READY_OBSERVE');
+  assert.equal(second.status,'C_DAILY_READY_PREPARED');
+  assert.notEqual(second.approvalSha256,approved);
+  approvals.push('OBSERVE');
+  approved=second.approvalSha256;
+  const result=await run('C_DAILY_READY_OBSERVE');
+  assert.equal(result.status,'C_DAILY_READY_RECORDED');
+  assert.match(result.cDailyReadySha256,/^[a-f0-9]{64}$/);
+  const retained=await h.read('SELECT * FROM serial_pilot_release_c_daily_ready_cursor');
+  assert.equal(result.cDailyReadySha256,retained.c_ready_digest);
+  assert.equal(retained.c_ready_next_stage,'EXPENSE_RAW');
+  assert.equal(retained.c_ready_dispatch_fence,fence);
+  assert.equal(retained.c_ready_observer_fence,fence);
+  assert.notEqual(retained.c_ready_dispatch_grant_digest,retained.c_ready_observer_grant_digest);
+  const current=await h.read('SELECT status,lease_token,last_error FROM sync_jobs WHERE job_id=?',successorJobId);
+  assert.deepEqual({...current},{status:'PENDING',lease_token:null,last_error:'ISSUE348_RELEASE_C_RAW_READY'});
+  historical=true;
+  const reads=h.reads();
+  assert.deepEqual(await run('C_DAILY_READY_READ',{version:h.replacement}),result);
+  assert.deepEqual(await run('C_DAILY_READY_DISPATCH'),result);
+  assert.deepEqual(actions,['DISPATCH','OBSERVE']);
+  assert.equal(h.posts(),posts+1);
+  assert.equal(h.reads(),reads);
+  assert.equal(h.queue.length,0);
+  assert.equal((await h.read('SELECT count(*) AS n FROM serial_pilot_release_c_daily_ready_spends')).n,1);
+  assert.equal((await h.read('SELECT count(*) AS n FROM serial_pilot_release_c_daily_ready_grants')).n,2);
+  assert.ok(!JSON.stringify(result).includes(proof.lease_token));
+});
 
 test('release C DAILY READY settles only its original verified DAILY and exact paired notice',async t=>{
   const h=await setupCDailyReady(t),posts=h.posts(),reads=h.reads();
@@ -5732,7 +5933,7 @@ test('release C RAW admission installs an independently checked release schema',
   assert.equal(h.sqlite.prepare('SELECT count(*) AS count FROM serial_pilot_release_c_raw_admissions').get().count,0);
 });
 
-async function setupCRawAdmission(t,{detail,workerd=false,pace=true,parked=false}={}){
+async function setupCRawAdmission(t,{detail,workerd=false,pace=true,parked=false,seedGrant=true}={}){
   const h=await setupCDailyReady(t,{detail,workerd,parked});
   assert.deepEqual(await h.run('DISPATCH'),{outcome:'RECONCILE'});
   await h.chooseObserver();
@@ -5741,7 +5942,7 @@ async function setupCRawAdmission(t,{detail,workerd=false,pace=true,parked=false
   const ready=await h.read('SELECT * FROM serial_pilot_release_c_daily_ready_cursor');
   const {admitReleaseCRaw,readReleaseCRawAdmission,releaseCRawAdmissionReaderDigest}=require('../dist/sheets/release-c-raw-admission.js');
   const {InvocationBindingBudget}=require('../dist/sheets/invocation-binding-budget.js');
-  const writer='76664422-2222-4222-8222-222222222222',grant='ab'.repeat(32),fence='cb'.repeat(32);
+  const writer='76664422-2222-4222-8222-222222222222',grant='ab'.repeat(32),fence=protectedCDailyFences.get(t)??'cb'.repeat(32);
   const sqlNow="strftime('%Y-%m-%dT%H:%M:%fZ','now')";
   const pacing=await h.pacing();
   const age=async()=>{
@@ -5765,7 +5966,7 @@ async function setupCRawAdmission(t,{detail,workerd=false,pace=true,parked=false
     (grant_digest,round_id,c_job_id,ready_digest,worker_version,reader_digest,external_fence_digest,approved_at,expires_at)
     VALUES(?,?,?,?,?,?,?,${sqlNow},strftime('%Y-%m-%dT%H:%M:%fZ','now','+3 minutes'))`)
     .bind(grantDigest,round,successorJobId,ready.c_ready_digest,version,await releaseCRawAdmissionReaderDigest(email),fence).run();
-  await issue();
+  if(seedGrant)await issue();
   const cJob={kind:'SHEETS_SYNC',entityType:'EXPENSE',entityKey:'exp_c',entityVersion:1,traceId:'trace-c'};
   const selection={roundId:round,cJobId:successorJobId,readyDigest:ready.c_ready_digest,grantDigest:grant,externalFenceDigest:fence};
   const run=(overrides={},env=h.env)=>admitReleaseCRaw(env,cJob,{...selection,...overrides});
@@ -8526,4 +8727,88 @@ test('release C recurring DETAIL handoff keeps the expanded PAUSE authority comp
   ]);
   assert.deepEqual(scope.results,[]);
   assert.deepEqual(catalogue.results,[{verified:1}]);
+});
+
+test('scoped C RAW admission parked native race and ACK loss',async t=>{
+  protectedCDailyFences.set(t,'af'.repeat(32));
+  const h=await setupCRawAdmission(t,{workerd:true,parked:true,seedGrant:false});
+  const {runCRawAdmission}=await import('../scripts/prod-issue348-c-raw-admission.mjs');
+  const {releaseCRawAdmissionReaderDigest,readReleaseCRawAdmission}=require('../dist/sheets/release-c-raw-admission.js');
+  const hash=x=>createHash('sha256').update(x).digest('hex');
+  const p=h.ready,posts=h.posts(),reads=h.reads(),version=h.env.CF_VERSION_METADATA.id;
+  assert.equal(p.close_token,null);
+  assert.equal(await h.read('SELECT round_id FROM issue348_b_daily_dispatch_approval_uses'),null);
+  Object.assign(h.env,{APP_ENV:'production',RUNTIME_MODE:'production',ISSUE348_ROUND_READ_ENABLED:'true'});
+  const {handleAdmin}=require('../dist/admin/handler.js');
+  const auth='synthetic-private-token-'.repeat(3);
+  Object.assign(h.env,{ADMIN_TOKEN:auth,ISSUE348_ROUND_TYPED_STAGES_ENABLED:'true',ISSUE348_ROUND_ORIGIN_ENABLED:'true'});
+  let requests=0,committed=0,winner,selectionUsed;
+  const db={prepare:h.db.prepare.bind(h.db),batch:async args=>{
+    const responses=await h.db.batch(args);
+    if(args.length===3&&responses[2].results?.[0]?.receipt_digest){
+      committed++;
+      throw Error('synthetic D1 acknowledgement loss');
+    }
+    return responses;
+  }};
+  const ctx={sha:hash('main'),version,databaseId:'test',backupCreatedAt:Date.now(),
+    env:{ORIGIN_FINGERPRINT:p.incident_fingerprint,ORIGIN_FENCE_SHA256:p.c_ready_observer_fence,ORIGIN_WRITER_SHA256:hash(email),
+      ROUND_C_DAILY_READY_SHA256:p.c_ready_digest,ROUND_ID_SHA256:hash(round),EXPECTED_WORKER_VERSION_SHA256:hash(version)},
+    d1:async(sql,args=[])=>{return (await h.db.prepare(sql).bind(...args.map(String)).all()).results;},
+    verifyProfile:async()=>{},requireOwnerApproval:async()=>{},preflightWrite:async()=>{},
+    getScope:async()=>({workbookSha256:hash('book'),writerSha256:hash(email),cRawReaderSha256:await releaseCRawAdmissionReaderDigest(email)}),
+    admin:async call=>{
+      assert.equal(call.stage,'C_RAW_ADMIT');
+      assert.equal(call.mode,'RUN');
+      requests++;
+      selectionUsed=call.selection;
+      const invoke=async()=>{
+        const response=await handleAdmin(new Request('https://test.invalid/admin/stable-sync/serial-round-recovery',{
+          method:'POST',headers:{authorization:'Bearer '+auth,'x-malipang-expected-worker-version':version},body:JSON.stringify(call),
+        }),{...h.env,DB:db},{});
+        return response.json();
+      };
+      const attempts=await Promise.all([invoke(),invoke()]);
+      [winner]=attempts.filter(row=>row.outcome==='C_RAW_ADMITTED');
+      assert.equal(attempts.filter(row=>row.outcome==='C_RAW_ADMITTED').length,1);
+      throw Error('synthetic lost transport acknowledgement');
+    },
+  };
+  const run=phase=>runCRawAdmission({...ctx,phase},{round_id:round,spreadsheet_id:'book'});
+  assert.equal((await run('C_PREPARE_RAW_ADMISSION')).status,'C_RAW_ADMISSION_PREPARED');
+  assert.equal(h.reads(),reads);
+  const receipt=await run('C_RAW_ADMISSION');
+  assert.equal(receipt.status,'C_RAW_ADMISSION_RECORDED');
+  assert.equal(receipt.cRawAdmissionSha256,winner.receiptDigest);
+  assert.equal(committed,1);
+  assert.equal(requests,1);
+  await assertCRawAdmitted(h,winner);
+  assert.ok(h.reads()>reads);
+  assert.equal(h.posts(),posts);
+  const afterRead=h.reads();
+  await h.revoke(selectionUsed.grantDigest);
+  h.env.CF_VERSION_METADATA={id:h.replacement};
+  assert.equal((await readReleaseCRawAdmission(h.env,selectionUsed,h.replacement)).receiptDigest,winner.receiptDigest);
+  assert.deepEqual(await run('C_RAW_ADMISSION_READ'),receipt);
+  assert.deepEqual(await run('C_RAW_ADMISSION'),receipt);
+  assert.equal(h.reads(),afterRead);
+  assert.equal(h.posts(),posts);
+  assert.equal(requests,1);
+});
+
+test('scoped C RAW admission completed B missing protected 0129 fails before grant',async t=>{
+  protectedCDailyFences.set(t,'9d'.repeat(32));
+  const h=await setupCRawAdmission(t,{workerd:true,parked:false,pace:false,seedGrant:false});
+  const {runCRawAdmission}=await import('../scripts/prod-issue348-c-raw-admission.mjs');
+  const p=h.ready,posts=h.posts(),reads=h.reads();
+  assert.ok(p.close_token);
+  assert.equal(await h.read('SELECT round_id FROM issue348_b_daily_dispatch_approval_uses'),null);
+  Object.assign(h.env,{APP_ENV:'production',RUNTIME_MODE:'production',ISSUE348_ROUND_READ_ENABLED:'true'});
+  const ctx={phase:'C_RAW_ADMISSION',env:{ORIGIN_FINGERPRINT:p.incident_fingerprint,ORIGIN_FENCE_SHA256:p.c_ready_observer_fence,
+      ROUND_C_DAILY_READY_SHA256:p.c_ready_digest},
+    d1:async(sql,args=[])=>{assert.match(sql,/^SELECT /);return (await h.db.prepare(sql).bind(...args.map(String)).all()).results;}};
+  await assert.rejects(runCRawAdmission(ctx,{round_id:round,spreadsheet_id:'book'}),/LINEAGE_REQUIRED/);
+  assert.equal(await h.read('SELECT round_id FROM serial_pilot_release_c_raw_grants'),null);
+  assert.equal(h.reads(),reads);
+  assert.equal(h.posts(),posts);
 });

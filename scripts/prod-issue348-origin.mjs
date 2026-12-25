@@ -30,6 +30,12 @@ import {cAfterBPhases,runCAfterB} from './prod-issue348-c-after-b.mjs';
 import {cInitialPausePhases,runCInitialPause} from './prod-issue348-c-initial-pause.mjs';
 import {cFromParkPhases,runCFromPark} from './prod-issue348-c-from-park.mjs';
 import {cDailySendPhases,runCDailySend} from './prod-issue348-c-daily-send.mjs';
+import {cAfterBAdoptionPhases,runCAfterBAdoption} from './prod-issue348-c-after-b-adoption.mjs';
+import {cParkBridgePhases,runCParkBridge} from './prod-issue348-c-park-bridge.mjs';
+import {cDailyProofPhases,runCDailyProof} from './prod-issue348-c-daily-proof.mjs';
+import {cDailyReadyPhases,runCDailyReady} from './prod-issue348-c-daily-ready.mjs';
+import {cRawAdmissionPhases,runCRawAdmission} from './prod-issue348-c-raw-admission.mjs';
+import {cParkAdoptionPhases,runCParkAdoption} from './prod-issue348-c-park-adoption.mjs';
 import {readProductionJobEvidence,requireVerifiedBackup} from './prod-monthly-report.mjs';
 import {HISTORICAL_BACKUP_MAX_AGE_MS,historicalBackupFresh} from './prod-historical-daily-probe.mjs';
 
@@ -48,7 +54,8 @@ const bPhases=[...bReservationPhases,...bAdoptionPhases,...bDailyPhases,...bDail
   ...bRawAdmissionPhases,...bRawPausePhases,...bRawSendPhases,...bRawProofPhases,...bRawReadyPhases,
   ...bDetailAdmissionPhases,...bDetailPausePhases,...bDetailSendPhases,...bDetailProofPhases,...bDetailReadyPhases,...bDetailContinuationPhases,
   ...bFinalAdmissionPhases,...bFinalPausePhases,...bFinalProofPhases,...bFinalClosePhases];
-const roundOperators=[...bPhases,...cAfterBPhases,...cInitialPausePhases,...cFromParkPhases,...cDailySendPhases];
+const roundOperators=[...bPhases,...cAfterBPhases,...cInitialPausePhases,...cFromParkPhases,...cDailySendPhases,...cAfterBAdoptionPhases,...cParkBridgePhases,...cDailyProofPhases,...cParkAdoptionPhases,
+  ...cDailyReadyPhases,...cRawAdmissionPhases];
 const protectedOperators=roundOperators.filter(phase=>!phase.endsWith('_READ'));
 const protectedPhases=[...originPhases,'ROUND_PREPARE_CLOSE','ROUND_CLOSE','ROUND_PREPARE_OPEN','ROUND_OPEN',...protectedOperators];
 const writes=['SETTLE','ROUND_CLOSE','ROUND_OPEN',...protectedOperators.filter(phase=>!/^[BC]_PREPARE_/.test(phase))];
@@ -133,8 +140,23 @@ export function validateOriginInputs(env){
     if((phase==='C_FROM_PARK'||env.ROUND_C_PARK_PROOF_SHA256)&&!digest.test(env.ROUND_C_PARK_PROOF_SHA256))
       fail('C_FROM_PARK_PROOF_PIN_REQUIRED');
   }
+  if(cDailyReadyPhases.includes(phase)&&(phase!=='C_DAILY_READY_READ'||env.ROUND_C_DAILY_PROOF_SHA256)&&
+    !digest.test(env.ROUND_C_DAILY_PROOF_SHA256))fail('C_DAILY_PROOF_PIN_REQUIRED');
+  if(cRawAdmissionPhases.includes(phase)&&(phase!=='C_RAW_ADMISSION_READ'||env.ROUND_C_DAILY_READY_SHA256)&&
+    !digest.test(env.ROUND_C_DAILY_READY_SHA256))fail('C_DAILY_READY_PIN_REQUIRED');
+  if(cDailyProofPhases.includes(phase)&&(phase!=='C_DAILY_PROOF_READ'||env.ROUND_C_DAILY_REQUEST_SHA256)&&
+    !digest.test(env.ROUND_C_DAILY_REQUEST_SHA256))fail('C_DAILY_REQUEST_PIN_REQUIRED');
   if(cDailySendPhases.includes(phase)&&(phase!=='C_DAILY_SEND_READ'||env.ROUND_C_ADOPTION_SHA256)&&
     !digest.test(env.ROUND_C_ADOPTION_SHA256))fail('C_ADOPTION_PIN_REQUIRED');
+  if(cAfterBAdoptionPhases.includes(phase)&&(phase!=='C_ADOPTION_READ'||env.ROUND_C_INITIAL_PAUSE_SHA256)&&
+    !digest.test(env.ROUND_C_INITIAL_PAUSE_SHA256))fail('C_INITIAL_PAUSE_PIN_REQUIRED');
+  if(cParkBridgePhases.includes(phase)||cParkAdoptionPhases.includes(phase)){
+    const readOnly=phase.endsWith('_READ');
+    if((!readOnly||env.ROUND_B_PROOF_SHA256)&&!digest.test(env.ROUND_B_PROOF_SHA256))
+      fail('C_PARK_BRIDGE_B_PROOF_PIN_REQUIRED');
+    if((!readOnly||env.ROUND_C_PARK_SHA256)&&!digest.test(env.ROUND_C_PARK_SHA256))
+      fail('C_PARK_BRIDGE_RESERVATION_PIN_REQUIRED');
+  }
   if(protectedOperators.includes(phase)&&(env.EXTERNAL_WRITERS_FENCED!=='true'||
     ![env.ORIGIN_FENCE_SHA256,env.ORIGIN_WRITER_SHA256].every(value=>digest.test(value))))fail('APPROVAL_REQUIRED');
   if(originPhases.includes(phase)&&(env.EXTERNAL_WRITERS_FENCED!=='true'||
@@ -296,7 +318,13 @@ export async function runOrigin(env,send=fetch){
         : bFinalClosePhases.includes(phase)?runBFinalClose
         : cAfterBPhases.includes(phase)?runCAfterB
         : cInitialPausePhases.includes(phase)?runCInitialPause
-        : cFromParkPhases.includes(phase)?runCFromPark:runCDailySend;
+        : cFromParkPhases.includes(phase)?runCFromPark
+        : cDailySendPhases.includes(phase)?runCDailySend
+        : cAfterBAdoptionPhases.includes(phase)?runCAfterBAdoption
+        : cParkBridgePhases.includes(phase)?runCParkBridge
+        : cParkAdoptionPhases.includes(phase)?runCParkAdoption
+        : cDailyProofPhases.includes(phase)?runCDailyProof
+        : cDailyReadyPhases.includes(phase)?runCDailyReady:runCRawAdmission;
       return run({phase,sha,version,databaseId:database.database_id,env,d1,DB,admin,
         verifyProfile,getScope,requireOwnerApproval,preflightWrite,backupCreatedAt},selected);
     }
@@ -580,6 +608,12 @@ if(process.argv[1]&&pathToFileURL(process.argv[1]).href===import.meta.url){
     if(result.cParkSha256)console.log('C parked-B reservation SHA-256: '+result.cParkSha256);
     if(result.cJobSha256)console.log('C job SHA-256: '+result.cJobSha256);
     if(result.cReservationSha256)console.log('C reservation SHA-256: '+result.cReservationSha256);
+    if(result.cAdoptionSha256)console.log('C adoption SHA-256: '+result.cAdoptionSha256);
+    if(result.cParkAdoptionSha256)console.log('C parked adoption SHA-256: '+result.cParkAdoptionSha256);
+    if(result.cParkBridgeSha256)console.log('C parked-B bridge SHA-256: '+result.cParkBridgeSha256);
+    if(result.cDailyProofSha256)console.log('C DAILY proof SHA-256: '+result.cDailyProofSha256);
+    if(result.cDailyReadySha256)console.log('C DAILY READY SHA-256: '+result.cDailyReadySha256);
+    if(result.cRawAdmissionSha256)console.log('C RAW admission SHA-256: '+result.cRawAdmissionSha256);
     if(result.cDailyRequestSha256)console.log('C DAILY request SHA-256: '+result.cDailyRequestSha256);
     if(result.cInitialPauseSha256)console.log('C initial PAUSE SHA-256: '+result.cInitialPauseSha256);
     if(result.bDetailStageIndex!==undefined)console.log('B DETAIL stage index: '+result.bDetailStageIndex);

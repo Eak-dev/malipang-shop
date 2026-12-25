@@ -382,6 +382,10 @@ Migration `0086` แยกสิทธิ์ส่งและสิทธิ์
 
 กรณี B พักก่อนส่ง `C_PREPARE_FROM_PARK` ตรวจป้ายเดิมและใบจอง B ก่อนออกสิทธิ์คง B ที่พักและจอง C หนึ่งครั้งด้วย `C_FROM_PARK` ผู้เรียกซ้ำอ่านใบรับจาก `C_FROM_PARK_READ`
 
+เมื่อ B ปิดแล้ว `C_ADOPT` ใช้ใบรับป้ายพักแรกเพื่อออก lease ให้ C ถ้า B พักอยู่ `C_PARK_ADOPTION` ทวนหลักฐานของ B และใบจอง C จากนั้น `C_PARK_BRIDGE` ยืนยัน lease เดิมพร้อมเก็บใบรับที่ใช้แทนใบรับจาก `C_ADOPT` โดย B ยังพักอยู่
+
+ทั้งสองทางใช้ `C_DAILY_SEND` ส่ง DAILY ได้ครั้งเดียว หากคำตอบหาย `C_DAILY_SEND_READ` อ่านคำขอเดิมจาก D1 แล้ว `C_OBSERVE_DAILY_PROOF` ทวน marker และแถวใน Sheets ผู้ส่งป้ายใช้ `C_DAILY_READY_DISPATCH` หนึ่งครั้ง ผู้ตรวจใช้สิทธิ์แยกกับ `C_DAILY_READY_OBSERVE` หลังผู้ส่งหมดสิทธิ์ จึงใช้ใบรับพร้อมของ DAILY เพื่อจอง RAW ของงานเดิมด้วย `C_RAW_ADMISSION` หาก Worker เปลี่ยนรุ่นให้ตรวจใบรับที่บันทึกแล้วด้วย `C_RAW_ADMISSION_READ`
+
 Migration `0087` ตรวจป้ายพร้อมและเก็บลำดับ DETAIL จาก D1 หากมีรายการ ให้สลับ claim กับ lease ไปยังรายการแรกพร้อมบันทึก operation เดิม ถ้าไม่มี DETAIL ให้เก็บ RAW hold เดิมและบันทึก FINAL เป็นขั้นถัดไป
 
 Migration `0088` ส่งป้ายพักหนึ่งครั้งตาม DETAIL ที่จอง ตรวจสิทธิ์ D1 ก่อนส่ง และบันทึกใบรับหลังอ่าน PAUSE ครบ B1:C1 โดยคง claim, lease และ operation ของรายการเดิม

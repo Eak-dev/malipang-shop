@@ -5864,6 +5864,104 @@ async function releaseCAdoptionFixture(t,{protectedPark=false}={}) {
  return {...p,edge,parkReceipt,selection,job,grant};
 }
 
+for(const useWorkerd of [false,true])test(`protected C park adoption retains one original lease through lost acknowledgements (${useWorkerd?'Workerd':'SQLite'})`,async t=>{
+ const p=await releaseCParkFixture(t);
+ const {handleAdmin}=require('../dist/admin/handler.js');
+ const auth='synthetic-private-test-token-'.repeat(3);
+ const {prepareReleaseCPark,recordReleaseCPark}=require('../dist/admin/serial-round-c-reservation.js');
+ const {adoptReleaseC}=require('../dist/sheets/release-c-adoption.js');
+ const {releaseBWriterDigest}=require('../dist/sheets/release-b-queue.js');
+ const {runCFromPark}=await import('../scripts/prod-issue348-c-from-park.mjs');
+ const {runCParkAdoption}=await import('../scripts/prod-issue348-c-park-adoption.mjs');
+ const {h,sql,request,b}=p;
+ Object.assign(h.env,{APP_ENV:'production',RUNTIME_MODE:'production',ADMIN_TOKEN:auth,ISSUE348_ROUND_TYPED_STAGES_ENABLED:'true',STABLE_RECOVERY_GATE_ENABLED:'false',
+  MONTHLY_REPORT_OPERATOR_ENABLED:'true',ISSUE348_ROUND_C_FROM_PARK_ENABLED:'true',ISSUE348_ROUND_C_PARK_ADOPTION_ENABLED:'true',
+  STABLE_CANCELLATION_PREIMAGE_ENABLED:'true'});
+ const proof=await prepareReleaseCPark(h.env,{...request,bProofDigest:b.provider_proof_digest});
+ assert.equal(proof.outcome,'PREPARED');
+ request.proofDigest=proof.proofDigest;
+ p.grant();
+ assert.equal((await recordReleaseCPark(h.env,request)).outcome,'PARKED_UNADOPTED');
+ const db=useWorkerd?await seededReleaseBWorkerd(t,sql):h.env.DB;
+ const d1=async(query,params=[])=>{
+  const result=await db.prepare(query).bind(...params.map(String)).all();
+  assert.equal(result.success,true);
+  return result.results;
+ };
+ const scope={round_id:b.round_id,spreadsheet_id:b.spreadsheet_id};
+ const fingerprint=b.incident_fingerprint,bPin=b.provider_proof_digest;
+ const park=await runCFromPark({phase:'C_FROM_PARK_READ',env:{ORIGIN_FINGERPRINT:fingerprint,ROUND_B_PROOF_SHA256:bPin},d1},scope);
+ assert.equal(park.status,'C_FROM_PARK_RESERVED');
+ const current='30777777-7777-4777-8777-777777777777',replacement='30777777-6666-4666-8666-666666666666';
+ const email=h.env.GOOGLE_SERVICE_ACCOUNT_EMAIL,writer=await releaseBWriterDigest(email),hash=value=>createHash('sha256').update(value).digest('hex');
+ const job={kind:'SHEETS_SYNC',entityType:'EXPENSE',entityKey:'exp_successor',entityVersion:1,traceId:'trace-c'};
+ const before=await db.prepare('SELECT * FROM sync_jobs WHERE job_id=?').bind(b.job_id).first();
+ const reads=p.noticeReads(),writes=h.writes(),queued=h.queue.length;
+ let batchCommits=0,adminCalls=0,expected;
+ h.env.CF_VERSION_METADATA={id:current};
+ h.env.DB=new Proxy(db,{get(target,key){
+  if(key==='batch')return async statements=>{
+   await target.batch(statements);
+   batchCommits++;
+   throw Error('synthetic committed D1 response lost');
+  };
+  const value=target[key];
+  return typeof value==='function'?value.bind(target):value;
+ }});
+ const ctx={sha:'a'.repeat(40),version:current,databaseId:'fixture-db',backupCreatedAt:Date.now(),d1,
+  env:{ORIGIN_FINGERPRINT:fingerprint,ORIGIN_FENCE_SHA256:'4'.repeat(64),ORIGIN_WRITER_SHA256:hash(email),
+   ROUND_B_PROOF_SHA256:bPin,ROUND_C_PARK_SHA256:park.cParkSha256},
+  verifyProfile:async()=>{},getScope:async()=>({workbookSha256:hash(b.spreadsheet_id),writerSha256:hash(email),cParkAdoptionWriterSha256:writer}),
+  requireOwnerApproval:async line=>assert.equal(line,'Approved #348 C park adoption SHA-256: '+expected),preflightWrite:async()=>{},
+  admin:async body=>{
+   adminCalls++;
+   assert.deepEqual(body,{action:'RUN_SCOPED_STAGE',stage:'C_PARK_ADOPT',mode:'RUN',jobId:request.cJobId,
+    selection:{roundId:request.roundId,fingerprint,jobId:request.cJobId,grantDigest:expected,externalFenceDigest:ctx.env.ORIGIN_FENCE_SHA256,
+     bProofDigest:bPin,cParkReceiptDigest:park.cParkSha256}});
+   const beforeReads=p.noticeReads(),beforeOAuth=p.oauth.mock.callCount();
+   for(const change of [{bProofDigest:undefined},{bProofDigest:'0'.repeat(64)},{cParkReceiptDigest:'0'.repeat(64)},
+    {jobId:request.bJobId},{grantDigest:'0'.repeat(64)},{externalFenceDigest:'0'.repeat(64)}]){
+    assert.deepEqual(await adoptReleaseC(h.env,job,{...body.selection,...change}),{outcome:'UNVERIFIED'});
+   }
+   assert.deepEqual(await adoptReleaseC({...h.env,ISSUE348_ROUND_C_PARK_ADOPTION_ENABLED:'false'},job,body.selection),{outcome:'UNVERIFIED'});
+   assert.deepEqual([p.noticeReads(),p.oauth.mock.callCount()],[beforeReads,beforeOAuth]);
+   assert.equal(await db.prepare('SELECT lease_token FROM serial_pilot_release_c_adoptions').first(),null);
+   const scoped=async selection=>{
+    const response=await handleAdmin(new Request('https://example.invalid/admin/stable-sync/serial-round-recovery',{
+     method:'POST',headers:{authorization:'Bearer '+auth,'x-malipang-expected-worker-version':current},
+     body:JSON.stringify({...body,selection}),
+    }),h.env,{});
+    return {status:response.status,...await response.json()};
+   };
+   const {bProofDigest,cParkReceiptDigest,...unpinned}=body.selection;
+   assert.equal((await scoped(unpinned)).status,400);
+   const [first,second]=await Promise.all([scoped(body.selection),scoped(body.selection)]);
+   assert.equal([first,second].filter(r=>r.outcome==='ADOPTED').length,1);
+   throw Error('synthetic committed Worker response lost');
+  }};
+ const prepared=await runCParkAdoption({...ctx,phase:'C_PREPARE_PARK_ADOPTION'},scope);
+ assert.equal(prepared.status,'C_PARK_ADOPTION_PREPARED');
+ assert.equal(p.noticeReads(),reads);
+ expected=prepared.approvalSha256;
+ await assert.rejects(runCParkAdoption({...ctx,phase:'C_PARK_ADOPTION',env:{...ctx.env,ROUND_C_PARK_SHA256:'0'.repeat(64)}},scope),/PARK_RECEIPT_DRIFT/);
+ const closed=await runCParkAdoption({...ctx,phase:'C_PARK_ADOPTION'},scope);
+ assert.equal(closed.status,'C_PARK_ADOPTION_RECORDED');
+ const lease=await db.prepare('SELECT lease_token,adopted_at,lease_until FROM serial_pilot_release_c_adoptions').first();
+ assert.equal(closed.cLeaseSha256,hash(lease.lease_token));
+ assert.equal(Date.parse(lease.lease_until)-Date.parse(lease.adopted_at),15*60*1000);
+ assert.deepEqual(Object.keys(closed).sort(),['bJobSha256','bProofSha256','cJobSha256','cLeaseSha256','cParkAdoptionSha256','cParkSha256','status']);
+ const jobState=await db.prepare('SELECT status,attempt_count,lease_token FROM sync_jobs WHERE job_id=?').bind(request.cJobId).first();
+ assert.deepEqual({...jobState},{status:'PROCESSING',attempt_count:1,lease_token:lease.lease_token});
+ assert.equal((await db.prepare('SELECT count(*) AS n FROM serial_pilot_release_c_adoptions').first()).n,1);
+ assert.deepEqual(await db.prepare('SELECT * FROM sync_jobs WHERE job_id=?').bind(b.job_id).first(),before);
+ assert.ok(p.noticeReads()>reads);
+ assert.deepEqual([h.writes(),h.queue.length],[writes,queued]);
+ assert.equal(batchCommits,1);
+ assert.deepEqual(await runCParkAdoption({...ctx,phase:'C_PARK_ADOPTION'},scope),closed);
+ assert.deepEqual(await runCParkAdoption({...ctx,version:replacement,phase:'C_PARK_ADOPTION_READ'},scope),closed);
+ assert.equal(adminCalls,1);
+});
+
 test('release C adoption reads the inherited Pause and gives one invocation the first lease',async t=>{
  const {adoptReleaseC}=require('../dist/sheets/release-c-adoption.js');
  const p=await releaseCAdoptionFixture(t);
@@ -6107,14 +6205,14 @@ for(const useWorkerd of [false,true])test(`release parked-B C bridge verifies on
 for(const useWorkerd of [false,true])test(`protected C park bridge pins the real 0078 edge and resolves a lost acknowledgement (${useWorkerd?'Workerd':'SQLite'})`,async t=>{
  const {adoptReleaseC}=require('../dist/sheets/release-c-adoption.js');
  const api=require('../dist/sheets/release-c-park-bridge.js');
+ const {handleAdmin}=require('../dist/admin/handler.js');
+ const auth='synthetic-private-token-'.repeat(3);
  const {runCFromPark}=await import('../scripts/prod-issue348-c-from-park.mjs');
  const {runCParkBridge}=await import('../scripts/prod-issue348-c-park-bridge.mjs');
  const p=await releaseCAdoptionFixture(t,{protectedPark:true});
  p.grant();
  const {h,sql,edge,job}=p;
  if(useWorkerd)h.env.DB=await seededReleaseBWorkerd(t,sql);
- const adopted=await adoptReleaseC(h.env,job,p.selection);
- assert.equal(adopted.outcome,'ADOPTED');
  const db=h.env.DB,read=(query,...args)=>db.prepare(query).bind(...args).first();
  const d1=async(query,params=[])=>{
   const result=await db.prepare(query).bind(...params.map(String)).all();
@@ -6128,13 +6226,17 @@ for(const useWorkerd of [false,true])test(`protected C park bridge pins the real
   read('SELECT * FROM stable_recovery_operations WHERE operation_token=?',edge.c_claim_token),
   read("SELECT * FROM stable_sheet_pacing WHERE spreadsheet_id='book'"),
  ]);
- const current='30777777-7777-4777-8777-777777777777',replacement='30777777-6666-4666-8666-666666666666';
- Object.assign(h.env,{CF_VERSION_METADATA:{id:current},ISSUE348_ROUND_C_PARK_BRIDGE_ENABLED:'true',ISSUE348_ROUND_READ_ENABLED:'true'});
  const scope={round_id:edge.round_id,spreadsheet_id:'book'},writer=h.env.GOOGLE_SERVICE_ACCOUNT_EMAIL;
  const hash=value=>createHash('sha256').update(value).digest('hex');
  const fingerprint=p.b.incident_fingerprint,bPin=p.b.provider_proof_digest;
  const park=await runCFromPark({phase:'C_FROM_PARK_READ',env:{ORIGIN_FINGERPRINT:fingerprint,ROUND_B_PROOF_SHA256:bPin},d1},scope);
  assert.equal(park.status,'C_FROM_PARK_RESERVED');
+ h.env.ISSUE348_ROUND_C_PARK_ADOPTION_ENABLED='true';
+ const adopted=await adoptReleaseC(h.env,job,{...p.selection,bProofDigest:bPin,cParkReceiptDigest:park.cParkSha256});
+ assert.equal(adopted.outcome,'ADOPTED');
+ const current='30777777-7777-4777-8777-777777777777',replacement='30777777-6666-4666-8666-666666666666';
+ Object.assign(h.env,{CF_VERSION_METADATA:{id:current},ISSUE348_ROUND_C_PARK_BRIDGE_ENABLED:'true',ISSUE348_ROUND_READ_ENABLED:'true',
+  APP_ENV:'production',RUNTIME_MODE:'production',ADMIN_TOKEN:auth,ISSUE348_ROUND_TYPED_STAGES_ENABLED:'true'});
  const before=await snapshot(),writes=h.writes(),queued=h.queue.length,reads=p.noticeReads();
  let expected,commits=0,selection;
  const ctx={sha:'a'.repeat(40),version:current,databaseId:'fixture-db',backupCreatedAt:Date.now(),d1,
@@ -6144,9 +6246,14 @@ for(const useWorkerd of [false,true])test(`protected C park bridge pins the real
    cParkBridgeReaderSha256:await api.releaseCParkBridgeReaderDigest(writer)}),
   requireOwnerApproval:async line=>assert.equal(line,'Approved #348 C park bridge SHA-256: '+expected),preflightWrite:async()=>{},
   admin:async request=>{
-   if(request.mode==='OBSERVE')return {ok:true,body:{...await api.prepareReleaseCParkBridge(h.env,job,request.selection),servedVersion:current}};
+   const reply=await handleAdmin(new Request('https://example.invalid/admin/stable-sync/serial-round-recovery',{
+    method:'POST',headers:{authorization:'Bearer '+auth,'x-malipang-expected-worker-version':current},
+    body:JSON.stringify(request),
+   }),h.env,{});
+   const receipt=await reply.json();
+   assert.equal(reply.status,200,JSON.stringify(receipt));
+   if(request.mode==='OBSERVE')return {ok:reply.ok,body:receipt};
    selection=request.selection;
-   const receipt=await api.bridgeReleaseCParkedAdoption(h.env,job,selection);
    assert.equal(receipt.outcome,'C_PARK_BRIDGE_RECORDED');
    commits++;
    throw Error('synthetic committed Worker reply lost');
@@ -6480,7 +6587,14 @@ test('scoped origin binds the live workbook and writer to the authenticated Work
   cAfterBReaderSha256:await require('../dist/admin/serial-round-c-after-b.js').releaseCAfterBReaderDigest(email),
   cInitialPauseDispatchReaderSha256:await require('../dist/sheets/release-c-pause.js').releaseCPauseReaderDigest(email,'DISPATCH'),
   cInitialPauseObserveReaderSha256:await require('../dist/sheets/release-c-pause.js').releaseCPauseReaderDigest(email,'OBSERVE'),
-  cDailyWriterSha256:await require('../dist/sheets/release-b-queue.js').releaseBWriterDigest(email)});
+  cDailyReadyDispatchReaderSha256:await require('../dist/sheets/release-c-daily-ready.js').releaseCDailyReadyReaderDigest(email,'DISPATCH'),
+  cDailyReadyObserveReaderSha256:await require('../dist/sheets/release-c-daily-ready.js').releaseCDailyReadyReaderDigest(email,'OBSERVE'),
+  cRawReaderSha256:await require('../dist/sheets/release-c-raw-admission.js').releaseCRawAdmissionReaderDigest(email),
+  cDailyProofReaderSha256:await require('../dist/sheets/release-c-daily-proof.js').releaseCDailyProofReaderDigest(email),
+  cDailyWriterSha256:await require('../dist/sheets/release-b-queue.js').releaseBWriterDigest(email),
+  cParkAdoptionWriterSha256:await require('../dist/sheets/release-b-queue.js').releaseBWriterDigest(email),
+  cAfterBAdoptionWriterSha256:await require('../dist/sheets/release-b-queue.js').releaseBWriterDigest(email),
+  cParkBridgeReaderSha256:await require('../dist/sheets/release-c-park-bridge.js').releaseCParkBridgeReaderDigest(email)});
  assert.equal((await f.call({action},{authorization:'Bearer wrong'})).status,401);
  assert.equal((await f.call({action},{'x-malipang-expected-worker-version':'11111111-2222-4333-8444-555555555555'})).status,409);
  assert.equal((await f.call({action,unexpected:true})).outcome,'INVALID');

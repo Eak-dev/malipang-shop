@@ -2,13 +2,14 @@ import type { Env, SheetsSyncJob } from '../types';
 import { InvocationBindingBudget } from '../sheets/invocation-binding-budget';
 import { admitReleaseCFinal, readReleaseCFinalAdmission, type ReleaseCFinalAdmissionSelection } from '../sheets/release-c-final-admission';
 import { readReleaseCFinalNotice, transitionReleaseCFinalNotice, type ReleaseCFinalNoticeSelection } from '../sheets/release-c-final-notice';
-import { bridgeReleaseCParkedAdoption, readReleaseCParkBridge, type ReleaseCParkBridgeSelection } from '../sheets/release-c-park-bridge';
+import { bridgeReleaseCParkedAdoption,prepareReleaseCParkBridge,readReleaseCParkBridge,
+  type ReleaseCParkBridgePinnedSelection,type ReleaseCParkBridgePreview,type ReleaseCParkBridgeSelection } from '../sheets/release-c-park-bridge';
 import { adoptReleaseB } from '../sheets/release-b-adoption';
 import { readReleaseBAdoption } from '../sheets/release-b-adoption-history';
 import { readReleaseBDailyProof, verifyReleaseBDailyProof } from '../sheets/release-b-daily-proof';
 import { dispatchReleaseBDaily } from '../sheets/release-b-daily-provider';
 import { settleReleaseBDailyReady } from '../sheets/release-b-daily-ready';
-import { adoptReleaseC } from '../sheets/release-c-adoption';
+import { adoptReleaseC,type ReleaseCParkAdoptionPinnedSelection } from '../sheets/release-c-adoption';
 import { adoptReleaseCAfterB, readReleaseCAfterBAdoption } from '../sheets/release-c-after-b-adoption';
 import { dispatchReleaseCDaily } from '../sheets/release-c-daily-provider';
 import { observeReleaseCDailyProof, readReleaseCDailyProof } from '../sheets/release-c-daily-proof';
@@ -80,6 +81,13 @@ const cPause={...afterB,cClaimToken:'uuid',cEpochId:'cEpoch',reservationDigest:'
 const cDaily={roundId:'uuid',cJobId:'job',adoptionDigest:'sha',leaseToken:'uuid',grantDigest:'sha',externalFenceDigest:'sha'} as const;
 const cRecurring={roundId:'uuid',cJobId:'job',receiptDigest:'sha',planDigest:'sha',continuationDigest:'sha',
   operationToken:'uuid',leaseToken:'uuid',stageIndex:'recurringOrdinal',itemId:'item',grantDigest:'sha',externalFenceDigest:'sha'} as const;
+const productionParkAdoption=stage<ReleaseCParkAdoptionPinnedSelection>(1,
+  {roundId:'uuid',fingerprint:'sha',jobId:'job',grantDigest:'sha',externalFenceDigest:'sha',bProofDigest:'sha',cParkReceiptDigest:'sha'},
+  {RUN:adoptReleaseC});
+const productionParkBridge=stage<ReleaseCParkBridgePinnedSelection>(1,
+  {roundId:'uuid',cJobId:'job',claimToken:'uuid',leaseToken:'uuid',grantDigest:'sha',externalFenceDigest:'sha',
+    bProofDigest:'sha',cParkReceiptDigest:'sha'},
+  {RUN:bridgeReleaseCParkedAdoption,READ:(env,_job,selection,version)=>readReleaseCParkBridge(env,selection,version)});
 const stages:Record<string,Stage>={
   B_RESERVE_PREPARE:stage<Parameters<typeof prepareReleaseBReservation>[1]>(0,
     {roundId:'uuid',fingerprint:'sha',jobId:'job',externalFenceDigest:'sha'},
@@ -288,6 +296,9 @@ const stages:Record<string,Stage>={
     {DISPATCH:(env,job,selection)=>transitionReleaseCDailyReady(env,job,selection,'DISPATCH'),
       OBSERVE:(env,job,selection)=>transitionReleaseCDailyReady(env,job,selection,'OBSERVE'),
       READ:(env,_job,selection,version)=>readReleaseCDailyReady(env,selection,version)}),
+  C_PARK_BRIDGE_PREPARE:stage<ReleaseCParkBridgePreview>(1,
+    {roundId:'uuid',cJobId:'job',claimToken:'uuid',leaseToken:'uuid',bProofDigest:'sha',cParkReceiptDigest:'sha'},
+    {OBSERVE:prepareReleaseCParkBridge}),
   C_PARK_BRIDGE:stage<ReleaseCParkBridgeSelection>(1,
     {roundId:'uuid',cJobId:'job',claimToken:'uuid',leaseToken:'uuid',grantDigest:'sha',externalFenceDigest:'sha'},
     {RUN:bridgeReleaseCParkedAdoption,READ:(env,_job,selection,version)=>readReleaseCParkBridge(env,selection,version)}),
@@ -322,7 +333,9 @@ export async function handleReleaseRoundStage(env:Env,body:Record<string,unknown
   if(Object.keys(body).length!==(approvedContinuation?6:5)||typeof stage!=='string'||!Object.hasOwn(stages,stage)||
     typeof mode!=='string'||!['RUN','DISPATCH','OBSERVE','READ'].includes(mode)||typeof jobId!=='string'||!isPilotJobId(jobId,false)||
     !object(selection))return reply(400,{ok:false});
-  const definition=stages[stage]!,run=definition.actions[mode as Mode];
+  const definition=production&&stage==='C_PARK_BRIDGE'?productionParkBridge
+    : production&&stage==='C_PARK_ADOPT'?productionParkAdoption:stages[stage]!;
+  const run=definition.actions[mode as Mode];
   const fields=Object.entries(definition.fields);
   const targetJob=definition.ordinal===0?selection.jobId??selection.bJobId:selection.cJobId??selection.jobId;
   if(!run||Object.keys(selection).length!==fields.length||
@@ -351,9 +364,16 @@ export async function handleReleaseRoundStage(env:Env,body:Record<string,unknown
   const pausesCAfterB=stage==='C_INITIAL_PAUSE'&&(mode==='DISPATCH'||mode==='OBSERVE');
   const reservesCFromPark=(stage==='C_FROM_PARK'&&mode==='RUN')||(stage==='C_FROM_PARK_PREPARE'&&mode==='OBSERVE');
   const sendsCDaily=stage==='C_DAILY_SEND'&&mode==='RUN';
+  const adoptsCAfterB=stage==='C_COMPLETED_B_ADOPT'&&mode==='RUN';
+  const bridgesCFromPark=(stage==='C_PARK_BRIDGE'&&mode==='RUN')||(stage==='C_PARK_BRIDGE_PREPARE'&&mode==='OBSERVE');
+  const observesCDaily=stage==='C_DAILY_PROOF'&&mode==='OBSERVE';
+  const updatesCDailyReady=stage==='C_DAILY_READY'&&(mode==='DISPATCH'||mode==='OBSERVE');
+  const admitsCRaw=stage==='C_RAW_ADMIT'&&mode==='RUN';
+  const adoptsCFromPark=stage==='C_PARK_ADOPT'&&mode==='RUN';
   const protectedStage=approvedContinuation||observesBDaily||updatesBDailyReady||admitsBRaw||pausesBRaw||sendsBRaw||
     observesBRaw||settlesBRaw||admitsBDetail||pausesBDetail||sendsBDetail||observesBDetail||settlesBDetail||continuesBDetail||
-    admitsBFinal||pausesBFinal||observesBFinal||closesBFinal||reservesCAfterB||pausesCAfterB||reservesCFromPark||sendsCDaily;
+    admitsBFinal||pausesBFinal||observesBFinal||closesBFinal||reservesCAfterB||pausesCAfterB||reservesCFromPark||sendsCDaily||adoptsCAfterB||bridgesCFromPark||observesCDaily||
+    updatesCDailyReady||admitsCRaw||adoptsCFromPark;
   if(production&&mode!=='READ'&&stage!=='B_RESERVE_PREPARE'&&stage!=='B_RESERVE'&&!protectedStage)
     return unavailable();
   if(!book||!version||!pilotUuid.test(version)||!stable())return unavailable();

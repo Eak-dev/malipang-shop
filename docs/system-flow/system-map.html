@@ -17,9 +17,8 @@ header{font:600 15px/1.4 -apple-system,'Thonburi',sans-serif;letter-spacing:.045
 #p8 .node{padding-block:7px 8px}
 #p8 .alert{padding-block:5px;margin-top:6px}
 #p8 p.lead{margin-bottom:9px}
-#p8 .release-round-note{font-size:12px;line-height:1.1}
+#p8 .release-round-note{font-size:11.5px;line-height:1.05;margin-top:2px;padding-block:3px}
 #p8 .notes{margin-top:5px;padding-top:4px}
-#p8 .release-round-note{margin-top:3px;padding-block:3px}
 </style><nav aria-label="เลือกแผนผัง"><a href="#p1">ภาพรวม</a><a href="#p2">สายงาน</a><a href="#p3">เส้นทางค่าใช้จ่าย</a><a href="#p4">จุดติดขัด</a><a href="#p5">จบงานเดิม</a><a href="#p6">จบงานทดลอง</a><a href="#p7">แผนที่โค้ด</a><a href="#p8">รอบ #348</a></nav><main>
 <section id="p1" class="page">
 <header><span>MaliPang Backend V5.2</span><span>22 พ.ย. 2569 &nbsp; / &nbsp; 01</span></header>
@@ -308,7 +307,14 @@ header{font:600 15px/1.4 -apple-system,'Thonburi',sans-serif;letter-spacing:.045
 <aside class="alert"><b>ถ้าพบหลักฐานใหม่ของ B ใน batch:</b> ย้อนทั้ง batch เก็บ claim เดิม คืน UNCERTAIN ให้หยุดจอง ตรวจหลักฐานเดิม และห้ามส่งซ้ำ</aside>
 <div class="notes"><div><h4>เมื่อคำตอบหายหรือตัวรันหยุด</h4><p>restart หรือ RECOVER พบ OPEN ให้ RECONCILE แม้ receipt ตรง; CLOSED อ่านผลเดิม ไม่ส่งซ้ำ claim ที่แสดงเป็นของทั้งไฟล์</p></div><div><h4>เดือนหรือ Worker เปลี่ยน</h4><p>READ_HISTORICAL และ READ_ROUND อ่านย้อนหลังเท่านั้น หาก snapshot ขาดหรือขัดกันให้ RECONCILE; ยังไม่ให้สิทธิ์ข้ามรุ่น</p></div></div>
 <aside class="alert"><b>UAT แยก</b> หลังตรวจ A และจอง B ให้ตรวจ FINAL หรือหลักฐานพักก่อนเขียนจึงจอง C ครั้งเดียว เมื่อพร้อมใช้ <code>CLOSE_ROUND</code> ทวนหลักฐาน D1 ในธุรกรรมและผนึกหนึ่งผลต่องานพร้อมกั้นการจองใหม่ หากหลักฐานเปลี่ยนคง OPEN และเก็บ claim เดิม หากคำตอบหายใช้ <code>READ_ROUND_EVIDENCE</code> อ่านผลของรอบเดิม</aside>
-<aside class="alert release-round-note"><b>ยืนยัน A</b> เปิดโปรไฟล์ #348 จาก SHA ที่อนุมัติ · <code>SETTLE_SCOPED_ORIGIN</code> ตรวจ DAILY · <code>READBACK</code> อ่าน D1<br><b>เปิด Production</b> <code>ROUND_PREPARE_OPEN</code> อ่าน digest ชุดงานเพื่ออนุมัติ <code>ROUND_OPEN</code> ใช้ grant หนึ่งใบ · <code>ROUND_OPEN_READ</code> อ่านใบรับหรือสถานะ grant<br><b>จอง B</b> <code>B_PREPARE_RESERVATION</code> อ่านป้ายพักเดิม · <code>B_RESERVE</code> ทวนและจอง · <code>B_RESERVATION_READ</code> อ่านใบรับ · <code>B_RESERVE_ADOPT</code> จองและออก lease ในรันเดียว<br><b>ส่งต่อ DETAIL</b> <code>B_OBSERVE_DETAIL_PROOF</code> ตรวจแถว · <code>B_DETAIL_READY_OBSERVE</code> ตรวจป้าย · <code>B_DETAIL_CONTINUATION</code> จองรายการถัดไป<br><b>FINAL ของ B</b> <code>B_FINAL_ADMISSION</code> จอง · <code>B_FINAL_PAUSE_OBSERVE</code> ตรวจป้ายพักเดิม · <code>B_OBSERVE_FINAL_PROOF</code> ผนึกผล · <code>B_FINAL_CLOSE_OBSERVE</code> ปิด B<br><b>รับช่วง C</b> หลัง B ปิด <code>C_INITIAL_PAUSE_OBSERVE</code> → <code>C_ADOPT</code> · ถ้า B พัก <code>C_PARK_ADOPTION</code> → <code>C_PARK_BRIDGE</code><br><b>ส่ง C</b> <code>C_DAILY_SEND</code> → <code>C_RAW_ADMISSION</code> → <code>C_RAW_SEND</code> → <code>C_DETAIL_ADMISSION</code> → <code>C_DETAIL_PAUSE_OBSERVE</code> · <b>ปิดรอบ</b> <code>ROUND_CLOSE</code> · <code>ROUND_READ</code></aside>
+<aside class="alert release-round-note"><b>ยืนยัน A</b> <code>SETTLE_SCOPED_ORIGIN</code> ตรวจ DAILY · <code>READBACK</code> อ่านใบรับจาก D1<br>
+<b>เปิดรอบ</b> <code>ROUND_PREPARE_OPEN</code> ทวนชุดงาน → <code>ROUND_OPEN</code> → <code>ROUND_OPEN_READ</code> ตรวจใบรับเดิม<br>
+<b>จอง B</b> <code>B_PREPARE_RESERVATION</code> ทวนป้าย → <code>B_RESERVE</code> → <code>B_RESERVE_ADOPT</code> ออก lease เมื่อหลักฐานครบ<br>
+<b>DETAIL ของ B</b> <code>B_OBSERVE_DETAIL_PROOF</code> ทวนแถว → <code>B_DETAIL_READY_OBSERVE</code> → <code>B_DETAIL_CONTINUATION</code> จองรายการถัดไป<br>
+<b>ปิด B</b> <code>B_FINAL_ADMISSION</code> → <code>B_FINAL_PAUSE_OBSERVE</code> → <code>B_OBSERVE_FINAL_PROOF</code> → <code>B_FINAL_CLOSE_OBSERVE</code><br>
+<b>รับช่วง C</b> B ปิดแล้วใช้ <code>C_INITIAL_PAUSE_OBSERVE</code> → <code>C_ADOPT</code> · B พักใช้ <code>C_PARK_ADOPTION</code> → <code>C_PARK_BRIDGE</code><br>
+<b>ส่ง C</b> <code>C_DAILY_SEND</code> → <code>C_RAW_ADMISSION</code> → <code>C_RAW_SEND</code> → <code>C_DETAIL_ADMISSION</code> → <code>C_DETAIL_PAUSE_OBSERVE</code><br>
+<b>DETAIL</b> <code>C_DETAIL_CONTINUATION</code> → ทวนใบรับพัก B ก่อนแถวถัดไป · <b>ปิดรอบ</b> <code>ROUND_CLOSE</code> → <code>ROUND_READ</code></aside>
 <footer><span>อ่านเงื่อนไขการทดสอบและหลักฐานใน <a href="https://github.com/Eak-dev/malipang-shop/blob/c1f31915188fba491ebccdca0a73b0112ab9511f/docs/ISSUE348_ACCEPTANCE_AUDIT_TH.md#ตรวจและบันทึกหลักฐานของ-a-สำหรับ-uat">acceptance audit</a></span><span>8 / 8</span></footer>
 </section>
 </main></html>

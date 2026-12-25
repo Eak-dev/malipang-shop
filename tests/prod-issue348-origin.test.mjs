@@ -611,11 +611,21 @@ test('protected B reserve requires the round, exact proof, writer and external f
     ['C_PREPARE_DETAIL_PAUSE_DISPATCH','ROUND_C_DETAIL_ADMISSION_SHA256'],
     ['C_DETAIL_PAUSE_DISPATCH','ROUND_C_DETAIL_ADMISSION_SHA256'],
     ['C_PREPARE_DETAIL_PAUSE_OBSERVE','ROUND_C_DETAIL_ADMISSION_SHA256'],
-    ['C_DETAIL_PAUSE_OBSERVE','ROUND_C_DETAIL_ADMISSION_SHA256']]){
+    ['C_DETAIL_PAUSE_OBSERVE','ROUND_C_DETAIL_ADMISSION_SHA256'],
+    ['C_PREPARE_DETAIL_SEND','ROUND_C_DETAIL_PAUSE_SHA256'],['C_DETAIL_SEND','ROUND_C_DETAIL_PAUSE_SHA256'],
+    ['C_PREPARE_DETAIL_PROOF','ROUND_C_DETAIL_REQUEST_SHA256'],['C_OBSERVE_DETAIL_PROOF','ROUND_C_DETAIL_REQUEST_SHA256'],
+    ['C_PREPARE_DETAIL_READY_DISPATCH','ROUND_C_DETAIL_PROOF_SHA256'],['C_DETAIL_READY_DISPATCH','ROUND_C_DETAIL_PROOF_SHA256'],
+    ['C_PREPARE_DETAIL_READY_OBSERVE','ROUND_C_DETAIL_PROOF_SHA256'],['C_DETAIL_READY_OBSERVE','ROUND_C_DETAIL_PROOF_SHA256'],
+    ['C_PREPARE_DETAIL_CONTINUATION','ROUND_C_DETAIL_READY_SHA256'],
+    ['C_DETAIL_CONTINUATION','ROUND_C_DETAIL_READY_SHA256']]){
     const input={...b,ORIGIN_PHASE:phase,ORIGIN_CONFIRMATION:'OWNER APPROVES #348 '+phase+' '+sha.slice(0,7),ROUND_B_PROOF_SHA256:roundResult};
+    if(phase.endsWith('DETAIL_SEND')){
+      assert.throws(()=>validateOriginInputs({...input,[key]:roundResult,ROUND_C_RAW_READY_SHA256:''}),/PIN_REQUIRED/);
+      input.ROUND_C_RAW_READY_SHA256=roundResult;
+    }
     assert.throws(()=>validateOriginInputs({...input,[key]:''}),/PIN_REQUIRED/);
     assert.equal(validateOriginInputs({...input,[key]:roundResult}).phase,phase);
-    if(phase.includes('DETAIL_PAUSE'))assert.throws(
+    if(phase.includes('_DETAIL_')&&!phase.endsWith('DETAIL_ADMISSION'))assert.throws(
       ()=>validateOriginInputs({...input,[key]:roundResult,ROUND_C_DETAIL_STAGE_INDEX:'2'}),/C_DETAIL_STAGE_REQUIRED/);
   }
 });
@@ -628,4 +638,15 @@ test('workflow guards main and serializes with the protected production operatio
   assert.match(workflow,/options: .*ROUND_PREPARE_CLOSE, ROUND_CLOSE/);
   assert.match(workflow,/refs\/heads\/main/);
   assert.doesNotMatch(workflow,/pull_request_target|schedule:|continue-on-error:/);
+});
+
+test('C recurring DETAIL PAUSE requires the prior immutable handoff at ordinal 2–500',()=>{
+  for(const phase of ['C_PREPARE_DETAIL_RECURRING_PAUSE_DISPATCH','C_DETAIL_RECURRING_PAUSE_DISPATCH',
+    'C_PREPARE_DETAIL_RECURRING_PAUSE_OBSERVE','C_DETAIL_RECURRING_PAUSE_OBSERVE']){
+    const input={...env,ROUND_ID_SHA256:roundRef,ORIGIN_PHASE:phase,ORIGIN_CONFIRMATION:'OWNER APPROVES #348 '+phase+' '+sha.slice(0,7),
+      ROUND_B_PROOF_SHA256:roundResult,ROUND_C_DETAIL_STAGE_INDEX:'2',ROUND_C_DETAIL_CONTINUATION_SHA256:roundResult};
+    assert.throws(()=>validateOriginInputs({...input,ROUND_C_DETAIL_CONTINUATION_SHA256:''}),/PIN_REQUIRED/);
+    for(const n of ['1','0','-1','02','501'])assert.throws(()=>validateOriginInputs({...input,ROUND_C_DETAIL_STAGE_INDEX:n}),/STAGE_REQUIRED/);
+    for(const n of ['2','500'])assert.equal(validateOriginInputs({...input,ROUND_C_DETAIL_STAGE_INDEX:n}).phase,phase);
+  }
 });

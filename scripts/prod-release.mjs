@@ -63,7 +63,12 @@ const issue348RoundFlags={
   ISSUE348_ROUND_C_DAILY_PROOF_ENABLED:'true',
   ISSUE348_ROUND_C_DAILY_READY_ENABLED:'true',
   ISSUE348_ROUND_C_DETAIL_ADMISSION_ENABLED:'true',
+  ISSUE348_ROUND_C_DETAIL_CONTINUATION_ENABLED:'true',
+  ISSUE348_ROUND_C_DETAIL_LEDGER_ENABLED:'true',
   ISSUE348_ROUND_C_DETAIL_PAUSE_ENABLED:'true',
+  ISSUE348_ROUND_C_DETAIL_PROOF_ENABLED:'true',
+  ISSUE348_ROUND_C_DETAIL_READY_ENABLED:'true',
+  ISSUE348_ROUND_C_DETAIL_RECURRING_PAUSE_ENABLED:'true',
   ISSUE348_ROUND_C_FROM_PARK_ENABLED:'true',
   ISSUE348_ROUND_C_PARK_ADOPTION_ENABLED:'true',
   ISSUE348_ROUND_C_PARK_BRIDGE_ENABLED:'true',
@@ -265,7 +270,8 @@ function verifyHeldRawState(run,activation){
 
 function verifyActivationLedger(applied,local,activation){
   if(isIssue348Round(activation)){
-    if(!local.includes('0129_issue348_b_daily_dispatch_approval.sql')||applied.length!==local.length||
+    if(!local.includes('0129_issue348_b_daily_dispatch_approval.sql')||
+       !local.includes('0130_issue348_c_park_recurring_detail.sql')||applied.length!==local.length||
        applied.some((name,i)=>name!==local[i]))stop(activationError(activation,'LEDGER_MISMATCH'));
     return;
   }
@@ -286,7 +292,8 @@ function verifyActivationLedger(applied,local,activation){
      '0099_issue348_release_c_after_b_adoption.sql','0100_issue348_release_c_daily_intent.sql',
      '0101_issue348_release_c_daily_proof.sql','0102_issue348_release_c_daily_ready.sql',
      '0103_issue348_release_c_raw_admission.sql','0104_issue348_release_c_raw_pause.sql','0105_issue348_release_c_raw_ledger.sql','0106_issue348_release_c_raw_proof.sql','0107_issue348_release_c_raw_ready.sql','0108_issue348_release_c_detail_admission.sql','0109_issue348_release_c_detail_pause.sql','0110_issue348_release_c_detail_ledger.sql','0111_issue348_release_c_detail_proof.sql','0112_issue348_release_c_detail_ready.sql','0113_issue348_release_c_detail_continuation.sql','0114_issue348_release_c_detail_recurring_pause.sql','0115_issue348_release_c_detail_recurring_ledger.sql','0116_issue348_release_c_final_admission.sql','0117_issue348_release_c_final_notice.sql','0118_issue348_release_c_final_close.sql','0119_issue348_release_c_detail_recurring_ready.sql','0120_issue348_release_round_mixed_close.sql','0121_issue348_release_c_park_bridge.sql','0122_issue348_release_c_park_execution.sql','0123_issue348_release_c_detail_recurring_continuation.sql','0124_issue348_release_c_final_recurring.sql',
-     '0125_issue348_round_origin_settlement.sql','0126_issue348_protected_round_close.sql','0127_issue348_round_open_approval.sql','0128_issue348_b_adoption_approval.sql','0129_issue348_b_daily_dispatch_approval.sql'];
+     '0125_issue348_round_origin_settlement.sql','0126_issue348_protected_round_close.sql','0127_issue348_round_open_approval.sql','0128_issue348_b_adoption_approval.sql','0129_issue348_b_daily_dispatch_approval.sql',
+     '0130_issue348_c_park_recurring_detail.sql'];
   const start=local.indexOf(approvedTail[0]);
   const approvedHead=start>=0&&local.slice(start).every((name,i)=>name===approvedTail[i]);
   if(!approvedHead||applied.length!==local.length||

@@ -10,7 +10,7 @@ import { captureReleaseBAdoptionProfile } from './release-b-adoption';
 import { releaseDetailLedgerPostimagePlan, verifyDetailLedgerPostimage, type ReleaseBDetailProviderScope } from './release-b-detail-postimage';
 import { bindReleaseBLeaseScope } from './release-b-queue';
 import { loadReleaseCDetailReady } from './release-c-detail-admission';
-import { releaseCDetailLedgerRequestDigest, type ReleaseCDetailLedgerSelection } from './release-c-detail-ledger';
+import { cDetailLedgerFenced, cDetailLedgerOrigin, releaseCDetailLedgerRequestDigest, type ReleaseCDetailLedgerSelection } from './release-c-detail-ledger';
 import { verifyReleaseCDetailPauseEvidence, type ReleaseCDetailPauseEvidence } from './release-c-detail-pause';
 import { loadReleaseCRawProofPause, proveReleaseCRawPhysical } from './release-c-raw-proof';
 import { ReviewRequestBudget } from './review-request-budget';
@@ -59,6 +59,45 @@ const scopeFields=`a.round_id,a.c_expense_id,a.c_job_id,a.c_epoch_id,a.c_source_
 const witness=`AND a.c_epoch_id=? AND a.c_source_revision=? AND a.c_source_digest=? AND a.ready_digest=? AND a.raw_proof_digest=?
   AND a.detail_pause_stamp=? AND a.admitted_at=? AND a.pacing_total_admissions=? AND a.plan_json=? AND a.ledger_marker_rowid=?
   AND a.ledger_evidence_rowid=? AND a.ledger_journal_rowid=? AND a.grid_digest=? AND a.ledger_before_digest=? AND a.ledger_payload_digest=?`;
+
+const productionScope=(env:Env)=>env.APP_ENV==='production'||env.RUNTIME_MODE==='production';
+const month="strftime('%Y-%m','now','+7 hours')";
+type DetailCursor=Pick<Selection,'roundId'|'cJobId'|'receiptDigest'|'planDigest'|'pauseDigest'|'operationToken'|'leaseToken'|'stageIndex'|'itemId'>;
+type DetailSpend=Pick<Selection,'prepareToken'|'dispatchToken'|'requestDigest'|'externalFenceDigest'>;
+
+/** Authenticate the exact 0110 spend. Only new observation requires retired predecessor grants. */
+export function cDetailProofOrigin(ready:NonNullable<Awaited<ReturnType<typeof loadReleaseCDetailReady>>>,
+  pause:ReleaseCDetailPauseEvidence,request:DetailSpend,live:boolean) {
+  const fence=request.externalFenceDigest;
+  if(!cDetailLedgerFenced(ready,pause,fence))return null;
+  const prior=cDetailLedgerOrigin(ready,pause,live);
+  const sql=`WITH ancestor AS MATERIALIZED (${prior.sql})
+    SELECT 1 AS ok FROM ancestor WHERE EXISTS(
+    SELECT 1 FROM serial_pilot_release_c_detail_ledger_preparations d
+    JOIN serial_pilot_release_c_detail_ledger_grants w ON w.grant_digest=d.grant_digest AND w.operation_token=d.operation_token
+      AND w.lease_token=d.lease_token AND w.round_id=d.round_id AND w.item_id=d.item_id AND w.stage_index=d.stage_index
+    JOIN serial_pilot_release_c_detail_ledger_spends s ON s.operation_token=d.operation_token AND s.prepare_token=d.prepare_token
+      AND s.request_digest=d.request_digest AND d.prepared_at<=s.started_at AND s.started_at<w.expires_at
+      AND (w.revoked_at IS NULL OR s.started_at<=w.revoked_at)
+    WHERE d.round_id=? AND d.operation_token=? AND d.lease_token=? AND d.stage_index=1 AND d.item_id=?
+      AND w.receipt_digest=? AND w.plan_digest=? AND w.pause_digest=? AND w.external_fence_digest=?
+      AND d.prepare_token=? AND s.dispatch_token=? AND s.request_digest=?
+      ${live?`AND (w.revoked_at<=${now} OR w.expires_at<=${now})`:''})`;
+  return {sql,rawReady:ready,args:[...prior.args,pause.round_id,pause.operation_token,pause.lease_token,pause.first_item_id,pause.receipt_digest,
+    pause.plan_digest,pause.detail_pause_digest,fence,request.prepareToken,request.dispatchToken,request.requestDigest]};
+}
+
+export async function loadCDetailProofOrigin(db:D1Database,book:string,request:DetailCursor&DetailSpend,p:Scope,live:boolean) {
+  const pause=await db.prepare(`SELECT a.* FROM serial_pilot_release_c_detail_pause_positive a
+    WHERE a.spreadsheet_id=? AND ${pauseKey} AND ${integrity}`).bind(book,...physicalKey(request)).first<ReleaseCDetailPauseEvidence>();
+  if(!pause||pause.ready_digest!==p.ready_digest||pause.raw_proof_digest!==p.raw_proof_digest||pause.c_source_digest!==p.c_source_digest||
+    pause.c_source_revision!==p.c_source_revision||pause.plan_json!==p.plan_json)return null;
+  const ready=await loadReleaseCDetailReady(db,book,{roundId:p.round_id,cJobId:p.c_job_id,readyDigest:p.ready_digest,
+    rawOperationToken:pause.raw_operation_token,rawLeaseToken:pause.raw_lease_token});
+  if(!ready||!await verifyReleaseCDetailPauseEvidence(book,{...request,grantDigest:pause.detail_pause_observer_grant_digest,
+    externalFenceDigest:pause.detail_pause_observer_fence},pause,ready))return null;
+  return cDetailProofOrigin(ready,pause,request,live);
+}
 
 function selectionKey(request:Selection) {
   const {roundId,cJobId,receiptDigest,planDigest,pauseDigest,operationToken,leaseToken,stageIndex,itemId,
@@ -131,7 +170,7 @@ export async function loadReleaseCDetailPhysical(sheets:Env,request:Pick<Selecti
   if(!parent||daily?.sheetId!==ready.daily_sheet_id||daily.sheet!==ready.daily_sheet_name||ready.notice_sheet_name!=='รายวัน'||
     raw.sheetId!==ready.raw_sheet_id||raw.sheet!==ready.raw_sheet_name||detail.sheetId!==p.detail_sheet_id||
     detail.sheet!==p.detail_sheet_name||!stable())return null;
-  return {ready,parent,daily,detail};
+  return {ready,parent,daily,detail,pause};
 }
 
 /** Prove the original first DETAIL write together with earlier business rows and current paired notice. */
@@ -170,13 +209,18 @@ function loadHistory(db:D1Database,book:string,key:NonNullable<ReturnType<typeof
 
 /** Original D1 receipt lookup under a replacement Worker. */
 export async function readReleaseCDetailProof(env:Env,selection:Selection,servedVersion:string) {
-  const request={...selection},key=selectionKey(request),{DB:db,GOOGLE_SPREADSHEET_ID:book}=env;
+  const request={...selection},key=selectionKey(request),{DB:db,GOOGLE_SPREADSHEET_ID:book}=env,production=productionScope(env);
   const stable=()=>env.DB===db&&env.GOOGLE_SPREADSHEET_ID===book&&env.CF_VERSION_METADATA?.id===servedVersion&&
-    env.ISSUE348_ROUND_READ_ENABLED==='true';
+    env.ISSUE348_ROUND_READ_ENABLED==='true'&&productionScope(env)===production;
   if(!key||!book||!pilotUuid.test(servedVersion)||!stable())return reconcile;
   try {
     const p=await loadHistory(db,book,key);
-    return p&&await verifyReleaseCDetailProofEvidence(book,request,p)&&stable()?receipt(p):reconcile;
+    if(!p||!await verifyReleaseCDetailProofEvidence(book,request,p)||!stable())return reconcile;
+    if(production){
+      const origin=await loadCDetailProofOrigin(db,book,request,p,false);
+      if(!origin||!(await db.prepare(origin.sql).bind(...origin.args).first<{ok:number}>())?.ok)return reconcile;
+    }
+    return stable()?receipt(p):reconcile;
   } catch {
     return reconcile;
   }
@@ -187,20 +231,30 @@ export async function observeReleaseCDetailProof(env:ProofEnv,job:SheetsSyncJob,
   try {
     const request={...selection},key=selectionKey(request),version=env.CF_VERSION_METADATA?.id,email=env.GOOGLE_SERVICE_ACCOUNT_EMAIL;
     if(!key||!version||!pilotUuid.test(version)||!email||!/^[a-z0-9-]+@[a-z0-9-]+\.iam\.gserviceaccount\.com$/.test(email))return reconcile;
-    const profile=captureReleaseBAdoptionProfile(env);
+    const production=productionScope(env),profile=captureReleaseBAdoptionProfile(env);
     if(!profile||env.ISSUE348_ROUND_C_DETAIL_PROOF_ENABLED!=='true')return reconcile;
     const bound=await bindReleaseBLeaseScope(env,job);
     if(!bound)return reconcile;
-    const stable=()=>bound.stable()&&profile()&&env.CF_VERSION_METADATA?.id===version&&env.GOOGLE_SERVICE_ACCOUNT_EMAIL===email&&
-      env.ISSUE348_ROUND_C_DETAIL_PROOF_ENABLED==='true';
+    const captured=()=>bound.stable()&&profile()&&env.CF_VERSION_METADATA?.id===version&&env.GOOGLE_SERVICE_ACCOUNT_EMAIL===email&&
+      env.ISSUE348_ROUND_C_DETAIL_PROOF_ENABLED==='true'&&productionScope(env)===production;
     const [,,,...physical]=bound.args;
     const sheets={...env,DB:new InvocationBindingBudget({d1:50,queue:1}).wrapD1(bound.db)};
     const {DB:db,GOOGLE_SPREADSHEET_ID:book}=sheets,reader=await releaseCDetailProofReaderDigest(email);
     const pins=[book,version,reader,...physical,...key];
-    const p=await db.prepare(`SELECT ${scopeFields} ${authority}`).bind(...pins).first<Scope>();
-    if(!p||!stable())return reconcile;
+    const p=await db.prepare(`SELECT ${scopeFields},a.posting_month,
+      (SELECT expires_at FROM serial_pilot_release_c_detail_proof_grants WHERE grant_digest=a.detail_proof_grant_digest) AS proof_expires_at
+      ${authority}`).bind(...pins).first<Scope&{posting_month:string;proof_expires_at:string}>();
+    if(!p||!captured())return reconcile;
+    const deadline=Date.parse(p.proof_expires_at);
+    const stable=()=>{
+      const at=Date.now();
+      return captured()&&(!production||at<deadline&&new Date(at+7*3600000).toISOString().slice(0,7)===p.posting_month);
+    };
+    if(!stable()||await releaseCDetailLedgerRequestDigest(book,p,p.request_body)!==request.requestDigest)return reconcile;
     const context=await loadReleaseCDetailPhysical(sheets,request,p,stable);
     if(!context||!stable())return reconcile;
+    const origin=production?cDetailProofOrigin(context.ready,context.pause,request,true):null;
+    if(production&&(!origin||!(await db.prepare(origin.sql).bind(...origin.args).first<{ok:number}>())?.ok||!stable()))return reconcile;
     const args=[...pins,p.c_epoch_id,p.c_source_revision,p.c_source_digest,p.ready_digest,p.raw_proof_digest,
       p.detail_pause_stamp,p.admitted_at,p.pacing_total_admissions,p.plan_json,p.ledger_marker_rowid,p.ledger_evidence_rowid,
       p.ledger_journal_rowid,p.grid_digest,p.ledger_before_digest,p.ledger_payload_digest];
@@ -215,14 +269,23 @@ export async function observeReleaseCDetailProof(env:ProofEnv,job:SheetsSyncJob,
     oauth.tokenFor(sheets);
     if(!stable())return reconcile;
     try {
-      await db.prepare(`INSERT INTO serial_pilot_release_c_detail_proofs
+      const insert=db.prepare(`INSERT INTO serial_pilot_release_c_detail_proofs
         (operation_token,grant_digest,prepare_token,dispatch_token,request_digest,journal_rowid,preimage_digest,proof_digest,verified_at)
         VALUES (?,?,?,?,?,?,?,?,${now}) RETURNING proof_digest`)
         .bind(request.operationToken,request.grantDigest,request.prepareToken,request.dispatchToken,request.requestDigest,
-          p.ledger_journal_rowid,preimage,sealed).first();
+          p.ledger_journal_rowid,preimage,sealed);
+      if(origin){
+        // Split the two deep witnesses inside one D1 transaction for Workerd's SQL depth limit.
+        const prior=db.prepare(`WITH lineage AS MATERIALIZED (${origin.sql})
+          SELECT CASE WHEN EXISTS(SELECT 1 FROM lineage) THEN 1 ELSE json_extract('invalid-json','$') END AS ok`).bind(...origin.args);
+        const current=db.prepare(`WITH held AS MATERIALIZED (SELECT 1 ${authority} ${witness} AND a.posting_month=${month})
+          SELECT CASE WHEN EXISTS(SELECT 1 FROM held) THEN 1 ELSE json_extract('invalid-json','$') END AS ok`).bind(...args);
+        if(!stable())return reconcile;
+        await db.batch([prior,current,insert]);
+      }else await insert.first();
     } catch { /* Resolve an uncertain reply only from the exact positively applied D1 receipt. */ }
     const stored=await loadHistory(db,book,key);
-    return stored?.detail_proof_digest===sealed&&await verifyReleaseCDetailProofEvidence(book,request,stored)&&stable()?receipt(stored):reconcile;
+    return stored?.detail_proof_digest===sealed&&await verifyReleaseCDetailProofEvidence(book,request,stored)&&captured()?receipt(stored):reconcile;
   } catch {
     return reconcile;
   }

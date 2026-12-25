@@ -7114,16 +7114,16 @@ test('release C DETAIL ledger installs an independently checked release schema',
   assert.equal(h.sqlite.prepare('SELECT count(*) AS count FROM serial_pilot_release_c_detail_ledger_spent').get().count,0);
 });
 
-async function setupCDetailLedger(t,{detail,workerd=false,append=false,detailAppend=false,items=successorDetailItems}={}){
+async function setupCDetailLedger(t,{detail,workerd=false,append=false,detailAppend=false,items=successorDetailItems,parked=false,seedLedgerGrant=true}={}){
   const {dispatchReleaseCDetailLedger,readReleaseCDetailLedger,releaseCDetailLedgerWriterDigest}=require('../dist/sheets/release-c-detail-ledger.js');
   const {InvocationBindingBudget}=require('../dist/sheets/invocation-binding-budget.js');
-  const h=await setupCDetailPause(t,{detail,workerd,append,items});
+  const h=await setupCDetailPause(t,{detail,workerd,append,items,parked});
   assert.deepEqual(await h.run('DISPATCH'),{outcome:'RECONCILE'});
   await h.chooseObserver();
   await assertCDetailPaused(h,await h.run('OBSERVE'));
   await h.revokePause(h.readerGrant);
   const p=await h.read('SELECT * FROM serial_pilot_release_c_detail_pause_attached');
-  const writer='88883377-2222-4222-8222-222222222222',grant='57'.repeat(32),fence='f8'.repeat(32);
+  const writer='88883377-2222-4222-8222-222222222222',grant='57'.repeat(32),fence=protectedCDailyFences.get(t)??'f8'.repeat(32);
   const now="strftime('%Y-%m-%dT%H:%M:%fZ','now')";
   h.env.CF_VERSION_METADATA={id:writer};
   h.env.ISSUE348_ROUND_C_DETAIL_LEDGER_ENABLED='true';
@@ -7134,7 +7134,7 @@ async function setupCDetailLedger(t,{detail,workerd=false,append=false,detailApp
     .bind(grantDigest,round,p.receipt_digest,p.plan_digest,p.detail_pause_digest,p.operation_token,p.lease_token,1,item,version,
       await releaseCDetailLedgerWriterDigest(email),fence).run();
   await assert.rejects(issue(grant,writer,orderedSuccessorDetailIds[1]),/DETAIL ledger grant unverified/);
-  await issue();
+  if(seedLedgerGrant)await issue();
   const revokeLedger=()=>h.db.prepare(`UPDATE serial_pilot_release_c_detail_ledger_grants SET revoked_at=${now} WHERE grant_digest=?`).bind(grant).run();
   h.configureClose({stage:'C_DETAIL_LEDGER'});
   if(detailAppend){
@@ -7248,7 +7248,7 @@ test('release C DETAIL ledger denies an empty FINAL cursor without reading Sheet
   await assertCDetailAdmission(h,await h.run(),[]);
   const p=await h.read('SELECT * FROM serial_pilot_release_c_empty_detail_final_cursors');
   const {dispatchReleaseCDetailLedger,releaseCDetailLedgerWriterDigest}=require('../dist/sheets/release-c-detail-ledger.js');
-  const writer='88883377-2222-4222-8222-222222222222',grant='57'.repeat(32),fence='f8'.repeat(32);
+  const writer='88883377-2222-4222-8222-222222222222',grant='57'.repeat(32),fence=protectedCDailyFences.get(t)??'f8'.repeat(32);
   h.env.CF_VERSION_METADATA={id:writer};
   h.env.ISSUE348_ROUND_C_DETAIL_LEDGER_ENABLED='true';
   await assert.rejects(h.db.prepare(`INSERT INTO serial_pilot_release_c_detail_ledger_grants
@@ -7281,7 +7281,7 @@ async function setupCDetailProof(t,options={}){
   const p=await h.read(`SELECT ledger_prepare_token,ledger_dispatch_token,ledger_request_digest,ledger_journal_rowid,
     ledger_write_mode,ledger_target_row FROM serial_pilot_release_c_detail_ledger_spent`);
   assert.ok(p);
-  const worker='88883377-3333-4333-8333-333333333333',grantDigest='5a'.repeat(32),externalFenceDigest='f9'.repeat(32);
+  const worker='88883377-3333-4333-8333-333333333333',grantDigest='5a'.repeat(32),externalFenceDigest=protectedCDailyFences.get(t)??'f9'.repeat(32);
   h.env.CF_VERSION_METADATA={id:worker};
   h.env.ISSUE348_ROUND_C_DETAIL_PROOF_ENABLED='true';
   const now="strftime('%Y-%m-%dT%H:%M:%fZ','now')";
@@ -7295,8 +7295,10 @@ async function setupCDetailProof(t,options={}){
     .bind(grant,round,a.operation_token,a.lease_token,1,a.first_item_id,a.receipt_digest,a.plan_digest,a.detail_pause_digest,
       p.ledger_prepare_token,p.ledger_dispatch_token,p.ledger_request_digest,version,await releaseCDetailProofReaderDigest(email),externalFenceDigest).run();
   await assert.rejects(issue(),/DETAIL proof grant unverified/);
-  await h.revokeLedger();
-  await issue();
+  if(options.seedProofGrant!==false){
+    await h.revokeLedger();
+    await issue();
+  }
   const revoke=()=>h.db.prepare(`UPDATE serial_pilot_release_c_detail_proof_grants SET revoked_at=${now} WHERE grant_digest=?`).bind(grantDigest).run();
   const cJob={kind:'SHEETS_SYNC',entityType:'EXPENSE',entityKey:'exp_c',entityVersion:1,traceId:'trace-c'};
   const run=(overrides={},env=h.env)=>observeReleaseCDetailProof(env,cJob,{...select,...overrides});
@@ -7436,7 +7438,7 @@ async function setupCDetailReady(t,{partial=false,...options}={}){
   await h.revokeProof();
   const a=h.attached;
   const writer='88883377-4444-4444-8444-444444444444',observer='88883377-5555-4555-8555-555555555555';
-  const writerGrant='5c'.repeat(32),readerGrant='5d'.repeat(32),fence='fa'.repeat(32);
+  const writerGrant='5c'.repeat(32),readerGrant='5d'.repeat(32),fence=protectedCDailyFences.get(t)??'fa'.repeat(32);
   const now="strftime('%Y-%m-%dT%H:%M:%fZ','now')";
   const {stableNoticeTimestamp}=require('../dist/sheets/stable-edit-notice.js');
   if(options.workerd){
@@ -7615,7 +7617,7 @@ async function setupCDetailContinuation(t,{single=false,prodProfile=false,items=
   await assertCDetailReadyRecorded(h,ready);
   await h.revoke(h.readerGrant);
   const before=await h.state(),pace=await h.pacing(),p=h.attached;
-  const worker='88883377-6666-4666-8666-666666666666',grantDigest='5e'.repeat(32),externalFenceDigest='fb'.repeat(32);
+  const worker='88883377-6666-4666-8666-666666666666',grantDigest='5e'.repeat(32),externalFenceDigest=protectedCDailyFences.get(t)??'fb'.repeat(32);
   const now="strftime('%Y-%m-%dT%H:%M:%fZ','now')";
   if(!single){
     const observed=await h.read(`SELECT ${now} AS now`),remaining=pace.last_admission_ms+75050-Date.parse(observed.now);
@@ -7641,7 +7643,7 @@ async function setupCDetailContinuation(t,{single=false,prodProfile=false,items=
     .bind(grant,round,p.operation_token,p.lease_token,1,item,ready.readyDigest,h.detailProof.proofDigest,p.receipt_digest,
       p.plan_digest,version,await releaseCDetailContinuationReaderDigest(email),externalFenceDigest).run();
   await assert.rejects(issue(grantDigest,worker,orderedSuccessorDetailIds[1]),/DETAIL continuation grant unverified/);
-  await issue();
+  if(!options.operatorContinuation)await issue();
   const revokeContinuation=()=>h.db.prepare(`UPDATE serial_pilot_release_c_detail_continuation_grants
     SET revoked_at=${now} WHERE grant_digest=?`).bind(grantDigest).run();
   const selected={roundId:round,cJobId:successorJobId,receiptDigest:p.receipt_digest,planDigest:p.plan_digest,
@@ -7749,7 +7751,7 @@ test('release C recurring DETAIL PAUSE installs an independently checked release
   assert.equal(h.sqlite.prepare('SELECT count(*) AS n FROM serial_pilot_release_c_detail_recurring_pause_attached').get().n,0);
 });
 
-async function setupCRecurringDetailPause(t,{partial=false,admission,...options}={}){
+async function setupCRecurringDetailPause(t,{partial=false,admission,seedPauseGrant=true,...options}={}){
   const {transitionReleaseCRecurringDetailPause,readReleaseCRecurringDetailPause,releaseCRecurringDetailPauseReaderDigest}=
     require('../dist/sheets/release-c-detail-recurring-pause.js');
   const {InvocationBindingBudget}=require('../dist/sheets/invocation-binding-budget.js');
@@ -7761,7 +7763,7 @@ async function setupCRecurringDetailPause(t,{partial=false,admission,...options}
   }
   const before=await h.state(),pace=await h.pacing(),old=h.attached;
   const writer='88883377-7777-4777-8777-777777777777',observer='88883377-8888-4888-8888-888888888888';
-  const writerGrant=(admission?'72':'62').repeat(32),readerGrant=(admission?'73':'63').repeat(32),fence='fc'.repeat(32);
+  const writerGrant=(admission?'72':'62').repeat(32),readerGrant=(admission?'73':'63').repeat(32),fence=protectedCDailyFences.get(t)??'fc'.repeat(32);
   const now="strftime('%Y-%m-%dT%H:%M:%fZ','now')";
   const {stableNoticeTimestamp}=require('../dist/sheets/stable-edit-notice.js');
   if(options.workerd){
@@ -7785,7 +7787,7 @@ async function setupCRecurringDetailPause(t,{partial=false,admission,...options}
     .bind(grant,round,old.receipt_digest,old.plan_digest,next.continuationDigest,next.operationToken,next.leaseToken,next.stageIndex,item,
       version,await releaseCRecurringDetailPauseReaderDigest(email,mode),fence,mode,attempt).run();
   await assert.rejects(issue('DISPATCH',writerGrant,writer,null,orderedSuccessorDetailIds[0]),/recurring DETAIL PAUSE grant unverified/);
-  await issue('DISPATCH',writerGrant,writer);
+  if(seedPauseGrant)await issue('DISPATCH',writerGrant,writer);
   const revoke=(grant=writerGrant)=>h.db.prepare(`UPDATE serial_pilot_release_c_detail_recurring_pause_grants SET revoked_at=${now}
     WHERE grant_digest=?`).bind(grant).run();
   const chooseObserver=async()=>{
@@ -9393,4 +9395,489 @@ for(const workerd of [false,true])test('protected C DETAIL PAUSE sends once and 
   assert.deepEqual(await run('C_DETAIL_PAUSE_DISPATCH'),recorded);
   assert.deepEqual([h.posts(),h.reads(),calls,h.queue.length],[posts+1,after,2,0]);
   assert.equal(await h.read("SELECT 1 FROM stable_projection_writes WHERE entity_id='exp_c' AND projection='DETAIL'"),null);
+});
+
+for(const [parked,workerd,label] of [[true,true,'Workerd parked'],[false,false,'SQLite completed B']])
+test('protected C DETAIL send '+label+' retains one exact first item after lost acknowledgements',async t=>{
+  const {runCDetailSend}=await import('../scripts/prod-issue348-c-detail-send.mjs');
+  const {dispatchReleaseCDetailLedger,readReleaseCDetailLedger,releaseCDetailLedgerWriterDigest}=require('../dist/sheets/release-c-detail-ledger.js');
+  const {decodeLedgerCarrier}=require('../dist/sheets/atomic-expense-ledger-template.js');
+  const {InvocationBindingBudget}=require('../dist/sheets/invocation-binding-budget.js');
+  const fence=parked?'af'.repeat(32):'e'.repeat(64);
+  protectedCDailyFences.set(t,fence);
+  if(!parked)protectedCAdoptionFixtures.add(t);
+  const h=await setupCDetailLedger(t,{parked,workerd,detailAppend:!parked,seedLedgerGrant:false});
+  const p=h.attached,hash=value=>createHash('sha256').update(value).digest('hex');
+  const version=h.writer,writer=await releaseCDetailLedgerWriterDigest(email);
+  const scope={round_id:round,spreadsheet_id:'book'},reads=h.reads(),posts=h.posts(),calls=[];
+  Object.assign(h.env,{APP_ENV:'production',RUNTIME_MODE:'production',ISSUE348_ROUND_READ_ENABLED:'true'});
+  const cJob={kind:'SHEETS_SYNC',entityType:'EXPENSE',entityKey:'exp_c',entityVersion:1,traceId:'trace-c'};
+  let approved,selection,grants=0,late=false,usage;
+  const ctx={
+    version,sha:'1'.repeat(40),databaseId:'mock-d1',backupCreatedAt:Date.now(),
+    env:{ORIGIN_FINGERPRINT:p.incident_fingerprint,ROUND_ID_SHA256:hash(round),ROUND_C_DETAIL_PAUSE_SHA256:p.detail_pause_digest,
+      ROUND_C_RAW_READY_SHA256:p.ready_digest,EXPECTED_WORKER_VERSION_SHA256:hash(version),ORIGIN_FENCE_SHA256:fence,
+      ORIGIN_WRITER_SHA256:hash(email),PRODUCTION_CHANGE:'123',DEPLOY_RUN_ID:'456',BACKUP_RUN_ID:'789'},
+    d1:async(sql,values=[])=>{
+      if(sql.includes('INSERT INTO'))grants++;
+      const query=late?sql.replaceAll("strftime('%Y-%m','now','+7 hours')","strftime('%Y-%m','now','+7 hours','+1 month')"):sql;
+      return (await h.db.prepare(query).bind(...values.map(String)).all()).results;
+    },
+    verifyProfile:async(id,flags)=>{
+      assert.equal(id,version);assert.equal(flags.ISSUE348_ROUND_C_DETAIL_LEDGER_ENABLED,'true');
+    },
+    getScope:async()=>({workbookSha256:hash('book'),writerSha256:hash(email),cDetailLedgerWriterSha256:writer}),
+    requireOwnerApproval:async line=>assert.equal(line,'Approved #348 C DETAIL send SHA-256: '+approved),
+    preflightWrite:async()=>{},
+    admin:async body=>{
+      calls.push(body.stage);
+      assert.equal(body.action,'RUN_SCOPED_STAGE');
+      assert.equal(body.mode,'RUN');
+      assert.equal(body.jobId,successorJobId);
+      selection=body.selection;
+      assert.deepEqual(selection,{roundId:round,cJobId:successorJobId,receiptDigest:p.receipt_digest,
+        planDigest:p.plan_digest,pauseDigest:p.detail_pause_digest,operationToken:p.operation_token,leaseToken:p.lease_token,
+        stageIndex:1,itemId:orderedSuccessorDetailIds[0],externalFenceDigest:fence,grantDigest:approved});
+      const observe=overrides=>dispatchReleaseCDetailLedger(h.env,cJob,{...selection,...overrides});
+      for(const bad of [{itemId:orderedSuccessorDetailIds[1]},{stageIndex:2},{planDigest:'a'.repeat(64)},
+        {leaseToken:p.raw_lease_token},{externalFenceDigest:'7'.repeat(64)}])
+        assert.deepEqual(await observe(bad),{outcome:'RECONCILE'});
+      assert.equal(h.reads(),reads);
+      assert.equal(h.posts(),posts);
+      const budget=new InvocationBindingBudget({d1:50,queue:1});
+      const env={...h.env,DB:budget.wrapD1(h.db)};
+      assert.deepEqual(await dispatchReleaseCDetailLedger(env,cJob,selection),{outcome:'RECONCILE'});
+      usage=budget.snapshot().used.d1;
+      throw Error('synthetic Worker reply dropped after provider ACK loss');
+    },
+  };
+  const run=(phase,override={})=>runCDetailSend({...ctx,phase,...override},scope);
+  for(const field of ['ROUND_C_DETAIL_PAUSE_SHA256','ROUND_C_RAW_READY_SHA256'])
+    await assert.rejects(run('C_PREPARE_DETAIL_SEND',{env:{...ctx.env,[field]:'1'.repeat(64)}}),/PIN_DRIFT/);
+  await assert.rejects(run('C_PREPARE_DETAIL_SEND',{env:{...ctx.env,ORIGIN_FENCE_SHA256:'2'.repeat(64)}}),/FENCE_DRIFT/);
+  late=true;
+  assert.equal((await run('C_PREPARE_DETAIL_SEND')).status,'C_DETAIL_SEND_HISTORICAL_RECONCILE');
+  late=false;
+  const preview=await run('C_PREPARE_DETAIL_SEND');
+  approved=preview.approvalSha256;
+  assert.equal(preview.status,'C_DETAIL_SEND_PREPARED');
+  assert.equal(grants,0);
+  assert.equal(h.posts(),posts);
+  await assert.rejects(run('C_DETAIL_SEND',{backupCreatedAt:Date.now()-3600001}),/BACKUP_EXPIRED/);
+  const sent=await run('C_DETAIL_SEND');
+  assert.ok(usage<=49,'the typed stage reserves one D1 lookup');
+  t.diagnostic('C first DETAIL send protected D1 '+usage);
+  assert.equal(sent.status,'C_DETAIL_SEND_NEEDS_PROOF');
+  assert.equal(h.posts(),posts+1);
+  const d=await assertCDetailLedgerRetained(h,true);
+  const original=await h.read('SELECT * FROM serial_pilot_release_c_detail_ledger_spent');
+  assert.equal(sent.cDetailRequestSha256,d.ledger_request_digest);
+  const payload=h.detailGrid.formula[original.ledger_target_row-1][25];
+  const marker=decodeLedgerCarrier(payload);
+  assert.equal(marker.writeMarker,original.ledger_marker);
+  assert.equal(marker.itemId,orderedSuccessorDetailIds[0]);
+  assert.equal(marker.expenseId,p.c_expense_id);
+  assert.equal(original.ledger_write_mode,parked?'REPLACE':'APPEND');
+  const after=h.reads();
+  assert.deepEqual(await dispatchReleaseCDetailLedger(h.env,cJob,selection),{outcome:'RECONCILE'});
+  h.env.CF_VERSION_METADATA={id:h.replacement};
+  late=true;
+  assert.deepEqual(await run('C_DETAIL_SEND_READ',{version:h.replacement}),sent);
+  assert.deepEqual(await run('C_DETAIL_SEND'),sent);
+  assert.deepEqual(await readReleaseCDetailLedger(h.env,selection,h.replacement),{
+    outcome:'C_DETAIL_LEDGER_HISTORY',requestDigest:d.ledger_request_digest,evidence:'DISPATCH_RECORDED'});
+  assert.deepEqual(calls,['C_DETAIL_SEND']);
+  assert.equal(grants,1);
+  assert.equal(h.reads(),after);
+  assert.equal(h.posts(),posts+1);
+  assert.ok(!JSON.stringify(sent).includes(p.first_item_id));
+});
+
+for(const [parked,workerd] of [[true,true],[false,true]])test('protected 0111 C DETAIL proves one spent row after ACK loss '+(parked?'parked':'completed multiple'),async t=>{
+  const {runCDetailProof}=await import('../scripts/prod-issue348-c-detail-proof.mjs');
+  const {releaseCDetailProofReaderDigest,observeReleaseCDetailProof,readReleaseCDetailProof}=require('../dist/sheets/release-c-detail-proof.js');
+  const {InvocationBindingBudget}=require('../dist/sheets/invocation-binding-budget.js');
+  const fence=parked?'af'.repeat(32):'e'.repeat(64);
+  protectedCDailyFences.set(t,fence);
+  if(!parked)protectedCAdoptionFixtures.add(t);
+  const h=await setupCDetailProof(t,{parked,workerd,items:successorDetailItems,seedProofGrant:false});
+  const p=await h.read('SELECT * FROM serial_pilot_release_c_detail_ledger_spent'),posts=h.posts();
+  assert.equal(p.stage_index,1);
+  assert.equal(p.first_item_id,orderedSuccessorDetailIds[0]);
+  assert.ok(JSON.parse(p.plan_json).length>1);
+  const version=h.proofWorker,sha=value=>createHash('sha256').update(value).digest('hex');
+  Object.assign(h.env,{APP_ENV:'production',RUNTIME_MODE:'production',ISSUE348_ROUND_C_DETAIL_PROOF_ENABLED:'true',
+    ISSUE348_ROUND_READ_ENABLED:'true',CF_VERSION_METADATA:{id:version}});
+  const scope={round_id:round,spreadsheet_id:'book'},job={kind:'SHEETS_SYNC',entityType:'EXPENSE',entityKey:'exp_c',entityVersion:1,traceId:'trace-c'};
+  let approval,selection,applied,commits=0,requests=0;
+  const db={prepare:h.db.prepare.bind(h.db),batch:async items=>{
+    const result=await h.db.batch(items);
+    if(result.some(row=>row.results[0]?.proof_digest)){
+      commits++;
+      throw Error('synthetic lost D1 acknowledgement');
+    }
+    return result;
+  }};
+  const ctx={sha:'1'.repeat(40),databaseId:'synthetic',version,backupCreatedAt:Date.now(),
+    env:{ORIGIN_FINGERPRINT:p.incident_fingerprint,ORIGIN_FENCE_SHA256:fence,ROUND_C_DETAIL_REQUEST_SHA256:p.ledger_request_digest,
+      ROUND_C_DETAIL_STAGE_INDEX:'1',ORIGIN_WRITER_SHA256:sha(email),EXPECTED_WORKER_VERSION_SHA256:sha(version),ROUND_ID_SHA256:sha(round)},
+    d1:async(sql,args=[])=>(await h.db.prepare(sql).bind(...args.map(String)).all()).results,
+    verifyProfile:async()=>{},preflightWrite:async()=>{},requireOwnerApproval:async phrase=>assert.equal(phrase,'Approved #348 C DETAIL proof SHA-256: '+approval),
+    getScope:async()=>({workbookSha256:sha('book'),writerSha256:sha(email),cDetailProofReaderSha256:await releaseCDetailProofReaderDigest(email)}),
+    admin:async request=>{
+      requests++;
+      assert.equal(request.stage,'C_DETAIL_PROOF');
+      assert.equal(request.mode,'OBSERVE');
+      selection=request.selection;
+      const baseline=h.reads();
+      for(const mismatch of [{stageIndex:2},{externalFenceDigest:'a4'.repeat(32)},{requestDigest:'ef'.repeat(32)}])
+        assert.deepEqual(await observeReleaseCDetailProof(h.env,job,{...selection,...mismatch}),{outcome:'RECONCILE'});
+      assert.equal(h.reads(),baseline);
+      const budget=new InvocationBindingBudget({d1:50,queue:1});
+      applied=await observeReleaseCDetailProof({...h.env,DB:budget.wrapD1(db)},job,selection);
+      t.diagnostic('protected 0111 D1 '+budget.snapshot().used.d1);
+      assert.equal(applied.outcome,'C_DETAIL_VERIFIED');
+      throw Error('synthetic transport reply lost');
+    }};
+  const run=phase=>runCDetailProof({...ctx,phase},scope);
+  assert.equal((await run('C_PREPARE_DETAIL_PROOF')).status,'C_DETAIL_PROOF_WRITER_PENDING');
+  await h.revokeLedger();
+  const plan=await run('C_PREPARE_DETAIL_PROOF');
+  assert.equal(plan.status,'C_DETAIL_PROOF_PREPARED');
+  approval=plan.approvalSha256;
+  const result=await run('C_OBSERVE_DETAIL_PROOF');
+  assert.equal(requests,1);
+  assert.equal(commits,1);
+  assert.equal(result.cDetailProofSha256,applied.proofDigest);
+  await assertCDetailProved({...h,spent:p},applied);
+  const reads=h.reads();
+  await h.db.prepare(`UPDATE serial_pilot_release_c_detail_proof_grants SET revoked_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')
+    WHERE grant_digest=?`).bind(approval).run();
+  h.env.CF_VERSION_METADATA={id:h.replacement};
+  h.env.ISSUE348_ROUND_C_DETAIL_PROOF_ENABLED='false';
+  assert.equal((await readReleaseCDetailProof(h.env,selection,h.replacement)).proofDigest,applied.proofDigest);
+  assert.deepEqual(await run('C_DETAIL_PROOF_READ'),result);
+  assert.deepEqual(await run('C_OBSERVE_DETAIL_PROOF'),result);
+  assert.equal(h.reads(),reads);
+  assert.equal(h.posts(),posts);
+  assert.equal(requests,1);
+});
+
+for(const workerd of [false,true])test('protected C DETAIL READY sends once and recovers both lost replies '+(workerd?'Workerd':'SQLite'),async t=>{
+  const {runCDetailReady}=await import('../scripts/prod-issue348-c-detail-ready.mjs');
+  const {transitionReleaseCDetailReady,releaseCDetailReadyReaderDigest}=require('../dist/sheets/release-c-detail-ready.js');
+  const fence='af'.repeat(32),hash=value=>createHash('sha256').update(value).digest('hex');
+  protectedCDailyFences.set(t,fence);
+  const h=await setupCDetailProof(t,{workerd,parked:true,items:successorDetailItems});
+  Object.assign(h.env,{APP_ENV:'production',RUNTIME_MODE:'production'});
+  const proof=await h.runProof();
+  await assertCDetailProved(h,proof);
+  const p=await h.read('SELECT incident_fingerprint FROM serial_pilot_release_c_detail_proof_positive');
+  const version='78884422-2222-4222-8222-222222222222',posts=h.posts(),reads=h.reads();
+  const beforeState=await h.state(),beforePacing=await h.pacing();
+  const {stableNoticeTimestamp}=require('../dist/sheets/stable-edit-notice.js');
+  if(workerd){
+    if(stableNoticeTimestamp()===h.attached.detail_pause_stamp)await new Promise(resolve=>setTimeout(resolve,1050-Date.now()%1000));
+  }else{
+    const clock=new DatabaseSync(':memory:');
+    t.after(()=>clock.close());
+    const following=new Date(Date.parse((await h.read("SELECT strftime('%Y-%m-%dT%H:%M:%fZ','now') AS now")).now)+1000).toISOString();
+    t.mock.method(Date,'now',()=>Date.parse(following));
+    h.sql.function('strftime',{varargs:true},(...args)=>clock.prepare(
+      `SELECT strftime(${args.map(()=>'?').join(',')}) AS value`).get(...args.map(value=>value==='now'?following:value)).value);
+    h.setFinalNoticeClock((await h.read("SELECT strftime('%Y-%m-%d %H:%M:%S','now','+7 hours') AS stamp")).stamp);
+  }
+  h.configureClose({stage:'C_DETAIL_READY'});
+  Object.assign(h.env,{APP_ENV:'production',RUNTIME_MODE:'production',CF_VERSION_METADATA:{id:version},ISSUE348_ROUND_C_DETAIL_READY_ENABLED:'true'});
+  const jobC={kind:'SHEETS_SYNC',entityType:'EXPENSE',entityKey:'exp_c',entityVersion:1,traceId:'trace-c'};
+  const env={ORIGIN_FINGERPRINT:p.incident_fingerprint,ROUND_ID_SHA256:hash(round),ORIGIN_FENCE_SHA256:fence,
+    ORIGIN_WRITER_SHA256:hash(email),ROUND_C_DETAIL_PROOF_SHA256:proof.proofDigest,
+    EXPECTED_WORKER_VERSION_SHA256:hash(version),PRODUCTION_CHANGE:'123',DEPLOY_RUN_ID:'456',BACKUP_RUN_ID:'789'};
+  const scope={round_id:round,spreadsheet_id:'book'};
+  let approval,calls=0,adminFailure,lostD1=false;
+  const ctx={env,version,sha:'a'.repeat(40),databaseId:'synthetic',backupCreatedAt:Date.now(),
+    d1:async(sql,params=[])=>{
+      const reply=await h.db.prepare(sql).bind(...params.map(String)).all();
+      assert.equal(reply.success,true);
+      return reply.results;
+    },
+    verifyProfile:async(version,flags)=>assert.equal(flags.ISSUE348_ROUND_C_DETAIL_READY_ENABLED,'true'),
+    getScope:async()=>({workbookSha256:hash('book'),writerSha256:hash(email),
+      cDetailReadyDispatchReaderSha256:await releaseCDetailReadyReaderDigest(email,'DISPATCH'),
+      cDetailReadyObserveReaderSha256:await releaseCDetailReadyReaderDigest(email,'OBSERVE')}),
+    requireOwnerApproval:async value=>assert.equal(value,approval),preflightWrite:async()=>{},
+    admin:async({action,stage,mode,jobId,selection})=>{
+      try{
+        assert.deepEqual([action,stage,jobId],['RUN_SCOPED_STAGE','C_DETAIL_READY',successorJobId]);
+        assert.equal(selection.stageIndex,1);
+        assert.equal(selection.itemId,orderedSuccessorDetailIds[0]);
+        assert.equal(selection.planDigest,h.attached.plan_digest);
+        assert.equal(selection.proofDigest,proof.proofDigest);
+        calls++;
+        const run=(changes={},env=h.env)=>transitionReleaseCDetailReady(env,jobC,{...selection,...changes},mode);
+        const before=h.reads();
+        if(mode==='DISPATCH'){
+          for(const change of [{stageIndex:2},{itemId:orderedSuccessorDetailIds[1]},
+            {proofDigest:'0'.repeat(64)},{planDigest:'0'.repeat(64)},{receiptDigest:'0'.repeat(64)},{operationToken:worker},{leaseToken:worker},
+            {externalFenceDigest:'0'.repeat(64)},{grantDigest:'0'.repeat(64)}]){
+            assert.deepEqual(await run(change),{outcome:'RECONCILE'});
+          }
+        }
+        assert.deepEqual(await run({},{...h.env,ISSUE348_ROUND_C_DETAIL_READY_ENABLED:undefined}),{outcome:'RECONCILE'});
+        assert.equal(h.reads(),before);
+        if(mode==='DISPATCH'){
+          const {InvocationBindingBudget}=require('../dist/sheets/invocation-binding-budget.js');
+          const quota=new InvocationBindingBudget({d1:50,queue:1});
+          assert.deepEqual(await run({},{...h.env,DB:quota.wrapD1(h.db)}),{outcome:'RECONCILE'});
+          t.diagnostic('0112 dispatch D1 '+quota.snapshot().used.d1);
+          assert.ok(quota.snapshot().used.d1<50);
+          assert.equal(h.posts(),posts+1,'single dispatch, D1 calls '+quota.snapshot().used.d1);
+          assert.deepEqual(await run(),{outcome:'RECONCILE'});
+        }else{
+          const db={prepare:sql=>h.db.prepare(sql),batch:async statements=>{
+            const applied=await h.db.batch(statements);
+            if(statements.length!==3||!applied.at(-1).results?.[0]?.ready_digest)return applied;
+            assert.equal(applied.at(-1).results.length,1);
+            lostD1=true;
+            throw Error('lost D1 reply');
+          }};
+          const {InvocationBindingBudget}=require('../dist/sheets/invocation-binding-budget.js');
+          const quota=new InvocationBindingBudget({d1:50,queue:1});
+          const outcome=await run({},{...h.env,DB:quota.wrapD1(db)});
+          t.diagnostic('0112 observation D1 '+quota.snapshot().used.d1);
+          assert.ok(quota.snapshot().used.d1<50);
+          assert.ok(lostD1,'the observation batch must commit before its ACK is lost');
+          assert.equal(outcome.outcome,'C_DETAIL_READY_RECORDED');
+        }
+      }catch(error){adminFailure=error;}
+      throw Error('lost Worker acknowledgement');
+    },
+  };
+  const run=async(phase,changes={})=>{
+    try{return await runCDetailReady({...ctx,phase,env:{...env,...changes}},scope);}
+    finally{if(adminFailure)throw adminFailure;}
+  };
+  await assert.rejects(run('C_DETAIL_READY_DISPATCH',{ROUND_C_DETAIL_PROOF_SHA256:'0'.repeat(64)}),/PROOF_DRIFT/);
+  await assert.rejects(run('C_DETAIL_READY_DISPATCH',{ORIGIN_FENCE_SHA256:'0'.repeat(64)}),/FENCE_DRIFT/);
+  assert.deepEqual([calls,h.posts(),h.reads()],[0,posts,reads]);
+  await assert.rejects(run('C_PREPARE_DETAIL_READY_DISPATCH'),/ORIGIN_REQUIRED/);
+  await h.revokeProof();
+  const plan=await run('C_PREPARE_DETAIL_READY_DISPATCH');
+  approval='Approved #348 C DETAIL READY DISPATCH SHA-256: '+plan.approvalSha256;
+  assert.equal((await run('C_DETAIL_READY_DISPATCH')).status,'C_DETAIL_READY_NEEDS_OBSERVATION');
+  assert.equal((await run('C_DETAIL_READY_DISPATCH')).status,'C_DETAIL_READY_NEEDS_OBSERVATION');
+  assert.equal(h.posts(),posts+1);
+  assert.equal(calls,1);
+  const pending=await run('C_PREPARE_DETAIL_READY_OBSERVE');
+  assert.equal(pending.status,'C_DETAIL_READY_APPROVAL_PENDING');
+  await h.db.prepare("UPDATE serial_pilot_release_c_detail_ready_grants SET revoked_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE grant_digest=?")
+    .bind(plan.approvalSha256).run();
+  const observation=await run('C_PREPARE_DETAIL_READY_OBSERVE');
+  assert.notEqual(observation.approvalSha256,plan.approvalSha256);
+  approval='Approved #348 C DETAIL READY OBSERVE SHA-256: '+observation.approvalSha256;
+  const recorded=await run('C_DETAIL_READY_OBSERVE').catch(async error=>{
+    const row=await h.read(`SELECT (SELECT count(*) FROM serial_pilot_release_c_detail_ready_grants) AS granted,
+      (SELECT count(*) FROM serial_pilot_release_c_detail_ready_results) AS sealed,
+      (SELECT count(*) FROM serial_pilot_release_c_detail_ready_positive) AS retained`);
+    t.diagnostic(JSON.stringify({calls,lostD1,...row}));
+    throw error;
+  });
+  assert.equal(lostD1,true);
+  const result=await h.read('SELECT ready_digest FROM serial_pilot_release_c_detail_ready_results');
+  assert.deepEqual(recorded,{status:'C_DETAIL_READY_RECORDED',cJobSha256:hash(successorJobId),cDetailReadySha256:result.ready_digest,
+    cDetailStageIndex:1,cDetailPlanSha256:h.attached.plan_digest});
+  const [jobAfter,claimAfter,epochAfter]=await h.state();
+  assert.deepEqual(jobAfter,beforeState[0]);
+  assert.equal(claimAfter.operation_token,beforeState[1].operation_token);
+  assert.deepEqual(epochAfter,beforeState[2]);
+  assert.deepEqual(await h.pacing(),beforePacing);
+  const after=h.reads();
+  ctx.version='77774422-2222-4222-8222-222222222222';
+  assert.deepEqual(await run('C_DETAIL_READY_READ'),recorded);
+  assert.deepEqual(await run('C_DETAIL_READY_DISPATCH'),recorded);
+  assert.deepEqual([h.posts(),h.reads(),calls,h.queue.length],[posts+1,after,2,0]);
+  const ready=require('../dist/sheets/release-c-detail-ready.js');
+  const row=await h.read('SELECT * FROM serial_pilot_release_c_detail_ready_positive');
+  const past=await ready.loadCDetailReadyOrigin(h.db,'book',row,false);
+  assert.ok(past);
+  assert.equal((await h.read(past.sql,...past.args))?.ok,1);
+  const active=await ready.loadCDetailReadyOrigin(h.db,'book',row,true);
+  assert.ok(active);
+  t.diagnostic('0112 live origin bindings '+active.args.length);
+  assert.ok(active.args.length<=83);
+  assert.equal(await h.read(active.sql,...active.args),null);
+  await h.db.prepare("UPDATE serial_pilot_release_c_detail_ready_grants SET revoked_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE grant_digest=?")
+    .bind(observation.approvalSha256).run();
+  assert.equal((await h.read(active.sql,...active.args)).ok,1);
+  assert.equal(await ready.loadCDetailReadyOrigin(h.db,'book',{...row,detail_ready_dispatch_fence:'f0'.repeat(32)},true),null);
+});
+
+test('protected 0113 refuses a valid local READY chain before provider access',async t=>{
+  const h=await setupCDetailContinuation(t,{single:true,prodProfile:true});
+  const posts=h.posts(),reads=h.reads();
+  Object.assign(h.env,{APP_ENV:'production',RUNTIME_MODE:'production'});
+  assert.deepEqual(await h.runContinuation(),{outcome:'RECONCILE'});
+  assert.equal(h.posts(),posts);
+  assert.equal(h.reads(),reads);
+  assert.equal((await h.read('SELECT count(*) AS n FROM serial_pilot_release_c_detail_continuations')).n,0);
+});
+
+for(const single of [true,false])test('protected 0113 hands off exactly once despite lost replies '+(single?'FINAL':'DETAIL'),async t=>{
+  const {releaseCDetailContinuationReaderDigest,continueReleaseCDetail}=require('../dist/sheets/release-c-detail-continuation.js');
+  const fence=single?'af'.repeat(32):'e'.repeat(64),hash=value=>createHash('sha256').update(value).digest('hex');
+  protectedCDailyFences.set(t,fence);
+  if(!single)protectedCAdoptionFixtures.add(t);
+  const h=await setupCDetailContinuation(t,{single,parked:single,prodProfile:true,operatorContinuation:true,workerd:true});
+  const {runCDetailContinuation}=await import('../scripts/prod-issue348-c-detail-continuation.mjs');
+  const version=h.env.CF_VERSION_METADATA.id,posts=h.posts();
+  Object.assign(h.env,{APP_ENV:'production',RUNTIME_MODE:'production',ISSUE348_ROUND_READ_ENABLED:'true'});
+  const cursor=await h.read('SELECT * FROM serial_pilot_release_c_detail_continuation_scope');
+  const env={ORIGIN_FINGERPRINT:cursor.incident_fingerprint,ROUND_ID_SHA256:hash(round),ORIGIN_FENCE_SHA256:fence,
+    ORIGIN_WRITER_SHA256:hash(email),ROUND_C_DETAIL_READY_SHA256:h.ready.readyDigest,
+    EXPECTED_WORKER_VERSION_SHA256:hash(version),PRODUCTION_CHANGE:'123',DEPLOY_RUN_ID:'456',BACKUP_RUN_ID:'789'};
+  const scope={round_id:round,spreadsheet_id:'book'};
+  let approval,calls=0,result,fault,selection,lost=false;
+  const ctx={env,version,sha:'a'.repeat(40),databaseId:'synthetic',backupCreatedAt:Date.now(),DB:h.db,
+    d1:async(sql,params=[])=>{
+      assert.ok(params.length<=100);
+      const reply=await h.db.prepare(sql).bind(...params.map(String)).all();
+      assert.equal(reply.success,true);
+      return reply.results;
+    },
+    verifyProfile:async(_,flags)=>assert.equal(flags.ISSUE348_ROUND_C_DETAIL_CONTINUATION_ENABLED,'true'),
+    getScope:async()=>({workbookSha256:hash('book'),writerSha256:hash(email),
+      cDetailContinuationReaderSha256:await releaseCDetailContinuationReaderDigest(email)}),
+    requireOwnerApproval:async value=>assert.equal(value,approval),preflightWrite:async()=>{},
+    admin:async({action,stage,mode,jobId,selection:cursor})=>{
+      calls++;
+      try{
+        assert.deepEqual([action,stage,mode,jobId],['RUN_SCOPED_STAGE','C_DETAIL_CONTINUE','RUN',successorJobId]);
+        selection=cursor;
+        const {InvocationBindingBudget}=require('../dist/sheets/invocation-binding-budget.js');
+        const budget=new InvocationBindingBudget({d1:49,queue:1});
+        const db={prepare:sql=>h.db.prepare(sql),batch:async statements=>{
+          const reply=await h.db.batch(statements);
+          if(!lost&&reply.length===2&&reply[1].results[0]?.admission_token){lost=true;throw Error('lost D1 acknowledgement');}
+          return reply;
+        }};
+        result=await continueReleaseCDetail({...h.env,DB:budget.wrapD1(db)},
+          {kind:'SHEETS_SYNC',entityType:'EXPENSE',entityKey:'exp_c',entityVersion:1,traceId:'trace-c'},cursor);
+        t.diagnostic('protected 0113 D1 '+budget.snapshot().used.d1+' committed before reply loss '+lost);
+        assert.ok(budget.snapshot().used.d1<=49);
+        assert.ok(['C_DETAIL_FINAL_RECORDED','C_DETAIL_ADMITTED'].includes(result.outcome),result.outcome);
+        await assertCDetailContinued(h,result,single);
+      }catch(error){fault=error;}
+      throw Error('lost Worker reply');
+    }};
+  const run=(phase,pins={})=>runCDetailContinuation({...ctx,phase,env:{...env,...pins}},scope);
+  const prepare='C_PREPARE_DETAIL_CONTINUATION',apply='C_DETAIL_CONTINUATION';
+  await assert.rejects(run(prepare,{ROUND_C_DETAIL_READY_SHA256:'b'.repeat(64)}),/READY_DRIFT/);
+  await assert.rejects(run(prepare,{ORIGIN_FENCE_SHA256:'0'.repeat(64)}),/FENCE_DRIFT/);
+  assert.equal(calls,0);
+  const plan=await run(prepare);
+  assert.equal(plan.nextStage,single?'FINAL':'DETAIL');
+  approval='Approved #348 C DETAIL continuation SHA-256: '+plan.approvalSha256;
+  const recorded=await run(apply).catch(error=>{throw fault??error;});
+  assert.ifError(fault);
+  assert.ok(lost);
+  assert.equal(recorded.cDetailContinuationSha256,result.continuationDigest);
+  const reads=h.reads();
+  h.env.CF_VERSION_METADATA={id:'88883377-9999-4999-8999-999999999999'};
+  assert.deepEqual(await run(apply),recorded);
+  assert.deepEqual(await run('C_DETAIL_CONTINUATION_READ'),recorded);
+  assert.deepEqual(await h.runContinuation({grantDigest:selection.grantDigest,externalFenceDigest:fence}),{outcome:'RECONCILE'});
+  assert.equal((await h.read('SELECT count(*) AS n FROM serial_pilot_release_c_detail_continuations')).n,1);
+  assert.deepEqual([h.posts(),h.reads(),calls],[posts,reads,1]);
+});
+
+for(const [parked,workerd,label] of [[true,true,'Workerd parked'],[false,false,'SQLite completed B']])
+test('protected C recurring DETAIL PAUSE '+label+' retires the one sender before independent attachment',async t=>{
+  const fence=parked?'af'.repeat(32):'e'.repeat(64);
+  protectedCDailyFences.set(t,fence);
+  if(!parked)protectedCAdoptionFixtures.add(t);
+  const h=await setupCRecurringDetailPause(t,{prodProfile:true,workerd,parked,seedPauseGrant:false});
+  const {runCDetailRecurringPause}=await import('../scripts/prod-issue348-c-detail-recurring-pause.mjs');
+  const {releaseCRecurringDetailPauseReaderDigest,transitionReleaseCRecurringDetailPause}=require('../dist/sheets/release-c-detail-recurring-pause.js');
+  const {InvocationBindingBudget}=require('../dist/sheets/invocation-binding-budget.js');
+  const p=h.next,version=h.env.CF_VERSION_METADATA.id,hash=s=>createHash('sha256').update(s).digest('hex');
+  const scope={round_id:round,spreadsheet_id:'book'},seed=await h.read('SELECT * FROM serial_pilot_release_c_detail_recurring_lineage');
+  const posts=h.posts(),reads=h.reads(),calls=[],usage=[];
+  Object.assign(h.env,{APP_ENV:'production',RUNTIME_MODE:'production',ISSUE348_ROUND_READ_ENABLED:'true'});
+  const cJob={kind:'SHEETS_SYNC',entityType:'EXPENSE',entityKey:'exp_c',entityVersion:1,traceId:'trace-c'};
+  const dispatch=await releaseCRecurringDetailPauseReaderDigest(email,'DISPATCH');
+  const observe=await releaseCRecurringDetailPauseReaderDigest(email,'OBSERVE');
+  let approved,late=false,grants=0,observed;
+  const ctx={version,sha:'1'.repeat(40),databaseId:'mock-d1',backupCreatedAt:Date.now(),DB:h.db,
+    env:{ORIGIN_FINGERPRINT:seed.incident_fingerprint,ROUND_ID_SHA256:hash(round),ROUND_C_DETAIL_CONTINUATION_SHA256:p.continuationDigest,
+      ROUND_C_DETAIL_STAGE_INDEX:'2',EXPECTED_WORKER_VERSION_SHA256:hash(version),ORIGIN_FENCE_SHA256:fence,ORIGIN_WRITER_SHA256:hash(email),
+      PRODUCTION_CHANGE:'123',DEPLOY_RUN_ID:'456',BACKUP_RUN_ID:'789'},
+    d1:async(sql,args=[])=>{
+      const query=late?sql.replaceAll("strftime('%Y-%m','now','+7 hours')","strftime('%Y-%m','now','+7 hours','+1 month')"):sql;
+      if(sql.includes('INSERT INTO'))grants++;
+      return (await h.db.prepare(query).bind(...args.map(String)).all()).results;
+    },
+    verifyProfile:async(id,flags)=>{assert.equal(id,version);assert.equal(flags.ISSUE348_ROUND_C_DETAIL_RECURRING_PAUSE_ENABLED,'true');},
+    getScope:async()=>({workbookSha256:hash('book'),writerSha256:hash(email),cDetailRecurringPauseDispatchReaderSha256:dispatch,
+      cDetailRecurringPauseObserveReaderSha256:observe}),
+    requireOwnerApproval:async line=>assert.equal(line,'Approved #348 C recurring DETAIL PAUSE '+(calls.length?'OBSERVE':'DISPATCH')+' SHA-256: '+approved),
+    preflightWrite:async()=>{},
+    admin:async body=>{
+      assert.equal(body.stage,'C_DETAIL_RECURRING_PAUSE');
+      assert.equal(body.jobId,successorJobId);
+      const expected=calls.length?'OBSERVE':'DISPATCH';
+      calls.push(body.mode);
+      assert.equal(body.mode,expected);
+      assert.deepEqual(body.selection,{roundId:round,cJobId:successorJobId,receiptDigest:seed.receipt_digest,planDigest:seed.plan_digest,
+        continuationDigest:p.continuationDigest,operationToken:p.operationToken,leaseToken:p.leaseToken,stageIndex:2,itemId:orderedSuccessorDetailIds[1],
+        grantDigest:approved,externalFenceDigest:fence});
+      const budget=new InvocationBindingBudget({d1:50,queue:1}),env={...h.env,DB:budget.wrapD1(h.db)};
+      const result=await transitionReleaseCRecurringDetailPause(env,cJob,body.selection,body.mode);
+      usage.push(budget.snapshot().used.d1);
+      if(body.mode==='OBSERVE')observed=result;
+      throw Error('synthetic recurring notice Worker response dropped');
+    },
+  };
+  const run=(phase,overrides={})=>runCDetailRecurringPause({...ctx,phase,...overrides},scope);
+  const prepare='C_PREPARE_DETAIL_RECURRING_PAUSE_DISPATCH',send='C_DETAIL_RECURRING_PAUSE_DISPATCH',read='C_DETAIL_RECURRING_PAUSE_READ';
+  const observePhase='C_DETAIL_RECURRING_PAUSE_OBSERVE',prepareObservation='C_PREPARE_DETAIL_RECURRING_PAUSE_OBSERVE';
+  await assert.rejects(run(prepare,{env:{...ctx.env,ROUND_C_DETAIL_CONTINUATION_SHA256:'a'.repeat(64)}}),/PIN_DRIFT/);
+  await assert.rejects(run(prepare,{env:{...ctx.env,ORIGIN_FENCE_SHA256:'2'.repeat(64)}}),/LINEAGE|FENCE/);
+  await assert.rejects(run(prepare,{env:{...ctx.env,ROUND_C_DETAIL_STAGE_INDEX:'3'}}),/NOT_READY|PIN_DRIFT|LINEAGE/);
+  late=true;
+  assert.equal((await run(prepare)).status,'C_DETAIL_RECURRING_PAUSE_HISTORICAL_RECONCILE');
+  late=false;
+  const prepared=await run(prepare);
+  approved=prepared.approvalSha256;
+  assert.equal(prepared.status,'C_DETAIL_RECURRING_PAUSE_PREPARED');
+  assert.equal(h.reads(),reads);
+  assert.equal(grants,0);
+  const lost=await run(send);
+  t.diagnostic('Protected recurring PAUSE dispatch D1 '+usage.join('/'));
+  assert.equal(lost.status,'C_DETAIL_RECURRING_PAUSE_NEEDS_OBSERVATION');
+  assert.equal(h.posts(),posts+1);
+  assert.equal((await run(send)).status,lost.status);
+  assert.equal((await run(prepareObservation)).status,'C_DETAIL_RECURRING_PAUSE_APPROVAL_PENDING');
+  assert.equal(grants,1);
+  await h.revoke(approved);
+  approved=(await run(prepareObservation)).approvalSha256;
+  const applied=await run(observePhase);
+  await assertCRecurringDetailPaused(h,observed);
+  assert.equal(applied.status,'C_DETAIL_RECURRING_PAUSE_RECORDED');
+  assert.match(applied.cDetailPauseSha256,/^[a-f0-9]{64}$/);
+  await h.revoke(approved);
+  const after=h.reads();
+  h.env.CF_VERSION_METADATA={id:h.replacement};
+  assert.equal((await h.recurringPauseHistory(approved)).pauseDigest,applied.cDetailPauseSha256);
+  late=true;
+  assert.deepEqual(await run(read,{version:h.replacement}),applied);
+  assert.deepEqual(await run(observePhase),applied);
+  assert.deepEqual(await run(send),applied);
+  assert.deepEqual(calls,['DISPATCH','OBSERVE']);
+  assert.equal(grants,2);
+  assert.equal(h.posts(),posts+1);
+  assert.equal(h.reads(),after);
+  assert.equal(usage.length,2);
+  assert.ok(usage.every(n=>n<=49));
+  t.diagnostic(label+' protected recurring PAUSE D1 '+usage.join('/'));
+  assert.ok(!JSON.stringify(applied).includes(p.itemId));
 });

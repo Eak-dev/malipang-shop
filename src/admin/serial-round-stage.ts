@@ -373,13 +373,18 @@ export async function handleReleaseRoundStage(env:Env,body:Record<string,unknown
   const pausesCRaw=stage==='C_RAW_PAUSE'&&(mode==='DISPATCH'||mode==='OBSERVE');
   const sendsCRaw=stage==='C_RAW_SEND'&&mode==='RUN';
   const observesCRaw=stage==='C_RAW_PROOF'&&mode==='OBSERVE';
+  const pausesCRecurringDetail=stage==='C_DETAIL_RECURRING_PAUSE'&&(mode==='DISPATCH'||mode==='OBSERVE');
+  const continuesCDetail=stage==='C_DETAIL_CONTINUE'&&mode==='RUN';
+  const sendsCDetail=stage==='C_DETAIL_SEND'&&mode==='RUN';
+  const observesCDetail=stage==='C_DETAIL_PROOF'&&mode==='OBSERVE';
+  const updatesCDetailReady=stage==='C_DETAIL_READY'&&(mode==='DISPATCH'||mode==='OBSERVE');
   const pausesCDetail=stage==='C_DETAIL_PAUSE'&&(mode==='DISPATCH'||mode==='OBSERVE');
   const admitsCDetail=stage==='C_DETAIL_ADMIT'&&mode==='RUN';
   const settlesCRaw=stage==='C_RAW_READY'&&(mode==='DISPATCH'||mode==='OBSERVE');
   const protectedStage=approvedContinuation||observesBDaily||updatesBDailyReady||admitsBRaw||pausesBRaw||sendsBRaw||
     observesBRaw||settlesBRaw||admitsBDetail||pausesBDetail||sendsBDetail||observesBDetail||settlesBDetail||continuesBDetail||
     admitsBFinal||pausesBFinal||observesBFinal||closesBFinal||reservesCAfterB||pausesCAfterB||reservesCFromPark||sendsCDaily||adoptsCAfterB||bridgesCFromPark||observesCDaily||
-    updatesCDailyReady||admitsCRaw||pausesCRaw||sendsCRaw||observesCRaw||settlesCRaw||admitsCDetail||pausesCDetail||adoptsCFromPark;
+    updatesCDailyReady||admitsCRaw||pausesCRaw||sendsCRaw||observesCRaw||settlesCRaw||admitsCDetail||pausesCDetail||sendsCDetail||observesCDetail||updatesCDetailReady||continuesCDetail||pausesCRecurringDetail||adoptsCFromPark;
   if(production&&mode!=='READ'&&stage!=='B_RESERVE_PREPARE'&&stage!=='B_RESERVE'&&!protectedStage)
     return unavailable();
   if(!book||!version||!pilotUuid.test(version)||!stable())return unavailable();

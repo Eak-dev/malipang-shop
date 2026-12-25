@@ -37,6 +37,11 @@ import {cDailyReadyPhases,runCDailyReady} from './prod-issue348-c-daily-ready.mj
 import {cRawPausePhases,runCRawPause} from './prod-issue348-c-raw-pause.mjs';
 import {cRawSendPhases,runCRawSend} from './prod-issue348-c-raw-send.mjs';
 import {cRawProofPhases,runCRawProof} from './prod-issue348-c-raw-proof.mjs';
+import {cDetailSendPhases,runCDetailSend} from './prod-issue348-c-detail-send.mjs';
+import {cDetailProofPhases,runCDetailProof} from './prod-issue348-c-detail-proof.mjs';
+import {cDetailReadyPhases,runCDetailReady} from './prod-issue348-c-detail-ready.mjs';
+import {cDetailRecurringPausePhases,runCDetailRecurringPause} from './prod-issue348-c-detail-recurring-pause.mjs';
+import {cDetailContinuationPhases,runCDetailContinuation} from './prod-issue348-c-detail-continuation.mjs';
 import {cDetailPausePhases,runCDetailPause} from './prod-issue348-c-detail-pause.mjs';
 import {cDetailAdmissionPhases,runCDetailAdmission} from './prod-issue348-c-detail-admission.mjs';
 import {cRawReadyPhases,runCRawReady} from './prod-issue348-c-raw-ready.mjs';
@@ -63,7 +68,7 @@ const bPhases=[...bReservationPhases,...bAdoptionPhases,...bDailyPhases,...bDail
 const roundOperators=[...bPhases,...cAfterBPhases,...cInitialPausePhases,...cFromParkPhases,...cDailySendPhases,...cAfterBAdoptionPhases,...cParkBridgePhases,...cDailyProofPhases,...cParkAdoptionPhases,
   ...cDailyReadyPhases,...cRawAdmissionPhases,
   ...cRawPausePhases,...cRawSendPhases,...cRawProofPhases,...cRawReadyPhases,
-  ...cDetailAdmissionPhases,...cDetailPausePhases];
+  ...cDetailAdmissionPhases,...cDetailPausePhases,...cDetailSendPhases,...cDetailProofPhases,...cDetailReadyPhases,...cDetailContinuationPhases,...cDetailRecurringPausePhases];
 const protectedOperators=roundOperators.filter(phase=>!phase.endsWith('_READ'));
 const protectedPhases=[...originPhases,'ROUND_PREPARE_CLOSE','ROUND_CLOSE','ROUND_PREPARE_OPEN','ROUND_OPEN',...protectedOperators];
 const writes=['SETTLE','ROUND_CLOSE','ROUND_OPEN',...protectedOperators.filter(phase=>!/^[BC]_PREPARE_/.test(phase))];
@@ -156,9 +161,23 @@ export function validateOriginInputs(env){
     !digest.test(env.ROUND_C_RAW_PAUSE_SHA256))fail('C_RAW_PAUSE_PIN_REQUIRED');
   if(cRawProofPhases.includes(phase)&&(phase!=='C_RAW_PROOF_READ'||env.ROUND_C_RAW_REQUEST_SHA256)&&
     !digest.test(env.ROUND_C_RAW_REQUEST_SHA256))fail('C_RAW_REQUEST_PIN_REQUIRED');
-  if(cDetailPausePhases.includes(phase)){
-    if((phase!=='C_DETAIL_PAUSE_READ'||env.ROUND_C_DETAIL_ADMISSION_SHA256)&&
-      !digest.test(env.ROUND_C_DETAIL_ADMISSION_SHA256))fail('C_DETAIL_ADMISSION_PIN_REQUIRED');
+  if(cDetailSendPhases.includes(phase)){
+    for(const value of [env.ROUND_C_DETAIL_PAUSE_SHA256,env.ROUND_C_RAW_READY_SHA256])
+      if((phase!=='C_DETAIL_SEND_READ'||value)&&!digest.test(value))fail('C_DETAIL_SEND_PIN_REQUIRED');
+    if((env.ROUND_C_DETAIL_STAGE_INDEX||'1')!=='1')fail('C_DETAIL_STAGE_REQUIRED');
+  }
+  if(cDetailRecurringPausePhases.includes(phase)){
+    const stage=env.ROUND_C_DETAIL_STAGE_INDEX;
+    if(!/^[1-9][0-9]{0,2}$/.test(stage)||Number(stage)<2||Number(stage)>500)fail('C_DETAIL_STAGE_REQUIRED');
+    if((!phase.endsWith('_READ')||env.ROUND_C_DETAIL_CONTINUATION_SHA256)&&
+      !digest.test(env.ROUND_C_DETAIL_CONTINUATION_SHA256))fail('C_DETAIL_EVIDENCE_PIN_REQUIRED');
+  }
+  const detailPins=cDetailPausePhases.includes(phase)?[env.ROUND_C_DETAIL_ADMISSION_SHA256]
+    : cDetailProofPhases.includes(phase)?[env.ROUND_C_DETAIL_REQUEST_SHA256]
+    : cDetailReadyPhases.includes(phase)?[env.ROUND_C_DETAIL_PROOF_SHA256]
+    : cDetailContinuationPhases.includes(phase)?[env.ROUND_C_DETAIL_READY_SHA256]:null;
+  if(detailPins){
+    if(detailPins.some(value=>(!phase.endsWith('_READ')||value)&&!digest.test(value)))fail('C_DETAIL_EVIDENCE_PIN_REQUIRED');
     if((env.ROUND_C_DETAIL_STAGE_INDEX||'1')!=='1')fail('C_DETAIL_STAGE_REQUIRED');
   }
   if(cDetailAdmissionPhases.includes(phase)&&(phase!=='C_DETAIL_ADMISSION_READ'||env.ROUND_C_RAW_READY_SHA256)&&
@@ -353,7 +372,12 @@ export async function runOrigin(env,send=fetch){
         : cRawSendPhases.includes(phase)?runCRawSend
         : cRawProofPhases.includes(phase)?runCRawProof
         : cRawReadyPhases.includes(phase)?runCRawReady
-        : cDetailAdmissionPhases.includes(phase)?runCDetailAdmission:runCDetailPause;
+        : cDetailAdmissionPhases.includes(phase)?runCDetailAdmission
+        : cDetailPausePhases.includes(phase)?runCDetailPause
+        : cDetailSendPhases.includes(phase)?runCDetailSend
+        : cDetailProofPhases.includes(phase)?runCDetailProof
+        : cDetailReadyPhases.includes(phase)?runCDetailReady
+        : cDetailContinuationPhases.includes(phase)?runCDetailContinuation:runCDetailRecurringPause;
       return run({phase,sha,version,databaseId:database.database_id,env,d1,DB,admin,
         verifyProfile,getScope,requireOwnerApproval,preflightWrite,backupCreatedAt},selected);
     }
@@ -646,6 +670,10 @@ if(process.argv[1]&&pathToFileURL(process.argv[1]).href===import.meta.url){
     if(result.cRawRequestSha256)console.log('C RAW request SHA-256: '+result.cRawRequestSha256);
     if(result.cRawProofSha256)console.log('C RAW proof SHA-256: '+result.cRawProofSha256);
     if(result.cDetailAdmissionSha256)console.log('C DETAIL admission SHA-256: '+result.cDetailAdmissionSha256);
+    if(result.cDetailRequestSha256)console.log('C DETAIL request SHA-256: '+result.cDetailRequestSha256);
+    if(result.cDetailProofSha256)console.log('C DETAIL proof SHA-256: '+result.cDetailProofSha256);
+    if(result.cDetailReadySha256)console.log('C DETAIL READY SHA-256: '+result.cDetailReadySha256);
+    if(result.cDetailContinuationSha256)console.log('C DETAIL continuation SHA-256: '+result.cDetailContinuationSha256);
     if(result.cDetailPauseSha256)console.log('C DETAIL PAUSE SHA-256: '+result.cDetailPauseSha256);
     if(result.cDetailStageIndex!==undefined)console.log('C DETAIL item index: '+result.cDetailStageIndex);
     if(result.cDetailPlanSha256)console.log('C DETAIL plan SHA-256: '+result.cDetailPlanSha256);

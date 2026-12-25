@@ -489,7 +489,8 @@ test('historical pilot accepts only the current reviewed #348 release schema whe
      '0099_issue348_release_c_after_b_adoption.sql','0100_issue348_release_c_daily_intent.sql',
      '0101_issue348_release_c_daily_proof.sql','0102_issue348_release_c_daily_ready.sql',
      '0103_issue348_release_c_raw_admission.sql','0104_issue348_release_c_raw_pause.sql','0105_issue348_release_c_raw_ledger.sql','0106_issue348_release_c_raw_proof.sql','0107_issue348_release_c_raw_ready.sql','0108_issue348_release_c_detail_admission.sql','0109_issue348_release_c_detail_pause.sql','0110_issue348_release_c_detail_ledger.sql','0111_issue348_release_c_detail_proof.sql','0112_issue348_release_c_detail_ready.sql','0113_issue348_release_c_detail_continuation.sql','0114_issue348_release_c_detail_recurring_pause.sql','0115_issue348_release_c_detail_recurring_ledger.sql','0116_issue348_release_c_final_admission.sql','0117_issue348_release_c_final_notice.sql','0118_issue348_release_c_final_close.sql','0119_issue348_release_c_detail_recurring_ready.sql','0120_issue348_release_round_mixed_close.sql','0121_issue348_release_c_park_bridge.sql','0122_issue348_release_c_park_execution.sql','0123_issue348_release_c_detail_recurring_continuation.sql','0124_issue348_release_c_final_recurring.sql',
-     '0125_issue348_round_origin_settlement.sql','0126_issue348_protected_round_close.sql','0127_issue348_round_open_approval.sql','0128_issue348_b_adoption_approval.sql','0129_issue348_b_daily_dispatch_approval.sql'];
+     '0125_issue348_round_origin_settlement.sql','0126_issue348_protected_round_close.sql','0127_issue348_round_open_approval.sql','0128_issue348_b_adoption_approval.sql','0129_issue348_b_daily_dispatch_approval.sql',
+     '0130_issue348_c_park_recurring_detail.sql'];
  assert.deepEqual(local.slice(-tail.length),tail);
  const exact=pilotWorld({local,ledger:local});
  assert.equal(await exact.go('preflight',`PREFLIGHT ${S}`,pilotOptions),0,exact.text());
@@ -906,7 +907,7 @@ const issue348Flags=[
   'ISSUE348_ROUND_B_RAW_ADMISSION_ENABLED','ISSUE348_ROUND_B_RAW_LEDGER_ENABLED',
   'ISSUE348_ROUND_B_RAW_PAUSE_ENABLED','ISSUE348_ROUND_B_RAW_PROOF_ENABLED','ISSUE348_ROUND_B_RAW_READY_ENABLED',
   'ISSUE348_ROUND_B_RESERVATION_ENABLED',
-  'ISSUE348_ROUND_CLOSE_ENABLED','ISSUE348_ROUND_C_AFTER_B_ADOPTION_ENABLED','ISSUE348_ROUND_C_AFTER_B_ENABLED','ISSUE348_ROUND_C_DAILY_ENABLED','ISSUE348_ROUND_C_DAILY_PROOF_ENABLED','ISSUE348_ROUND_C_DAILY_READY_ENABLED','ISSUE348_ROUND_C_DETAIL_ADMISSION_ENABLED','ISSUE348_ROUND_C_DETAIL_PAUSE_ENABLED','ISSUE348_ROUND_C_FROM_PARK_ENABLED','ISSUE348_ROUND_C_PARK_ADOPTION_ENABLED','ISSUE348_ROUND_C_PARK_BRIDGE_ENABLED','ISSUE348_ROUND_C_PAUSE_ENABLED','ISSUE348_ROUND_C_RAW_ADMISSION_ENABLED',
+  'ISSUE348_ROUND_CLOSE_ENABLED','ISSUE348_ROUND_C_AFTER_B_ADOPTION_ENABLED','ISSUE348_ROUND_C_AFTER_B_ENABLED','ISSUE348_ROUND_C_DAILY_ENABLED','ISSUE348_ROUND_C_DAILY_PROOF_ENABLED','ISSUE348_ROUND_C_DAILY_READY_ENABLED','ISSUE348_ROUND_C_DETAIL_ADMISSION_ENABLED','ISSUE348_ROUND_C_DETAIL_CONTINUATION_ENABLED','ISSUE348_ROUND_C_DETAIL_LEDGER_ENABLED','ISSUE348_ROUND_C_DETAIL_PAUSE_ENABLED','ISSUE348_ROUND_C_DETAIL_PROOF_ENABLED','ISSUE348_ROUND_C_DETAIL_READY_ENABLED','ISSUE348_ROUND_C_DETAIL_RECURRING_PAUSE_ENABLED','ISSUE348_ROUND_C_FROM_PARK_ENABLED','ISSUE348_ROUND_C_PARK_ADOPTION_ENABLED','ISSUE348_ROUND_C_PARK_BRIDGE_ENABLED','ISSUE348_ROUND_C_PAUSE_ENABLED','ISSUE348_ROUND_C_RAW_ADMISSION_ENABLED',
   'ISSUE348_ROUND_C_RAW_LEDGER_ENABLED','ISSUE348_ROUND_C_RAW_PAUSE_ENABLED','ISSUE348_ROUND_C_RAW_PROOF_ENABLED','ISSUE348_ROUND_C_RAW_READY_ENABLED',
   'ISSUE348_ROUND_MIXED_CLOSE_ENABLED',
   'ISSUE348_ROUND_OPEN_ENABLED','ISSUE348_ROUND_ORIGIN_ENABLED','ISSUE348_ROUND_READ_ENABLED',

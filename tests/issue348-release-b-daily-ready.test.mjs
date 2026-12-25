@@ -9109,7 +9109,7 @@ test('protected C RAW proof '+label+' observes one retired spend through lost AC
   const {runCRawProof}=await import('../scripts/prod-issue348-c-raw-proof.mjs');
   const {releaseCRawProofReaderDigest,observeReleaseCRawProof}=require('../dist/sheets/release-c-raw-proof.js');
   const {InvocationBindingBudget}=require('../dist/sheets/invocation-binding-budget.js');
-  const fence=parked?'af'.repeat(32):fenceDigest;
+  const fence=parked?'af'.repeat(32):'e'.repeat(64);
   protectedCDailyFences.set(t,fence);
   if(!parked)protectedCAdoptionFixtures.add(t);
   const h=await setupCRawLedger(t,{parked,workerd});

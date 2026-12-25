@@ -6592,6 +6592,8 @@ test('scoped origin binds the live workbook and writer to the authenticated Work
   cRawPauseDispatchReaderSha256:await require('../dist/sheets/release-c-raw-pause.js').releaseCRawPauseReaderDigest(email, 'DISPATCH'),
   cRawPauseObserveReaderSha256:await require('../dist/sheets/release-c-raw-pause.js').releaseCRawPauseReaderDigest(email, 'OBSERVE'),
   cRawLedgerWriterSha256:await require('../dist/sheets/release-c-raw-ledger.js').releaseCRawLedgerWriterDigest(email),
+  cDetailPauseDispatchReaderSha256:await require('../dist/sheets/release-c-detail-pause.js').releaseCDetailPauseReaderDigest(email,'DISPATCH'),
+  cDetailPauseObserveReaderSha256:await require('../dist/sheets/release-c-detail-pause.js').releaseCDetailPauseReaderDigest(email,'OBSERVE'),
   cDetailAdmissionReaderSha256:await require('../dist/sheets/release-c-detail-admission.js').releaseCDetailAdmissionReaderDigest(email),
   cRawProofReaderSha256:await require('../dist/sheets/release-c-raw-proof.js').releaseCRawProofReaderDigest(email),
   cRawReadyDispatchReaderSha256:await require('../dist/sheets/release-c-raw-ready.js').releaseCRawReadyReaderDigest(email, 'DISPATCH'),

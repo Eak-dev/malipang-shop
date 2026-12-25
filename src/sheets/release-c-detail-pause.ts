@@ -8,7 +8,7 @@ import { createGoogleOAuthLease } from './google-auth';
 import { InvocationBindingBudget } from './invocation-binding-budget';
 import { captureReleaseBAdoptionProfile } from './release-b-adoption';
 import { bindReleaseBLeaseScope } from './release-b-queue';
-import { loadReleaseCDetailReady, verifyReleaseCDetailPlan, type ReleaseCDetailPlanEvidence } from './release-c-detail-admission';
+import { cDetailAdmissionOrigin, loadReleaseCDetailReady, verifyReleaseCDetailPlan, type ReleaseCDetailPlanEvidence } from './release-c-detail-admission';
 import { loadReleaseCRawProofPause, proveReleaseCRawPhysical } from './release-c-raw-proof';
 import type { ReleaseCRawReadyEvidence } from './release-c-raw-ready';
 import { ReviewRequestBudget } from './review-request-budget';
@@ -57,6 +57,31 @@ const original=`EXISTS(SELECT 1 FROM serial_pilot_release_c_detail_pause_attempt
 const spent=`EXISTS(SELECT 1 FROM serial_pilot_release_c_detail_pause_spent s WHERE s.operation_token=a.operation_token
   AND s.round_id=a.round_id AND s.receipt_digest=a.receipt_digest AND s.plan_digest=a.plan_digest AND s.lease_token=a.lease_token
   AND s.stage_index=a.stage_index AND s.item_id=a.first_item_id AND s.attempt_token=? AND s.dispatch_token=? AND s.request_digest=?)`;
+
+const productionScope=(env:Env)=>env.APP_ENV==='production'||env.RUNTIME_MODE==='production';
+
+/** Immutable 0108 grant and exact receipt, independent of the expanded 0109 live view. */
+export function cDetailPauseOrigin(prior:ReleaseCRawReadyEvidence,plan:ReleaseCDetailPlanEvidence,live:boolean){
+  const parent=cDetailAdmissionOrigin(prior,live);
+  const sql=parent.sql+`
+    AND EXISTS(SELECT 1 FROM serial_pilot_release_c_detail_plans plan
+      JOIN serial_pilot_release_c_detail_admission_grants ad ON ad.grant_digest=plan.grant_digest AND ad.round_id=plan.round_id
+        AND ad.c_job_id=? AND ad.external_fence_digest=? AND ad.raw_operation_token=? AND ad.raw_lease_token=?
+        AND ad.ready_digest=plan.ready_digest AND ad.approved_at<=plan.admitted_at AND plan.admitted_at<ad.expires_at
+        AND (ad.revoked_at IS NULL OR plan.admitted_at<=ad.revoked_at)
+      WHERE plan.round_id=? AND plan.ready_digest=? AND plan.grant_digest=? AND plan.receipt_digest=? AND plan.plan_digest=?
+        AND plan.admission_token=? AND plan.operation_token IS NULLIF(?,'') AND plan.lease_token IS NULLIF(?,''))`+
+    (live?` AND NOT EXISTS(SELECT 1 FROM serial_pilot_release_c_detail_admission_grants active
+      WHERE active.round_id=? AND active.revoked_at IS NULL AND active.expires_at>${now})`:'');
+  const args=[...parent.args,plan.c_job_id,plan.detail_fence,plan.raw_operation_token,plan.raw_lease_token,
+    plan.round_id,plan.ready_digest,plan.grant_digest,plan.receipt_digest,plan.plan_digest,plan.admission_token,
+    plan.operation_token??'',plan.lease_token??'',...(live?[plan.round_id]:[])];
+  return {sql,args};
+}
+
+export function cDetailPauseFenced(prior:ReleaseCRawReadyEvidence,p:ReleaseCDetailPlanEvidence,fence:string){
+  return p.detail_fence===fence&&prior.raw_proof_fence===fence&&prior.raw_ready_dispatch_fence===fence&&prior.raw_ready_observer_fence===fence;
+}
 
 function selectionKey(request:Selection) {
   const {roundId,cJobId,receiptDigest,planDigest,operationToken,leaseToken,stageIndex,itemId,grantDigest,externalFenceDigest}=request;
@@ -130,12 +155,20 @@ function loadPrior(db:D1Database,book:string,p:Scope) {
 /** A retained receipt may be read after replacement without granting control of the claim. */
 export async function readReleaseCDetailPause(env:Env,selection:Selection,servedVersion:string) {
   const request={...selection},key=selectionKey(request),{DB:db,GOOGLE_SPREADSHEET_ID:book}=env;
-  const stable=()=>env.DB===db&&env.GOOGLE_SPREADSHEET_ID===book&&env.CF_VERSION_METADATA?.id===servedVersion&&env.ISSUE348_ROUND_READ_ENABLED==='true';
+  const production=productionScope(env);
+  const stable=()=>env.DB===db&&env.GOOGLE_SPREADSHEET_ID===book&&env.CF_VERSION_METADATA?.id===servedVersion&&
+    productionScope(env)===production&&env.ISSUE348_ROUND_READ_ENABLED==='true';
   if(!book||!key||!pilotUuid.test(servedVersion)||!stable())return reconcile;
   try {
     const p=await loadHistory(db,book,key);
     if(!p)return reconcile;
     const prior=await loadPrior(db,book,p);
+    if(production){
+      if(!prior||!cDetailPauseFenced(prior,p,request.externalFenceDigest)||p.detail_pause_dispatch_fence!==p.detail_fence||
+        p.detail_pause_observer_fence!==p.detail_fence)return reconcile;
+      const origin=cDetailPauseOrigin(prior,p,false);
+      if(!(await db.prepare(origin.sql).bind(...origin.args).first<{ok:number}>())?.ok)return reconcile;
+    }
     return prior&&await verifyReleaseCDetailPauseEvidence(book,request,p,prior)&&stable()?
       {outcome:'C_DETAIL_PAUSE_HISTORY',...receipt(p)} as const:reconcile;
   } catch {
@@ -153,17 +186,39 @@ export async function transitionReleaseCDetailPause(env:PauseEnv,job:SheetsSyncJ
     if(!profile||env.ISSUE348_ROUND_C_DETAIL_PAUSE_ENABLED!=='true')return reconcile;
     const bound=await bindReleaseBLeaseScope(env,job);
     if(!bound)return reconcile;
-    const stable=()=>bound.stable()&&profile()&&env.CF_VERSION_METADATA?.id===version&&env.ISSUE348_ROUND_C_DETAIL_PAUSE_ENABLED==='true';
+    const production=productionScope(env);
+    const stable=()=>bound.stable()&&profile()&&env.CF_VERSION_METADATA?.id===version&&productionScope(env)===production&&
+      env.GOOGLE_SERVICE_ACCOUNT_EMAIL===email&&env.ISSUE348_ROUND_C_DETAIL_PAUSE_ENABLED==='true';
     const [,,,...physical]=bound.args;
     const sheets={...env,DB:new InvocationBindingBudget({d1:50,queue:1}).wrapD1(bound.db)};
     const {DB:db,GOOGLE_SPREADSHEET_ID:book}=sheets,reader=await releaseCDetailPauseReaderDigest(email,mode);
     const pins=[book,version,reader,...physical,...key,mode];
+    if(production){
+      const grant=await db.prepare(`SELECT 1 AS ok FROM serial_pilot_release_c_detail_pause_grants
+        WHERE round_id=? AND receipt_digest=? AND plan_digest=? AND operation_token=? AND lease_token=? AND stage_index=?
+          AND item_id=? AND grant_digest=? AND external_fence_digest=? AND worker_version=? AND reader_digest=? AND mode=?
+          AND revoked_at IS NULL AND approved_at<=${now} AND expires_at>${now}`)
+        .bind(request.roundId,request.receiptDigest,request.planDigest,request.operationToken,request.leaseToken,request.stageIndex,
+          request.itemId,request.grantDigest,request.externalFenceDigest,version,reader,mode).first<{ok:number}>();
+      if(!grant||!stable())return reconcile;
+    }
     const p=await db.prepare(`SELECT a.* ${authority} ${mode==='DISPATCH'?`AND ${fresh}`:''}`).bind(...pins)
       .first<Scope&{observer_attempt_token:string|null}>();
     if(!p||!stable())return reconcile;
     const ready=await loadPrior(db,book,p),ordered=ready&&await verifyReleaseCDetailPlan(book,p,ready);
     if(!ready||!ordered||ordered[0]!==request.itemId||p.raw_ready_status!==ready.raw_ready_status||
       p.raw_ready_stamp!==ready.raw_ready_stamp||p.notice_sheet_id!==ready.notice_sheet_id||!stable())return reconcile;
+    const origin=cDetailPauseOrigin(ready,p,true);
+    const lineage=async()=>!production||cDetailPauseFenced(ready,p,request.externalFenceDigest)&&
+      (await db.prepare(origin.sql).bind(...origin.args).first<{ok:number}>())?.ok===1;
+    if(!await lineage()||!stable())return reconcile;
+    const persist=async(statement:D1PreparedStatement):Promise<Record<string,unknown>|null>=>{
+      if(!production)return statement.first();
+      const guard=db.prepare(`WITH lineage AS MATERIALIZED (${origin.sql})
+        SELECT CASE WHEN EXISTS(SELECT 1 FROM lineage) THEN 1 ELSE json_extract('invalid-json','$') END AS ok`).bind(...origin.args);
+      const applied=await db.batch<Record<string,unknown>>([guard,statement]);
+      return applied[1]?.results?.[0]??null;
+    };
     const parent=await loadReleaseCRawProofPause(db,book,ready,true);
     const target=await assertContinuousDailyActivated(sheets),raw=resolveCarrierLedgerTarget(sheets,'EXPENSE_RAW'),detail=resolveCarrierLedgerTarget(sheets,'DETAIL');
     if(!parent||target?.sheetId!==ready.daily_sheet_id||target.sheet!==ready.daily_sheet_name||ready.notice_sheet_name!=='รายวัน'||
@@ -188,16 +243,16 @@ export async function transitionReleaseCDetailPause(env:PauseEnv,job:SheetsSyncJ
     if(mode==='OBSERVE'){
       const s=await db.prepare(`SELECT * FROM serial_pilot_release_c_detail_pause_spent WHERE operation_token=? AND attempt_token=?`)
         .bind(request.operationToken,p.observer_attempt_token).first<Spend>();
-      if(!s||!await verifyIntent(book,p,s)||!await prove(paused,s.pause_stamp,`a.observer_attempt_token=? AND ${spent}`,
+      if(!s||production&&s.dispatch_fence!==request.externalFenceDigest||!await verifyIntent(book,p,s)||!await prove(paused,s.pause_stamp,`a.observer_attempt_token=? AND ${spent}`,
         [s.attempt_token,s.attempt_token,s.dispatch_token,s.request_digest]))return reconcile;
       const observed=await observationDigest(book,request,p,s);
       oauth.tokenFor(sheets);
       if(!stable())return reconcile;
       try {
-        await db.prepare(`INSERT INTO serial_pilot_release_c_detail_pause_results
+        await persist(db.prepare(`INSERT INTO serial_pilot_release_c_detail_pause_results
           (operation_token,attempt_token,dispatch_token,observation_grant_digest,pause_digest,verified_at)
           VALUES (?,?,?,?,?,${now}) RETURNING pause_digest`)
-          .bind(request.operationToken,s.attempt_token,s.dispatch_token,request.grantDigest,observed).first();
+          .bind(request.operationToken,s.attempt_token,s.dispatch_token,request.grantDigest,observed));
       } catch { /* Accept only the exact positively observed attachment on readback. */ }
       const applied=await loadHistory(db,book,key,true);
       return applied?.detail_pause_digest===observed&&await verifyReleaseCDetailPauseEvidence(book,request,applied,ready)&&stable()?
@@ -212,10 +267,10 @@ export async function transitionReleaseCDetailPause(env:PauseEnv,job:SheetsSyncJ
       const requests=requestsFor(p,stamp),body=JSON.stringify({requests}),digest=await requestDigest(book,p,body);
       const attempt=crypto.randomUUID(),dispatch=crypto.randomUUID();
       if(!stable())return reconcile;
-      const saved=await db.prepare(`INSERT INTO serial_pilot_release_c_detail_pause_attempts
+      const saved=await persist(db.prepare(`INSERT INTO serial_pilot_release_c_detail_pause_attempts
         (operation_token,grant_digest,attempt_token,pause_stamp,request_body,request_digest,prepared_at)
         VALUES (?,?,?,?,?,?,${now}) RETURNING attempt_token`)
-        .bind(request.operationToken,request.grantDigest,attempt,stamp,body,digest).first<{attempt_token:string}>();
+        .bind(request.operationToken,request.grantDigest,attempt,stamp,body,digest));
       if(saved?.attempt_token!==attempt||!stable())return reconcile;
       const spend=db.prepare(`INSERT INTO serial_pilot_release_c_detail_pause_spends
         (operation_token,attempt_token,dispatch_token,request_digest,started_at)
@@ -223,8 +278,8 @@ export async function transitionReleaseCDetailPause(env:PauseEnv,job:SheetsSyncJ
       await batchUpdateSpreadsheetWithReply(sheets,requests,async()=>{
         if(!await prove(p.raw_ready_status,p.raw_ready_stamp,original,[attempt,digest]))throw Error('C_DETAIL_PAUSE_PREIMAGE');
         oauth.tokenFor(sheets);
-        if(!stable()||(await spend.first<{dispatch_token:string}>())?.dispatch_token!==dispatch||!stable()||
-          !await allow(`${original} AND ${spent}`,[attempt,digest,attempt,dispatch,digest]))throw Error('C_DETAIL_PAUSE_SPEND');
+        if(!stable()||(await persist(spend))?.dispatch_token!==dispatch||!stable()||
+          !await lineage()||!await allow(`${original} AND ${spent}`,[attempt,digest,attempt,dispatch,digest]))throw Error('C_DETAIL_PAUSE_SPEND');
         oauth.tokenFor(sheets);
       },budget,oauth);
       return reconcile;

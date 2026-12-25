@@ -6925,16 +6925,16 @@ test('release C DETAIL PAUSE installs an independently checked release schema',t
   assert.equal(h.sqlite.prepare('SELECT count(*) AS count FROM serial_pilot_release_c_detail_pause_attached').get().count,0);
 });
 
-async function setupCDetailPause(t,{detail,workerd=false,append=false,partial=false,items=successorDetailItems}={}){
+async function setupCDetailPause(t,{detail,workerd=false,append=false,partial=false,items=successorDetailItems,parked=false}={}){
   const {transitionReleaseCDetailPause,readReleaseCDetailPause,releaseCDetailPauseReaderDigest}=require('../dist/sheets/release-c-detail-pause.js');
   const {InvocationBindingBudget}=require('../dist/sheets/invocation-binding-budget.js');
-  const h=await setupCDetailAdmission(t,{detail,workerd,append,items});
+  const h=await setupCDetailAdmission(t,{detail,workerd,append,items,parked});
   const admission=await h.run();
   await assertCDetailAdmission(h,admission,orderedSuccessorDetailIds.filter(id=>items.some(([item])=>item===id)));
   await h.revokeDetail();
   const p=await h.read('SELECT * FROM serial_pilot_release_c_detail_initial');
   const writer='8bc99c11-2222-4222-8222-222222222222',observer='8bc99c22-2222-4222-8222-222222222222';
-  const writerGrant='d1'.repeat(32),readerGrant='d2'.repeat(32),fence='f3'.repeat(32);
+  const writerGrant='d1'.repeat(32),readerGrant='d2'.repeat(32),fence=protectedCDailyFences.get(t)??'f3'.repeat(32);
   const sqlNow="strftime('%Y-%m-%dT%H:%M:%fZ','now')";
   const {stableNoticeTimestamp}=require('../dist/sheets/stable-edit-notice.js');
   if(workerd){
@@ -9285,4 +9285,112 @@ for(const [parked,nonempty] of [[true,false],[false,true]])test('protected C DET
   assert.equal(h.reads(),after);
   assert.equal(h.posts(),posts);
   assert.equal(requests,1);
+});
+
+for(const workerd of [false,true])test('protected C DETAIL PAUSE sends once and recovers both lost replies '+(workerd?'Workerd':'SQLite'),async t=>{
+  const {runCDetailPause}=await import('../scripts/prod-issue348-c-detail-pause.mjs');
+  const {transitionReleaseCDetailPause,releaseCDetailPauseReaderDigest}=require('../dist/sheets/release-c-detail-pause.js');
+  const fence='af'.repeat(32),hash=value=>createHash('sha256').update(value).digest('hex');
+  protectedCDailyFences.set(t,fence);
+  const h=await setupCDetailAdmission(t,{workerd,parked:true,items:successorDetailItems});
+  Object.assign(h.env,{APP_ENV:'production',RUNTIME_MODE:'production'});
+  const admitted=await h.run();
+  await assertCDetailAdmission(h,admitted,orderedSuccessorDetailIds);
+  await h.revokeDetail();
+  const p=await h.read('SELECT * FROM serial_pilot_release_c_detail_initial');
+  const version='78884422-2222-4222-8222-222222222222',posts=h.posts(),reads=h.reads();
+  const beforeState=await h.state(),beforePacing=await h.pacing();
+  if(!workerd)h.setFinalNoticeClock((await h.read("SELECT strftime('%Y-%m-%d %H:%M:%S','now','+7 hours') AS stamp")).stamp);
+  h.configureClose({stage:'C_DETAIL_PAUSE'});
+  Object.assign(h.env,{APP_ENV:'production',RUNTIME_MODE:'production',CF_VERSION_METADATA:{id:version},ISSUE348_ROUND_C_DETAIL_PAUSE_ENABLED:'true'});
+  const jobC={kind:'SHEETS_SYNC',entityType:'EXPENSE',entityKey:'exp_c',entityVersion:1,traceId:'trace-c'};
+  const env={ORIGIN_FINGERPRINT:p.incident_fingerprint,ROUND_ID_SHA256:hash(round),ORIGIN_FENCE_SHA256:fence,
+    ORIGIN_WRITER_SHA256:hash(email),ROUND_C_DETAIL_ADMISSION_SHA256:admitted.receiptDigest,
+    EXPECTED_WORKER_VERSION_SHA256:hash(version),PRODUCTION_CHANGE:'123',DEPLOY_RUN_ID:'456',BACKUP_RUN_ID:'789'};
+  const scope={round_id:round,spreadsheet_id:'book'};
+  let approval,calls=0,adminFailure,lostD1=false;
+  const ctx={env,version,sha:'a'.repeat(40),databaseId:'synthetic',backupCreatedAt:Date.now(),
+    d1:async(sql,params=[])=>{
+      const reply=await h.db.prepare(sql).bind(...params.map(String)).all();
+      assert.equal(reply.success,true);
+      return reply.results;
+    },
+    verifyProfile:async(version,flags)=>assert.equal(flags.ISSUE348_ROUND_C_DETAIL_PAUSE_ENABLED,'true'),
+    getScope:async()=>({workbookSha256:hash('book'),writerSha256:hash(email),
+      cDetailPauseDispatchReaderSha256:await releaseCDetailPauseReaderDigest(email,'DISPATCH'),
+      cDetailPauseObserveReaderSha256:await releaseCDetailPauseReaderDigest(email,'OBSERVE')}),
+    requireOwnerApproval:async value=>assert.equal(value,approval),preflightWrite:async()=>{},
+    admin:async({action,stage,mode,jobId,selection})=>{
+      try{
+        assert.deepEqual([action,stage,jobId],['RUN_SCOPED_STAGE','C_DETAIL_PAUSE',successorJobId]);
+        assert.equal(selection.stageIndex,1);
+        assert.equal(selection.itemId,orderedSuccessorDetailIds[0]);
+        assert.equal(selection.planDigest,admitted.planDigest);
+        calls++;
+        const run=(changes={},env=h.env)=>transitionReleaseCDetailPause(env,jobC,{...selection,...changes},mode);
+        const before=h.reads();
+        if(mode==='DISPATCH'){
+          for(const change of [{stageIndex:2},{itemId:orderedSuccessorDetailIds[1]},
+            {planDigest:'0'.repeat(64)},{receiptDigest:'0'.repeat(64)},{operationToken:worker},{leaseToken:worker},
+            {externalFenceDigest:'0'.repeat(64)},{grantDigest:'0'.repeat(64)}]){
+            assert.deepEqual(await run(change),{outcome:'RECONCILE'});
+          }
+        }
+        assert.deepEqual(await run({},{...h.env,ISSUE348_ROUND_C_DETAIL_PAUSE_ENABLED:undefined}),{outcome:'RECONCILE'});
+        assert.equal(h.reads(),before);
+        if(mode==='DISPATCH'){
+          assert.deepEqual(await run(),{outcome:'RECONCILE'});
+          assert.deepEqual(await run(),{outcome:'RECONCILE'});
+        }else{
+          const db={prepare:sql=>h.db.prepare(sql),batch:async statements=>{
+            const applied=await h.db.batch(statements);
+            if(statements.length!==2||!applied[1].results?.[0]?.pause_digest)return applied;
+            assert.equal(applied[1].results.length,1);
+            lostD1=true;
+            throw Error('lost D1 reply');
+          }};
+          const outcome=await run({},{...h.env,DB:db});
+          assert.ok(lostD1,'the observation batch must commit before its ACK is lost');
+          assert.equal(outcome.outcome,'C_DETAIL_PAUSE_RECORDED');
+        }
+      }catch(error){adminFailure=error;}
+      throw Error('lost Worker acknowledgement');
+    },
+  };
+  const run=async(phase,changes={})=>{
+    try{return await runCDetailPause({...ctx,phase,env:{...env,...changes}},scope);}
+    finally{if(adminFailure)throw adminFailure;}
+  };
+  await assert.rejects(run('C_DETAIL_PAUSE_DISPATCH',{ROUND_C_DETAIL_ADMISSION_SHA256:'0'.repeat(64)}),/ADMISSION_DRIFT/);
+  await assert.rejects(run('C_DETAIL_PAUSE_DISPATCH',{ORIGIN_FENCE_SHA256:'0'.repeat(64)}),/FENCE_DRIFT/);
+  assert.deepEqual([calls,h.posts(),h.reads()],[0,posts,reads]);
+  const plan=await run('C_PREPARE_DETAIL_PAUSE_DISPATCH');
+  approval='Approved #348 C DETAIL PAUSE DISPATCH SHA-256: '+plan.approvalSha256;
+  assert.equal((await run('C_DETAIL_PAUSE_DISPATCH')).status,'C_DETAIL_PAUSE_NEEDS_OBSERVATION');
+  assert.equal((await run('C_DETAIL_PAUSE_DISPATCH')).status,'C_DETAIL_PAUSE_NEEDS_OBSERVATION');
+  assert.equal(h.posts(),posts+1);
+  assert.equal(calls,1);
+  const pending=await run('C_PREPARE_DETAIL_PAUSE_OBSERVE');
+  assert.equal(pending.status,'C_DETAIL_PAUSE_APPROVAL_PENDING');
+  await h.db.prepare("UPDATE serial_pilot_release_c_detail_pause_grants SET revoked_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE grant_digest=?")
+    .bind(plan.approvalSha256).run();
+  const observation=await run('C_PREPARE_DETAIL_PAUSE_OBSERVE');
+  assert.notEqual(observation.approvalSha256,plan.approvalSha256);
+  approval='Approved #348 C DETAIL PAUSE OBSERVE SHA-256: '+observation.approvalSha256;
+  const recorded=await run('C_DETAIL_PAUSE_OBSERVE');
+  assert.equal(lostD1,true);
+  const result=await h.read('SELECT pause_digest FROM serial_pilot_release_c_detail_pause_results');
+  assert.deepEqual(recorded,{status:'C_DETAIL_PAUSE_RECORDED',cJobSha256:hash(successorJobId),cDetailPauseSha256:result.pause_digest,
+    cDetailStageIndex:1,itemCount:3,cDetailPlanSha256:admitted.planDigest});
+  const [jobAfter,claimAfter,epochAfter]=await h.state();
+  assert.deepEqual(jobAfter,beforeState[0]);
+  assert.equal(claimAfter.operation_token,beforeState[1].operation_token);
+  assert.deepEqual(epochAfter,beforeState[2]);
+  assert.deepEqual(await h.pacing(),beforePacing);
+  const after=h.reads();
+  ctx.version='77774422-2222-4222-8222-222222222222';
+  assert.deepEqual(await run('C_DETAIL_PAUSE_READ'),recorded);
+  assert.deepEqual(await run('C_DETAIL_PAUSE_DISPATCH'),recorded);
+  assert.deepEqual([h.posts(),h.reads(),calls,h.queue.length],[posts+1,after,2,0]);
+  assert.equal(await h.read("SELECT 1 FROM stable_projection_writes WHERE entity_id='exp_c' AND projection='DETAIL'"),null);
 });

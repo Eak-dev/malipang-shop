@@ -370,10 +370,15 @@ export async function handleReleaseRoundStage(env:Env,body:Record<string,unknown
   const updatesCDailyReady=stage==='C_DAILY_READY'&&(mode==='DISPATCH'||mode==='OBSERVE');
   const admitsCRaw=stage==='C_RAW_ADMIT'&&mode==='RUN';
   const adoptsCFromPark=stage==='C_PARK_ADOPT'&&mode==='RUN';
+  const pausesCRaw=stage==='C_RAW_PAUSE'&&(mode==='DISPATCH'||mode==='OBSERVE');
+  const sendsCRaw=stage==='C_RAW_SEND'&&mode==='RUN';
+  const observesCRaw=stage==='C_RAW_PROOF'&&mode==='OBSERVE';
+  const admitsCDetail=stage==='C_DETAIL_ADMIT'&&mode==='RUN';
+  const settlesCRaw=stage==='C_RAW_READY'&&(mode==='DISPATCH'||mode==='OBSERVE');
   const protectedStage=approvedContinuation||observesBDaily||updatesBDailyReady||admitsBRaw||pausesBRaw||sendsBRaw||
     observesBRaw||settlesBRaw||admitsBDetail||pausesBDetail||sendsBDetail||observesBDetail||settlesBDetail||continuesBDetail||
     admitsBFinal||pausesBFinal||observesBFinal||closesBFinal||reservesCAfterB||pausesCAfterB||reservesCFromPark||sendsCDaily||adoptsCAfterB||bridgesCFromPark||observesCDaily||
-    updatesCDailyReady||admitsCRaw||adoptsCFromPark;
+    updatesCDailyReady||admitsCRaw||pausesCRaw||sendsCRaw||observesCRaw||settlesCRaw||admitsCDetail||adoptsCFromPark;
   if(production&&mode!=='READ'&&stage!=='B_RESERVE_PREPARE'&&stage!=='B_RESERVE'&&!protectedStage)
     return unavailable();
   if(!book||!version||!pilotUuid.test(version)||!stable())return unavailable();

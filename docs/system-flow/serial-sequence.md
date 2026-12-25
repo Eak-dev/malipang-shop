@@ -386,6 +386,10 @@ Migration `0086` แยกสิทธิ์ส่งและสิทธิ์
 
 ทั้งสองทางใช้ `C_DAILY_SEND` ส่ง DAILY ได้ครั้งเดียว หากคำตอบหาย `C_DAILY_SEND_READ` อ่านคำขอเดิมจาก D1 แล้ว `C_OBSERVE_DAILY_PROOF` ทวน marker และแถวใน Sheets ผู้ส่งป้ายใช้ `C_DAILY_READY_DISPATCH` หนึ่งครั้ง ผู้ตรวจใช้สิทธิ์แยกกับ `C_DAILY_READY_OBSERVE` หลังผู้ส่งหมดสิทธิ์ จึงใช้ใบรับพร้อมของ DAILY เพื่อจอง RAW ของงานเดิมด้วย `C_RAW_ADMISSION` หาก Worker เปลี่ยนรุ่นให้ตรวจใบรับที่บันทึกแล้วด้วย `C_RAW_ADMISSION_READ`
 
+หลังจอง RAW แล้ว `C_RAW_PAUSE_DISPATCH` และ `C_RAW_PAUSE_OBSERVE` ผูกป้ายพักกับ operation เดิม `C_RAW_SEND` บันทึกคำขอและสิทธิ์ส่งเพียงครั้งเดียว ถ้า D1 มีคำขอที่เตรียมแล้วแต่ยังพิสูจน์การส่งไม่ได้ ให้ใช้ `C_RAW_SEND_READ` ทวนเท่านั้น ถ้า D1 บันทึกการใช้สิทธิ์แล้วให้ `C_OBSERVE_RAW_PROOF` ทวน marker แถว RAW และ DAILY เดิม พร้อมตรวจสมุดและเดือน หากตรงกัน ให้ `C_RAW_READY_DISPATCH` ส่งป้ายพร้อมครั้งเดียว แล้ว `C_RAW_READY_OBSERVE` ตรวจป้ายจริงด้วยสิทธิ์แยกหลังผู้ส่งหมดสิทธิ์ D1 บันทึกใบรับสำหรับวางแผน DETAIL เมื่อ Worker เปลี่ยนรุ่นให้อ่านใบรับเดิมผ่าน `C_RAW_READY_READ` หากข้ามเดือนให้ตรวจประวัติและพักเพื่อตรวจสอบ
+
+ใช้ `C_PREPARE_DETAIL_ADMISSION` ทวนใบรับ RAW READY และลำดับรายการต้นทาง `C_DETAIL_ADMISSION` ผนึกแผนเดิมครั้งเดียว ถ้าแผนว่างส่งต่อ FINAL ด้วย operation เดิม ถ้ามีรายการให้จองเฉพาะรายการแรกหลังผ่านช่วงเว้นการส่ง คำขอซ้ำหรือ `C_DETAIL_ADMISSION_READ` อ่านใบรับเดิม
+
 Migration `0087` ตรวจป้ายพร้อมและเก็บลำดับ DETAIL จาก D1 หากมีรายการ ให้สลับ claim กับ lease ไปยังรายการแรกพร้อมบันทึก operation เดิม ถ้าไม่มี DETAIL ให้เก็บ RAW hold เดิมและบันทึก FINAL เป็นขั้นถัดไป
 
 Migration `0088` ส่งป้ายพักหนึ่งครั้งตาม DETAIL ที่จอง ตรวจสิทธิ์ D1 ก่อนส่ง และบันทึกใบรับหลังอ่าน PAUSE ครบ B1:C1 โดยคง claim, lease และ operation ของรายการเดิม

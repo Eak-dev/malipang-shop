@@ -8,7 +8,8 @@ import { InvocationBindingBudget } from './invocation-binding-budget';
 import { captureReleaseBAdoptionProfile } from './release-b-adoption';
 import { bindReleaseBLeaseScope } from './release-b-queue';
 import { loadReleaseCRawProofPause, proveReleaseCRawPhysical } from './release-c-raw-proof';
-import { verifyReleaseCRawReadyEvidence, type ReleaseCRawReadyEvidence } from './release-c-raw-ready';
+import { priorCRawGrantsInactive, protectedCRawReadyOrigin, rawReadyOriginArgs, verifyReleaseCRawReadyEvidence,
+  type ReleaseCRawReadyEvidence } from './release-c-raw-ready';
 import { ReviewRequestBudget } from './review-request-budget';
 import { planStableExpenseProjections } from './stable-expense-projection-plan';
 import { readReleaseCDetailAdmissionSource } from './stable-expense-source';
@@ -18,7 +19,7 @@ export type ReleaseCDetailAdmissionSelection={
   roundId:string;cJobId:string;readyDigest:string;rawOperationToken:string;rawLeaseToken:string;grantDigest:string;externalFenceDigest:string;
 };
 type Selection=ReleaseCDetailAdmissionSelection;
-type Scope=Pick<ReleaseCRawReadyEvidence,'incident_fingerprint'|'c_epoch_id'|'c_source_revision'|'c_source_digest'|'raw_ready_status'|
+type Scope={posting_month:string;detail_expires_at:string}&Pick<ReleaseCRawReadyEvidence,'incident_fingerprint'|'c_epoch_id'|'c_source_revision'|'c_source_digest'|'raw_ready_status'|
   'raw_ready_stamp'|'raw_preimage_digest'|'preimage_digest'|'raw_pause_digest'|'raw_pacing_admitted_ms'|'raw_pacing_total_admissions'>;
 export type ReleaseCDetailPlanEvidence={
   round_id:string;spreadsheet_id:string;c_job_id:string;c_source_revision:number;c_source_digest:string;c_epoch_id:string;
@@ -44,6 +45,32 @@ const authority=`FROM serial_pilot_release_c_detail_admission_authority a WHERE 
 const witnessed=`AND a.incident_fingerprint=? AND a.c_epoch_id=? AND a.c_source_revision=? AND a.c_source_digest=? AND a.raw_ready_status=?
   AND a.raw_ready_stamp=? AND a.raw_preimage_digest=? AND a.preimage_digest=? AND a.raw_pause_digest=?
   AND a.raw_pacing_admitted_ms=? AND a.raw_pacing_total_admissions=?`;
+
+const protectedOrigin=protectedCRawReadyOrigin+`
+  AND EXISTS(SELECT 1 FROM serial_pilot_release_c_raw_ready_results r
+    JOIN serial_pilot_release_c_raw_ready_spent s ON s.round_id=r.round_id AND s.attempt_token=r.attempt_token
+      AND s.dispatch_token=r.dispatch_token AND s.operation_token=raw.raw_operation_token AND s.lease_token=raw.raw_lease_token
+      AND s.proof_digest=? AND s.dispatch_fence=writer.external_fence_digest AND s.dispatch_grant_digest=?
+    JOIN serial_pilot_release_c_raw_ready_grants owner ON owner.round_id=r.round_id AND owner.mode='OBSERVE'
+      AND owner.grant_digest=r.observation_grant_digest AND owner.grant_digest=? AND owner.observer_attempt_token=s.attempt_token
+      AND owner.operation_token=s.operation_token AND owner.lease_token=s.lease_token AND owner.proof_digest=s.proof_digest
+      AND owner.external_fence_digest=writer.external_fence_digest AND s.started_at<=owner.approved_at
+      AND owner.approved_at<=r.verified_at AND r.verified_at<owner.expires_at
+      AND (owner.revoked_at IS NULL OR r.verified_at<=owner.revoked_at)
+    WHERE r.round_id=raw.round_id AND r.ready_digest=? AND r.next_stage='DETAIL'
+      AND r.attempt_token=? AND r.dispatch_token=?)`;
+const retired=priorCRawGrantsInactive+` AND NOT EXISTS(SELECT 1 FROM serial_pilot_release_c_raw_ready_grants outstanding
+  WHERE outstanding.round_id=raw.round_id AND outstanding.revoked_at IS NULL AND outstanding.expires_at>${now})`;
+const protectedProfile=(env:Env)=>env.APP_ENV==='production'||env.RUNTIME_MODE==='production';
+
+export function cDetailAdmissionOrigin(p:ReleaseCRawReadyEvidence,live:boolean){
+  const args=[...rawReadyOriginArgs(p),p.raw_proof_digest,p.raw_ready_dispatch_grant_digest,p.raw_ready_observer_grant_digest,
+    p.raw_ready_digest,p.raw_ready_attempt_token,p.raw_ready_dispatch_token];
+  return {sql:live?protectedOrigin+' '+retired:protectedOrigin,args};
+}
+function sameFence(p:ReleaseCRawReadyEvidence,fence:string) {
+  return p.raw_proof_fence===fence&&p.raw_ready_dispatch_fence===fence&&p.raw_ready_observer_fence===fence;
+}
 
 function selectionKey(request:Selection) {
   const {roundId,cJobId,readyDigest,rawOperationToken,rawLeaseToken,grantDigest,externalFenceDigest}=request;
@@ -109,6 +136,11 @@ export async function readReleaseCDetailAdmission(env:Env,selection:Selection,se
       WHERE p.spreadsheet_id=? AND ${historyWhere} AND ${integrity}`).bind(book,...key).first<Plan>();
     if(!plan)return unverified;
     const prior=await loadReleaseCDetailReady(db,book,request);
+    if(protectedProfile(env)){
+      if(!prior||!sameFence(prior,request.externalFenceDigest))return unverified;
+      const origin=cDetailAdmissionOrigin(prior,false);
+      if(!(await db.prepare(origin.sql).bind(...origin.args).first<{ok:number}>())?.ok)return unverified;
+    }
     if(!prior||!await verifyReleaseCDetailPlan(book,plan,prior)||!stable())return unverified;
     return {outcome:'C_DETAIL_ADMISSION_HISTORY',...planSummary(plan)} as const;
   } catch {
@@ -125,13 +157,26 @@ export async function admitReleaseCDetail(env:DetailEnv,job:SheetsSyncJob,select
     if(!profile||env.ISSUE348_ROUND_C_DETAIL_ADMISSION_ENABLED!=='true')return unverified;
     const bound=await bindReleaseBLeaseScope(env,job);
     if(!bound)return unverified;
-    const stable=()=>bound.stable()&&profile()&&env.CF_VERSION_METADATA?.id===version&&env.ISSUE348_ROUND_C_DETAIL_ADMISSION_ENABLED==='true';
+    const production=protectedProfile(env);
+    const boundProfile=()=>bound.stable()&&profile()&&env.CF_VERSION_METADATA?.id===version&&protectedProfile(env)===production&&
+      env.ISSUE348_ROUND_C_DETAIL_ADMISSION_ENABLED==='true';
     const [,,,...physical]=bound.args;
     const sheets={...env,DB:new InvocationBindingBudget({d1:50,queue:1}).wrapD1(bound.db)};
     const {DB:db,GOOGLE_SPREADSHEET_ID:book}=sheets,reader=await releaseCDetailAdmissionReaderDigest(email);
     const pins=[book,version,reader,...physical,...key];
-    const current=await db.prepare(`SELECT a.* ${authority}`).bind(...pins).first<Scope>();
-    if(!current||!stable())return unverified;
+    const current=await db.prepare(`SELECT a.incident_fingerprint,a.c_epoch_id,a.c_source_revision,a.c_source_digest,
+      a.raw_ready_status,a.raw_ready_stamp,a.raw_preimage_digest,a.preimage_digest,a.raw_pause_digest,
+      a.raw_pacing_admitted_ms,a.raw_pacing_total_admissions,a.posting_month,
+      (SELECT expires_at FROM serial_pilot_release_c_detail_admission_grants WHERE grant_digest=a.detail_grant_digest)
+        AS detail_expires_at ${authority}`).bind(...pins).first<Scope>();
+    if(!current||!boundProfile())return unverified;
+    const deadline=Date.parse(current.detail_expires_at);
+    const stable=()=>{
+      const clock=Date.now();
+      return boundProfile()&&(!production||(clock<deadline&&
+        new Date(clock+7*60*60*1000).toISOString().slice(0,7)===current.posting_month));
+    };
+    if(!stable())return unverified;
     const prior=await loadReleaseCDetailReady(db,book,request);
     if(!prior||!await verifyReady(book,prior)||prior.incident_fingerprint!==current.incident_fingerprint||
       prior.c_epoch_id!==current.c_epoch_id||prior.c_source_revision!==current.c_source_revision||prior.c_source_digest!==current.c_source_digest||
@@ -139,6 +184,9 @@ export async function admitReleaseCDetail(env:DetailEnv,job:SheetsSyncJob,select
       prior.raw_preimage_digest!==current.raw_preimage_digest||prior.preimage_digest!==current.preimage_digest||
       prior.raw_pause_digest!==current.raw_pause_digest||prior.raw_pacing_admitted_ms!==current.raw_pacing_admitted_ms||
       prior.raw_pacing_total_admissions!==current.raw_pacing_total_admissions||!stable())return unverified;
+    const origin=cDetailAdmissionOrigin(prior,true);
+    if(production&&(!sameFence(prior,request.externalFenceDigest)||
+      !(await db.prepare(origin.sql).bind(...origin.args).first<{ok:number}>())?.ok||!stable()))return unverified;
     const parent=await loadReleaseCRawProofPause(db,book,prior);
     const target=await assertContinuousDailyActivated(sheets),raw=resolveCarrierLedgerTarget(sheets,'EXPENSE_RAW'),
       detail=resolveCarrierLedgerTarget(sheets,'DETAIL');
@@ -165,12 +213,22 @@ export async function admitReleaseCDetail(env:DetailEnv,job:SheetsSyncJob,select
     oauth.tokenFor(sheets);
     if(!stable())return unverified;
     try {
-      await db.prepare(`INSERT INTO serial_pilot_release_c_detail_plans
+      const insert=db.prepare(`INSERT INTO serial_pilot_release_c_detail_plans
         (round_id,grant_digest,ready_digest,admission_token,plan_json,plan_digest,receipt_digest,operation_token,lease_token,
           pacing_limit,pacing_total_admissions,admitted_at,lease_until)
         VALUES(?,?,?,?,?,?,?,?,?,?,?,${now},CASE WHEN ? IS NOT NULL THEN strftime('%Y-%m-%dT%H:%M:%fZ','now','+15 minutes') END)
         RETURNING receipt_digest`).bind(request.roundId,request.grantDigest,request.readyDigest,token,plan,planDigest,sealed,
-          operation,lease,pacing,total,lease).first();
+          operation,lease,pacing,total,lease);
+      if(production){
+        // Keep protected spend, inactive grants and physical witness atomic
+        // without expanding the full READY lineage into 0108 trigger expressions.
+        const guard=db.prepare(`WITH lineage AS MATERIALIZED (${origin.sql})
+          SELECT CASE WHEN EXISTS(SELECT 1 FROM lineage) THEN 1 ELSE json_extract('invalid-json','$') END AS ok`)
+          .bind(...origin.args);
+        const cursor=db.prepare(`WITH current_cursor AS MATERIALIZED (SELECT 1 ${authority} ${witnessed})
+          SELECT CASE WHEN EXISTS(SELECT 1 FROM current_cursor) THEN 1 ELSE json_extract('invalid-json','$') END AS ok`).bind(...args);
+        await db.batch([guard,cursor,insert]);
+      }else await insert.first();
     } catch { /* Only this invocation's minted identity can resolve an unknown commit. */ }
 
     const relation=hasItems?'serial_pilot_release_c_detail_initial':'serial_pilot_release_c_empty_detail_final_cursors';

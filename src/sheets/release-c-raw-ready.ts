@@ -8,7 +8,7 @@ import { createGoogleOAuthLease } from './google-auth';
 import { InvocationBindingBudget } from './invocation-binding-budget';
 import { captureReleaseBAdoptionProfile } from './release-b-adoption';
 import { bindReleaseBLeaseScope } from './release-b-queue';
-import { loadReleaseCRawProofPause, proveReleaseCRawPhysical, verifyStoredReleaseCRawProof, type ReleaseCRawProofEvidence } from './release-c-raw-proof';
+import { protectedCRawProofLineage, protectedCRawProofRetired, loadReleaseCRawProofPause, proveReleaseCRawPhysical, verifyStoredReleaseCRawProof, type ReleaseCRawProofEvidence } from './release-c-raw-proof';
 import { ReviewRequestBudget } from './review-request-budget';
 import { stableNoticeCompareAndSwapRequests, stableNoticeStyleFingerprint, stableNoticeTimestamp } from './stable-edit-notice';
 import { readReleaseCRawReadySource } from './stable-expense-source';
@@ -22,7 +22,7 @@ type Selection=ReleaseCRawReadySelection;
 type Scope=Pick<ReleaseCRawProofEvidence,'c_epoch_id'|'c_source_revision'|'c_source_digest'|'raw_pause_digest'|'raw_pause_stamp'|
   'raw_receipt_digest'|'raw_pacing_admitted_ms'|'raw_pacing_total_admissions'|'ledger_prepare_token'|'ledger_dispatch_token'|
   'ledger_request_digest'|'ledger_journal_rowid'|'raw_preimage_digest'|'preimage_digest'> & {
-  incident_fingerprint:string;next_ready_status:string;observer_attempt_token:string|null;
+  incident_fingerprint:string;posting_month:string;next_ready_status:string;observer_attempt_token:string|null;
 };
 type Intent={attempt_token:string;ready_status:string;ready_stamp:string;request_body:string;request_digest:string};
 type Spend=Intent&{dispatch_token:string;dispatch_grant_digest:string;dispatch_fence:string};
@@ -55,6 +55,26 @@ const original=`EXISTS(SELECT 1 FROM serial_pilot_release_c_raw_ready_attempts t
 const spent=`EXISTS(SELECT 1 FROM serial_pilot_release_c_raw_ready_spent s WHERE s.round_id=a.round_id AND s.proof_digest=a.raw_proof_digest
   AND s.operation_token=a.raw_operation_token AND s.lease_token=a.raw_lease_token AND s.ready_status=a.next_ready_status
   AND s.attempt_token=? AND s.dispatch_token=? AND s.request_digest=?)`;
+
+const productionReady=(env:Env)=>env.APP_ENV==='production'||env.RUNTIME_MODE==='production';
+
+// Recheck the precise 0105 spend and independent 0106 proof. Only the original
+// operation and lease can advance to DETAIL. Permit history after grant retirement.
+export const protectedCRawReadyOrigin=protectedCRawProofLineage+`
+  AND EXISTS(SELECT 1 FROM serial_pilot_release_c_raw_proofs rp
+    JOIN serial_pilot_release_c_raw_proof_grants reader ON reader.round_id=rp.round_id AND reader.grant_digest=rp.grant_digest
+    WHERE rp.round_id=raw.round_id AND rp.proof_digest=? AND rp.prepare_token=raw.prepare_token
+      AND rp.dispatch_token=spent.dispatch_token AND rp.request_digest=spent.request_digest
+      AND reader.raw_operation_token=raw.raw_operation_token AND reader.raw_lease_token=raw.raw_lease_token
+      AND reader.external_fence_digest=writer.external_fence_digest AND reader.approved_at<=rp.verified_at
+      AND rp.verified_at<reader.expires_at AND (reader.revoked_at IS NULL OR rp.verified_at<=reader.revoked_at))`;
+export const priorCRawGrantsInactive=protectedCRawProofRetired+` AND NOT EXISTS(
+  SELECT 1 FROM serial_pilot_release_c_raw_proof_grants active WHERE active.round_id=raw.round_id
+    AND active.revoked_at IS NULL AND active.expires_at>${now})`;
+export function rawReadyOriginArgs(p:ReleaseCRawProofEvidence){
+  return [p.round_id,p.c_job_id,p.raw_pause_digest,p.raw_operation_token,p.raw_lease_token,
+    p.ledger_prepare_token,p.ledger_dispatch_token,p.ledger_request_digest,p.raw_proof_fence,p.raw_proof_digest];
+}
 
 function selectionKey(request:Selection) {
   const {roundId,cJobId,rawProofDigest,operationToken,leaseToken,grantDigest,externalFenceDigest}=request;
@@ -120,11 +140,14 @@ function loadHistory(db:D1Database,book:string,key:NonNullable<ReturnType<typeof
 /** The old notice can be inspected without a live grant or a current physical cursor. */
 export async function readReleaseCRawReady(env:Env,selection:Selection,servedVersion:string) {
   const request={...selection},key=selectionKey(request),{DB:db,GOOGLE_SPREADSHEET_ID:book}=env;
-  const stable=()=>env.DB===db&&env.GOOGLE_SPREADSHEET_ID===book&&env.CF_VERSION_METADATA?.id===servedVersion&&
+  const production=productionReady(env);
+  const stable=()=>productionReady(env)===production&&env.DB===db&&env.GOOGLE_SPREADSHEET_ID===book&&env.CF_VERSION_METADATA?.id===servedVersion&&
     env.ISSUE348_ROUND_READ_ENABLED==='true';
   if(!book||!key||!pilotUuid.test(servedVersion)||!stable())return reconcile;
   try {
     const p=await loadHistory(db,book,key);
+    if(production&&(!p||p.raw_ready_dispatch_fence!==p.raw_proof_fence||p.raw_ready_observer_fence!==p.raw_proof_fence||
+      !(await db.prepare(protectedCRawReadyOrigin).bind(...rawReadyOriginArgs(p)).first<{ok:number}>())?.ok))return reconcile;
     return p&&await verifyReleaseCRawReadyEvidence(book,request,p)&&stable()?
       {outcome:'C_RAW_READY_HISTORY',...receipt(p)} as const:reconcile;
   } catch {
@@ -138,24 +161,36 @@ export async function transitionReleaseCRawReady(env:ReadyEnv,job:SheetsSyncJob,
     const request={...selection},key=selectionKey(request),version=env.CF_VERSION_METADATA?.id,email=env.GOOGLE_SERVICE_ACCOUNT_EMAIL;
     if(!key||!version||!pilotUuid.test(version)||!email||!/^[a-z0-9-]+@[a-z0-9-]+\.iam\.gserviceaccount\.com$/.test(email)||
       (mode!=='DISPATCH'&&mode!=='OBSERVE'))return reconcile;
-    const profile=captureReleaseBAdoptionProfile(env);
+    const production=productionReady(env),profile=captureReleaseBAdoptionProfile(env);
     if(!profile||env.ISSUE348_ROUND_C_RAW_READY_ENABLED!=='true')return reconcile;
     const bound=await bindReleaseBLeaseScope(env,job);
     if(!bound)return reconcile;
-    const stable=()=>bound.stable()&&profile()&&env.CF_VERSION_METADATA?.id===version&&env.ISSUE348_ROUND_C_RAW_READY_ENABLED==='true';
+    const profileStable=()=>productionReady(env)===production&&bound.stable()&&profile()&&env.CF_VERSION_METADATA?.id===version&&env.ISSUE348_ROUND_C_RAW_READY_ENABLED==='true';
     const [,,,...physical]=bound.args;
     const sheets={...env,DB:new InvocationBindingBudget({d1:50,queue:1}).wrapD1(bound.db)};
     const {DB:db,GOOGLE_SPREADSHEET_ID:book}=sheets,reader=await releaseCRawReadyReaderDigest(email,mode);
     const pins=[book,version,reader,...physical,...key,mode];
     const live=await db.prepare(`SELECT a.* ${authority} ${mode==='DISPATCH'?`AND ${fresh}`:''}`).bind(...pins).first<Scope>();
-    if(!live||!stable())return reconcile;
+    if(!live||!profileStable())return reconcile;
     const prior=await db.prepare(`SELECT a.* FROM serial_pilot_release_c_raw_proof_positive a WHERE a.spreadsheet_id=? AND ${keyWhere}
       AND a.ledger_prepare_token=? AND a.ledger_dispatch_token=? AND a.ledger_request_digest=? AND a.ledger_journal_rowid=?
       AND a.raw_preimage_digest=? AND a.preimage_digest=? AND ${integrity}`)
       .bind(book,...key.slice(0,5),live.ledger_prepare_token,live.ledger_dispatch_token,live.ledger_request_digest,live.ledger_journal_rowid,
         live.raw_preimage_digest,live.preimage_digest).first<ReleaseCRawProofEvidence>();
-    if(!prior||!await verifyStoredReleaseCRawProof(book,prior)||!stable())return reconcile;
+    if(!prior||!await verifyStoredReleaseCRawProof(book,prior)||!profileStable())return reconcile;
     const p={...prior,incident_fingerprint:live.incident_fingerprint};
+    const lineage=protectedCRawReadyOrigin+' '+priorCRawGrantsInactive;
+    const origin=rawReadyOriginArgs(p);
+    const expiry=production?await db.prepare(`SELECT expires_at FROM serial_pilot_release_c_raw_ready_grants
+      WHERE round_id=? AND grant_digest=? AND mode=? AND revoked_at IS NULL`).bind(request.roundId,request.grantDigest,mode)
+      .first<{expires_at:string}>():null;
+    const deadline=expiry?Date.parse(expiry.expires_at):NaN;
+    const stable=()=>{
+      const at=Date.now();
+      return profileStable()&&(!production||(at<deadline&&new Date(at+7*3600000).toISOString().slice(0,7)===live.posting_month));
+    };
+    if(!stable()||production&&(p.raw_proof_fence!==request.externalFenceDigest||
+      !(await db.prepare(lineage).bind(...origin).first<{ok:number}>())?.ok)||!stable())return reconcile;
     const parent=await loadReleaseCRawProofPause(db,book,p);
     const target=await assertContinuousDailyActivated(sheets),raw=resolveCarrierLedgerTarget(sheets,'EXPENSE_RAW');
     if(!parent||target?.sheetId!==p.daily_sheet_id||target.sheet!==p.daily_sheet_name||p.notice_sheet_name!=='รายวัน'||
@@ -166,6 +201,18 @@ export async function transitionReleaseCRawReady(env:ReadyEnv,job:SheetsSyncJob,
       live.preimage_digest,live.next_ready_status];
     const allow=async(predicate:string,values:string[])=>stable()&&
       (await db.prepare(`SELECT 1 AS ok ${authority} ${witness} AND ${predicate}`).bind(...args,...values).first<{ok:number}>())?.ok===1&&stable();
+    const apply=async<T>(statement:D1PreparedStatement,predicate:string,values:string[])=>{
+      if(!production)return statement.first<T>();
+      // Recheck the immutable authority and the live monthly witness in the same
+      // transaction. Expanding these joins into the 0107 triggers exceeds D1 depth.
+      const ancestor=db.prepare(`SELECT CASE WHEN EXISTS(${lineage}) THEN 1 ELSE json_extract('invalid-json','$') END AS ok`)
+        .bind(...origin);
+      const exact=db.prepare(`WITH witness AS MATERIALIZED (SELECT 1 ${authority} ${witness} AND ${predicate})
+        SELECT CASE WHEN EXISTS(SELECT 1 FROM witness) THEN 1 ELSE json_extract('invalid-json','$') END AS ok`)
+        .bind(...args,...values);
+      const result=await db.batch<T>([ancestor,exact,statement]);
+      return result[2]?.results?.[0];
+    };
     const readSource=()=>readReleaseCRawReadySource(sheets,job,p.raw_operation_token,{...request,worker:version,reader,mode});
     const budget=new ReviewRequestBudget(34,'invocation'),oauth=await createGoogleOAuthLease(sheets,budget,60_000);
     const prove=async(status:string,stamp:string,predicate:string,values:string[])=>{
@@ -180,17 +227,18 @@ export async function transitionReleaseCRawReady(env:ReadyEnv,job:SheetsSyncJob,
       const s=await db.prepare(`SELECT * FROM serial_pilot_release_c_raw_ready_spent WHERE round_id=? AND attempt_token=?
         AND proof_digest=? AND operation_token=? AND lease_token=?`)
         .bind(request.roundId,live.observer_attempt_token,request.rawProofDigest,request.operationToken,request.leaseToken).first<Spend>();
-      if(!s||s.ready_status!==live.next_ready_status||!await verifyIntent(book,p,s)||
+      if(!s||s.ready_status!==live.next_ready_status||production&&s.dispatch_fence!==request.externalFenceDigest||!await verifyIntent(book,p,s)||
         !await prove(s.ready_status,s.ready_stamp,`a.observer_attempt_token=? AND ${spent}`,
           [s.attempt_token,s.attempt_token,s.dispatch_token,s.request_digest]))return reconcile;
       const observed=await observationDigest(book,request,p,s);
       oauth.tokenFor(sheets);
       if(!stable())return reconcile;
       try {
-        await db.prepare(`INSERT INTO serial_pilot_release_c_raw_ready_results
+        await apply(db.prepare(`INSERT INTO serial_pilot_release_c_raw_ready_results
           (round_id,attempt_token,dispatch_token,observation_grant_digest,ready_digest,next_stage,verified_at)
           VALUES (?,?,?,?,?,'DETAIL',${now}) RETURNING ready_digest`)
-          .bind(request.roundId,s.attempt_token,s.dispatch_token,request.grantDigest,observed).first();
+          .bind(request.roundId,s.attempt_token,s.dispatch_token,request.grantDigest,observed),`a.observer_attempt_token=? AND ${spent}`,
+          [s.attempt_token,s.attempt_token,s.dispatch_token,s.request_digest]);
       } catch { /* Only the exact applied cursor resolves an uncertain result. */ }
       const applied=await loadHistory(db,book,key,true);
       return applied?.raw_ready_digest===observed&&await verifyReleaseCRawReadyEvidence(book,request,applied)&&stable()?
@@ -205,10 +253,10 @@ export async function transitionReleaseCRawReady(env:ReadyEnv,job:SheetsSyncJob,
       const requests=requestsFor(p,live.next_ready_status,stamp),body=JSON.stringify({requests}),digest=await requestDigest(book,p,body);
       const attempt=crypto.randomUUID(),dispatch=crypto.randomUUID();
       if(!stable())return reconcile;
-      const stored=await db.prepare(`INSERT INTO serial_pilot_release_c_raw_ready_attempts
+      const stored=await apply<{attempt_token:string}>(db.prepare(`INSERT INTO serial_pilot_release_c_raw_ready_attempts
         (round_id,grant_digest,attempt_token,ready_status,ready_stamp,request_body,request_digest,prepared_at)
         VALUES (?,?,?,?,?,?,?,${now}) RETURNING attempt_token`)
-        .bind(request.roundId,request.grantDigest,attempt,live.next_ready_status,stamp,body,digest).first<{attempt_token:string}>();
+        .bind(request.roundId,request.grantDigest,attempt,live.next_ready_status,stamp,body,digest),fresh,[]);
       if(stored?.attempt_token!==attempt||!stable())return reconcile;
       const spend=db.prepare(`INSERT INTO serial_pilot_release_c_raw_ready_spends
         (round_id,attempt_token,dispatch_token,request_digest,started_at)
@@ -216,7 +264,7 @@ export async function transitionReleaseCRawReady(env:ReadyEnv,job:SheetsSyncJob,
       await batchUpdateSpreadsheetWithReply(sheets,requests,async()=>{
         if(!await prove(pause,p.raw_pause_stamp,original,[attempt,digest]))throw Error('C_RAW_READY_PREIMAGE');
         oauth.tokenFor(sheets);
-        if(!stable()||(await spend.first<{dispatch_token:string}>())?.dispatch_token!==dispatch||!stable()||
+        if(!stable()||(await apply<{dispatch_token:string}>(spend,original,[attempt,digest]))?.dispatch_token!==dispatch||!stable()||
           !await allow(`${original} AND ${spent}`,[attempt,digest,attempt,dispatch,digest]))throw Error('C_RAW_READY_SPEND');
         oauth.tokenFor(sheets);
       },budget,oauth);

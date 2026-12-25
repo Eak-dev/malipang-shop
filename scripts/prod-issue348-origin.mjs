@@ -40,6 +40,13 @@ import {cRawProofPhases,runCRawProof} from './prod-issue348-c-raw-proof.mjs';
 import {cDetailSendPhases,runCDetailSend} from './prod-issue348-c-detail-send.mjs';
 import {cDetailProofPhases,runCDetailProof} from './prod-issue348-c-detail-proof.mjs';
 import {cDetailReadyPhases,runCDetailReady} from './prod-issue348-c-detail-ready.mjs';
+import {cDetailRecurringSendPhases,runCDetailRecurringSend} from './prod-issue348-c-detail-recurring-send.mjs';
+import {cDetailRecurringProofPhases,runCDetailRecurringProof} from './prod-issue348-c-detail-recurring-proof.mjs';
+import {cDetailRecurringReadyPhases,runCDetailRecurringReady} from './prod-issue348-c-detail-recurring-ready.mjs';
+import {cDetailRecurringContinuationPhases,runCDetailRecurringContinuation} from './prod-issue348-c-detail-recurring-continuation.mjs';
+import {roundEvidenceDb} from './prod-issue348-round-db.mjs';
+import {cFinalAdmissionPhases,runCFinalAdmission} from './prod-issue348-c-final-admission.mjs';
+import {cFinalNoticePhases,runCFinalNotice} from './prod-issue348-c-final-notice.mjs';
 import {cDetailRecurringPausePhases,runCDetailRecurringPause} from './prod-issue348-c-detail-recurring-pause.mjs';
 import {cDetailContinuationPhases,runCDetailContinuation} from './prod-issue348-c-detail-continuation.mjs';
 import {cDetailPausePhases,runCDetailPause} from './prod-issue348-c-detail-pause.mjs';
@@ -68,7 +75,9 @@ const bPhases=[...bReservationPhases,...bAdoptionPhases,...bDailyPhases,...bDail
 const roundOperators=[...bPhases,...cAfterBPhases,...cInitialPausePhases,...cFromParkPhases,...cDailySendPhases,...cAfterBAdoptionPhases,...cParkBridgePhases,...cDailyProofPhases,...cParkAdoptionPhases,
   ...cDailyReadyPhases,...cRawAdmissionPhases,
   ...cRawPausePhases,...cRawSendPhases,...cRawProofPhases,...cRawReadyPhases,
-  ...cDetailAdmissionPhases,...cDetailPausePhases,...cDetailSendPhases,...cDetailProofPhases,...cDetailReadyPhases,...cDetailContinuationPhases,...cDetailRecurringPausePhases];
+  ...cDetailAdmissionPhases,...cDetailPausePhases,...cDetailSendPhases,...cDetailProofPhases,...cDetailReadyPhases,...cDetailContinuationPhases,...cDetailRecurringPausePhases,
+  ...cDetailRecurringSendPhases,...cDetailRecurringProofPhases,...cDetailRecurringReadyPhases,...cDetailRecurringContinuationPhases,
+  ...cFinalAdmissionPhases,...cFinalNoticePhases];
 const protectedOperators=roundOperators.filter(phase=>!phase.endsWith('_READ'));
 const protectedPhases=[...originPhases,'ROUND_PREPARE_CLOSE','ROUND_CLOSE','ROUND_PREPARE_OPEN','ROUND_OPEN',...protectedOperators];
 const writes=['SETTLE','ROUND_CLOSE','ROUND_OPEN',...protectedOperators.filter(phase=>!/^[BC]_PREPARE_/.test(phase))];
@@ -166,11 +175,25 @@ export function validateOriginInputs(env){
       if((phase!=='C_DETAIL_SEND_READ'||value)&&!digest.test(value))fail('C_DETAIL_SEND_PIN_REQUIRED');
     if((env.ROUND_C_DETAIL_STAGE_INDEX||'1')!=='1')fail('C_DETAIL_STAGE_REQUIRED');
   }
-  if(cDetailRecurringPausePhases.includes(phase)){
+  const recurringPins=cDetailRecurringPausePhases.includes(phase)?[env.ROUND_C_DETAIL_CONTINUATION_SHA256]
+    : cDetailRecurringSendPhases.includes(phase)?[env.ROUND_C_DETAIL_PAUSE_SHA256,env.ROUND_C_DETAIL_CONTINUATION_SHA256]
+    : cDetailRecurringProofPhases.includes(phase)?[env.ROUND_C_DETAIL_RECURRING_REQUEST_SHA256]
+    : cDetailRecurringReadyPhases.includes(phase)?[env.ROUND_C_DETAIL_RECURRING_PROOF_SHA256]
+    : cDetailRecurringContinuationPhases.includes(phase)?[env.ROUND_C_DETAIL_READY_SHA256]:null;
+  if(recurringPins){
     const stage=env.ROUND_C_DETAIL_STAGE_INDEX;
-    if(!/^[1-9][0-9]{0,2}$/.test(stage)||Number(stage)<2||Number(stage)>500)fail('C_DETAIL_STAGE_REQUIRED');
-    if((!phase.endsWith('_READ')||env.ROUND_C_DETAIL_CONTINUATION_SHA256)&&
-      !digest.test(env.ROUND_C_DETAIL_CONTINUATION_SHA256))fail('C_DETAIL_EVIDENCE_PIN_REQUIRED');
+    const last=cDetailRecurringContinuationPhases.includes(phase)?499:500;
+    if(!/^[1-9][0-9]{0,2}$/.test(stage)||Number(stage)<2||Number(stage)>last)fail('C_DETAIL_STAGE_REQUIRED');
+    if(recurringPins.some(value=>(!phase.endsWith('_READ')||value)&&!digest.test(value)))fail('C_DETAIL_EVIDENCE_PIN_REQUIRED');
+  }
+  if(cFinalAdmissionPhases.includes(phase)){
+    const index=env.ROUND_C_DETAIL_STAGE_INDEX??'1';
+    if(!/^[1-9][0-9]{0,2}$/.test(index)||Number(index)>500)fail('C_DETAIL_STAGE_REQUIRED');
+  }
+  if(cFinalAdmissionPhases.includes(phase)||cFinalNoticePhases.includes(phase)){
+    const pins=cFinalAdmissionPhases.includes(phase)?[env.ROUND_C_FINAL_CURSOR_SHA256]:[env.ROUND_C_FINAL_ADMISSION_SHA256];
+    if(phase.includes('_FINAL_READY_'))pins.push(env.ROUND_C_FINAL_PRIOR_SHA256);
+    if(pins.some(pin=>(!phase.endsWith('_READ')||pin)&&!digest.test(pin)))fail('C_FINAL_PIN_REQUIRED');
   }
   const detailPins=cDetailPausePhases.includes(phase)?[env.ROUND_C_DETAIL_ADMISSION_SHA256]
     : cDetailProofPhases.includes(phase)?[env.ROUND_C_DETAIL_REQUEST_SHA256]
@@ -297,12 +320,7 @@ export async function runOrigin(env,send=fetch){
   if(applied.length!==migrations.length||applied.some((name,index)=>name!==migrations[index]))fail('LEDGER_DRIFT');
 
   const fingerprint=env.ORIGIN_FINGERPRINT;
-  const DB={prepare:sql=>{
-    const rows=params=>d1(sql,params);
-    const statement=params=>({first:async()=>(await rows(params))[0]??null,
-      all:async()=>({success:true,results:await rows(params)})});
-    return {...statement([]),bind:(...params)=>statement(params)};
-  }};
+  const DB=roundEvidenceDb({d1});
   const admin=async request=>{
     const reply=await send(base+'/admin/stable-sync/serial-round-recovery',{
       method:'POST',headers:{authorization:'Bearer '+env.MALIPANG_ADMIN_TOKEN,'content-type':'application/json',
@@ -377,7 +395,13 @@ export async function runOrigin(env,send=fetch){
         : cDetailSendPhases.includes(phase)?runCDetailSend
         : cDetailProofPhases.includes(phase)?runCDetailProof
         : cDetailReadyPhases.includes(phase)?runCDetailReady
-        : cDetailContinuationPhases.includes(phase)?runCDetailContinuation:runCDetailRecurringPause;
+        : cDetailContinuationPhases.includes(phase)?runCDetailContinuation
+        : cDetailRecurringPausePhases.includes(phase)?runCDetailRecurringPause
+        : cDetailRecurringSendPhases.includes(phase)?runCDetailRecurringSend
+        : cDetailRecurringProofPhases.includes(phase)?runCDetailRecurringProof
+        : cDetailRecurringReadyPhases.includes(phase)?runCDetailRecurringReady
+        : cDetailRecurringContinuationPhases.includes(phase)?runCDetailRecurringContinuation
+        : cFinalAdmissionPhases.includes(phase)?runCFinalAdmission:runCFinalNotice;
       return run({phase,sha,version,databaseId:database.database_id,env,d1,DB,admin,
         verifyProfile,getScope,requireOwnerApproval,preflightWrite,backupCreatedAt},selected);
     }
@@ -669,6 +693,11 @@ if(process.argv[1]&&pathToFileURL(process.argv[1]).href===import.meta.url){
     if(result.cRawPauseSha256)console.log('C RAW PAUSE SHA-256: '+result.cRawPauseSha256);
     if(result.cRawRequestSha256)console.log('C RAW request SHA-256: '+result.cRawRequestSha256);
     if(result.cRawProofSha256)console.log('C RAW proof SHA-256: '+result.cRawProofSha256);
+    if(result.cDetailRecurringRequestSha256)console.log('C recurring DETAIL request SHA-256: '+result.cDetailRecurringRequestSha256);
+    if(result.cDetailRecurringProofSha256)console.log('C recurring DETAIL proof SHA-256: '+result.cDetailRecurringProofSha256);
+    if(result.cDetailRecurringReadySha256)console.log('C recurring DETAIL READY SHA-256: '+result.cDetailRecurringReadySha256);
+    if(result.cFinalAdmissionSha256)console.log('C FINAL admission SHA-256: '+result.cFinalAdmissionSha256);
+    if(result.cFinalObservationSha256)console.log('C FINAL notice observation SHA-256: '+result.cFinalObservationSha256);
     if(result.cDetailAdmissionSha256)console.log('C DETAIL admission SHA-256: '+result.cDetailAdmissionSha256);
     if(result.cDetailRequestSha256)console.log('C DETAIL request SHA-256: '+result.cDetailRequestSha256);
     if(result.cDetailProofSha256)console.log('C DETAIL proof SHA-256: '+result.cDetailProofSha256);

@@ -1,4 +1,4 @@
-import { loadCDetailContinuationOrigin } from './release-c-detail-continuation';
+import { loadCRecurringDetailAdmissionOrigin } from './release-c-detail-recurring-continuation';
 import { loadReleaseCRecurringDetailReadyCheckpoint } from './release-c-detail-recurring-ready';
 import { isPilotJobId, pilotUuid } from '../admin/serial-pilot-identity';
 import { sha256Hex } from '../shared/ids';
@@ -121,7 +121,7 @@ const productionScope=(env:Env)=>env.APP_ENV==='production'||env.RUNTIME_MODE===
 type Origin={sql:string;args:(string|number|null)[];fence:string};
 
 export async function loadCRecurringDetailPauseOrigin(db:D1Database,book:string,p:ReleaseCRecurringDetailPauseEvidence,live:boolean){
-  const parent=await loadCDetailContinuationOrigin(db,book,p,live);
+  const parent=await loadCRecurringDetailAdmissionOrigin(db,book,p,live);
   if(!parent||!p.operation_token||!p.lease_token||p.detail_pause_dispatch_fence!==parent.fence||p.detail_pause_observer_fence!==parent.fence)return null;
   const request={roundId:p.round_id,cJobId:p.c_job_id,receiptDigest:p.receipt_digest,planDigest:p.plan_digest,
     continuationDigest:p.continuation_digest,operationToken:p.operation_token,leaseToken:p.lease_token,stageIndex:p.stage_index,
@@ -185,7 +185,7 @@ function loadHistory(db:D1Database,book:string,key:NonNullable<ReturnType<typeof
 
 /** Authenticate the inherited RAW plan and the exact preceding READY. */
 export async function loadReleaseCRecurringDetailPhysical(sheets:Env,p:Scope,stable:()=>boolean,
-  origin?:Pick<NonNullable<Awaited<ReturnType<typeof loadCDetailContinuationOrigin>>>,'priorReady'|'priorProof'|'rawReady'>) {
+  origin?:Pick<NonNullable<Awaited<ReturnType<typeof loadCRecurringDetailAdmissionOrigin>>>,'priorReady'|'priorProof'|'rawReady'>) {
   const {DB:db,GOOGLE_SPREADSHEET_ID:book}=sheets;
   const ready=origin?.rawReady??await loadReleaseCDetailReady(db,book,{roundId:p.round_id,cJobId:p.c_job_id,readyDigest:p.ready_digest,
     rawOperationToken:p.raw_operation_token,rawLeaseToken:p.raw_lease_token});
@@ -257,8 +257,9 @@ export async function transitionReleaseCRecurringDetailPause(env:PauseEnv,job:Sh
     const sheets={...env,DB:new InvocationBindingBudget({d1:49,queue:1}).wrapD1(bound.db)};
     const {DB:db,GOOGLE_SPREADSHEET_ID:book}=sheets,reader=await releaseCRecurringDetailPauseReaderDigest(email,mode);
     const pins=[book,version,reader,...physical,...key,mode];
-    const origin=production?await loadCDetailContinuationOrigin(db,book,{round_id:request.roundId,
-      continuation_digest:request.continuationDigest},true):null;
+    const origin=production?await loadCRecurringDetailAdmissionOrigin(db,book,{round_id:request.roundId,
+      continuation_digest:request.continuationDigest,operation_token:request.operationToken,lease_token:request.leaseToken,
+      stage_index:request.stageIndex,item_id:request.itemId},true):null;
     if(production&&(!origin||origin.fence!==request.externalFenceDigest))return reconcile;
     const p=await checkedPauseRow<Scope&{observer_attempt_token:string|null;posting_month:string;lease_until:string;grant_expires_at:string}>(db,db.prepare(
       `SELECT a.*,(SELECT expires_at FROM serial_pilot_release_c_detail_recurring_pause_grants WHERE grant_digest=a.pause_grant_digest) AS grant_expires_at ${authority} ${mode==='DISPATCH'?`AND ${fresh}`:''}`).bind(...pins),origin??undefined);

@@ -314,7 +314,7 @@ header{font:600 15px/1.4 -apple-system,'Thonburi',sans-serif;letter-spacing:.045
 <b>ปิด B</b> <code>B_FINAL_ADMISSION</code> → <code>B_FINAL_PAUSE_OBSERVE</code> → <code>B_OBSERVE_FINAL_PROOF</code> → <code>B_FINAL_CLOSE_OBSERVE</code><br>
 <b>รับช่วง C</b> B ปิดแล้วใช้ <code>C_INITIAL_PAUSE_OBSERVE</code> → <code>C_ADOPT</code> · B พักใช้ <code>C_PARK_ADOPTION</code> → <code>C_PARK_BRIDGE</code><br>
 <b>ส่ง C</b> <code>C_DAILY_SEND</code> → <code>C_RAW_ADMISSION</code> → <code>C_RAW_SEND</code> → <code>C_DETAIL_ADMISSION</code> → <code>C_DETAIL_PAUSE_OBSERVE</code><br>
-<b>DETAIL</b> <code>C_DETAIL_CONTINUATION</code> → ทวนใบรับพัก B ก่อนแถวถัดไป · <b>ปิดรอบ</b> <code>ROUND_CLOSE</code> → <code>ROUND_READ</code></aside>
+<b>DETAIL</b> ทวนใบพัก B → ส่งครั้งเดียว → ทวนแถวและ READY · <b>FINAL</b> ตรวจทุกแถวและป้าย → <code>ROUND_CLOSE</code> → <code>ROUND_READ</code></aside>
 <footer><span>อ่านเงื่อนไขการทดสอบและหลักฐานใน <a href="https://github.com/Eak-dev/malipang-shop/blob/c1f31915188fba491ebccdca0a73b0112ab9511f/docs/ISSUE348_ACCEPTANCE_AUDIT_TH.md#ตรวจและบันทึกหลักฐานของ-a-สำหรับ-uat">acceptance audit</a></span><span>8 / 8</span></footer>
 </section>
 </main></html>

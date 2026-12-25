@@ -373,6 +373,12 @@ export async function handleReleaseRoundStage(env:Env,body:Record<string,unknown
   const pausesCRaw=stage==='C_RAW_PAUSE'&&(mode==='DISPATCH'||mode==='OBSERVE');
   const sendsCRaw=stage==='C_RAW_SEND'&&mode==='RUN';
   const observesCRaw=stage==='C_RAW_PROOF'&&mode==='OBSERVE';
+  const admitsCFinal=stage==='C_FINAL_ADMIT'&&mode==='RUN';
+  const updatesCFinal=stage==='C_FINAL_NOTICE'&&(mode==='DISPATCH'||mode==='OBSERVE');
+  const sendsCRecurringDetail=stage==='C_DETAIL_RECURRING_SEND'&&mode==='RUN';
+  const observesCRecurringDetail=stage==='C_DETAIL_RECURRING_PROOF'&&mode==='OBSERVE';
+  const updatesCRecurringDetail=stage==='C_DETAIL_RECURRING_READY'&&(mode==='DISPATCH'||mode==='OBSERVE');
+  const continuesCRecurringDetail=stage==='C_DETAIL_RECURRING_CONTINUE'&&mode==='RUN';
   const pausesCRecurringDetail=stage==='C_DETAIL_RECURRING_PAUSE'&&(mode==='DISPATCH'||mode==='OBSERVE');
   const continuesCDetail=stage==='C_DETAIL_CONTINUE'&&mode==='RUN';
   const sendsCDetail=stage==='C_DETAIL_SEND'&&mode==='RUN';
@@ -384,7 +390,9 @@ export async function handleReleaseRoundStage(env:Env,body:Record<string,unknown
   const protectedStage=approvedContinuation||observesBDaily||updatesBDailyReady||admitsBRaw||pausesBRaw||sendsBRaw||
     observesBRaw||settlesBRaw||admitsBDetail||pausesBDetail||sendsBDetail||observesBDetail||settlesBDetail||continuesBDetail||
     admitsBFinal||pausesBFinal||observesBFinal||closesBFinal||reservesCAfterB||pausesCAfterB||reservesCFromPark||sendsCDaily||adoptsCAfterB||bridgesCFromPark||observesCDaily||
-    updatesCDailyReady||admitsCRaw||pausesCRaw||sendsCRaw||observesCRaw||settlesCRaw||admitsCDetail||pausesCDetail||sendsCDetail||observesCDetail||updatesCDetailReady||continuesCDetail||pausesCRecurringDetail||adoptsCFromPark;
+    updatesCDailyReady||admitsCRaw||pausesCRaw||sendsCRaw||observesCRaw||settlesCRaw||admitsCDetail||pausesCDetail||sendsCDetail||observesCDetail||updatesCDetailReady||continuesCDetail||pausesCRecurringDetail||
+    sendsCRecurringDetail||observesCRecurringDetail||updatesCRecurringDetail||continuesCRecurringDetail||
+    admitsCFinal||updatesCFinal||adoptsCFromPark;
   if(production&&mode!=='READ'&&stage!=='B_RESERVE_PREPARE'&&stage!=='B_RESERVE'&&!protectedStage)
     return unavailable();
   if(!book||!version||!pilotUuid.test(version)||!stable())return unavailable();

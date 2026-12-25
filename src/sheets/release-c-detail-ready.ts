@@ -62,7 +62,7 @@ const month="strftime('%Y-%m','now','+7 hours')";
 
 /** Authenticate the original 0111 verification and retire its reader before a new READY grant. */
 export async function cDetailReadyOrigin(db:D1Database,book:string,request:ReleaseCDetailProofPins,
-  proof:ReleaseCDetailProofEvidence,live:boolean,context?:NonNullable<Awaited<ReturnType<typeof loadReleaseCDetailPhysical>>>) {
+  proof:ReleaseCDetailProofEvidence,live:boolean,context?:Pick<NonNullable<Awaited<ReturnType<typeof loadReleaseCDetailPhysical>>>,'ready'|'pause'>) {
   const spend={prepareToken:proof.ledger_prepare_token,dispatchToken:proof.ledger_dispatch_token,
     requestDigest:proof.ledger_request_digest,externalFenceDigest:proof.detail_proof_fence};
   const prior=context?cDetailProofOrigin(context.ready,context.pause,spend,live):
@@ -86,7 +86,7 @@ export async function cDetailReadyOrigin(db:D1Database,book:string,request:Relea
 
 /** Carry a retained 0112 receipt into 0113 without obtaining authority for another item. */
 export async function loadCDetailReadyOrigin(db:D1Database,book:string,p:ReleaseCDetailReadyEvidence,live:boolean,
-  context?:NonNullable<Awaited<ReturnType<typeof loadReleaseCDetailPhysical>>>,verifiedProof?:ReleaseCDetailProofEvidence) {
+  context?:Pick<NonNullable<Awaited<ReturnType<typeof loadReleaseCDetailPhysical>>>,'ready'|'pause'>,verifiedProof?:ReleaseCDetailProofEvidence) {
   if(!p.operation_token||!p.lease_token||!p.first_item_id||p.stage_index!==1)return null;
   const request={roundId:p.round_id,cJobId:p.c_job_id,receiptDigest:p.receipt_digest,planDigest:p.plan_digest,
     pauseDigest:p.detail_pause_digest,operationToken:p.operation_token,leaseToken:p.lease_token,stageIndex:p.stage_index,

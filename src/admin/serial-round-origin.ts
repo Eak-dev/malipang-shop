@@ -1,3 +1,8 @@
+import { releaseCRecurringDetailLedgerAuthorityDigest } from '../sheets/release-c-detail-recurring-ledger';
+import { releaseCRecurringDetailReadyReaderDigest } from '../sheets/release-c-detail-recurring-ready';
+import { releaseCRecurringDetailContinuationReaderDigest } from '../sheets/release-c-detail-recurring-continuation';
+import { releaseCFinalAdmissionReaderDigest } from '../sheets/release-c-final-admission';
+import { releaseCFinalNoticeReaderDigest } from '../sheets/release-c-final-notice';
 import { releaseBDailyReaderDigest } from '../sheets/release-b-daily-proof';
 import { releaseBDailyReadyReaderDigest } from '../sheets/release-b-daily-ready';
 import { releaseBRawReaderDigest } from '../sheets/release-b-raw-admission';
@@ -127,6 +132,11 @@ export async function handleReleaseRoundOrigin(env: Env, body: Record<string, un
       cInitialPauseDispatchReaderSha256,cInitialPauseObserveReaderSha256,cDailyWriterSha256,cDailyProofReaderSha256,
       cDailyReadyDispatchReaderSha256,cDailyReadyObserveReaderSha256,cRawReaderSha256,
       cRawPauseDispatchReaderSha256,cRawPauseObserveReaderSha256,cRawLedgerWriterSha256,
+      cDetailRecurringLedgerWriterSha256,cDetailRecurringProofReaderSha256,
+      cDetailRecurringReadyDispatchReaderSha256,cDetailRecurringReadyObserveReaderSha256,cDetailRecurringContinuationReaderSha256,
+      cFinalAdmissionReaderSha256,
+      cFinalNoticePAUSEDispatchReaderSha256,cFinalNoticePAUSEObserveReaderSha256,
+      cFinalNoticeREADYDispatchReaderSha256,cFinalNoticeREADYObserveReaderSha256,
       cDetailRecurringPauseDispatchReaderSha256,cDetailRecurringPauseObserveReaderSha256,
       cDetailContinuationReaderSha256,cDetailLedgerWriterSha256,cDetailProofReaderSha256,cDetailReadyDispatchReaderSha256,cDetailReadyObserveReaderSha256,cDetailPauseDispatchReaderSha256,cDetailPauseObserveReaderSha256,cDetailAdmissionReaderSha256,
       cRawProofReaderSha256,cRawReadyDispatchReaderSha256,cRawReadyObserveReaderSha256,cParkBridgeReaderSha256] = await Promise.all([
@@ -162,6 +172,16 @@ export async function handleReleaseRoundOrigin(env: Env, body: Record<string, un
       releaseCRawPauseReaderDigest(env.GOOGLE_SERVICE_ACCOUNT_EMAIL,'DISPATCH'),
       releaseCRawPauseReaderDigest(env.GOOGLE_SERVICE_ACCOUNT_EMAIL,'OBSERVE'),
       releaseCRawLedgerWriterDigest(env.GOOGLE_SERVICE_ACCOUNT_EMAIL),
+      releaseCRecurringDetailLedgerAuthorityDigest(env.GOOGLE_SERVICE_ACCOUNT_EMAIL,'DISPATCH'),
+      releaseCRecurringDetailLedgerAuthorityDigest(env.GOOGLE_SERVICE_ACCOUNT_EMAIL,'OBSERVE'),
+      releaseCRecurringDetailReadyReaderDigest(env.GOOGLE_SERVICE_ACCOUNT_EMAIL,'DISPATCH'),
+      releaseCRecurringDetailReadyReaderDigest(env.GOOGLE_SERVICE_ACCOUNT_EMAIL,'OBSERVE'),
+      releaseCRecurringDetailContinuationReaderDigest(env.GOOGLE_SERVICE_ACCOUNT_EMAIL),
+      releaseCFinalAdmissionReaderDigest(env.GOOGLE_SERVICE_ACCOUNT_EMAIL),
+      releaseCFinalNoticeReaderDigest(env.GOOGLE_SERVICE_ACCOUNT_EMAIL,'PAUSE','DISPATCH'),
+      releaseCFinalNoticeReaderDigest(env.GOOGLE_SERVICE_ACCOUNT_EMAIL,'PAUSE','OBSERVE'),
+      releaseCFinalNoticeReaderDigest(env.GOOGLE_SERVICE_ACCOUNT_EMAIL,'READY','DISPATCH'),
+      releaseCFinalNoticeReaderDigest(env.GOOGLE_SERVICE_ACCOUNT_EMAIL,'READY','OBSERVE'),
       releaseCRecurringDetailPauseReaderDigest(env.GOOGLE_SERVICE_ACCOUNT_EMAIL,'DISPATCH'),
       releaseCRecurringDetailPauseReaderDigest(env.GOOGLE_SERVICE_ACCOUNT_EMAIL,'OBSERVE'),
       releaseCDetailContinuationReaderDigest(env.GOOGLE_SERVICE_ACCOUNT_EMAIL),
@@ -186,6 +206,11 @@ export async function handleReleaseRoundOrigin(env: Env, body: Record<string, un
       cInitialPauseDispatchReaderSha256,cInitialPauseObserveReaderSha256,cDailyWriterSha256,cDailyProofReaderSha256,cAfterBAdoptionWriterSha256:cDailyWriterSha256,
       cDailyReadyDispatchReaderSha256,cDailyReadyObserveReaderSha256,cRawReaderSha256,
       cRawPauseDispatchReaderSha256,cRawPauseObserveReaderSha256,cRawLedgerWriterSha256,
+      cDetailRecurringLedgerWriterSha256,cDetailRecurringProofReaderSha256,
+      cDetailRecurringReadyDispatchReaderSha256,cDetailRecurringReadyObserveReaderSha256,cDetailRecurringContinuationReaderSha256,
+      cFinalAdmissionReaderSha256,
+      cFinalNoticePAUSEDispatchReaderSha256,cFinalNoticePAUSEObserveReaderSha256,
+      cFinalNoticeREADYDispatchReaderSha256,cFinalNoticeREADYObserveReaderSha256,
       cDetailRecurringPauseDispatchReaderSha256,cDetailRecurringPauseObserveReaderSha256,
       cDetailContinuationReaderSha256,cDetailLedgerWriterSha256,cDetailProofReaderSha256,cDetailReadyDispatchReaderSha256,cDetailReadyObserveReaderSha256,cDetailPauseDispatchReaderSha256,cDetailPauseObserveReaderSha256,cDetailAdmissionReaderSha256,
       cRawProofReaderSha256,cRawReadyDispatchReaderSha256,cRawReadyObserveReaderSha256,

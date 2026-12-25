@@ -650,3 +650,48 @@ test('C recurring DETAIL PAUSE requires the prior immutable handoff at ordinal 2
     for(const n of ['2','500'])assert.equal(validateOriginInputs({...input,ROUND_C_DETAIL_STAGE_INDEX:n}).phase,phase);
   }
 });
+
+test('C FINAL pins the exact last business receipt, independent PAUSE evidence and one READY observation',()=>{
+  const check=(phase,changes={})=>validateOriginInputs({...env,ORIGIN_PHASE:phase,ROUND_ID_SHA256:roundRef,
+    ROUND_B_PROOF_SHA256:roundResult,ORIGIN_CONFIRMATION:'OWNER APPROVES #348 '+phase+' '+sha.slice(0,7),...changes});
+  for(const [step,pin] of [['ADMISSION','ROUND_C_FINAL_CURSOR_SHA256'],['PAUSE','ROUND_C_FINAL_ADMISSION_SHA256'],
+    ['READY','ROUND_C_FINAL_ADMISSION_SHA256']]){
+    const actions=step==='ADMISSION'?['C_PREPARE_FINAL_ADMISSION','C_FINAL_ADMISSION']:
+      ['C_PREPARE_FINAL_'+step+'_DISPATCH','C_FINAL_'+step+'_DISPATCH','C_PREPARE_FINAL_'+step+'_OBSERVE','C_FINAL_'+step+'_OBSERVE'];
+    for(const phase of actions){
+      const pins={[pin]:roundResult};
+      assert.throws(()=>check(phase),/PIN_REQUIRED/);
+      if(step==='READY'){
+        assert.throws(()=>check(phase,pins),/PIN_REQUIRED/);
+        pins.ROUND_C_FINAL_PRIOR_SHA256=roundResult;
+      }
+      assert.equal(check(phase,pins).phase,phase);
+      if(step==='ADMISSION'){
+        for(const index of ['0','02','501'])assert.throws(()=>check(phase,{...pins,ROUND_C_DETAIL_STAGE_INDEX:index}),/STAGE_REQUIRED/);
+        assert.equal(check(phase,{...pins,ROUND_C_DETAIL_STAGE_INDEX:'500'}).phase,phase);
+      }
+      assert.throws(()=>check(phase,{...pins,ORIGIN_FENCE_SHA256:''}),/APPROVAL_REQUIRED/);
+    }
+  }
+});
+
+test('later C DETAIL stages pin the exact spent request, proof and ordinal before D1',()=>{
+  const cases=[
+    ['C_DETAIL_RECURRING_SEND',['PAUSE','CONTINUATION'],500],
+    ['C_OBSERVE_DETAIL_RECURRING_PROOF',['RECURRING_REQUEST'],500],
+    ['C_DETAIL_RECURRING_READY_DISPATCH',['RECURRING_PROOF'],500],
+    ['C_DETAIL_RECURRING_READY_OBSERVE',['RECURRING_PROOF'],500],
+    ['C_DETAIL_RECURRING_CONTINUATION',['READY'],499],
+  ];
+  for(const [phase,required,limit] of cases){
+    const input={...env,ROUND_ID_SHA256:roundRef,ORIGIN_PHASE:phase,ROUND_B_PROOF_SHA256:roundResult,
+      ORIGIN_CONFIRMATION:'OWNER APPROVES #348 '+phase+' '+sha.slice(0,7),ROUND_C_DETAIL_STAGE_INDEX:'2'};
+    const keys=required.map(field=>'ROUND_C_DETAIL_'+field+'_SHA256');
+    for(const key of keys)input[key]=roundResult;
+    for(const key of keys)assert.throws(()=>validateOriginInputs({...input,[key]:''}),/PIN_REQUIRED/);
+    for(const n of ['1','-1','02',String(limit+1)])
+      assert.throws(()=>validateOriginInputs({...input,ROUND_C_DETAIL_STAGE_INDEX:n}),/STAGE_REQUIRED/);
+    for(const n of ['2',String(limit)])assert.equal(validateOriginInputs({...input,ROUND_C_DETAIL_STAGE_INDEX:n}).phase,phase);
+    assert.throws(()=>validateOriginInputs({...input,EXTERNAL_WRITERS_FENCED:'false'}),/APPROVAL_REQUIRED/);
+  }
+});

@@ -1,7 +1,8 @@
+import {roundEvidenceDb} from './prod-issue348-round-db.mjs';
 import {createHash} from 'node:crypto';
 import identity from '../dist/admin/serial-pilot-identity.js';
 import admission from '../dist/sheets/release-c-detail-admission.js';
-import parent from '../dist/sheets/release-c-detail-continuation.js';
+import parent from '../dist/sheets/release-c-detail-recurring-continuation.js';
 import pause from '../dist/sheets/release-c-detail-recurring-pause.js';
 import {HISTORICAL_BACKUP_MAX_AGE_MS,historicalBackupFresh} from './prod-historical-daily-probe.mjs';
 
@@ -51,7 +52,16 @@ export async function runCDetailRecurringPause(ctx,round){
     new Set([p.operation_token,p.lease_token,p.prior_operation_token,p.prior_lease_token]).size!==4||
     !Number.isSafeInteger(p.c_source_revision)||![0,1].includes(p.same_month)||![0,1].includes(p.lease_live)||
     !Number.isSafeInteger(p.item_count)||p.item_count<stage||p.item_count>500||typeof p.plan_json!=='string')fail('READBACK_REQUIRED');
-  if(pin&&pin!==p.continuation_digest)fail('PIN_DRIFT');
+  let predecessor=p.continuation_digest;
+  if(stage>2){
+    const edges=await d1(`SELECT continuation_digest FROM serial_pilot_release_c_detail_recurring_continuation_receipts
+      WHERE round_id=? AND root_continuation_digest=? AND next_operation_token=? AND next_lease_token=?
+        AND next_stage_index=CAST(? AS INTEGER) AND next_item_id=? AND prior_ready_digest=? AND prior_proof_digest=?`,
+      [roundId,p.continuation_digest,p.operation_token,p.lease_token,stage,p.item_id,p.prior_ready_digest,p.prior_proof_digest]);
+    if(edges.length!==1||!digest.test(edges[0].continuation_digest))fail('LINEAGE_REQUIRED');
+    predecessor=edges[0].continuation_digest;
+  }
+  if(pin&&pin!==predecessor)fail('PIN_DRIFT');
   let ordered;
   try{ordered=JSON.parse(p.plan_json);}catch{fail('PLAN_DRIFT');}
   if(!Array.isArray(ordered)||ordered.length!==p.item_count||new Set(ordered).size!==ordered.length||
@@ -59,8 +69,8 @@ export async function runCDetailRecurringPause(ctx,round){
     ordered[0]!==p.first_item_id||ordered[stage-2]!==p.prior_item_id||ordered[stage-1]!==p.item_id||
     JSON.stringify(ordered)!==p.plan_json||await admission.releaseCDetailPlanDigest(book,roundId,p.ready_digest,
       p.c_source_revision,p.c_source_digest,ordered)!==p.plan_digest)fail('PLAN_DRIFT');
-  const DB=ctx.DB??{prepare:sql=>({bind:(...args)=>({first:async()=>(await d1(sql,args))[0]??null})})};
-  const prior=await parent.loadCDetailContinuationOrigin(DB,book,p,false);
+  const DB=roundEvidenceDb(ctx);
+  const prior=await parent.loadCRecurringDetailAdmissionOrigin(DB,book,p,false);
   if(!prior||prior.fence!==p.detail_fence||fence&&prior.fence!==fence)fail('LINEAGE_REQUIRED');
   const check=async origin=>{
     const matches=await d1(origin.sql,origin.args);
@@ -119,14 +129,14 @@ export async function runCDetailRecurringPause(ctx,round){
   if(!p.same_month)return {status:'C_DETAIL_RECURRING_PAUSE_HISTORICAL_RECONCILE',...summary};
   if(mode==='DISPATCH'&&!p.lease_live)return {status:'C_DETAIL_RECURRING_PAUSE_LEASE_EXPIRED_RECONCILE',...summary};
   if(fence!==prior.fence)fail('FENCE_DRIFT');
-  const lineage=await parent.loadCDetailContinuationOrigin(DB,book,p,true);
+  const lineage=await parent.loadCRecurringDetailAdmissionOrigin(DB,book,p,true);
   if(!lineage||lineage.fence!==fence)fail('LINEAGE_REQUIRED');
   const pending=async()=>{
     const matches=await d1(`WITH live AS MATERIALIZED (SELECT 1 AS ok FROM ${table}pending c
       WHERE c.operation_token=? AND c.lease_token=? AND c.plan_digest=? AND c.round_id=? AND c.c_job_id=? AND c.receipt_digest=?
         AND c.stage_index=CAST(? AS INTEGER) AND c.item_id=? AND c.continuation_digest=? AND c.c_source_digest=? AND c.lease_until=?
         AND c.posting_month=${month} AND (?='OBSERVE' OR c.lease_until>${now}) LIMIT 2)
-      SELECT ok FROM live`,[op,p.lease_token,p.plan_digest,roundId,jobId,p.receipt_digest,stage,p.item_id,pin,p.c_source_digest,p.lease_until,mode]);
+      SELECT ok FROM live`,[op,p.lease_token,p.plan_digest,roundId,jobId,p.receipt_digest,stage,p.item_id,p.continuation_digest,p.c_source_digest,p.lease_until,mode]);
     if(matches.length!==1||matches[0].ok!==1)fail('NOT_READY');
     await check(lineage);
   };
@@ -171,7 +181,7 @@ export async function runCDetailRecurringPause(ctx,round){
       WHERE u.operation_token=? AND u.continuation_digest=? AND u.posting_month=${month}
         AND ${now}<pins.cutoff AND (pins.mode='OBSERVE' OR u.lease_until>${now})
         AND COALESCE((SELECT grant_digest FROM ${table}grants earlier WHERE earlier.operation_token=u.operation_token ORDER BY rowid DESC LIMIT 1),'')=pins.last
-      RETURNING grant_digest,expires_at`,[...lineage.args,approvalSha256,version,reader,fence,mode,attemptToken,cutoff,last,op,pin]);
+      RETURNING grant_digest,expires_at`,[...lineage.args,approvalSha256,version,reader,fence,mode,attemptToken,cutoff,last,op,p.continuation_digest]);
     const grant=rows[0],expiry=Date.parse(grant?.expires_at);
     if(rows.length!==1||grant.grant_digest!==approvalSha256||!Number.isFinite(expiry)||grant.expires_at>cutoff||
       mode==='DISPATCH'&&grant.expires_at>p.lease_until)fail('READBACK_REQUIRED');

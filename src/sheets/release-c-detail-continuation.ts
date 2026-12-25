@@ -5,7 +5,10 @@ import { createGoogleOAuthLease } from './google-auth';
 import { InvocationBindingBudget } from './invocation-binding-budget';
 import { captureReleaseBAdoptionProfile } from './release-b-adoption';
 import { bindReleaseBLeaseScope } from './release-b-queue';
-import { loadReleaseCDetailPhysical, loadSealedReleaseCDetailProof, proveReleaseCDetailPhysical } from './release-c-detail-proof';
+import { verifyReleaseCDetailPauseEvidence, type ReleaseCDetailPauseEvidence } from './release-c-detail-pause';
+import { loadReleaseCDetailPhysical, loadSealedReleaseCDetailProof, proveReleaseCDetailPhysical,
+  verifyReleaseCDetailProofEvidence, type ReleaseCDetailProofEvidence } from './release-c-detail-proof';
+import type { ReleaseCRawReadyEvidence } from './release-c-raw-ready';
 import { loadCDetailReadyOrigin, verifyReleaseCDetailReadyEvidence, type ReleaseCDetailReadyEvidence } from './release-c-detail-ready';
 import { ReviewRequestBudget } from './review-request-budget';
 import { readReleaseCDetailContinuationSource } from './stable-expense-source';
@@ -104,27 +107,68 @@ type Handoff=Receipt&{
   continuation_fence:string;
 };
 
+// The immutable first-item chain can be read in one D1 snapshot. Keep each
+// catalogue check in a separate statement to bound the Workerd expression tree.
+async function readFirstDetailHistory(db:D1Database,book:string,roundId:string,continuation:string){
+  const anchor=db.prepare(`SELECT * FROM serial_pilot_release_c_detail_continuation_receipts
+    WHERE round_id=? AND spreadsheet_id=? AND continuation_digest=? AND prior_stage_index=1 AND ${integrity}`)
+    .bind(roundId,book,continuation);
+  // A first-only adapter falls back to sequential reads through the
+  // same predecessor verifiers below.
+  if(typeof db.batch!=='function')return {receipt:await anchor.first<Handoff>()};
+  const item=(relation:string,clause:string)=>db.prepare(`SELECT a.* FROM serial_pilot_release_c_detail_${relation} a
+    JOIN serial_pilot_release_c_detail_continuations n ON n.round_id=a.round_id
+      AND n.receipt_digest=a.receipt_digest AND n.plan_digest=a.plan_digest AND n.prior_operation_token=a.operation_token
+      AND n.prior_lease_token=a.lease_token AND n.prior_stage_index=a.stage_index AND n.prior_item_id=a.first_item_id
+    WHERE a.spreadsheet_id=? AND a.round_id=? AND n.continuation_digest=? AND n.prior_stage_index=1 AND ${clause} LIMIT 2`)
+    .bind(book,roundId,continuation);
+  const rows=await db.batch([anchor,
+    item('ready_positive','n.prior_ready_digest=a.detail_ready_digest AND n.prior_proof_digest=a.detail_proof_digest'),
+    item('proof_positive','n.prior_proof_digest=a.detail_proof_digest AND EXISTS(SELECT 1 FROM serial_pilot_release_c_detail_proof_integrity)'),
+    item('pause_positive','EXISTS(SELECT 1 FROM serial_pilot_release_c_detail_proof_integrity)'),
+    db.prepare(`SELECT a.* FROM serial_pilot_release_c_raw_ready_positive a WHERE a.spreadsheet_id=? AND a.round_id=?
+      AND EXISTS(SELECT 1 FROM serial_pilot_release_c_detail_admission_integrity) LIMIT 2`).bind(book,roundId)]);
+  if(rows.length!==5||rows.some(row=>!row.success||row.results?.length!==1))return null;
+  return {receipt:rows[0]!.results![0] as Handoff,ready:rows[1]!.results![0] as ReleaseCDetailReadyEvidence,
+    proof:rows[2]!.results![0] as ReleaseCDetailProofEvidence,pause:rows[3]!.results![0] as ReleaseCDetailPauseEvidence,
+    raw:rows[4]!.results![0] as ReleaseCRawReadyEvidence};
+}
+
 /** A later ordinal must still identify the original, spent, release-scoped handoff. */
 export async function loadCDetailContinuationOrigin(db:D1Database,book:string,cursor:{round_id:string;continuation_digest:string},live:boolean,
   context?:NonNullable<Awaited<ReturnType<typeof loadReleaseCDetailPhysical>>>){
-  const r=await db.prepare(`SELECT * FROM serial_pilot_release_c_detail_continuation_receipts
-    WHERE round_id=? AND spreadsheet_id=? AND continuation_digest=? AND prior_stage_index=1 AND ${integrity}`)
-    .bind(cursor.round_id,book,cursor.continuation_digest).first<Handoff>();
-  if(!r)return null;
+  const history=await readFirstDetailHistory(db,book,cursor.round_id,cursor.continuation_digest);
+  const r=history?.receipt;
+  if(!r||r.round_id!==cursor.round_id||r.continuation_digest!==cursor.continuation_digest||r.prior_stage_index!==1)return null;
   const request={roundId:r.round_id,cJobId:r.c_job_id,receiptDigest:r.receipt_digest,planDigest:r.plan_digest,
     priorReadyDigest:r.prior_ready_digest,priorProofDigest:r.prior_proof_digest,priorOperationToken:r.prior_operation_token,
     priorLeaseToken:r.prior_lease_token,priorStageIndex:r.prior_stage_index,priorItemId:r.prior_item_id,
     grantDigest:r.grant_digest,externalFenceDigest:r.continuation_fence};
   const key=selectionKey(request);
   if(!key||!await verifyReceipt(book,key,r))return null;
-  const ready=await db.prepare(`SELECT * FROM serial_pilot_release_c_detail_ready_positive
+  const ready=history.ready??await db.prepare(`SELECT * FROM serial_pilot_release_c_detail_ready_positive
     WHERE spreadsheet_id=? AND round_id=? AND c_job_id=? AND receipt_digest=? AND plan_digest=? AND detail_ready_digest=?
       AND detail_proof_digest=? AND operation_token=? AND lease_token=? AND stage_index=? AND first_item_id=?`)
     .bind(book,...key.slice(0,10)).first<ReleaseCDetailReadyEvidence>();
   if(!ready||ready.detail_ready_observer_fence!==r.continuation_fence||ready.c_epoch_id!==r.c_epoch_id||
     ready.c_source_revision!==r.c_source_revision||ready.c_source_digest!==r.c_source_digest||ready.admitted_at!==r.prior_admitted_at||
     ready.pacing_total_admissions!==r.prior_pacing_total_admissions)return null;
-  const parent=await loadCDetailReadyOrigin(db,book,ready,live,context);
+  const proof=history.proof,pause=history.pause,raw=history.raw;
+  if(proof&&pause&&raw){
+    const pins={roundId:r.round_id,cJobId:r.c_job_id,receiptDigest:r.receipt_digest,planDigest:r.plan_digest,
+      pauseDigest:ready.detail_pause_digest,operationToken:r.prior_operation_token,leaseToken:r.prior_lease_token,
+      stageIndex:r.prior_stage_index,itemId:r.prior_item_id};
+    if(ready.spreadsheet_id!==book||ready.detail_ready_digest!==r.prior_ready_digest||
+      ready.detail_proof_digest!==r.prior_proof_digest||proof.detail_proof_digest!==r.prior_proof_digest||
+      !await verifyReleaseCDetailProofEvidence(book,{...pins,prepareToken:proof.ledger_prepare_token,dispatchToken:proof.ledger_dispatch_token,
+        requestDigest:proof.ledger_request_digest,grantDigest:proof.detail_proof_grant_digest,externalFenceDigest:proof.detail_proof_fence},proof)||
+      pause.detail_pause_digest!==pins.pauseDigest||pause.ready_digest!==proof.ready_digest||pause.raw_proof_digest!==proof.raw_proof_digest||
+      pause.c_source_digest!==proof.c_source_digest||pause.c_source_revision!==proof.c_source_revision||pause.plan_json!==proof.plan_json||
+      !await verifyReleaseCDetailPauseEvidence(book,{...pins,grantDigest:pause.detail_pause_observer_grant_digest,
+        externalFenceDigest:pause.detail_pause_observer_fence},pause,raw))return null;
+  }
+  const parent=await loadCDetailReadyOrigin(db,book,ready,live,
+    proof&&pause&&raw?{ready:raw,pause}:context,proof);
   if(!parent)return null;
   const sql=`WITH predecessor AS MATERIALIZED (${parent.sql})
     SELECT 1 AS ok FROM predecessor CROSS JOIN serial_pilot_release_c_detail_continuations n

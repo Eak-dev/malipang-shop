@@ -6,6 +6,10 @@ import { createGoogleOAuthLease } from './google-auth';
 import { InvocationBindingBudget } from './invocation-binding-budget';
 import { captureReleaseBAdoptionProfile } from './release-b-adoption';
 import { bindReleaseBLeaseScope } from './release-b-queue';
+import { loadReleaseCDetailReady, verifyReleaseCDetailPlan, type ReleaseCDetailPlanEvidence } from './release-c-detail-admission';
+import { loadCRecurringDetailReadyOrigin, type ReleaseCRecurringDetailReadyEvidence } from './release-c-detail-recurring-ready';
+import { loadCDetailContinuationOrigin } from './release-c-detail-continuation';
+import { cDetailPauseFenced, cDetailPauseOrigin } from './release-c-detail-pause';
 import { readReleaseCFinalManifest } from './release-c-final-manifest';
 import { proveScopedFinalProvider } from './release-final-postimage';
 import { ReviewRequestBudget } from './review-request-budget';
@@ -53,18 +57,69 @@ function scopeWitness(scope:Candidate) {
     scope.lease_until,scope.pacing_total_admissions,scope.ready_status,scope.ready_stamp,scope.pause_stamp,scope.claim_updated_at]);
 }
 
-function admissionDigest(book:string,key:NonNullable<ReturnType<typeof selectionKey>>,record:Omit<Recorded,'admission_digest'>){
+export function releaseCFinalAdmissionDigest(book:string,key:NonNullable<ReturnType<typeof selectionKey>>,record:Omit<Recorded,'admission_digest'>){
   return hash(JSON.stringify(['MP348_RELEASE_C_FINAL_ADMISSION_V1',book,...key,record.scope_witness,
     record.admission_token,record.manifest_digest,record.provider_digest]));
+}
+
+const productionScope=(env:Env)=>env.APP_ENV==='production'||env.RUNTIME_MODE==='production';
+
+/** FINAL reuses the operation of the last verified projection. Never infer it from a row count alone. */
+export async function loadCFinalAdmissionOrigin(db:D1Database,book:string,request:Selection,live:boolean){
+  const plan=await db.prepare(`SELECT * FROM serial_pilot_release_c_detail_transition
+    WHERE round_id=? AND spreadsheet_id=? AND c_job_id=? AND plan_digest=? AND receipt_digest=? AND detail_fence=?
+      AND EXISTS(SELECT 1 FROM serial_pilot_release_c_detail_admission_integrity)`)
+    .bind(request.roundId,book,request.cJobId,request.planDigest,request.receiptDigest,request.externalFenceDigest)
+    .first<ReleaseCDetailPlanEvidence>();
+  if(!plan)return null;
+  if(request.predecessor==='EMPTY_DETAIL'){
+    if(plan.item_count!==0||plan.receipt_digest!==request.cursorDigest||plan.raw_operation_token!==request.operationToken||
+      plan.raw_lease_token!==request.leaseToken)return null;
+    const ready=await loadReleaseCDetailReady(db,book,{roundId:plan.round_id,cJobId:plan.c_job_id,readyDigest:plan.ready_digest,
+      rawOperationToken:plan.raw_operation_token,rawLeaseToken:plan.raw_lease_token});
+    if(!ready||!cDetailPauseFenced(ready,plan,request.externalFenceDigest)||!await verifyReleaseCDetailPlan(book,plan,ready))return null;
+    return cDetailPauseOrigin(ready,plan,live);
+  }
+  if(plan.item_count>1){
+    // The positive receipt and sqlite_schema proof can exceed Workerd's
+    // planner memory as a single expression. Require both in one D1 batch.
+    const receipt=db.prepare(`SELECT * FROM serial_pilot_release_c_detail_recurring_ready_positive
+      WHERE spreadsheet_id=? AND round_id=? AND c_job_id=? AND receipt_digest=? AND plan_digest=?
+        AND operation_token=? AND lease_token=? AND stage_index=? AND detail_ready_digest=?
+        AND next_stage='FINAL' AND next_stage_index IS NULL AND next_item_id IS NULL`)
+      .bind(book,request.roundId,request.cJobId,request.receiptDigest,request.planDigest,request.operationToken,
+        request.leaseToken,plan.item_count,request.cursorDigest);
+    const [result,catalogue]=await db.batch<ReleaseCRecurringDetailReadyEvidence|{verified:number}>([
+      receipt,db.prepare('SELECT verified FROM serial_pilot_release_c_detail_recurring_ready_integrity')]);
+    const check=catalogue?.results?.[0];
+    if(!result?.success||result.results?.length!==1||!catalogue?.success||!check||!('verified' in check)||check.verified!==1)return null;
+    const last=result.results[0] as ReleaseCRecurringDetailReadyEvidence;
+    if(last.detail_ready_observer_fence!==request.externalFenceDigest)return null;
+    const origin=await loadCRecurringDetailReadyOrigin(db,book,last,live);
+    if(!origin||origin.fence!==request.externalFenceDigest||origin.proof.plan_json!==plan.plan_json||
+      origin.proof.c_source_revision!==plan.c_source_revision||origin.proof.c_source_digest!==plan.c_source_digest)return null;
+    return origin;
+  }
+  if(plan.item_count!==1||plan.operation_token!==request.operationToken||plan.lease_token!==request.leaseToken)return null;
+  const handoff=await loadCDetailContinuationOrigin(db,book,{round_id:request.roundId,continuation_digest:request.cursorDigest},live);
+  if(!handoff||handoff.fence!==request.externalFenceDigest||handoff.priorReady.receipt_digest!==request.receiptDigest||
+    handoff.priorReady.plan_digest!==request.planDigest||handoff.priorReady.operation_token!==request.operationToken||
+    handoff.priorReady.lease_token!==request.leaseToken)return null;
+  return handoff;
 }
 
 /** Return the original typed receipt even after the original lease was released. */
 export async function readReleaseCFinalAdmission(env:Env,selection:Selection,servedVersion:string){
   const key=selectionKey(selection),{DB:db,GOOGLE_SPREADSHEET_ID:book}=env;
-  const stable=()=>env.DB===db&&env.GOOGLE_SPREADSHEET_ID===book&&env.CF_VERSION_METADATA?.id===servedVersion&&
+  const production=productionScope(env);
+  const stable=()=>productionScope(env)===production&&env.DB===db&&env.GOOGLE_SPREADSHEET_ID===book&&env.CF_VERSION_METADATA?.id===servedVersion&&
     env.ISSUE348_ROUND_READ_ENABLED==='true';
   if(!key||!book||!pilotUuid.test(servedVersion)||!stable())return reconcile;
   try{
+    if(production){
+      const origin=await loadCFinalAdmissionOrigin(db,book,selection,false);
+      if(!origin||(await db.prepare(origin.sql).bind(...origin.args).first<{ok:number}>())?.ok!==1)return reconcile;
+    }
     const record=await db.prepare(`SELECT a.admission_token,a.scope_witness,a.admission_digest,a.manifest_digest,a.provider_digest,
       a.projection_manifest,p.item_count
       FROM serial_pilot_release_c_final_admissions a
@@ -74,7 +129,7 @@ export async function readReleaseCFinalAdmission(env:Env,selection:Selection,ser
         AND g.receipt_digest=? AND g.operation_token=? AND g.lease_token=? AND g.grant_digest=? AND g.external_fence_digest=?
         AND ${integrity}`).bind(book,...key).first<Recorded&{projection_manifest:string;item_count:number}>();
     if(!record||await hash(record.projection_manifest)!==record.manifest_digest||
-      await admissionDigest(book,key,record)!==record.admission_digest||!stable())return reconcile;
+      await releaseCFinalAdmissionDigest(book,key,record)!==record.admission_digest||!stable())return reconcile;
     return {outcome:'C_FINAL_ADMITTED',admissionToken:record.admission_token,admissionDigest:record.admission_digest,
       itemCount:record.item_count} as const;
   }catch{return reconcile;}
@@ -89,7 +144,8 @@ export async function admitReleaseCFinal(env:FinalEnv,job:SheetsSyncJob,selectio
       job.kind!=='SHEETS_SYNC')return reconcile;
     const profile=captureReleaseBAdoptionProfile(env),bound=await bindReleaseBLeaseScope(env,job);
     if(!profile||!bound)return reconcile;
-    const stable=()=>bound.stable()&&profile()&&env.CF_VERSION_METADATA?.id===version&&
+    const production=productionScope(env);
+    const stable=()=>productionScope(env)===production&&bound.stable()&&profile()&&env.CF_VERSION_METADATA?.id===version&&
       env.GOOGLE_SERVICE_ACCOUNT_EMAIL===email&&env.ISSUE348_ROUND_C_FINAL_ADMISSION_ENABLED==='true';
     if(!stable())return reconcile;
     const db=new InvocationBindingBudget({d1:50,queue:1}).wrapD1(bound.db);
@@ -120,11 +176,13 @@ export async function admitReleaseCFinal(env:FinalEnv,job:SheetsSyncJob,selectio
     const args=[book,expense,trace,...tabs,...key,version,reader];
     const scope=await db.prepare(`SELECT p.* ${authority}`).bind(...args).first<Candidate>();
     if(!scope||!stable())return reconcile;
+    const origin=production?await loadCFinalAdmissionOrigin(db,book,request,true):null;
+    if(production&&(!origin||(await db.prepare(origin.sql).bind(...origin.args).first<{ok:number}>())?.ok!==1||!stable()))return reconcile;
     const recorded=async()=>{
       const outcome=await db.prepare(`SELECT a.admission_token,a.admission_digest,a.manifest_digest,a.provider_digest,a.scope_witness
         FROM serial_pilot_release_c_final_admissions a
         WHERE a.round_id=? AND a.grant_digest=?`).bind(request.roundId,request.grantDigest).first<Recorded>();
-      if(!outcome||outcome.scope_witness!==scopeWitness(scope)||await admissionDigest(book,key,outcome)!==outcome.admission_digest||!stable())return null;
+      if(!outcome||outcome.scope_witness!==scopeWitness(scope)||await releaseCFinalAdmissionDigest(book,key,outcome)!==outcome.admission_digest||!stable())return null;
       return {outcome:'C_FINAL_ADMITTED',admissionToken:outcome.admission_token,admissionDigest:outcome.admission_digest,
         itemCount:scope.item_count} as const;
     };
@@ -136,8 +194,13 @@ export async function admitReleaseCFinal(env:FinalEnv,job:SheetsSyncJob,selectio
       AND p.pacing_total_admissions=? AND p.claim_updated_at=?`;
     const pins=[...args,scope.c_epoch_id,scope.c_source_revision,scope.c_source_digest,scope.plan_json,scope.ready_status,
       scope.ready_stamp,scope.pause_stamp,scope.admitted_at,scope.lease_until,scope.pacing_total_admissions,scope.claim_updated_at];
-    const authorize=async()=>stable()&&
-      (await db.prepare(`SELECT 1 AS ok ${authority} ${witnessed}`).bind(...pins).first<{ok:number}>())?.ok===1&&stable();
+    const authorize=async()=>{
+      if(!stable())return false;
+      const current=db.prepare(`SELECT 1 AS ok ${authority} ${witnessed}`).bind(...pins);
+      if(!origin)return (await current.first<{ok:number}>())?.ok===1&&stable();
+      const results=await db.batch<{ok:number}>([db.prepare(origin.sql).bind(...origin.args),current]);
+      return results.length===2&&results.every(r=>r.success&&r.results?.length===1&&r.results[0]?.ok===1)&&stable();
+    };
     const readSource=()=>readReleaseCFinalAdmissionSource(sheets,job,request.operationToken,{...request,worker:version,reader});
     const source=await readSource();
     if(!source||source.revision!==scope.c_source_revision||source.digest!==scope.c_source_digest||!stable()||
@@ -151,13 +214,19 @@ export async function admitReleaseCFinal(env:FinalEnv,job:SheetsSyncJob,selectio
     if(!verified||!stable())return reconcile;
     const receipt={admission_token:crypto.randomUUID(),scope_witness:scopeWitness(scope),manifest_digest:await hash(projections.manifest),
       provider_digest:verified.providerDigest};
-    const digest=await admissionDigest(book,key,receipt);
+    const digest=await releaseCFinalAdmissionDigest(book,key,receipt);
     if(!stable())return reconcile;
     const apply=db.prepare(`INSERT INTO serial_pilot_release_c_final_admissions
       (round_id,grant_digest,admission_token,scope_witness,projection_manifest,manifest_digest,provider_digest,admission_digest,recorded_at)
       SELECT p.round_id,g.grant_digest,?,?,?,?,?,?,strftime('%Y-%m-%dT%H:%M:%fZ','now') ${authority} ${witnessed}`)
       .bind(receipt.admission_token,receipt.scope_witness,projections.manifest,receipt.manifest_digest,receipt.provider_digest,digest,...pins);
-    try{await apply.run();}catch{/* Confirm only the retained admission for this exact grant. */}
+    try{
+      if(origin){
+        const guard=db.prepare(`WITH lineage AS MATERIALIZED (${origin.sql})
+          SELECT CASE WHEN EXISTS(SELECT 1 FROM lineage) THEN 1 ELSE json_extract('invalid-json','$') END AS ok`).bind(...origin.args);
+        await db.batch([guard,apply]);
+      }else await apply.run();
+    }catch{/* Confirm only the retained admission for this exact grant. */}
     return await recorded()??reconcile;
   }catch{return reconcile;}
 }

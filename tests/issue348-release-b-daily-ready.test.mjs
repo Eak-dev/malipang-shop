@@ -10375,7 +10375,8 @@ async function completeProtectedTerminalReady(t,workerd){
     const at=await h.read("SELECT strftime('%Y-%m-%dT%H:%M:%fZ','now') AS now");
     const future=new Date(Date.parse(at.now)+1000).toISOString();
     t.after(()=>clock.close());
-    t.mock.method(Date,'now',()=>Date.parse(future));
+    // Reuse the adoption clock so teardown restores the real clock for the next test.
+    h.adoptionClock.mock.mockImplementation(()=>Date.parse(future));
     h.sql.function('strftime',{varargs:true},(...args)=>clock.prepare(
       `SELECT strftime(${args.map(()=>'?').join(',')}) AS value`).get(...args.map(value=>value==='now'?future:value)).value);
     h.setFinalNoticeClock((await h.read("SELECT strftime('%Y-%m-%d %H:%M:%S','now','+7 hours') AS stamp")).stamp);
@@ -10474,7 +10475,8 @@ async function completeProtectedTerminalReady(t,workerd){
 
 for(const [workerd,label] of [[false,'SQLite'],[true,'Workerd']])
 test('protected C recurring DETAIL continuation '+label+' retains exactly one third lease after losing the admission ACK',async t=>{
-  const parked=workerd,fence=parked?'af'.repeat(32):fenceDigest;
+  // The completed-B path must carry the approved B writer fence through C DAILY.
+  const parked=workerd,fence=parked?'af'.repeat(32):'e'.repeat(64);
   protectedCDailyFences.set(t,fence);
   if(!parked)protectedCAdoptionFixtures.add(t);
   fullDailyCarrierFixtures.add(t);

@@ -620,7 +620,7 @@ export async function runSerialUatIdentity(action, env, fetchImpl = fetch) {
       actions:{CLOSE_C_FINAL:'close-c-final',RECOVER_C_FINAL_CLOSE:'recover-c-final-close',READ_C_FINAL_CLOSE:'read-c-final-close'}},
   ];
   const bStep=bSteps.find(step=>Object.hasOwn(step.actions,action));
-  const fixtureActions=['SEED_FIXTURE','OPEN_ROUND','RECOVER_OPEN','RESERVE_B','RECOVER_B_RESERVATION','READ_ROUND_EVIDENCE','CLOSE_ROUND',
+  const fixtureActions=['SEED_FIXTURE','OPEN_ROUND','RECOVER_OPEN','RESERVE_B','RECOVER_B_RESERVATION','READ_ROUND_EVIDENCE','CLOSE_ROUND','SIMULATE_D_REVIEW',
     ...bSteps.flatMap(step=>Object.keys(step.actions)),...originActions];
   if (!['CLAIM_IDENTITY', 'RECOVER_IDENTITY', ...fixtureActions].includes(action)) throw new IdentityError('INPUT_INVALID');
   const { origin, headers } = runnerIdentity(env);
@@ -772,15 +772,23 @@ export async function runSerialUatIdentity(action, env, fetchImpl = fetch) {
       catch(error){if(error instanceof IdentityError&&error.code!==`${code}_UNVERIFIED`)throw error;throw new IdentityError(`${code}_UNKNOWN`);}
     }
 
-    if(action==='READ_ROUND_EVIDENCE'||action==='CLOSE_ROUND'){
+    if(action==='READ_ROUND_EVIDENCE'||action==='CLOSE_ROUND'||action==='SIMULATE_D_REVIEW'){
+      const simulating=action==='SIMULATE_D_REVIEW';
+      const dJob=env.ISSUE348_UAT_D_JOB_ID;
+      if(simulating&&(caseId!=='four-statuses'||!uuid.test(dJob??'')))throw new IdentityError('INPUT_INVALID');
       const closing=action==='CLOSE_ROUND';
       const fingerprint=env.ISSUE348_UAT_ORIGIN_FINGERPRINT;
       if(!digest.test(fingerprint??''))throw new IdentityError('INPUT_INVALID');
       const readEvidence=async path=>{
-        const response=await fixtureRequest(path,{'x-uat-origin-fingerprint':fingerprint})
+        const extra={'x-uat-origin-fingerprint':fingerprint};
+        if(path==='/round-control/simulate-d-review')extra['x-uat-d-job-id']=dJob;
+        const response=await fixtureRequest(path,extra)
           .catch(()=>null);
         if(response?.status===401||response?.status===403)throw new IdentityError('AUTH_DENIED');
         const body=await response?.json().catch(()=>null);
+        if(path==='/round-control/simulate-d-review'&&response?.status===409&&
+          ['D_REVIEW_NOT_READY','D_REVIEW_HELD','SCOPE_CONFLICT','WORKER_VERSION_MISMATCH'].includes(body?.error))
+          throw new IdentityError(body.error);
         if(path==='/round-control/close'&&response?.status===409&&
           ['ROUND_CLOSE_NOT_READY','ROUND_CLOSE_HELD','SCOPE_CONFLICT','WORKER_VERSION_MISMATCH'].includes(body?.error))
           throw new IdentityError(body.error);
@@ -805,6 +813,21 @@ export async function runSerialUatIdentity(action, env, fetchImpl = fetch) {
         const {workerVersion,...evidence}=body;
         return evidence;
       };
+      if(simulating){
+        // Never replay a mutation on transport failure. Only the original round can confirm it.
+        let evidence;
+        try{evidence=await readEvidence('/round-control/simulate-d-review');}
+        catch(error){
+          if(!(error instanceof IdentityError)||error.code!=='ROUND_EVIDENCE_UNVERIFIED')throw error;
+          evidence=await readEvidence('/round-control/read-evidence');
+        }
+        const d=evidence.members[2];
+        if(evidence.state!=='OPEN'||d.jobId!==dJob||d.jobState!=='REVIEW'||
+          d.reservation!=='NO_RECORDED_RESERVATION'||evidence.members.some((m,i)=>
+            m.category!==fixture.plan.expectedCategories[fixture.plan.selectedRoles[i]]))
+          throw new IdentityError('D_REVIEW_UNVERIFIED');
+        return evidence;
+      }
       if(!closing)return readEvidence('/round-control/read-evidence');
       try{return await readEvidence('/round-control/close');}
       catch(error){

@@ -944,3 +944,83 @@ test('the UAT Worker recovers the sealed D1 round after a lost reply and exposes
   assert.equal((await runSerialUatIdentity('RECOVER_OPEN', replacementEnv, h.fetch)).state, 'CLOSED');
   assert.equal(h.sqlite.prepare('SELECT count(*) AS n FROM issue348_uat_round_closes').get().n, 1);
 });
+
+test('synthetic D review requires the UAT flag, exact plan and completed B/C handover',async t=>{
+  const h=await withOriginEvidence(t,{caseId:'four-statuses'});
+  await runSerialUatIdentity('OPEN_ROUND',h.runnerEnv,h.fetch);
+  for(const name of readdirSync(new URL('../migrations-uat/',import.meta.url)).filter(n=>n.endsWith('.sql')).sort())
+    h.sqlite.exec(readFileSync(new URL('../migrations-uat/'+name,import.meta.url),'utf8'));
+  h.runnerEnv.ISSUE348_UAT_D_JOB_ID=h.members[3].jobId;
+  const simulate=()=>runSerialUatIdentity('SIMULATE_D_REVIEW',h.runnerEnv,h.fetch);
+  await assert.rejects(simulate,/D_REVIEW_NOT_READY/);
+  h.workerEnv.ISSUE348_UAT_D_REVIEW_ENABLED='true';
+  await assert.rejects(simulate,/D_REVIEW_HELD/);
+  const other=await withOriginEvidence(t,{caseId:'success'});
+  other.workerEnv.ISSUE348_UAT_D_REVIEW_ENABLED='true';
+  await assert.rejects(runSerialUatIdentity('SIMULATE_D_REVIEW',other.runnerEnv,other.fetch),/INPUT_INVALID/);
+  const statuses=()=>h.members.slice(1).map(m=>h.sqlite.prepare('SELECT status,attempt_count FROM sync_jobs WHERE job_id=?').get(m.jobId));
+  assert.deepEqual(statuses().map(x=>x.status),Array(4).fill('PENDING'));
+
+  // Model only the prior B/C attestations. Keep the real member view for D and E,
+  // the real job table, OPEN membership and both transactional snapshot checks.
+  const db=h.sqlite;
+  db.exec('DELETE FROM stable_workbook_claims');
+  const [,b,c,d,e]=h.members;
+  const {serialRoundObservationSql}=require('../dist/admin/serial-round-store.js');
+  const actualPrepare=h.workerEnv.UAT_DB.prepare.bind(h.workerEnv.UAT_DB);
+  const projection=(sql,fields)=>'SELECT '+Object.entries(fields)
+    .map(([key,value])=>"CASE WHEN job_id='"+b.jobId+"' THEN "+value[0]+
+      " WHEN job_id='"+c.jobId+"' THEN "+value[1]+' ELSE '+key+' END AS '+key)
+    .join(',')+' FROM ('+sql+')';
+  const receipt='SELECT * FROM issue348_uat_round_member_evidence';
+  const cols=db.prepare('PRAGMA table_info(issue348_uat_round_member_evidence)').all().map(x=>x.name);
+  const values={category:["'PARKED'","'VERIFIED'"],parked_proof:["'"+'a'.repeat(64)+"'",'NULL'],
+    successor:["'"+c.jobId+"'",'NULL'],final_proof:['NULL',"'"+'b'.repeat(64)+"'"],
+    final_worker:['NULL',"'"+h.runnerEnv.ISSUE348_UAT_WORKER_VERSION+"'"],audit_count:['1','1'],b_reserved:['1','0']};
+  const receiptRows=projection(receipt,Object.fromEntries(cols.map(k=>[k,values[k]??[k,k]])));
+  const observationKeys=Object.keys(db.prepare(serialRoundObservationSql).all(h.roundId)[0]);
+  const snapshot=projection(serialRoundObservationSql,Object.fromEntries(observationKeys.map(k=>[k,{
+    reservations:['1','1'],epoch_state:["'CLOSED'","'COMPLETE'"],
+    job_state:["'REVIEW'","'COMPLETED'"],hold_reason:["'SERIAL_PILOT_B_REVIEW'",'NULL'],
+  }[k]??[k,k]])));
+  h.workerEnv.UAT_DB.prepare=sql=>actualPrepare(sql.replace(receipt,'SELECT * FROM ('+receiptRows+')')
+    .replace(serialRoundObservationSql,snapshot));
+  const before=statuses();
+  await assert.rejects(runSerialUatIdentity('SIMULATE_D_REVIEW',{...h.runnerEnv,ISSUE348_UAT_D_JOB_ID:e.jobId},h.fetch),/D_REVIEW_HELD/);
+  assert.deepEqual(statuses(),before);
+  // A concurrent writer changing E invalidates the snapshot, even though D is idle.
+  const batch=h.workerEnv.UAT_DB.batch.bind(h.workerEnv.UAT_DB);
+  let raced=false;
+  h.workerEnv.UAT_DB.batch=async statements=>{
+    if(!raced&&statements.some(s=>s.sql.includes('ISSUE348_UAT_D_SIMULATED_REVIEW'))){
+      raced=true;
+      db.prepare("UPDATE sync_jobs SET status='REVIEW',last_error='fixture-race' WHERE job_id=?").run(e.jobId);
+    }
+    return batch(statements);
+  };
+  await assert.rejects(simulate,/D_REVIEW_UNVERIFIED/);
+  assert.equal(raced,true);
+  assert.deepEqual(statuses()[2],before[2]);
+  db.prepare("UPDATE sync_jobs SET status='PENDING',last_error=NULL WHERE job_id=?").run(e.jobId);
+  h.workerEnv.UAT_DB.batch=batch;
+  const paths=[];
+  const lost=async(url,opts)=>{
+    const path=new URL(url).pathname;
+    paths.push(path);
+    const response=await h.fetch(url,opts);
+    if(path==='/round-control/simulate-d-review'&&response.ok)throw Error('reply lost after commit');
+    return response;
+  };
+  const seen=await runSerialUatIdentity('SIMULATE_D_REVIEW',h.runnerEnv,lost);
+  assert.deepEqual(paths,['/round-identity/read','/round-control/simulate-d-review','/round-control/read-evidence']);
+  assert.deepEqual(seen.counts,{PARKED:1,VERIFIED:1,RECONCILE:1,NOT_STARTED:1});
+  assert.equal(seen.members[2].jobId,d.jobId);
+  assert.equal(seen.members[2].nextRead,null);
+  assert.equal(seen.members[2].missing,'FINAL_RECEIPT');
+  assert.equal(seen.members[2].verifiedStages,0);
+  assert.equal(db.prepare('SELECT last_error FROM sync_jobs WHERE job_id=?').get(d.jobId).last_error,'ISSUE348_UAT_D_SIMULATED_REVIEW');
+  await assert.rejects(simulate,/D_REVIEW_HELD/);
+  before[2].status='REVIEW';
+  assert.deepEqual(statuses(),before);
+  assert.equal(db.prepare('SELECT count(*) n FROM issue348_uat_round_closes').get().n,0);
+});

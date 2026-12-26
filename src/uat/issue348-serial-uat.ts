@@ -2,7 +2,7 @@ import { pilotUuid } from '../admin/serial-pilot-identity';
 import { buildSerialUatFixture, serialUatDigest, serialUatNamespace } from '../../scripts/issue348-serial-uat-plan.mjs';
 import { seedSerialUatExpense,serialUatExpenseIdentity } from './issue348-serial-seed';
 import { controlUatFixtureRound } from './issue348-serial-round';
-import { closeUatRound, readUatRoundEvidence } from './issue348-serial-round-evidence';
+import { closeUatRound, readUatRoundEvidence, simulateUatDReview } from './issue348-serial-round-evidence';
 import { controlUatOrigin, type OriginAction } from './issue348-serial-origin';
 import { controlUatViews, viewsActions, type UatViewsEnv } from './issue348-serial-views';
 import { controlUatCutoverStart, cutoverStartPath, type UatCutoverStartEnv } from './issue348-serial-cutover-start';
@@ -44,6 +44,7 @@ interface IdentityEnv extends UatRoundFenceEnv, UatCutoverStartEnv, UatViewsEnv,
   ISSUE348_UAT_IDENTITY_TOKEN?: string;
   ISSUE348_UAT_SEED_ENABLED?: string;
   ISSUE348_UAT_OPEN_ENABLED?: string;
+  ISSUE348_UAT_D_REVIEW_ENABLED?: string;
   ISSUE348_UAT_FAULTS_ENABLED?: string;
 }
 
@@ -78,7 +79,7 @@ function identityResponse(row: IdentityRow, scope: string, state: 'FRESH' | 'EXI
   return reply(200, { state, roundId: row.round_id });
 }
 
-type FixtureAction = 'seed' | 'open' | 'read' | 'prepare' | 'prepared' | 'dispatch' | 'reserve-b' | 'read-b-reservation' | 'adopt-b' | 'read-b-adoption' | 'send-b-daily' | 'read-b-daily-send' | 'settle-b-daily' | 'read-b-daily-proof' | 'release-b-daily' | 'recover-b-daily-ready' | 'read-b-daily-ready' | 'pause-b-projection' | 'read-b-projection-pause' | 'send-b-projection' | 'read-b-projection-send' | 'settle-b-projection' | 'read-b-projection-proof' | 'release-b-projection' | 'recover-b-projection-ready' | 'read-b-projection-ready' | 'verify-b-final' | 'read-b-final' | 'close-b-final' | 'recover-b-final-close' | 'read-b-final-close' | 'reserve-c' | 'read-c-reservation' | 'park-b-reserve-c' | 'read-parked-b-transfer' | 'pause-c-daily' | 'read-c-daily-pause' | 'send-c-daily' | 'read-c-daily-send' | 'settle-c-daily' | 'read-c-daily-proof' | 'release-c-daily' | 'recover-c-daily-ready' | 'read-c-daily-ready' | 'pause-c-projection' | 'read-c-projection-pause' | 'send-c-projection' | 'read-c-projection-send' | 'settle-c-projection' | 'read-c-projection-proof' | 'release-c-projection' | 'read-c-projection-ready' | 'recover-c-projection-ready' | 'verify-c-final' | 'read-c-final' | 'close-c-final' | 'recover-c-final-close' | 'read-c-final-close' | 'read-evidence' | 'close-round' | OriginAction;
+type FixtureAction = 'simulate-d-review' | 'seed' | 'open' | 'read' | 'prepare' | 'prepared' | 'dispatch' | 'reserve-b' | 'read-b-reservation' | 'adopt-b' | 'read-b-adoption' | 'send-b-daily' | 'read-b-daily-send' | 'settle-b-daily' | 'read-b-daily-proof' | 'release-b-daily' | 'recover-b-daily-ready' | 'read-b-daily-ready' | 'pause-b-projection' | 'read-b-projection-pause' | 'send-b-projection' | 'read-b-projection-send' | 'settle-b-projection' | 'read-b-projection-proof' | 'release-b-projection' | 'recover-b-projection-ready' | 'read-b-projection-ready' | 'verify-b-final' | 'read-b-final' | 'close-b-final' | 'recover-b-final-close' | 'read-b-final-close' | 'reserve-c' | 'read-c-reservation' | 'park-b-reserve-c' | 'read-parked-b-transfer' | 'pause-c-daily' | 'read-c-daily-pause' | 'send-c-daily' | 'read-c-daily-send' | 'settle-c-daily' | 'read-c-daily-proof' | 'release-c-daily' | 'recover-c-daily-ready' | 'read-c-daily-ready' | 'pause-c-projection' | 'read-c-projection-pause' | 'send-c-projection' | 'read-c-projection-send' | 'settle-c-projection' | 'read-c-projection-proof' | 'release-c-projection' | 'read-c-projection-ready' | 'recover-c-projection-ready' | 'verify-c-final' | 'read-c-final' | 'close-c-final' | 'recover-c-final-close' | 'read-c-final-close' | 'read-evidence' | 'close-round' | OriginAction;
 type CStageScope=Parameters<typeof controlUatReserveC>[2];
 type CStageControl={code:string;park?:true;call:(scope:CStageScope)=>Promise<{state:string}>};
 const actions = new Map<string, FixtureAction>([
@@ -108,6 +109,7 @@ const actions = new Map<string, FixtureAction>([
   ['/round-control/read-c-daily-ready','read-c-daily-ready'],
   ['/round-control/verify-c-final','verify-c-final'], ['/round-control/read-c-final','read-c-final'],
   ['/round-control/close-c-final','close-c-final'], ['/round-control/recover-c-final-close','recover-c-final-close'],
+  ['/round-control/simulate-d-review','simulate-d-review'],
   ['/round-control/read-c-final-close','read-c-final-close'], ['/round-control/read-evidence','read-evidence'], ['/round-control/close','close-round'],
   ['/round-control/pause-c-projection','pause-c-projection'], ['/round-control/read-c-projection-pause','read-c-projection-pause'],
   ['/round-control/send-c-projection','send-c-projection'], ['/round-control/read-c-projection-send','read-c-projection-send'],
@@ -187,10 +189,18 @@ async function fixtureAction(action: FixtureAction, request: Request, env: Ident
   }
   const saved = await db.prepare(fixtureSql).bind(...readiness).first<{ namespace: string }>();
   if (!saved || !/^[0-9a-f]{32}$/.test(saved.namespace)) return failed('SCOPE_CONFLICT');
-  if(action==='read-evidence'||action==='close-round'){
+  if(action==='simulate-d-review'||action==='read-evidence'||action==='close-round'){
     const memberExpenses=await Promise.all(fixture.plan.expenses.slice(1).map(async expense=>
       (await serialUatExpenseIdentity(saved.namespace,roundId,expense)).expenseId));
     const roundScope={db,roundId,workbook,binding,fingerprint,month,memberExpenses};
+    if(action==='simulate-d-review'){
+      if(env.ISSUE348_UAT_D_REVIEW_ENABLED!=='true'||caseId!=='four-statuses'||
+        fixture.plan.expenses.map(expense=>expense.role).join(',')!=='A,B,C,D,E')return failed('D_REVIEW_NOT_READY');
+      const jobId=request.headers.get('x-uat-d-job-id')??'';
+      if(!pilotUuid.test(jobId))return failed('D_REVIEW_NOT_READY');
+      const evidence=await simulateUatDReview(roundScope,jobId);
+      return evidence?reply(200,{...evidence,workerVersion:version}):failed('D_REVIEW_HELD');
+    }
     if(action==='close-round'){
       const evidence=await closeUatRound(roundScope);
       return evidence?reply(200,{...evidence,workerVersion:version}):failed('ROUND_CLOSE_HELD');
@@ -482,7 +492,7 @@ export default {
       }
       return identityResponse(row, scope, changes === 1 ? 'FRESH' : 'EXISTING');
     } catch {
-      const error = action === 'close-round' ? 'ROUND_CLOSE_UNVERIFIED' : action === 'read-evidence' ? 'ROUND_EVIDENCE_UNVERIFIED' :
+      const error = action === 'simulate-d-review' ? 'D_REVIEW_UNVERIFIED' : action === 'close-round' ? 'ROUND_CLOSE_UNVERIFIED' : action === 'read-evidence' ? 'ROUND_EVIDENCE_UNVERIFIED' :
         action === 'seed' ? 'SEED_UNVERIFIED' : action === 'open' || action === 'read' ? 'OPEN_UNVERIFIED' :
         action === 'dispatch' || action === 'prepare' || action === 'prepared' ? 'ORIGIN_DISPATCH_UNVERIFIED' :
         action === 'release-c-daily' || action === 'recover-c-daily-ready' || action === 'read-c-daily-ready' ? 'C_DAILY_READY_UNVERIFIED' :

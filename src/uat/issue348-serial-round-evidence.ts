@@ -135,6 +135,37 @@ function assertSameRows<T>(
     .bind(...args,expectedJson);
 }
 
+// Private UAT only. Simulate a pre-dispatch hold on the unreserved D fixture.
+// No attempt, reservation, claim, provider intent or terminal evidence is created.
+export async function simulateUatDReview(scope:Scope, jobId:string){
+  const open=await inspectOpenRound(scope);
+  if(!open)return null;
+  const {evidence,rows,observed}=open;
+  const [b,c,d,e]=evidence.members;
+  if(evidence.selected!==4||!b||!c||!d||!e||d.jobId!==jobId||
+    b.category!=='PARKED'||b.successorJobId!==c.jobId||c.category!=='VERIFIED'||
+    d.category!=='NOT_STARTED'||e.category!=='NOT_STARTED'||
+    rows.some(row=>row.lease_present!==0||row.claim_count!==0)||
+    observed.some(job=>job.admitted_operations!==0||job.unresolved_stages!==0))return null;
+
+  const {db,roundId}=scope;
+  const update=db.prepare(`UPDATE sync_jobs SET status='REVIEW',last_error='ISSUE348_UAT_D_SIMULATED_REVIEW',
+      next_attempt_at=NULL,updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')
+    WHERE job_id=? AND entity_key=? AND entity_type='EXPENSE' AND entity_version=1
+      AND status='PENDING' AND attempt_count=0 AND last_error IS NULL
+      AND serial_provenance_version=1 AND serial_lease_generation=0 AND lease_token IS NULL AND lease_until IS NULL
+      AND EXISTS(SELECT 1 FROM serial_pilot_rounds WHERE round_id=? AND state='OPEN' AND recovery_of IS NULL)
+      AND NOT EXISTS(SELECT 1 FROM issue348_uat_round_closes WHERE round_id=?)`)
+    .bind(jobId,scope.memberExpenses[2],roundId,roundId);
+  await db.batch([
+    assertSameRows(db,receiptSql,receiptArgs(scope),receiptKeys,rows),
+    assertSameRows(db,serialRoundObservationSql,[roundId],observationKeys,observed),
+    update,
+    db.prepare("SELECT CASE WHEN changes()=1 THEN 1 ELSE json_extract('invalid','$') END AS changed"),
+  ]);
+  return readUatRoundEvidence(scope);
+}
+
 /** Persist an observation of the whole round. Existing claims and provider journals
  * stay open for exact recovery even when the round's result is sealed. */
 export async function closeUatRound(scope:Scope){

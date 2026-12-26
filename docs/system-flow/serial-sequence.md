@@ -217,6 +217,17 @@ sequenceDiagram
     participant R as ตัวรัน UAT
     participant W as Worker UAT
     participant D as D1 UAT
+    opt UAT four-statuses เท่านั้น เมื่อเปิด flag จำลอง D
+        R->>W: SIMULATE_D_REVIEW พร้อม ID ของ D จากใบรับ seed
+        W->>D: ทวนรอบ OPEN, B พัก, C ยืนยัน และ D กับ E ยังไม่เริ่ม
+        alt หลักฐานตรงและไม่มี lease หรือ claim
+            W->>D: พัก D ก่อนส่ง เก็บเหตุจำลองในงานเดิม
+            D-->>W: D REVIEW และ E PENDING
+        else หลักฐานขัดกันหรือคำตอบหาย
+            R->>W: READ_ROUND_EVIDENCE ครั้งเดียวและทวน D1 ก่อนดำเนินการ
+            Note over R,D: คง OPEN หากหลักฐานไม่ครบ ห้ามส่งซ้ำ
+        end
+    end
     R->>W: CLOSE_ROUND ด้วย round identity และ fingerprint ของ A
     W->>D: อ่านสมาชิก ใบจอง ใบรับ FINAL และ claim
     alt มี lease หรือหลักฐานขัดกัน

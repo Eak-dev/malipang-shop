@@ -1,5 +1,6 @@
 import {normalNoticeHandoffEnabled,finishVerifiedNormalStage} from './continuous-normal-notice-handoff';
 import {continuousSheetsReadPolicy,type ContinuousSheetsReadPolicy} from './client';
+import {withProviderReadAuthority} from './approved-sheet-read';
 import type {Env,SheetsSyncJob} from '../types';
 import {batchGetSheetEffectiveSerialValues,batchGetSheetFormulaValues,batchUpdateSpreadsheetWithReply,getSheetCellNumberFormats,getSheetGridInfo,getSpreadsheetSheetProperties,SheetsHttpError,SheetsReadNetworkError} from './client';
 import {OperationTimeoutError} from '../shared/async';
@@ -61,15 +62,18 @@ async function beforeIntentRead<T>(read:()=>Promise<T>):Promise<T>{
   throw error;
  }
 }
-async function verifyInsertedNumberFormats(env:Env,sheet:string,sheetId:number,row:number,policy:ContinuousSheetsReadPolicy=continuousSheetsReadPolicy):Promise<boolean>{
- const formats=await getSheetCellNumberFormats(env,sheet,sheetId,row,policy);
+export async function verifyInsertedNumberFormats(env:Env,sheet:string,sheetId:number,row:number,policy:ContinuousSheetsReadPolicy=continuousSheetsReadPolicy):Promise<boolean>{
+ const formats=await withProviderReadAuthority(env,policy,approved=>getSheetCellNumberFormats(env,sheet,sheetId,row,approved));
  return formats.length===17&&formats.slice(0,15).every(f=>f?.type==='NUMBER'&&f.pattern==='#,##0.00')&&formats[16]?.type==='DATE'&&formats[16]?.pattern==='dd/MM/yyyy';
 }
 
 /** Formula cells in legacy X may evaluate to an ID even when their formula
  * text contains no ID. Return null for duplicates or unresolved values. */
 export async function readVerifiedLegacyDailyIds(env:Env,range:string,rowCount:number,entityKey:string,policy:EvidenceRangeReadPolicy=continuousSheetsReadPolicy,captured?:{snapshot:PublicationBatchSnapshot;sheetId:number}):Promise<{formula:unknown[][];effective:unknown[][]}|null>{
- const [formula,effective]=captured?[[publicationSnapshotRange(captured.snapshot,captured.sheetId,1,rowCount,24,24,'FORMULA')],[publicationSnapshotRange(captured.snapshot,captured.sheetId,1,rowCount,24,24,'EFFECTIVE')]]:await Promise.all([readEvidenceRange(env,[range],'FORMULA',policy),readEvidenceRange(env,[range],'EFFECTIVE',policy)]);
+ const [formula,effective]=captured?[[publicationSnapshotRange(captured.snapshot,captured.sheetId,1,rowCount,24,24,'FORMULA')],[publicationSnapshotRange(captured.snapshot,captured.sheetId,1,rowCount,24,24,'EFFECTIVE')]]:await Promise.all([
+  withProviderReadAuthority(env,policy,p=>readEvidenceRange(env,[range],'FORMULA',p)),
+  withProviderReadAuthority(env,policy,p=>readEvidenceRange(env,[range],'EFFECTIVE',p)),
+ ]);
  return inspectLegacyDailyIds(formula,effective,rowCount,entityKey);
 }
 
@@ -133,9 +137,10 @@ export function verifyInsertedDailyTransform(before:Snapshot,after:Snapshot,oldR
  return true;
 }
 
-/** Single atomic insert in the EXISTING draft. The caller must have proven
- * old provider requests and non-cooperating writers are fenced. A lost reply
- * leaves IN_FLIGHT and must never be replayed. This candidate is not routed. */
+export type ScopedUatOriginDaily={authorize:()=>Promise<boolean>;authorizeRead?:()=>Promise<boolean>;
+ intentGuard:D1PreparedStatement;reserveIntent?:readonly D1PreparedStatement[];accepted:()=>Promise<void>;
+ ownsPause?:(policy:ContinuousSheetsReadPolicy)=>Promise<boolean>;authorizeDispatch?:()=>Promise<boolean>};
+
 export function assertDailyInsertOpening(formula:unknown[][],year:number,month:number,legacy:VerifiedLegacyCoverage):void{
  const openings=formula.slice(3,243).filter(r=>r[26]===year&&r[27]===month);
  if(openings.length>1||openings.length===0&&legacy.openingSatang===null||openings.length===1&&(typeof openings[0]![28]!=='number'||!Number.isFinite(openings[0]![28])||Number(openings[0]![28])<0))throw new InsertDailyDefiniteFailure('MONTH_OPENING');
@@ -166,7 +171,14 @@ export function planDailyInsertPlacement(before:Snapshot,grid:Grid,expenseId:str
  return {key,row,blankTail};
 }
 
-export async function insertDailyExpenseUnderClaim(env:Env,job:SheetsSyncJob,lease:string,claim:string,source:StableExpenseSource,sheet:string,sheetId:number,publication?:PublicationAccountingTarget,budget?:ReviewRequestBudget,historicalAdmission=false):Promise<void>{
+/** Single atomic insert in the EXISTING draft. The caller must have proven
+ * old provider requests and non-cooperating writers are fenced. A lost reply
+ * leaves IN_FLIGHT and must never be replayed. This candidate is not routed. */
+export async function insertDailyExpenseUnderClaim(env:Env,job:SheetsSyncJob,lease:string,claim:string,source:StableExpenseSource,sheet:string,sheetId:number,
+ publication?:PublicationAccountingTarget,budget?:ReviewRequestBudget,operation:ScopedUatOriginDaily|boolean=false):Promise<void>{
+ const historicalAdmission=operation===true,uatOrigin=typeof operation==='object'?operation:undefined;
+ if(uatOrigin&&(env.APP_ENV!=='uat'||env.RUNTIME_MODE!=='shadow'||env.STABLE_SHEETS_PACING_ENABLED!=='true'||publication||
+  !(budget instanceof ReviewRequestBudget)))throw Error('INSERT_DAILY_DISABLED');
  const target=await assertContinuousDailyActivated(env);if(!target||target.sheet!==sheet||target.sheetId!==sheetId)throw Error('INSERT_DAILY_DISABLED');
  const db=env.DB,book=env.GOOGLE_SPREADSHEET_ID,identity=JSON.stringify([job.kind,job.entityType,job.entityKey,job.entityVersion]);
  const scope=()=>JSON.stringify([env.GOOGLE_SPREADSHEET_ID,env.SHEET_EXPENSE_DAILY,env.GOOGLE_SERVICE_ACCOUNT_EMAIL,env.GOOGLE_PRIVATE_KEY_BASE64,env.STABLE_PHASE1_ENABLED,env.STABLE_CANCELLATION_PREIMAGE_ENABLED,env.CONTINUOUS_DAILY_ENABLED,env.CONTINUOUS_DAILY_SHEET,env.CONTINUOUS_DAILY_SHEET_ID,env.APP_ENV,env.RUNTIME_MODE]);const initial=scope();
@@ -187,14 +199,21 @@ export async function insertDailyExpenseUnderClaim(env:Env,job:SheetsSyncJob,lea
  const publicationGuard=publication?` AND EXISTS(SELECT 1 FROM continuous_publication_markers p JOIN continuous_publication_intents i ON i.transition_id=p.transition_id AND i.spreadsheet_id=p.spreadsheet_id AND i.entity_id=p.entity_id AND i.sheet_id=p.sheet_id AND i.sheet_name=p.sheet_name AND i.row_number=p.row_number AND i.source_version=p.version AND i.after_value=p.marker AND i.kind='STAGE' AND i.state='VERIFIED' WHERE p.spreadsheet_id=? AND p.entity_id=? AND p.sheet_id=? AND p.sheet_name=? AND p.row_number=? AND p.version=? AND p.state='STAGED' AND p.marker=? AND i.source_digest=?) AND NOT EXISTS(SELECT 1 FROM continuous_publication_intents pending WHERE pending.spreadsheet_id=? AND pending.entity_id=? AND pending.state IN ('IN_FLIGHT','REVIEW'))`:'';
  const guarded=guard+publicationGuard;
  if(publication)args.push(book,job.entityKey,publication.sheetId,publication.sheet,publication.row,job.entityVersion,publicationValue,source.digest,book,job.entityKey);
- const policy:ContinuousSheetsReadPolicy=publication?{kind:'continuous-expense',budget:budget!}:continuousSheetsReadPolicy;
- const sourceMatches=async()=>{const s=await readStableExpenseSource(env,job,lease,claim),r=await db.prepare(`SELECT 1 AS ok WHERE ${guarded}`).bind(...args).first<{ok:number}>();return !!s&&s.revision===source.revision&&s.digest===source.digest&&s.fingerprint===source.fingerprint&&r?.ok===1&&stable()&&await stableWorkbookClaimOwned(env,claim,publication?budget:undefined)&&stable();};
+ const authorized=async()=>stable()&&await (uatOrigin?.authorize()??false)&&stable();
+ const policy:ContinuousSheetsReadPolicy=uatOrigin?{kind:'continuous-expense',budget:budget!,
+  authorizeRead:async()=>stable()&&await (uatOrigin.authorizeRead??uatOrigin.authorize)()&&stable()}:
+  publication?{kind:'continuous-expense',budget:budget!}:continuousSheetsReadPolicy;
+ const readDaily=<T>(read:(p:ContinuousSheetsReadPolicy)=>Promise<T>)=>withProviderReadAuthority(env,policy,read);
+ const readGrid=()=>readDaily(p=>getSheetGridInfo(env,sheet,p));
+ const ownsPause=()=>uatOrigin?.ownsPause?readDaily(uatOrigin.ownsPause):stableWorkbookClaimOwned(env,claim,publication||uatOrigin?budget:undefined);
+ const sourceMatches=async()=>{const s=await readStableExpenseSource(env,job,lease,claim),r=await db.prepare(`SELECT 1 AS ok WHERE ${guarded}`).bind(...args).first<{ok:number}>();return !!s&&s.revision===source.revision&&s.digest===source.digest&&s.fingerprint===source.fingerprint&&r?.ok===1&&stable()&&await ownsPause()&&stable();};
+ if(uatOrigin&&!await authorized())throw Error('INSERT_DAILY_AUTHORITY_EXPIRED');
  if(!await sourceMatches())throw Error('INSERT_DAILY_SOURCE_UNVERIFIED');
  const planned=planStableExpenseProjections(source),record=planned.record,date=/^(\d{4})-(\d{2})-(\d{2})$/.exec(record.transactionDate);
  if(publication&&publication.expected.detailCount!==planned.details.length)throw Error('INSERT_DAILY_PUBLICATION_SOURCE');
  if(!date||!paymentOptionForPair(record.paymentKey,record.sourceWallet))throw Error('INSERT_DAILY_SOURCE_UNVERIFIED');
  const allSheets=publication?await beforeIntentRead(()=>getSpreadsheetSheetProperties(env,policy)):undefined;
- const selected=allSheets?.filter(x=>x.title===sheet),grid=publication?(selected?.length===1?{sheetId:selected[0]!.sheetId,rowCount:selected[0]!.rowCount,columnCount:selected[0]!.columnCount}:null):await beforeIntentRead(()=>getSheetGridInfo(env,sheet,policy));if(!grid||!stable()||grid.sheetId!==sheetId||grid.rowCount<5||grid.columnCount<29||grid.columnCount>100)throw Error('INSERT_DAILY_GRID');
+ const selected=allSheets?.filter(x=>x.title===sheet),grid=publication?(selected?.length===1?{sheetId:selected[0]!.sheetId,rowCount:selected[0]!.rowCount,columnCount:selected[0]!.columnCount}:null):await beforeIntentRead(readGrid);if(!grid||!stable()||grid.sheetId!==sheetId||grid.rowCount<5||grid.columnCount<29||grid.columnCount>100)throw Error('INSERT_DAILY_GRID');
  if(grid.rowCount>=5000)throw new InsertDailyDefiniteFailure('CAPACITY');
  let beforeBatch:PublicationBatchSnapshot|undefined,beforeSpecs:PublicationSnapshotSpec[]|undefined;
  if(publication){beforeSpecs=await planPublicationSnapshot(env,allSheets!,{sheetId:publication.sheetId,sheetName:publication.sheet,rows:publication.rows});if(!stable())throw Error('INSERT_DAILY_SCOPE_CHANGED');}
@@ -205,7 +224,10 @@ export async function insertDailyExpenseUnderClaim(env:Env,job:SheetsSyncJob,lea
    if(!stable())throw Error('INSERT_DAILY_SNAPSHOT_UNVERIFIED');
    return{batch,daily:{formula:publicationSnapshotRange(batch,sheetId,1,expected.rowCount,1,expected.columnCount,'FORMULA'),effective:publicationSnapshotRange(batch,sheetId,1,expected.rowCount,1,expected.columnCount,'EFFECTIVE')}};
   }
-  const a=await getSheetGridInfo(env,sheet,policy),range=`'${sheet.replace(/'/g,"''")}'!A1:${columnName(expected.columnCount)}${expected.rowCount}`,f=await batchGetSheetFormulaValues(env,[range],policy),e=await batchGetSheetEffectiveSerialValues(env,[range],policy),b=await getSheetGridInfo(env,sheet,policy);if(!stable()||JSON.stringify(a)!==JSON.stringify(expected)||JSON.stringify(b)!==JSON.stringify(expected)||f.length!==1||e.length!==1||f[0]!.length>expected.rowCount||e[0]!.length>expected.rowCount||[...f[0]!,...e[0]!].some(r=>!Array.isArray(r)||r.length>expected.columnCount))throw Error('INSERT_DAILY_SNAPSHOT_UNVERIFIED');return{daily:{formula:f[0]!,effective:e[0]!}};
+  const a=await readGrid(),range=`'${sheet.replace(/'/g,"''")}'!A1:${columnName(expected.columnCount)}${expected.rowCount}`,
+   f=await readDaily(p=>batchGetSheetFormulaValues(env,[range],p)),e=await readDaily(p=>batchGetSheetEffectiveSerialValues(env,[range],p)),b=await readGrid();
+  if(!stable()||JSON.stringify(a)!==JSON.stringify(expected)||JSON.stringify(b)!==JSON.stringify(expected)||f.length!==1||e.length!==1||f[0]!.length>expected.rowCount||e[0]!.length>expected.rowCount||[...f[0]!,...e[0]!].some(r=>!Array.isArray(r)||r.length>expected.columnCount))throw Error('INSERT_DAILY_SNAPSHOT_UNVERIFIED');
+  return{daily:{formula:f[0]!,effective:e[0]!}};
  };
  const first=await beforeIntentRead(()=>capture(grid));beforeBatch=first.batch;
  const before=first.daily,payment=verifiedInsertDailyPayment(before.formula,record.paymentKey,Number(date[1]),Number(date[2]),Number(date[3]));
@@ -244,6 +266,10 @@ export async function insertDailyExpenseUnderClaim(env:Env,job:SheetsSyncJob,lea
  // and complete postimage even if every GET must refresh OAuth. Pacing=true
  // above disables automatic GET retries. This check precedes durable intent.
  let heldMutation=false,heldPost=false;
+ if(uatOrigin){
+  heldMutation=budget!.reserveMutation();
+  if(!heldMutation)throw Error('INSERT_DAILY_BUDGET_EXHAUSTED');
+ }
  if(publication){
   heldMutation=budget!.reserveMutation();
   if(!heldMutation)throw Error('INSERT_DAILY_PUBLICATION_BUDGET');
@@ -251,20 +277,30 @@ export async function insertDailyExpenseUnderClaim(env:Env,job:SheetsSyncJob,lea
   heldPost=true;
  }
  try{
- const reserved=await db.batch([
+ const approval=uatOrigin?[uatOrigin.intentGuard,...(uatOrigin.reserveIntent??[])]:[];
+ if(uatOrigin&&!await authorized())throw Error('INSERT_DAILY_AUTHORITY_EXPIRED');
+ const reservations=await db.batch([...approval,
   db.prepare(`INSERT INTO atomic_daily_marker_reservations(spreadsheet_id,sheet_id,marker,entity_id,source_version,operation_token,created_at) SELECT ?,?,?,?,?,?,strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE ${guarded}`).bind(book,sheetId,marker,job.entityKey,job.entityVersion,claim,...args),
   db.prepare(`INSERT INTO stable_projection_writes(spreadsheet_id,entity_type,entity_id,projection,sheet_id,sheet_name,source_version,source_digest,operation_token,state,updated_at) SELECT ?,'EXPENSE',?,'DAILY',?,?,?,?,?,'IN_FLIGHT',strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE changes()=1 AND ${guarded}`).bind(book,job.entityKey,sheetId,sheet,job.entityVersion,source.digest,claim,...args),
   db.prepare(`INSERT INTO continuous_daily_write_evidence(spreadsheet_id,entity_id,sheet_id,sheet_name,source_version,source_digest,operation_token,marker,target_row,before_rows,before_columns,before_digest,payload_digest,created_at) SELECT ?,?,?,?,?,?,?,?,?,?,?,?,?,strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE changes()=1 AND ${guarded}`).bind(book,job.entityKey,sheetId,sheet,job.entityVersion,source.digest,claim,marker,row,grid.rowCount,grid.columnCount,beforeDigest,payloadDigest,...args),
   db.prepare("SELECT CASE WHEN changes()=1 THEN 1 ELSE json_extract('invalid-json','$') END AS ok")
  ]);
+ const reserved=reservations.slice(approval.length);
+ if(reservations.length!==approval.length+4||reservations.some(r=>r.success!==true))throw Error('INSERT_DAILY_RESERVATION_UNCERTAIN');
  if(!stable()||reserved.length!==4||reserved.some(r=>r.success!==true)||Number(reserved[0]!.meta?.changes)!==1||Number(reserved[1]!.meta?.changes)!==1||Number(reserved[2]!.meta?.changes)!==1)throw Error('INSERT_DAILY_RESERVATION_UNCERTAIN');
  const reply=await batchUpdateSpreadsheetWithReply(env,insertContinuousDailyRowRequests(sheetId,row,grid.rowCount,payload,publication,blankTail),async()=>{
   if(!await sourceMatches())throw Error('INSERT_DAILY_PRE_DISPATCH_CHANGED');
   const current=await capture(grid),captured=current.batch;
   if(publication&&JSON.stringify(captured)!==JSON.stringify(beforeBatch)||!await publicationMatches(captured)||JSON.stringify(current.daily)!==JSON.stringify(before)||JSON.stringify(await readLegacyDailyCoverage(env,payment.postingYear,payment.postingMonth,sheet,policy,captured))!==JSON.stringify(legacy)||JSON.stringify(await readVerifiedLegacyDailyIds(env,legacyIdRange,legacy.grid.rowCount,job.entityKey,policy,captured?{snapshot:captured,sheetId:legacy.grid.sheetId}:undefined))!==JSON.stringify(legacyIds)||await readContinuousReportHealth(env,reportExpected,reportPublication,policy,captured)!=='OK'||!await sourceMatches()||publication&&budget!.postReserved!==(blankTail?16:14))throw Error('INSERT_DAILY_PRE_DISPATCH_CHANGED');
- },publication?budget:undefined);
+  if(uatOrigin&&(!await authorized()||uatOrigin.authorizeDispatch&&!await uatOrigin.authorizeDispatch()))throw Error('INSERT_DAILY_AUTHORITY_EXPIRED');
+ },publication||uatOrigin?budget:undefined);
  if(heldPost){budget!.releasePost();heldPost=false;}
  const replies=reply&&typeof reply==='object'?(reply as {replies?:unknown[]}).replies:undefined;if(!Array.isArray(replies)||replies.length!==(blankTail?3:2)||replies.some(r=>!r||typeof r!=='object'))throw Error('INSERT_DAILY_OUTCOME_UNKNOWN');
+ if(uatOrigin){
+  if(!await authorized())throw Error('INSERT_DAILY_AUTHORITY_EXPIRED');
+  await uatOrigin.accepted();
+  throw Error('INSERT_DAILY_SNAPSHOT_UNVERIFIED');
+ }
  const afterGrid=blankTail?await getSheetGridInfo(env,sheet,policy):{...grid,rowCount:grid.rowCount+1};
  if(!stable()||afterGrid.sheetId!==grid.sheetId||afterGrid.columnCount!==grid.columnCount||afterGrid.rowCount>5000||![grid.rowCount+1,grid.rowCount+2].includes(afterGrid.rowCount))throw Error('INSERT_DAILY_SNAPSHOT_UNVERIFIED');
  const afterCapture=await capture(afterGrid),after=afterCapture.daily,afterBatch=afterCapture.batch,extra=afterGrid.rowCount===grid.rowCount+2;

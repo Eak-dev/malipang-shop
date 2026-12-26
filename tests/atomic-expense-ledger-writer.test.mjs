@@ -1,6 +1,7 @@
 import {cutoverReadySql} from './helpers/cutover-ready.mjs';
 import test from 'node:test';import assert from 'node:assert/strict';import {createRequire} from 'node:module';import {expenseSqlite} from './helpers/expense-sqlite.mjs';
 const require=createRequire(import.meta.url),client=require('../dist/sheets/client.js'),route=require('../dist/sheets/continuous-daily-route.js'),cutover=require('../dist/sheets/continuous-daily-cutover.js'),sourceReader=require('../dist/sheets/stable-expense-source.js'),claims=require('../dist/sheets/stable-workbook-claim.js'),{writeCarrierLedgerUnderClaim}=require('../dist/sheets/atomic-expense-ledger-writer.js'),{cancelCarrierLedgerUnderClaim}=require('../dist/sheets/atomic-expense-ledger-cancellation.js'),{ledgerCarrierFormulas,ledgerCarrierMarker,decodeLedgerCarrier,ledgerCarrierDisplay,rawCarrierHeaders,detailCarrierHeaders}=require('../dist/sheets/atomic-expense-ledger-template.js');
+const {ReviewRequestBudget}=require('../dist/sheets/review-request-budget.js');
 const notice=require('../dist/sheets/stable-edit-notice.js'),health=require('../dist/sheets/continuous-report-health.js'),{verifyReviewedLedgerProjection}=require('../dist/sheets/continuous-ledger-positive-recovery.js');
 // Test-only stub: lifecycle tests simulate an already admitted readiness gate.
 // The real, currently fail-closed gate is covered in continuous-notice-readiness.test.mjs.
@@ -23,7 +24,7 @@ function fixture(projection='EXPENSE_RAW'){
  client.batchUpdateSpreadsheetWithReply=async(_env,requests,before)=>{if(mode==='race')f[1][17]='manual';await before();if(requests[0].appendCells){const cells=requests[0].appendCells.rows[0].values,fr=empty(),er=empty();for(let c=0;c<26;c++){const v=cells[c]?.userEnteredValue;if(v?.formulaValue)fr[c]=v.formulaValue;else if(v?.stringValue)fr[c]=er[c]=v.stringValue}const decoded=decodeLedgerCarrier(fr[25]);ledgerCarrierDisplay(decoded).forEach((v,c)=>{er[c]=v});if(mode==='append-addback-race')fr[17]=er[17]='ACCUMULATED_CASH';if(mode==='append-extra-race')fr[projection==='DETAIL'?20:18]=er[projection==='DETAIL'?20:18]='unexpected';f.push(fr);e.push(er);len++;writes++;if(mode==='timeout')throw Error('lost response');return{replies:[{}]};}const change=requests[0].findReplace,i=change.range.startRowIndex;assert.equal(change.range.startColumnIndex,25);if(f[i][25]!==change.find)return{replies:[{findReplace:{}}]};writes++;f[i][25]=e[i][25]=change.replacement;const decoded=decodeLedgerCarrier(change.replacement);ledgerCarrierDisplay(decoded).forEach((v,c)=>{e[i][c]=v});if(mode==='timeout')throw Error('lost response');return{replies:[{findReplace:{valuesChanged:1,occurrencesChanged:1}}]}};
  const job={kind:'SHEETS_SYNC',entityType:'EXPENSE',entityKey:'exp_test',entityVersion:1,traceId:'fixture'};
  const cancelled={...job,entityVersion:2};
- return {...h,f,e,source,job,cancelled,readActualReviewedSource:()=>old.reviewSource(h.env,job,'claim-token',projection,projection==='DETAIL'?'exp_test|item_1':'exp_test'),run:()=>writeCarrierLedgerUnderClaim(h.env,job,'lease','claim-token',source,projection,projection==='DETAIL'?'item_1':undefined),prepareCancel(){h.sqlite.exec("UPDATE sync_jobs SET status='COMPLETED' WHERE job_id='job'; UPDATE expense_events SET status='CANCELLED',version=2,updated_at='2026-11-15T00:00:00.000Z' WHERE expense_id='exp_test'; INSERT INTO sync_jobs(job_id,entity_type,entity_key,entity_version,trace_id,status,updated_at,lease_until,lease_token) VALUES('cancel','EXPENSE','exp_test',2,'fixture','PROCESSING','now','2099-01-01T00:00:00.000Z','lease')")},cancel:()=>cancelCarrierLedgerUnderClaim(h.env,cancelled,'lease','claim-token',projection,projection==='DETAIL'?'item_1':undefined),writes:()=>writes,setMode:x=>{mode=x},unmockGate(){route.continuousDailyTarget=old.target;route.assertContinuousDailyActivated=old.activated;h.env.CONTINUOUS_RAW_SHEET_ID='999'},close(){Object.assign(client,{getSheetGridInfo:old.grid,batchGetSheetFormulaValues:old.formula,batchGetSheetEffectiveSerialValues:old.effective,batchUpdateSpreadsheetWithReply:old.write});route.continuousDailyTarget=old.target;route.assertContinuousDailyActivated=old.activated;cutover.chooseContinuousDailyCutover=old.cutover;sourceReader.readStableExpenseSource=old.source;sourceReader.readReviewedLedgerExpenseSource=old.reviewSource;claims.stableWorkbookClaimOwned=old.claim;notice.stableNoticePaused=old.paused;health.readContinuousReportHealth=old.health;h.close()}};
+ return {...h,f,e,source,job,cancelled,readActualReviewedSource:()=>old.reviewSource(h.env,job,'claim-token',projection,projection==='DETAIL'?'exp_test|item_1':'exp_test'),run:()=>writeCarrierLedgerUnderClaim(h.env,job,'lease','claim-token',source,projection,projection==='DETAIL'?'item_1':undefined),prepareCancel(){h.sqlite.exec("UPDATE sync_jobs SET status='COMPLETED' WHERE job_id='job'; UPDATE expense_events SET status='CANCELLED',version=2,updated_at='2026-11-15T00:00:00.000Z' WHERE expense_id='exp_test'; INSERT INTO sync_jobs(job_id,entity_type,entity_key,entity_version,trace_id,status,updated_at,lease_until,lease_token) VALUES('cancel','EXPENSE','exp_test',2,'fixture','PROCESSING','now','2099-01-01T00:00:00.000Z','lease')")},cancel:(scoped,budget)=>cancelCarrierLedgerUnderClaim(h.env,cancelled,'lease','claim-token',projection,projection==='DETAIL'?'item_1':undefined,undefined,budget,scoped),writes:()=>writes,setMode:x=>{mode=x},unmockGate(){route.continuousDailyTarget=old.target;route.assertContinuousDailyActivated=old.activated;h.env.CONTINUOUS_RAW_SHEET_ID='999'},close(){Object.assign(client,{getSheetGridInfo:old.grid,batchGetSheetFormulaValues:old.formula,batchGetSheetEffectiveSerialValues:old.effective,batchUpdateSpreadsheetWithReply:old.write});route.continuousDailyTarget=old.target;route.assertContinuousDailyActivated=old.activated;cutover.chooseContinuousDailyCutover=old.cutover;sourceReader.readStableExpenseSource=old.source;sourceReader.readReviewedLedgerExpenseSource=old.reviewSource;claims.stableWorkbookClaimOwned=old.claim;notice.stableNoticePaused=old.paused;health.readContinuousReportHealth=old.health;h.close()}};
 }
 for(const projection of ['EXPENSE_RAW','DETAIL'])test(`${projection} carrier append verifies values, marker, journal and preimage`,async()=>{const h=fixture(projection);try{
  await h.run();assert.equal(h.writes(),1);assert.equal(h.sqlite.prepare('SELECT state FROM stable_projection_writes WHERE projection=?').get(projection).state,'VERIFIED');assert.equal(h.sqlite.prepare('SELECT count(*) n FROM stable_expense_projection_preimages').get().n,1);await h.run();assert.equal(h.writes(),1);
@@ -184,4 +185,87 @@ test('only RAW post-ACK reads use the extended readback policy for confirm and U
   await h.run();assert.ok(reads.some(x=>x.writes===0));assert.ok(reads.some(x=>x.writes===1));assert.ok(reads.every(x=>x.extended===(projection==='EXPENSE_RAW'&&x.writes===1)));
   h.prepareCancel();reads=[];await h.cancel();assert.ok(reads.some(x=>x.writes===1));assert.ok(reads.some(x=>x.writes===2));assert.ok(reads.every(x=>x.extended===(projection==='EXPENSE_RAW'&&x.writes===2)));assert.equal(h.writes(),2);
  }finally{h.close();}}
+});
+
+for(const projection of ['EXPENSE_RAW','DETAIL'])test(`isolated ${projection} cancellation dispatch retains evidence for later proof`,async()=>{
+ const h=fixture(projection);
+ try{
+  await h.run();
+  h.prepareCancel();
+  Object.assign(h.env,{APP_ENV:'uat',RUNTIME_MODE:'shadow',STABLE_SHEETS_PACING_ENABLED:'true'});
+  const budget=new ReviewRequestBudget(48,'invocation');
+  let grantsLive=false,accepted=0,reads=0;
+  h.sqlite.exec('CREATE TABLE raw_send_fixture (operation TEXT PRIMARY KEY)');
+  const scoped={
+    authorize:async (...statements)=>{
+      if(!grantsLive)return false;
+      for(const statement of statements){if((await statement.first())?.ok!==1)return false;}
+      return true;
+    },
+    paused:async()=>grantsLive,
+    guards:()=>[h.DB.prepare('SELECT 1')],
+    reserve:()=>[h.DB.prepare('INSERT INTO missing_send_fixture VALUES (1)')],
+    policy:{kind:'continuous-expense',budget,oauthLease:{},authorizeOnceWithOAuthLease:true,authorizeRead:async()=>{reads++;return grantsLive;}},
+    accepted:async()=>{accepted++;},
+  };
+  await assert.rejects(h.cancel(scoped,budget),/LEDGER_CANCEL_SOURCE/);
+  assert.equal(h.writes(),1);
+  assert.equal(h.sqlite.prepare('SELECT COUNT(*) AS n FROM stable_expense_cancellation_writes').get().n,0);
+  grantsLive=true;
+  await assert.rejects(h.cancel(scoped,budget),/missing_send_fixture|LEDGER_CANCEL_RESERVE_UNCERTAIN/);
+  assert.equal(h.writes(),1);
+  assert.equal(h.sqlite.prepare('SELECT COUNT(*) AS n FROM stable_expense_cancellation_writes').get().n,0);
+  scoped.reserve=()=>[h.DB.prepare("INSERT INTO raw_send_fixture VALUES ('claim-token')")];
+  await h.cancel(scoped,budget);
+  assert.equal(h.sqlite.prepare('SELECT operation FROM raw_send_fixture').get().operation,'claim-token');
+  assert.equal(h.writes(),2);
+  assert.equal(accepted,1);
+  assert.ok(reads>=9);
+  assert.equal(h.sqlite.prepare('SELECT state FROM stable_expense_cancellation_writes').get().state,'IN_FLIGHT');
+  await assert.rejects(h.cancel(scoped,budget),/LEDGER_CANCEL_PRIOR_REVIEW/);
+  assert.equal(h.writes(),2);
+ }finally{h.close();}
+});
+
+for(const projection of ['EXPENSE_RAW','DETAIL'])test(`isolated ${projection} reads cancellation proof under the exact source revision and D1 grant`,async()=>{
+ const h=fixture(projection);
+ try{
+  await h.run();h.prepareCancel();h.setMode('timeout');
+  await assert.rejects(h.cancel(),/lost response/);
+  holdLedgerReview(h,2);
+  Object.assign(h.env,{APP_ENV:'uat',RUNTIME_MODE:'shadow'});
+  h.sqlite.exec('CREATE TABLE proof_fixture (operation TEXT PRIMARY KEY)');
+  const sourceRevision=h.sqlite.prepare('SELECT revision FROM stable_source_revision WHERE singleton=1').get().revision;
+  const budget=new ReviewRequestBudget(40,'invocation');
+  const policy={kind:'continuous-expense',budget,oauthLease:{},authorizeOnceWithOAuthLease:true,authorizeRead:async()=>true};
+  let authorityLive=true,pausedReads=0;
+  const scoped={sourceRevision:sourceRevision-1,authorize:async()=>authorityLive,paused:async()=>{pausedReads++;return authorityLive;},
+   guards:()=>[h.DB.prepare('SELECT 1')],receipt:()=>[h.DB.prepare("INSERT INTO proof_fixture VALUES ('claim-token')")]};
+  const verify=()=>verifyReviewedLedgerProjection(h.env,h.cancelled,'claim-token',projection,'CANCEL',projection==='DETAIL'?'item_1':undefined,'PAUSED',policy,'REVIEW',scoped);
+  await assert.rejects(verify(),/LEDGER_POSITIVE_SCOPE/);
+  assert.equal(pausedReads,0);
+  scoped.sourceRevision=sourceRevision;
+  const grid=client.getSheetGridInfo;
+  let gridReads=0;
+  policy.authorizeRead=async()=>authorityLive;
+  client.getSheetGridInfo=async(...args)=>{
+   gridReads++;
+   const result=await grid(...args);
+   authorityLive=false;
+   return result;
+  };
+  try{await assert.rejects(verify(),/SHEETS_READ_AUTHORITY_EXPIRED/);}
+  finally{client.getSheetGridInfo=grid;authorityLive=true;}
+  assert.equal(gridReads,1);
+  assert.equal(h.sqlite.prepare('SELECT state FROM stable_expense_cancellation_writes').get().state,'IN_FLIGHT');
+  scoped.receipt=()=>[h.DB.prepare('INSERT INTO absent_proof VALUES (1)')];
+  await assert.rejects(verify(),/absent_proof|LEDGER_POSITIVE_VERIFY_UNCERTAIN/);
+  assert.equal(h.sqlite.prepare('SELECT state FROM stable_expense_cancellation_writes').get().state,'IN_FLIGHT');
+  scoped.receipt=()=>[h.DB.prepare("INSERT INTO proof_fixture VALUES ('claim-token')")];
+  assert.equal(await verify(),true);
+  assert.equal(h.sqlite.prepare('SELECT state FROM stable_expense_cancellation_writes').get().state,'VERIFIED');
+  assert.equal(h.sqlite.prepare('SELECT operation FROM proof_fixture').get().operation,'claim-token');
+  assert.equal(h.sqlite.prepare('SELECT state FROM stable_workbook_claims').get().state,'REVIEW');
+  assert.equal(h.writes(),2);
+ }finally{h.close();}
 });

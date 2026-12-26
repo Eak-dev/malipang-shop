@@ -4,7 +4,7 @@ on:
   push:
     branches: [main]
 jobs:
-  test:
+  unit:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -15,8 +15,22 @@ jobs:
         run: npm run typecheck
       - name: Unit tests
         run: npm test
+  release_schema:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 22, cache: npm }
+      - run: npm ci
       - name: Release schema (migrations/ only, what Production applies)
         run: npm run test:release-schema
+  d1_and_worker:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 22, cache: npm }
+      - run: npm ci
       - name: Local D1 migrations
         run: npx wrangler d1 migrations apply malipang-v5-2 --local --persist-to /tmp/malipang-ci
       - name: Local D1 ledger ends at the last release file
@@ -28,3 +42,18 @@ jobs:
         run: for f in $(ls migrations-draft/*.sql | sort); do npx wrangler d1 execute malipang-v5-2 --local --persist-to /tmp/malipang-ci --file "$f"; done
       - name: Wrangler dry run
         run: npx wrangler deploy --dry-run
+  test:
+    # Canonical main requires this check. Every validation job must succeed.
+    needs: [unit, release_schema, d1_and_worker]
+    if: ${{ always() }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Verify all CI jobs passed
+        env:
+          UNIT_RESULT: ${{ needs.unit.result }}
+          RELEASE_SCHEMA_RESULT: ${{ needs.release_schema.result }}
+          D1_AND_WORKER_RESULT: ${{ needs.d1_and_worker.result }}
+        run: |
+          [[ "$UNIT_RESULT" == success &&
+             "$RELEASE_SCHEMA_RESULT" == success &&
+             "$D1_AND_WORKER_RESULT" == success ]]

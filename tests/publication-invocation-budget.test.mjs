@@ -73,3 +73,33 @@ test('single expense handler retains error-tail D1 and queue capacity after post
   await worker.queue({queue:'malipang-jobs',messages:[message]},h.env,{});assert.equal(retries,1);assert.equal(sends,1);assert.deepEqual(captured.bindingBudget.snapshot().used,{d1:2,queue:1});assert.deepEqual(captured.bindingBudget.snapshot().reserved,{d1:0,queue:0});
  }finally{[dispatch.dispatchStablePhase1,repos.createFailedJob,alerts.wakeSyncFailureAlerts]=old;h.close();}
 });
+
+test('release B opt-in paced batch meters the added reads and one selected publication handoff',async t=>{
+ const h=expenseSqlite({draft:false});
+ t.after(()=>h.close());
+ assert.equal(h.sqlite.prepare('SELECT verified FROM serial_pilot_release_b_queue_integrity').get().verified,1);
+ assert.equal(h.sqlite.prepare('SELECT count(*) n FROM serial_pilot_release_b_reservations').get().n,0);
+ Object.assign(h.env,{ISSUE348_ROUND_B_RESERVATION_ENABLED:'true',CONTINUOUS_PUBLICATION_ENABLED:'true',
+  STABLE_PHASE1_ENABLED:'true',STABLE_SHEETS_PACING_ENABLED:'true',GOOGLE_SPREADSHEET_ID:'book',
+  NOTICE_QUEUE:{async send(){assert.fail('unexpected notice enqueue');}}});
+ const worker=require('../dist/index.js').default,dispatch=require('../dist/sheets/stable-phase1-dispatch.js');
+ let captured,acks=0,sends=0,selected=0;
+ h.env.JOB_QUEUE.send=async()=>{sends++;};
+ t.mock.method(dispatch,'dispatchStablePhase1',async(env,_job,_attempt,budget)=>{
+  selected++;
+  captured=budget.bindingBudget;
+  assert.ok(captured.attests(env.DB,env.JOB_QUEUE,env.NOTICE_QUEUE));
+  // Three existing pre-wrap slots, one initial scope read and one parked recheck.
+  assert.deepEqual(captured.snapshot().used,{d1:5,queue:0});
+  await env.DB.prepare('SELECT 1').first();
+  return 'CONTINUE';
+ });
+ const messages=Array.from({length:10},(_,i)=>({
+  body:{kind:'SHEETS_SYNC',entityType:'EXPENSE',entityKey:`exp_${i}`,entityVersion:1,traceId:'fixture'},attempts:1,
+  ack(){acks++;},retry(){assert.fail('unexpected retry');},
+ }));
+ await worker.queue({queue:'malipang-jobs',messages},h.env,{});
+ assert.deepEqual([selected,acks,sends],[1,10,1]);
+ assert.equal(h.sqlite.prepare("SELECT count(*) n FROM sync_jobs WHERE status='PENDING'").get().n,9);
+ assert.deepEqual(captured.snapshot().used,{d1:6,queue:1});
+});

@@ -3,7 +3,7 @@
   "mode": "report-only",
   "repository": "Eak-dev/malipang-shop",
   "observed_at": "2026-11-28T13:17:36Z",
-  "canonical_main_sha": "daa62b02372dca2f577d2e23375fc48ff55adc1a",
+  "canonical_main_sha": "65f7a9bf7636a4a232aa9af3ea94edbf3c61110b",
   "coverage": "Scoped remote observations, older registry records, and issue248 heads in one separately observed handoff clone. Other clones and live writer state are not fully inventoried. Selected #248 staging primary and preserved/excluded source disposition recorded incrementally; observations do not certify writer quiescence. Registry refresh time is top-level observed_at; per-record timestamps preserve older observations for sources not re-audited in this task.",
   "work_items": [
     {
@@ -41,10 +41,10 @@
     {
       "issue": 348,
       "mode": "MANAGED",
-      "primary_branch": "codex/issue348-sealed-advance-receipt",
+      "primary_branch": "codex/issue348-round-close-2fe2cfb",
       "target_branch": "main",
-      "coordination_chat": "MaliPang #348 Sheets acknowledgement recovery (Codex)",
-      "reason": "Main contains PR #365 for read-only interrupted recovery. The active follow-up verifies a v2 predecessor receipt for sealed reservations, with separate QA and CI. Code-only scope; Production activation is separate."
+      "coordination_chat": "MaliPang #348 ส่งสิทธิ์ B ไป C และ UAT แยก",
+      "reason": "The primary branch is in Draft PR #400 under DEV_OWNED. Pre-merge checks cover isolated round close and #296 DETAIL/FINAL compatibility. Production approval is separate."
     },
     {
       "issue": 285,
@@ -118,6 +118,50 @@
     }
   ],
   "branches": [
+    {
+      "scope": "local",
+      "source": "issue348-round-close-2fe2cfb",
+      "branch": "codex/issue348-round-close-2fe2cfb",
+      "source_sha": "d7c42fb25538cefd56f544be0ce9789478a3f6e2",
+      "issues": [348],
+      "pull_requests": [400],
+      "status": "ACTIVE",
+      "observed_at": "2026-12-02T13:07:02Z",
+      "reason": "Observed before synchronizing draft PR #400 with canonical main. The snapshot precedes the synchronization commit."
+    },
+    {
+      "scope": "remote",
+      "source": "canonical-github",
+      "branch": "codex/issue348-round-close-2fe2cfb",
+      "source_sha": "d7c42fb25538cefd56f544be0ce9789478a3f6e2",
+      "issues": [348],
+      "pull_requests": [400],
+      "status": "ACTIVE",
+      "observed_at": "2026-12-02T13:07:02Z",
+      "reason": "Observed before synchronizing draft PR #400 with canonical main. The snapshot precedes the synchronization commit."
+    },
+    {
+      "scope": "local",
+      "source": "issue348-round-close-main",
+      "branch": "codex/issue348-round-close-main",
+      "source_sha": "39ca8e20dc5755ff9c89e0cac72efeefaa79839c",
+      "issues": [348],
+      "pull_requests": [],
+      "status": "PENDING_INTEGRATION",
+      "observed_at": "2026-12-01T00:34:18Z",
+      "reason": "Retained the first local close candidate after canonical main advanced from #398 to #399."
+    },
+    {
+      "scope": "local",
+      "source": "issue348-work-5e29c8c",
+      "branch": "codex/issue348-serial-uat-5e29c8c",
+      "source_sha": "5e29c8c2e03b6489ca0ae1b803dae532b5277edf",
+      "issues": [348],
+      "pull_requests": [],
+      "status": "PENDING_INTEGRATION",
+      "observed_at": "2026-11-30T09:47:23Z",
+      "reason": "Verified canonical base and replayed the isolated UAT branch after PR #390. Earlier worktrees retain the prior commits and evidence."
+    },
     {
       "scope": "remote",
       "source": "canonical-github",
@@ -726,14 +770,14 @@
       "scope": "remote",
       "source": "canonical-github",
       "branch": "codex/issue348-sealed-advance-receipt",
-      "source_sha": "d75cd59a173df5ec4bafa6e77e18a9425c768574",
+      "source_sha": "996f8261f05345e3f5ae5be6cd67ee73dc51d066",
       "issues": [
         348
       ],
-      "pull_requests": [],
-      "status": "ACTIVE",
-      "observed_at": "2026-11-28T13:32:39Z",
-      "reason": "Observed implementation head before the registry commit. Target main from the identical tested #365 merge tree. Code-only follow-up."
+      "pull_requests": [369],
+      "status": "INTEGRATED",
+      "observed_at": "2026-11-30T01:44:04Z",
+      "reason": "PR #369 shows head 996f826 and a merge commit on canonical main. The SHA records the PR head and does not claim a live remote ref or a deployment."
     },
     {
       "scope": "remote",
@@ -8622,7 +8666,7 @@
       "reason": "Release-schema HANDOVER_ONE regression integrated with PR #384. The snapshot records the observed remote head before synchronizing with main. Keep the branch and its separate lifecycle history."
     }
   ],
-  "canonical_main_observed_at": "2026-12-01T09:31:30Z",
+  "canonical_main_observed_at": "2026-12-02T13:07:02Z",
   "completed_work_items": [
     {
       "issue": 272,

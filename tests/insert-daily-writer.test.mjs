@@ -6316,6 +6316,34 @@ test('production scoped stage authenticates the exact round member and recovers 
 });
 
 // #348 pre-OPEN scoped origin settlement: production profile, local D1, synthetic provider.
+test('A settlement grant observes the backup deadline on the database clock',async t=>{
+ const {issueOriginGrant}=await import('../scripts/prod-issue348-origin.mjs');
+ const {HISTORICAL_BACKUP_MAX_AGE_MS}=await import('../scripts/prod-historical-daily-probe.mjs');
+ const h=await failedDailyProbeFixture('รายวันต่อเนื่อง_แบบร่าง',undefined,false);
+ t.after(()=>h.close());
+ const original=await readFailedDailyIncidentEvidence(h.env);
+ assert.ok(original);
+ const cutover=h.sqlite.prepare("SELECT spreadsheet_id,legacy_sheet_id FROM continuous_daily_cutovers WHERE state='ACTIVE'").get();
+ const grantId='11111111-2222-4333-8444-555555555555';
+ const grant={grantId,version:'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee',writer:'a'.repeat(64),fence:'b'.repeat(64),
+  fingerprint:await failedDailyIncidentFingerprint(original),preimage:'c'.repeat(64),original,cutover};
+ const issue=deadline=>issueOriginGrant((sql,params)=>h.sqlite.prepare(sql).all(...params.map(String)),
+  {...grant,backupCreatedAt:deadline-HISTORICAL_BACKUP_MAX_AGE_MS});
+ const expiry=h.sqlite.prepare('SELECT expires_at FROM issue348_round_origin_grants WHERE grant_id=?');
+ const now=Date.now();
+ assert.deepEqual(issue(now-1000),[]);
+ assert.equal(expiry.get(grantId),undefined);
+ h.sqlite.exec('SAVEPOINT near_expiry');
+ const nearDeadline=now+60_000;
+ assert.equal(issue(nearDeadline)[0]?.grant_id,grantId);
+ assert.equal(expiry.get(grantId).expires_at,new Date(nearDeadline).toISOString());
+ h.sqlite.exec('ROLLBACK TO near_expiry');
+ const before=Date.now();
+ assert.equal(issue(now+30*60_000)[0]?.grant_id,grantId);
+ const stored=Date.parse(expiry.get(grantId).expires_at);
+ assert.ok(stored>=before+600_000 && stored<=Date.now()+600_000);
+});
+
 async function scopedOriginFixture(t){
  const daily='รายวันต่อเนื่อง_แบบร่าง',version='aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee',token='a'.repeat(40);
  const h=await failedDailyProbeFixture(daily),writer='writer@synthetic.iam.gserviceaccount.com',fence='f'.repeat(64);

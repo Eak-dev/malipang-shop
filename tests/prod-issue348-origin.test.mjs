@@ -275,6 +275,28 @@ test('protected origin issues one parameterized grant and performs one exact set
   assert.deepEqual(w.workerActions,[scopeAction,'SETTLE_SCOPED_ORIGIN']);
 });
 
+test('protected origin checks the next page of the same issue for exact owner approval',async()=>{
+  for(const mode of ['ok','wrong-approver','approval-drift']){
+    const w=world(mode), pages=[];
+    const fetchPage=async(url,options)=>{
+      const link=new URL(url);
+      if(link.pathname.endsWith('/issues/450/comments')){
+        assert.equal(link.origin,'https://api.github.com');
+        assert.equal(link.searchParams.get('per_page'),'100');
+        const page=Number(link.searchParams.get('page')??1);
+        pages.push(page);
+        if(page===1)return Response.json(Array(100).fill({body:'Earlier discussion'}));
+        assert.equal(page,2);
+      }
+      return w.fetch(url,options);
+    };
+    if(mode==='ok')assert.deepEqual(await runOrigin(env,fetchPage),{status:'SETTLED'});
+    else await assert.rejects(runOrigin(env,fetchPage),/ISSUE348_ORIGIN_APPROVAL_UNVERIFIED/);
+    assert.deepEqual(w.writes,mode==='ok'?['grant']:[]);
+    assert.deepEqual(pages,[1,2]);
+  }
+});
+
 test('preflight drift, missing candidate and an existing grant cause no production write',async()=>{
   for(const mode of ['main-drift','issue-drift','pull-request-shape','bad-backup','mixed-rollout','ledger-drift','fingerprint-drift',
     'flags-off','historical','existing','db-mismatch','wrong-deployment-sha','wrong-deployment-version']){

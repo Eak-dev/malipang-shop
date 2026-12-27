@@ -238,14 +238,22 @@ export function validateOriginInputs(env){
 const insertGrant='INSERT INTO issue348_round_origin_grants(grant_id,spreadsheet_id,worker_version,writer_sha256,external_fence_sha256,'+
   'notice_sheet_id,daily_sheet_id,daily_sheet_name,fingerprint,job_id,expense_id,source_revision,source_digest,preimage_digest,expires_at)\n'+
   "SELECT ?,e.spreadsheet_id,?,?,?,k.legacy_sheet_id,e.sheet_id,e.sheet_name,?,e.job_id,e.entity_id,e.source_revision,e.source_digest,?,"+
-  "strftime('%Y-%m-%dT%H:%M:%fZ','now','+10 minutes') FROM ("+DAILY_FAILED_INCIDENT_EVIDENCE_SQL+") e "+
+  "min(strftime('%Y-%m-%dT%H:%M:%fZ','now','+10 minutes'),?) FROM ("+DAILY_FAILED_INCIDENT_EVIDENCE_SQL+") e "+
   "JOIN continuous_daily_cutovers k ON k.spreadsheet_id=e.spreadsheet_id AND k.state='ACTIVE' "+
   "AND k.continuous_sheet_id=e.sheet_id AND k.continuous_sheet_name=e.sheet_name "+
   "WHERE e.projection_state='IN_FLIGHT' AND e.source_version=1 AND e.job_id=? AND e.claim_token=? AND e.failed_id=? AND e.source_revision=CAST(? AS INTEGER) "+
   "AND e.source_digest=? AND k.legacy_sheet_id=CAST(? AS INTEGER) "+
   "AND NOT EXISTS(SELECT 1 FROM issue348_round_origin_grants g WHERE g.spreadsheet_id=e.spreadsheet_id AND g.fingerprint=?) "+
   "AND NOT EXISTS(SELECT 1 FROM admin_audit a WHERE a.entity_key=e.entity_id AND a.action='ISSUE296_HISTORICAL_DAILY_SETTLED') "+
+  "AND strftime('%Y-%m-%dT%H:%M:%fZ','now')<? "+
   'RETURNING grant_id';
+
+export function issueOriginGrant(d1,{grantId,version,writer,fence,fingerprint,preimage,original,cutover,backupCreatedAt}){
+  const backupExpiresAt=new Date(backupCreatedAt+HISTORICAL_BACKUP_MAX_AGE_MS).toISOString();
+  return d1(insertGrant,[grantId,version,writer,fence,fingerprint,preimage,backupExpiresAt,
+    cutover.spreadsheet_id,original.job_id,original.claim_token,original.failed_id,original.source_revision,original.source_digest,
+    cutover.legacy_sheet_id,fingerprint,backupExpiresAt]);
+}
 
 export async function runOrigin(env,send=fetch){
   const {phase,sha,base}=validateOriginInputs(env);
@@ -335,9 +343,14 @@ export async function runOrigin(env,send=fetch){
     return scope.body;
   };
   const requireOwnerApproval=async approval=>{
-    const comments=await gh('/issues/'+env.PRODUCTION_CHANGE+'/comments?per_page=100');
-    if(!Array.isArray(comments)||!comments.some(comment=>comment.user?.login?.toLowerCase()==='eak-dev'&&
-       comment.author_association==='OWNER'&&comment.body?.split(/\r?\n/).some(line=>line.trim()===approval)))fail('ORIGIN_APPROVAL_UNVERIFIED');
+    const pageSize=100;
+    for(let page=1;;page++){
+      const comments=await gh('/issues/'+env.PRODUCTION_CHANGE+'/comments?per_page='+pageSize+'&page='+page);
+      if(!Array.isArray(comments))fail('ORIGIN_APPROVAL_UNVERIFIED');
+      if(comments.some(comment=>comment.user?.login?.toLowerCase()==='eak-dev'&&
+        comment.author_association==='OWNER'&&comment.body?.split(/\r?\n/).some(line=>line.trim()===approval)))return;
+      if(comments.length<pageSize)fail('ORIGIN_APPROVAL_UNVERIFIED');
+    }
   };
   const preflightWrite=async()=>{
     await verifyMain();
@@ -629,9 +642,8 @@ export async function runOrigin(env,send=fetch){
   await preflightWrite();
   const grantId=randomUUID(),preimage=env.ORIGIN_PREIMAGE_SHA256,fence=env.ORIGIN_FENCE_SHA256;
   try{
-    const issued=await d1(insertGrant,[grantId,version,env.ORIGIN_WRITER_SHA256,fence,fingerprint,preimage,
-      book,original.job_id,original.claim_token,original.failed_id,original.source_revision,original.source_digest,
-      cutover.legacy_sheet_id,fingerprint]);
+    const issued=await issueOriginGrant(d1,{grantId,version,writer:env.ORIGIN_WRITER_SHA256,fence,fingerprint,preimage,
+      original,cutover,backupCreatedAt});
     if(issued.length!==1||issued[0].grant_id!==grantId)fail('GRANT_UNVERIFIED');
     await preflightWrite();
     const reply=await admin({action:'SETTLE_SCOPED_ORIGIN',grantId,fingerprint,

@@ -956,6 +956,14 @@ test('#348 round profile is opt-in and deploys only the approved early round bin
   for(const value of [V0,V1,issue348D1])assert.ok(!w.text().includes(value));
 });
 
+test('#348 refuses to mix the grouped profile with a configured individual DETAIL switch',async()=>{
+  const config={...issue348Config,vars:{...issue348Config.vars,ISSUE348_ROUND_C_DETAIL_READY_ENABLED:'false'}};
+  const w=issue348World({liveVars:{...config.vars}});
+  assert.equal(await w.go('preflight',`PREFLIGHT ${S}`,{...issue348Options,config}),1);
+  assert.match(w.text(),/ISSUE348_ROUND_CONFIG_DRIFT/);
+  assert.equal(w.deployed,false);
+});
+
 test('#348 preflight counts proposed text variables and retained secrets before deploying',async()=>{
   const count=128-issue348Flags.length-Object.keys(issue348Config.vars).length-1;
   const secrets=Array.from({length:count},(_,i)=>({name:'TEST_SECRET_'+i,type:'secret_text'}));

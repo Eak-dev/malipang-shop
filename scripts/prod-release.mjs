@@ -436,6 +436,7 @@ function withIssue348RoundBinding(run,config,activation){
   const databases=config.d1_databases?.filter(database=>database.binding==='DB');
   if(databases?.length!==1||databases[0].database_name!==DB||!VERSION_ID.test(databases[0].database_id??'')||
      Object.entries(issue348BaseFlags).some(([name,value])=>vars[name]!==value)||
+     detailProfile.stages.some(name=>Object.hasOwn(vars,name))||
      Object.entries(vars).some(([name,value])=>name.startsWith('ISSUE348_')&&value!=='false')||
      [...competingOperators,...pilotCompetingOperators,'EXACT_DAILY_SETTLEMENT_ENABLED',
        SETTLEMENT_PIN,BRIDGE_PIN,HELD_RAW_PIN,HISTORICAL_DAILY_PIN,UNDO_PIN,EXPENSE_ADMISSION_PIN]

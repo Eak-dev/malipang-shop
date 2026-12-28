@@ -288,6 +288,51 @@ test('SQLite: confirmation followed by Undo allocates the next version and prese
   }finally{h.close();}
 });
 
+test('SQLite: isolated Undo validates D1 authority and keeps its marker in the business transaction',async()=>{
+  const h=harness();
+  try{
+    Object.assign(h.env,{APP_ENV:'uat',RUNTIME_MODE:'shadow',GOOGLE_SPREADSHEET_ID:'fixture-isolated-book'});
+    h.sqlite.exec("CREATE TABLE uat_undo_fixture (allowed INT NOT NULL, state TEXT NOT NULL); INSERT INTO uat_undo_fixture VALUES (0,'PREPARED')");
+    assert.equal(await h.confirm(),1);
+    let scope=true;
+    const options={
+      auditId:'uat_fixture_undo',expectedVersion:1,
+      uatAuthority:{
+        valid:()=>scope,
+        before:()=>[
+          h.DB.prepare("SELECT CASE WHEN EXISTS(SELECT 1 FROM uat_undo_fixture WHERE allowed=1 AND state='PREPARED') THEN 1 ELSE json_extract('invalid','$') END"),
+          h.DB.prepare("UPDATE uat_undo_fixture SET state='EXECUTING' WHERE state='PREPARED'"),
+        ],
+        after:()=>[
+          h.DB.prepare("UPDATE uat_undo_fixture SET state='COMMITTED' WHERE true AND state='EXECUTING' AND EXISTS(SELECT 1 FROM sync_jobs WHERE entity_key='exp_fixture' AND entity_version=2 AND status='PENDING')"),
+          h.DB.prepare("SELECT CASE WHEN changes()=1 THEN 1 ELSE json_extract('invalid','$') END"),
+        ],
+      },
+    };
+    const readMarker=()=>h.sqlite.prepare('SELECT state FROM uat_undo_fixture').get().state;
+    const before=state(h);
+    await assert.rejects(undoConfirmedExpense(h.env,h.input,options),/malformed JSON/);
+    assert.equal(state(h),before);assert.equal(readMarker(),'PREPARED');
+    h.sqlite.exec('UPDATE uat_undo_fixture SET allowed=1');
+    h.DB.failAt=6;
+    await assert.rejects(undoConfirmedExpense(h.env,h.input,options),/injected transactional failure/);
+    assert.equal(state(h),before);assert.equal(readMarker(),'PREPARED');
+    h.DB.failAt=null;
+    scope=false;
+    await assert.rejects(undoConfirmedExpense(h.env,h.input,options),/EXPENSE_UNDO_UAT_NOT_READY/);
+    assert.equal(state(h),before);
+    scope=true;
+    h.DB.failAfterCommit=true;
+    await assert.rejects(undoConfirmedExpense(h.env,h.input,options),/injected crash after D1 commit/);
+    assert.equal(readMarker(),'COMMITTED');
+    assert.equal(expense(h).status,'CANCELLED');assert.deepEqual(jobs(h).map(job=>job.entity_version),[1,2]);
+    assert.equal(audits(h).filter(entry=>entry.action==='UNDO').length,1);
+    h.DB.failAfterCommit=false;
+    await assert.rejects(undoConfirmedExpense(h.env,h.input,options),/malformed JSON/);
+    assert.equal(audits(h).filter(entry=>entry.action==='UNDO').length,1);
+  }finally{h.close();}
+});
+
 test('SQLite: disabled sync still atomically records confirmation without queue or outbox writes',async()=>{
   const h=harness({syncEnabled:false});
   try{assert.equal(await h.confirm(),1);assert.equal(expense(h).status,'CONFIRMED');assert.equal(documents(h)[0].status,'CONFIRMED');assert.equal(audits(h).length,1);assert.equal(jobs(h).length,0);assert.equal(h.messages.length,0);}

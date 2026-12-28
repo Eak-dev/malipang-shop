@@ -1,0 +1,209 @@
+name: "MaliPang #348 protected origin and round"
+on:
+  workflow_dispatch:
+    inputs:
+      phase:
+        description: Select one scoped phase. Preparation and readback phases are read-only.
+        type: choice
+        options: [INSPECT, PREPARE, SETTLE, READBACK, ROUND_READ, ROUND_PREPARE_CLOSE, ROUND_CLOSE, ROUND_OPEN_READ, ROUND_PREPARE_OPEN, ROUND_OPEN, B_RESERVATION_READ, B_PREPARE_RESERVATION, B_RESERVE, B_RESERVE_ADOPT, B_ADOPTION_READ, B_PREPARE_ADOPTION, B_ADOPT, B_DAILY_READ, B_PREPARE_DAILY, B_DAILY_DISPATCH, B_DAILY_PROOF_READ, B_PREPARE_DAILY_PROOF, B_OBSERVE_DAILY_PROOF, B_DAILY_READY_READ, B_PREPARE_DAILY_READY_DISPATCH, B_DAILY_READY_DISPATCH, B_PREPARE_DAILY_READY_OBSERVE, B_DAILY_READY_OBSERVE, B_RAW_ADMISSION_READ, B_PREPARE_RAW_ADMISSION, B_RAW_ADMISSION, B_RAW_PAUSE_READ, B_PREPARE_RAW_PAUSE_DISPATCH, B_RAW_PAUSE_DISPATCH, B_PREPARE_RAW_PAUSE_OBSERVE, B_RAW_PAUSE_OBSERVE, B_RAW_SEND_READ, B_PREPARE_RAW_SEND, B_RAW_SEND, B_RAW_PROOF_READ, B_PREPARE_RAW_PROOF, B_OBSERVE_RAW_PROOF, B_RAW_READY_READ, B_PREPARE_RAW_READY_DISPATCH, B_RAW_READY_DISPATCH, B_PREPARE_RAW_READY_OBSERVE, B_RAW_READY_OBSERVE, B_DETAIL_ADMISSION_READ, B_PREPARE_DETAIL_ADMISSION, B_DETAIL_ADMISSION, B_DETAIL_PAUSE_READ, B_PREPARE_DETAIL_PAUSE_DISPATCH, B_DETAIL_PAUSE_DISPATCH, B_PREPARE_DETAIL_PAUSE_OBSERVE, B_DETAIL_PAUSE_OBSERVE, B_DETAIL_SEND_READ, B_PREPARE_DETAIL_SEND, B_DETAIL_SEND, B_DETAIL_PROOF_READ, B_PREPARE_DETAIL_PROOF, B_OBSERVE_DETAIL_PROOF, B_DETAIL_READY_READ, B_PREPARE_DETAIL_READY_DISPATCH, B_DETAIL_READY_DISPATCH, B_PREPARE_DETAIL_READY_OBSERVE, B_DETAIL_READY_OBSERVE, B_DETAIL_CONTINUATION_READ, B_PREPARE_DETAIL_CONTINUATION, B_DETAIL_CONTINUATION, B_FINAL_ADMISSION_READ, B_PREPARE_FINAL_ADMISSION, B_FINAL_ADMISSION, B_FINAL_PAUSE_READ, B_PREPARE_FINAL_PAUSE_DISPATCH, B_FINAL_PAUSE_DISPATCH, B_PREPARE_FINAL_PAUSE_OBSERVE, B_FINAL_PAUSE_OBSERVE, B_FINAL_PROOF_READ, B_PREPARE_FINAL_PROOF, B_OBSERVE_FINAL_PROOF, B_FINAL_CLOSE_READ, B_PREPARE_FINAL_CLOSE_DISPATCH, B_FINAL_CLOSE_DISPATCH, B_PREPARE_FINAL_CLOSE_OBSERVE, B_FINAL_CLOSE_OBSERVE, C_FROM_COMPLETED_B_READ, C_PREPARE_FROM_COMPLETED_B, C_FROM_COMPLETED_B, C_INITIAL_PAUSE_READ, C_PREPARE_INITIAL_PAUSE_DISPATCH, C_INITIAL_PAUSE_DISPATCH, C_PREPARE_INITIAL_PAUSE_OBSERVE, C_INITIAL_PAUSE_OBSERVE, C_FROM_PARK_READ, C_PREPARE_FROM_PARK, C_FROM_PARK, C_DAILY_SEND_READ, C_PREPARE_DAILY_SEND, C_DAILY_SEND, C_ADOPTION_READ, C_PREPARE_ADOPTION, C_ADOPT, C_PARK_BRIDGE_READ, C_PREPARE_PARK_BRIDGE, C_PARK_BRIDGE, C_DAILY_PROOF_READ, C_PREPARE_DAILY_PROOF, C_OBSERVE_DAILY_PROOF, C_PARK_ADOPTION_READ, C_PREPARE_PARK_ADOPTION, C_PARK_ADOPTION, C_DAILY_READY_READ, C_PREPARE_DAILY_READY_DISPATCH, C_DAILY_READY_DISPATCH, C_PREPARE_DAILY_READY_OBSERVE, C_DAILY_READY_OBSERVE, C_RAW_ADMISSION_READ, C_PREPARE_RAW_ADMISSION, C_RAW_ADMISSION, C_RAW_PAUSE_READ, C_PREPARE_RAW_PAUSE_DISPATCH, C_RAW_PAUSE_DISPATCH, C_PREPARE_RAW_PAUSE_OBSERVE, C_RAW_PAUSE_OBSERVE, C_RAW_SEND_READ, C_PREPARE_RAW_SEND, C_RAW_SEND, C_RAW_PROOF_READ, C_PREPARE_RAW_PROOF, C_OBSERVE_RAW_PROOF, C_RAW_READY_READ, C_PREPARE_RAW_READY_DISPATCH, C_RAW_READY_DISPATCH, C_PREPARE_RAW_READY_OBSERVE, C_RAW_READY_OBSERVE, C_DETAIL_ADMISSION_READ, C_PREPARE_DETAIL_ADMISSION, C_DETAIL_ADMISSION, C_DETAIL_PAUSE_READ, C_PREPARE_DETAIL_PAUSE_DISPATCH, C_DETAIL_PAUSE_DISPATCH, C_PREPARE_DETAIL_PAUSE_OBSERVE, C_DETAIL_PAUSE_OBSERVE, C_DETAIL_SEND_READ, C_PREPARE_DETAIL_SEND, C_DETAIL_SEND, C_DETAIL_PROOF_READ, C_PREPARE_DETAIL_PROOF, C_OBSERVE_DETAIL_PROOF, C_DETAIL_READY_READ, C_PREPARE_DETAIL_READY_DISPATCH, C_DETAIL_READY_DISPATCH, C_PREPARE_DETAIL_READY_OBSERVE, C_DETAIL_READY_OBSERVE, C_DETAIL_CONTINUATION_READ, C_PREPARE_DETAIL_CONTINUATION, C_DETAIL_CONTINUATION, C_DETAIL_RECURRING_PAUSE_READ, C_PREPARE_DETAIL_RECURRING_PAUSE_DISPATCH, C_DETAIL_RECURRING_PAUSE_DISPATCH, C_PREPARE_DETAIL_RECURRING_PAUSE_OBSERVE, C_DETAIL_RECURRING_PAUSE_OBSERVE, C_DETAIL_RECURRING_SEND_READ, C_PREPARE_DETAIL_RECURRING_SEND, C_DETAIL_RECURRING_SEND, C_DETAIL_RECURRING_PROOF_READ, C_PREPARE_DETAIL_RECURRING_PROOF, C_OBSERVE_DETAIL_RECURRING_PROOF, C_DETAIL_RECURRING_READY_READ, C_PREPARE_DETAIL_RECURRING_READY_DISPATCH, C_DETAIL_RECURRING_READY_DISPATCH, C_PREPARE_DETAIL_RECURRING_READY_OBSERVE, C_DETAIL_RECURRING_READY_OBSERVE, C_DETAIL_RECURRING_CONTINUATION_READ, C_PREPARE_DETAIL_RECURRING_CONTINUATION, C_DETAIL_RECURRING_CONTINUATION, C_FINAL_ADMISSION_READ, C_PREPARE_FINAL_ADMISSION, C_FINAL_ADMISSION, C_FINAL_PAUSE_READ, C_PREPARE_FINAL_PAUSE_DISPATCH, C_FINAL_PAUSE_DISPATCH, C_PREPARE_FINAL_PAUSE_OBSERVE, C_FINAL_PAUSE_OBSERVE, C_FINAL_READY_READ, C_PREPARE_FINAL_READY_DISPATCH, C_FINAL_READY_DISPATCH, C_PREPARE_FINAL_READY_OBSERVE, C_FINAL_READY_OBSERVE]
+        required: true
+      expected_sha:
+        description: Exact reviewed canonical main SHA
+        type: string
+        required: true
+      expected_worker_version_sha256:
+        description: SHA-256 of the current 100-percent Worker version UUID
+        type: string
+        required: true
+      production_change:
+        description: Open Production Change issue number covering #348 and this SHA. Prepare or write phases.
+        type: string
+        required: false
+      deploy_run_id:
+        description: Successful exact-SHA deploy run ID for the pinned Worker. Prepare or write phases.
+        type: string
+        required: false
+      backup_run_id:
+        description: Verified private backup and restore run ID for this SHA. Prepare or write phases.
+        type: string
+        required: false
+      confirmation:
+        description: "Write phases only. Type OWNER APPROVES #348 <phase> <sha7>."
+        type: string
+        required: false
+      fingerprint:
+        description: SHA-256 fingerprint of the original A. Required for all phases except INSPECT.
+        type: string
+        required: false
+      preimage_sha256:
+        description: SHA-256 of the approved original DAILY row preimage. Required for PREPARE, SETTLE and the round open phases.
+        type: string
+        required: false
+      fence_sha256:
+        description: SHA-256 of the approved external writer exclusion evidence. Required for A settlement and B reservation prepare or write.
+        type: string
+        required: false
+      writer_sha256:
+        description: SHA-256 of the Worker Google writer identity. Required for A settlement and B reservation prepare or write.
+        type: string
+        required: false
+      round_id_sha256:
+        description: SHA-256 of the exact round UUID. Required for round close, result and B phases.
+        type: string
+        required: false
+      round_result_sha256:
+        description: SHA-256 from ROUND_PREPARE_CLOSE. Required for ROUND_CLOSE.
+        type: string
+        required: false
+      round_selection_sha256:
+        description: SHA-256 from ROUND_PREPARE_OPEN. Required for ROUND_OPEN.
+        type: string
+        required: false
+      b_proof_sha256:
+        description: SHA-256 from B_PREPARE_RESERVATION. Required for protected B write phases after prepare.
+        type: string
+        required: false
+      b_adoption_approval_sha256:
+        description: Preapproved B adoption digest from B_PREPARE_RESERVATION. Required for B_RESERVE_ADOPT.
+        type: string
+        required: false
+      b_lease_sha256:
+        description: SHA-256 of the original B lease. Required for B_PREPARE_DAILY and B_DAILY_DISPATCH.
+        type: string
+        required: false
+      b_daily_request_sha256:
+        description: Original B DAILY request digest from B_DAILY_READ. Required to prepare and observe proof.
+        type: string
+        required: false
+      b_daily_proof_sha256:
+        description: Verified B DAILY proof digest. Required to prepare and process B DAILY READY.
+        type: string
+        required: false
+      b_daily_ready_sha256:
+        description: Verified B DAILY READY observation digest. Required to prepare and process B RAW admission.
+        type: string
+        required: false
+      stage_evidence_sha256:
+        description: "For B FINAL admission use the last DETAIL READY or empty DETAIL admission receipt. For B FINAL PAUSE use the FINAL admission receipt. For B FINAL proof use the finalized PAUSE observation receipt. For B FINAL close use the sealed proof receipt. For C after completed B use the B FINAL close receipt. For C initial PAUSE use the C reservation receipt. For C from parked B use the proof returned by C_PREPARE_FROM_PARK. For C DAILY send use the C adoption receipt. For C adoption after completed B use the initial PAUSE receipt. For adoption and bridging after parked B, use both the B proof and the applied C park receipt. For C DAILY proof use the exact DAILY request digest. For C DAILY READY use the DAILY proof. For C RAW admission use the verified DAILY READY receipt. For C RAW PAUSE use the admission receipt. For C RAW send use the PAUSE observation receipt. For proof use the spent RAW request. For READY use the verified RAW proof. For C DETAIL admission use the observed RAW READY receipt. For the first C DETAIL PAUSE use the admission receipt. For C DETAIL send use the PAUSE receipt and the separate RAW READY pin. For C DETAIL proof use the spent request. For C DETAIL READY use the proof. For C DETAIL continuation use READY for the first item. For later C DETAIL use continuation for PAUSE, PAUSE for send, request for proof, proof for READY and READY for continuation. For C FINAL admission use the empty plan receipt, first continuation or last recurring READY. For FINAL PAUSE use the admission. For FINAL READY use the PAUSE observation. Exact predecessor digest for the selected stage. Use the RAW admission receipt for B RAW PAUSE, the RAW PAUSE receipt for B RAW send, the RAW request for B RAW proof, the RAW proof for B RAW READY, the RAW READY receipt for B DETAIL admission, the admission or continuation receipt for B DETAIL PAUSE, the DETAIL PAUSE receipt for B DETAIL send, the DETAIL request for B DETAIL proof, the DETAIL proof for DETAIL READY, or the prior DETAIL READY receipt for continuation."
+        type: string
+        required: false
+      c_predecessor_sha256:
+        description: "For C DETAIL SEND, pin the RAW READY receipt in addition to the DETAIL PAUSE digest. For C recurring DETAIL SEND pin the continuation. For C FINAL READY pin the FINAL admission."
+        type: string
+        required: false
+      detail_stage_index:
+        description: "DETAIL item ordinal from the sealed plan, 1 to 500. C handoff pins the completed ordinal. C FINAL admission uses the last ordinal or 1 for an empty plan. B continuation requires the next ordinal."
+        type: string
+        required: false
+      external_writers_fenced:
+        description: External and manual writers are currently fenced for this operation
+        type: boolean
+        default: false
+      owner_supervising:
+        description: The owner has approved this exact current operation
+        type: boolean
+        default: false
+permissions:
+  contents: read
+  actions: read
+  issues: read
+concurrency:
+  group: malipang-release-control
+  cancel-in-progress: false
+jobs:
+  origin:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment: production
+    steps:
+      - name: Pin the approved code revision
+        env:
+          EXPECTED_SHA: ${{ inputs.expected_sha }}
+        run: |
+          test "$GITHUB_REF" = refs/heads/main
+          test "$GITHUB_RUN_ATTEMPT" = 1
+          [[ "$EXPECTED_SHA" =~ ^[a-f0-9]{40}$ ]]
+          test "$EXPECTED_SHA" = "$GITHUB_SHA"
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ inputs.expected_sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3d6820020 # v4.4.0
+        with: {node-version: 22, cache: npm}
+      - name: Verify workflow guards against synthetic fixtures
+        run: |
+          npm ci --ignore-scripts
+          npm run build:test
+          node --test tests/prod-issue348-origin.test.mjs
+      - name: Process only the selected #348 operation
+        env:
+          EXPECTED_SHA: ${{ inputs.expected_sha }}
+          EXPECTED_WORKER_VERSION_SHA256: ${{ inputs.expected_worker_version_sha256 }}
+          ORIGIN_PHASE: ${{ inputs.phase }}
+          PRODUCTION_CHANGE: ${{ inputs.production_change }}
+          DEPLOY_RUN_ID: ${{ inputs.deploy_run_id }}
+          BACKUP_RUN_ID: ${{ inputs.backup_run_id }}
+          ORIGIN_CONFIRMATION: ${{ inputs.confirmation }}
+          ORIGIN_FINGERPRINT: ${{ inputs.fingerprint }}
+          ORIGIN_PREIMAGE_SHA256: ${{ inputs.preimage_sha256 }}
+          ORIGIN_FENCE_SHA256: ${{ inputs.fence_sha256 }}
+          ORIGIN_WRITER_SHA256: ${{ inputs.writer_sha256 }}
+          ROUND_ID_SHA256: ${{ inputs.round_id_sha256 }}
+          ROUND_RESULT_SHA256: ${{ inputs.round_result_sha256 }}
+          ROUND_SELECTION_SHA256: ${{ inputs.round_selection_sha256 }}
+          ROUND_B_PROOF_SHA256: ${{ inputs.b_proof_sha256 }}
+          ROUND_B_ADOPTION_APPROVAL_SHA256: ${{ inputs.b_adoption_approval_sha256 }}
+          ROUND_B_LEASE_SHA256: ${{ inputs.b_lease_sha256 }}
+          ROUND_B_DAILY_REQUEST_SHA256: ${{ inputs.b_daily_request_sha256 }}
+          ROUND_B_DAILY_PROOF_SHA256: ${{ inputs.b_daily_proof_sha256 }}
+          ROUND_B_DAILY_READY_SHA256: ${{ inputs.b_daily_ready_sha256 }}
+          ROUND_B_RAW_ADMISSION_SHA256: ${{ inputs.stage_evidence_sha256 }}
+          ROUND_B_RAW_PROOF_SHA256: ${{ inputs.stage_evidence_sha256 }}
+          ROUND_B_DETAIL_STAGE_INDEX: ${{ inputs.detail_stage_index }}
+          ROUND_B_DETAIL_ADMISSION_SHA256: ${{ inputs.stage_evidence_sha256 }}
+          ROUND_B_DETAIL_PROOF_SHA256: ${{ inputs.stage_evidence_sha256 }}
+          ROUND_B_DETAIL_READY_SHA256: ${{ inputs.stage_evidence_sha256 }}
+          ROUND_B_DETAIL_REQUEST_SHA256: ${{ inputs.stage_evidence_sha256 }}
+          ROUND_B_DETAIL_PAUSE_SHA256: ${{ inputs.stage_evidence_sha256 }}
+          ROUND_B_FINAL_PREDECESSOR_SHA256: ${{ inputs.stage_evidence_sha256 }}
+          ROUND_B_FINAL_ADMISSION_SHA256: ${{ inputs.stage_evidence_sha256 }}
+          ROUND_B_FINAL_PAUSE_SHA256: ${{ inputs.stage_evidence_sha256 }}
+          ROUND_B_FINAL_PROOF_SHA256: ${{ inputs.stage_evidence_sha256 }}
+          ROUND_C_COMPLETED_B_SHA256: ${{ inputs.stage_evidence_sha256 }}
+          ROUND_C_DAILY_PROOF_SHA256: ${{ inputs.stage_evidence_sha256 }}
+          ROUND_C_DAILY_READY_SHA256: ${{ inputs.stage_evidence_sha256 }}
+          ROUND_C_DAILY_REQUEST_SHA256: ${{ inputs.stage_evidence_sha256 }}
+          ROUND_C_ADOPTION_SHA256: ${{ inputs.stage_evidence_sha256 }}
+          ROUND_C_INITIAL_PAUSE_SHA256: ${{ inputs.stage_evidence_sha256 }}
+          ROUND_C_PARK_SHA256: ${{ inputs.stage_evidence_sha256 }}
+          ROUND_C_PARK_PROOF_SHA256: ${{ inputs.stage_evidence_sha256 }}
+          ROUND_C_RAW_ADMISSION_SHA256: ${{ inputs.stage_evidence_sha256 }}
+          ROUND_C_RAW_PAUSE_SHA256: ${{ inputs.stage_evidence_sha256 }}
+          ROUND_C_RAW_REQUEST_SHA256: ${{ inputs.stage_evidence_sha256 }}
+          ROUND_C_DETAIL_PAUSE_SHA256: ${{ inputs.stage_evidence_sha256 }}
+          ROUND_C_DETAIL_REQUEST_SHA256: ${{ inputs.stage_evidence_sha256 }}
+          ROUND_C_DETAIL_PROOF_SHA256: ${{ inputs.stage_evidence_sha256 }}
+          ROUND_C_DETAIL_RECURRING_REQUEST_SHA256: ${{ inputs.stage_evidence_sha256 }}
+          ROUND_C_DETAIL_RECURRING_PROOF_SHA256: ${{ inputs.stage_evidence_sha256 }}
+          ROUND_C_DETAIL_CONTINUATION_SHA256: ${{ contains(inputs.phase, '_DETAIL_RECURRING_SEND') && inputs.c_predecessor_sha256 || !contains(inputs.phase, '_DETAIL_RECURRING_SEND') && inputs.stage_evidence_sha256 || '' }}
+          ROUND_C_DETAIL_READY_SHA256: ${{ inputs.stage_evidence_sha256 }}
+          ROUND_C_DETAIL_ADMISSION_SHA256: ${{ inputs.stage_evidence_sha256 }}
+          ROUND_C_FINAL_CURSOR_SHA256: ${{ inputs.stage_evidence_sha256 }}
+          ROUND_C_FINAL_ADMISSION_SHA256: ${{ contains(inputs.phase, '_FINAL_READY_') && inputs.c_predecessor_sha256 || !contains(inputs.phase, '_FINAL_READY_') && inputs.stage_evidence_sha256 || '' }}
+          ROUND_C_FINAL_PRIOR_SHA256: ${{ inputs.stage_evidence_sha256 }}
+          ROUND_C_DETAIL_STAGE_INDEX: ${{ inputs.detail_stage_index || '1' }}
+          ROUND_C_RAW_READY_SHA256: ${{ (inputs.phase != 'C_PREPARE_DETAIL_SEND' && inputs.phase != 'C_DETAIL_SEND' && inputs.phase != 'C_DETAIL_SEND_READ') && inputs.stage_evidence_sha256 || inputs.c_predecessor_sha256 }}
+          ROUND_C_RAW_PROOF_SHA256: ${{ inputs.stage_evidence_sha256 }}
+          ROUND_C_RESERVATION_SHA256: ${{ inputs.stage_evidence_sha256 }}
+          ROUND_B_RAW_READY_SHA256: ${{ inputs.stage_evidence_sha256 }}
+          ROUND_B_RAW_REQUEST_SHA256: ${{ inputs.stage_evidence_sha256 }}
+          ROUND_B_RAW_PAUSE_SHA256: ${{ inputs.stage_evidence_sha256 }}
+          EXTERNAL_WRITERS_FENCED: ${{ inputs.external_writers_fenced }}
+          OWNER_SUPERVISING: ${{ inputs.owner_supervising }}
+          GITHUB_TOKEN: ${{ github.token }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          MALIPANG_ADMIN_TOKEN: ${{ secrets.MALIPANG_ADMIN_TOKEN }}
+          MALIPANG_WORKER_URL: ${{ vars.MALIPANG_WORKER_URL }}
+        run: node scripts/prod-issue348-origin.mjs

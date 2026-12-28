@@ -264,3 +264,28 @@ test('pilot watchdog parks its expired lease, linked claim and epoch, and leaves
   }finally{h.close();}
  }
 });
+
+test('expired scoped B bypasses the normal watchdog alongside an eligible ordinary lease',async()=>{
+ const h=fixture();
+ try{
+  h.make('exp_ordinary');
+  assert.equal(await armNextContinuousExpense(h.env),true);
+  h.make('exp_scoped_b');
+  // Model two candidates in the watchdog to verify an ignored scoped lease
+  // cannot abort the SQL statement that holds another eligible candidate.
+  h.sqlite.exec(`
+   DROP INDEX stable_recovery_one_active_epoch;
+   INSERT INTO stable_recovery_epochs VALUES('normal_scoped348_fixture','book','ARMED','EXPENSE','exp_scoped_b',1,'now','now');
+   INSERT INTO continuous_normal_recovery_admissions VALUES('normal_scoped348_fixture','book','exp_scoped_b',1,'now');
+   UPDATE sync_jobs SET status='PROCESSING',lease_token='expired-token',lease_until='2001-01-01T00:00:00.000Z'
+     WHERE entity_key IN ('exp_ordinary','exp_scoped_b');
+   CREATE TRIGGER test_scoped_lease_fence BEFORE UPDATE ON sync_jobs WHEN OLD.entity_key='exp_scoped_b'
+     BEGIN SELECT RAISE(ABORT,'scoped B lease retained'); END;
+  `);
+  const typed=h.sqlite.prepare("SELECT * FROM sync_jobs WHERE entity_key='exp_scoped_b'").get();
+  assert.equal(await holdContinuousExpiredLease(h.env),1);
+  assert.equal(h.sqlite.prepare("SELECT status FROM sync_jobs WHERE entity_key='exp_ordinary'").get().status,'REVIEW');
+  assert.deepEqual(h.sqlite.prepare("SELECT * FROM sync_jobs WHERE entity_key='exp_scoped_b'").get(),typed);
+  assert.equal(h.sqlite.prepare("SELECT state FROM stable_recovery_epochs WHERE epoch_id='normal_scoped348_fixture'").get().state,'ARMED');
+ }finally{h.close();}
+});

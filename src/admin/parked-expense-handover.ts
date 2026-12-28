@@ -6,6 +6,7 @@ import {advancePilot,finishProgress,finishStatus,recordVerifiedPilot,type Advanc
 import {parkedAuditAction,parkedPilotEnabled,parkedSourceJoins,pilotWriteJoins,type ParkedPilotEnv} from '../sheets/parked-notice-adoption';
 import {stableNoticeStyleFingerprint} from '../sheets/stable-edit-notice';
 import {ReviewRequestBudget} from '../sheets/review-request-budget';
+import {createGoogleOAuthLease} from '../sheets/google-auth';
 import {assertContinuousDailyActivated} from '../sheets/continuous-daily-route';
 import {readObservedDailyIncidentSource} from '../sheets/stable-expense-source';
 import {proveDailyProviderPostimage} from '../sheets/exact-daily-provider-proof';
@@ -71,13 +72,18 @@ async function inspect(env:ParkedPilotEnv,action:Select){
  return 'HELD';
 }
 
-export async function operateParkedPilot(env:ParkedPilotEnv,action:Action,version:string){
+type ScopedUatReservation={noticeSheetId:number;valid:()=>boolean;authorize:()=>Promise<boolean>;
+ authorizeRead:()=>Promise<boolean>;guards:readonly D1PreparedStatement[]};
+
+export async function operateParkedPilot(env:ParkedPilotEnv,action:Action,version:string,restricted?:ScopedUatReservation){
  const db=env.DB,book=env.GOOGLE_SPREADSHEET_ID;
  const prior=dailyIncidentScope(env),rootVersion=env.HISTORICAL_SERIAL_ROOT_WORKER_VERSION;
  const historicalHandover=action.action==='HANDOVER_HISTORICAL_ONE'||action.action==='ADVANCE_ONE'&&action.historical!==undefined;
  const valid=()=>env.DB===db&&env.GOOGLE_SPREADSHEET_ID===book&&dailyIncidentScope(env)===prior&&parkedPilotEnabled(env,version)&&
-  (!historicalHandover||historicalPilotProfile(env,version));
+  (!historicalHandover||historicalPilotProfile(env,version))&&(!restricted||restricted.valid());
  const held=()=>({ok:false,outcome:'HELD'});let submitted=false;
+ if(restricted&&(env.APP_ENV!=='uat'||env.RUNTIME_MODE!=='shadow'||action.action!=='HANDOVER_ONE'||!action.roundId||
+   !Number.isSafeInteger(restricted.noticeSheetId)||restricted.noticeSheetId<0||restricted.guards.length===0))return held();
  if(action.action==='ADVANCE_ONE'){
   if(!action.historical)return advancePilot(env,action,version,valid);
   if(action.roundId||!rootVersion||rootVersion===version||!valid())return held();
@@ -127,11 +133,18 @@ export async function operateParkedPilot(env:ParkedPilotEnv,action:Action,versio
   const readSource=()=>readObservedDailyIncidentSource(env,job,e.claim_token,e.source_digest,e.marker,'VERIFIED');
   const source=await readSource(),target=await assertContinuousDailyActivated(env);
   if(!source||source.revision!==e.source_revision||!target||target.sheetId!==e.sheet_id||target.sheet!==e.sheet_name||!valid())return held();
-  const budget=new ReviewRequestBudget(48,'invocation'),notice=()=>stableNoticeStyleFingerprint(env,e.notice_identity,'พักแก้ไฟล์',e.notice_stamp,budget,true);
+  const budget=new ReviewRequestBudget(48,'invocation');
+  if(restricted&&(!await restricted.authorize()||!valid()))return held();
+  const oauthLease=restricted?await createGoogleOAuthLease(env,budget,60000):undefined;
+  if(restricted&&(!await restricted.authorize()||!valid()))return held();
+  const policy={kind:'continuous-expense' as const,budget,
+   ...(restricted?{authorizeRead:restricted.authorizeRead}:{}),...(oauthLease?{oauthLease}:{})};
+  const notice=()=>stableNoticeStyleFingerprint(env,e.notice_identity,'พักแก้ไฟล์',e.notice_stamp,budget,true,
+    restricted?.noticeSheetId,restricted?.authorize);
   const style=await notice();
   if(!style||!valid())return held();
-  const proof=await proveDailyProviderPostimage(env,job,e.claim_token,{...e,operation_token:e.claim_token},source,target,{kind:'continuous-expense',budget},
-   valid,readSource,async()=>await notice()===style,true,()=>{},true,
+  const proof=await proveDailyProviderPostimage(env,job,e.claim_token,{...e,operation_token:e.claim_token},source,target,policy,
+   valid,readSource,async()=>await notice()===style,restricted?'either':true,()=>{},true,
    action.action==='HANDOVER_HISTORICAL_ONE'?{fingerprint:action.fingerprint,receipt:action.historicalReceipt}:undefined);
   const row=proof?.snapshot.formula[e.target_row-1];
   if(!row||row.length>e.before_columns||await dailyFailedPayloadDigest(JSON.stringify(Array.from({length:e.before_columns},(_,i)=>row[i]===''||row[i]===undefined?null:row[i])))!==action.preimageDigest||!valid())return held();
@@ -143,18 +156,19 @@ export async function operateParkedPilot(env:ParkedPilotEnv,action:Action,versio
   const auditId='issue296:parked:'+e.claim_token,after=JSON.stringify({version,epoch,token,...(action.roundId?{roundId:action.roundId}:{})});
   const advance=db.prepare("SELECT CASE WHEN changes()=1 THEN 1 ELSE json_extract('invalid','$') END AS ok");
   const [arm,admit]=normalExpenseEpochStatements(env,epoch,now,action.jobId);
-  if(!arm||!admit||!valid())return held();
+  if(!arm||!admit||!valid()||restricted&&!await restricted.authorize())return held();
   // Each step is required. A zero-row delete, admission or reservation aborts
   // the entire D1 batch; a provider call is never made by this transaction.
   submitted=true;
-  const result=await db.batch([
+  const guards=restricted?.guards??[];
+  const result=await db.batch([...guards,
    db.prepare(`INSERT INTO admin_audit(id,action,entity_key,reason,before_json,after_json,created_at) SELECT ?,?,?,?,?,?,? WHERE ${guard.sql}
     AND NOT EXISTS(SELECT 1 FROM admin_audit WHERE action=?)`).bind(auditId,parkedAuditAction,action.jobId,action.fingerprint,before,after,now,...guard.args,parkedAuditAction),advance,
    db.prepare("DELETE FROM stable_workbook_claims WHERE spreadsheet_id=? AND operation_token=? AND state='REVIEW' AND phase='OPERATION' AND review_reason='INSERT_DAILY_SNAPSHOT_UNVERIFIED'").bind(book,e.claim_token),advance,
    arm,advance,admit,advance,
    db.prepare("INSERT INTO stable_workbook_claims(spreadsheet_id,operation_token,state,phase,created_at,updated_at) VALUES(?,?,'HELD','PILOT_RESERVED',?,?)").bind(book,token,now,now),advance
   ]);
-  if(result.length!==10||result.some(x=>x.success!==true)||!valid())return {ok:false,outcome:'UNCERTAIN'};
+  if(result.length!==10+guards.length||result.some(x=>x.success!==true)||!valid())return {ok:false,outcome:'UNCERTAIN'};
   return {ok:true,outcome:'RESERVED'};
  }catch{return submitted?{ok:false,outcome:'UNCERTAIN'}:held();}
 }

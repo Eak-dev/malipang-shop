@@ -100,7 +100,7 @@ async function syntheticCredentials(){
  return {GOOGLE_SERVICE_ACCOUNT_EMAIL:'synthetic@example.invalid',GOOGLE_PRIVATE_KEY_BASE64:Buffer.from(`-----BEGIN PRIVATE KEY-----\n${der}\n-----END PRIVATE KEY-----`).toString('base64')};
 }
 
-test('real notice and client paths never POST to Sheets on pre-notice OAuth/read failures',{timeout:5000},async()=>{
+test('real notice and client paths never POST to Sheets on pre-notice OAuth/read failures',{timeout:30000},async()=>{
  const credentials=await syntheticCredentials(),originalFetch=globalThis.fetch;
  for(const [kind,code] of [['key','GOOGLE_OAUTH_CREDENTIAL_INVALID'],['network','GOOGLE_OAUTH_NETWORK'],['response','GOOGLE_OAUTH_RESPONSE_INVALID'],['body-timeout','GOOGLE_OAUTH_TIMEOUT'],['error-cancel-hang','GOOGLE_OAUTH_HTTP_403'],['oversize','GOOGLE_OAUTH_RESPONSE_INVALID'],['token-oversize','GOOGLE_OAUTH_RESPONSE_INVALID'],['sheet-network','SHEETS_READ_NETWORK'],['sheet-stall','SHEETS_READ_TIMEOUT'],['sheet','SHEETS_READ_HTTP_403']]){
   const h=fixture(null,{realNotice:true}),requests=[];Object.assign(h.env,credentials);

@@ -1,6 +1,6 @@
-import {continuousSheetsReadPolicy} from './client';
+import {withProviderReadAuthority} from './approved-sheet-read';
+import {batchGetSheetEffectiveSerialValues,batchGetSheetFormulaValues,continuousSheetsReadPolicy,getSheetGridInfo} from './client';
 import type {Env,SheetsSyncJob} from '../types';
-import {batchGetSheetEffectiveSerialValues,batchGetSheetFormulaValues,getSheetGridInfo} from './client';
 import {columnName,findMonthBlocks,legacySourceWallet,resolvePayment} from './daily-expense';
 import {inspectDailyAppendSnapshot} from './daily-append-preflight';
 import {verifyDailyRecoveryAccounting} from './daily-recovery-accounting';
@@ -66,24 +66,30 @@ export async function verifyStableExpenseProjections(env:Env,job:SheetsSyncJob,s
  const expected=[{id:job.entityKey,projection:'DAILY',sheet:daily},{id:job.entityKey,projection:'EXPENSE_RAW',sheet:raw},...plan.details.map(x=>({id:`${job.entityKey}|${x.itemId}`,projection:'DETAIL',sheet:detail}))];
  const journalKey=(id:string,projection:string)=>JSON.stringify([id,projection]),journalByKey=new Map<string,Journal>();for(const j of journals){const k=journalKey(j.entity_id,j.projection);if(journalByKey.has(k))throw Error('STABLE_FINAL_JOURNAL');journalByKey.set(k,j);}
  if(journals.length!==expected.length||expected.some(e=>{const j=journalByKey.get(journalKey(e.id,e.projection));return !j||j.sheet_name!==e.sheet||j.source_version!==job.entityVersion||j.source_digest!==source.digest||j.state!=='VERIFIED';}))throw Error('STABLE_FINAL_JOURNAL');
- const grids=snapshot?names.map(name=>{const s=snapshot.metadata.find(x=>x.title===name);if(!s)throw Error('STABLE_FINAL_GRID');return{sheetId:s.sheetId,rowCount:s.rowCount,columnCount:s.columnCount};}):await Promise.all(names.map(name=>getSheetGridInfo(env,name,atomic?policy:undefined)));
+ const read=<T>(operation:(approved?:EvidenceRangeReadPolicy)=>Promise<T>)=>withProviderReadAuthority(env,atomic?policy:undefined,operation);
+ const grids=snapshot?names.map(name=>{const s=snapshot.metadata.find(x=>x.title===name);if(!s)throw Error('STABLE_FINAL_GRID');return{sheetId:s.sheetId,rowCount:s.rowCount,columnCount:s.columnCount};}):await Promise.all(names.map(name=>read(approved=>getSheetGridInfo(env,name,approved))));
  if(grids.some(g=>g.rowCount>5000||g.columnCount>100)||grids[0]!.columnCount<25||grids[1]!.columnCount<rawHeaders.length||plan.details.length&&grids[2]!.columnCount<detailHeaders.length)throw Error('STABLE_FINAL_GRID');
  for(const e of expected){const grid=grids[names.indexOf(e.sheet)]!,j=journalByKey.get(journalKey(e.id,e.projection))!;if(j.sheet_id!==grid.sheetId)throw Error('STABLE_FINAL_GRID');}
  const ranges=names.map((name,i)=>`'${name.replace(/'/g,"''")}'!A1:${columnName(grids[i]!.columnCount)}${grids[i]!.rowCount}`);
  const exact=atomic&&policy.exactRanges;
  const formula=snapshot?grids.map(g=>publicationSnapshotRange(snapshot,g.sheetId,1,g.rowCount,1,g.columnCount,'FORMULA')):
-  exact?await batchGetExactSheetValues(env,ranges,'FORMULA',policy):await batchGetSheetFormulaValues(env,ranges,atomic?policy:undefined);
+  await read(approved=>approved?.exactRanges?batchGetExactSheetValues(env,ranges,'FORMULA',approved):
+   batchGetSheetFormulaValues(env,ranges,approved));
  const effective=snapshot?grids.slice(0,atomic?grids.length:1).map(g=>publicationSnapshotRange(snapshot,g.sheetId,1,g.rowCount,1,g.columnCount,'EFFECTIVE')):
-  exact?await batchGetExactSheetValues(env,ranges,'EFFECTIVE',policy):await batchGetSheetEffectiveSerialValues(env,atomic?ranges:[ranges[0]!],atomic?policy:undefined);
- const after=snapshot?grids:await Promise.all(names.map(name=>getSheetGridInfo(env,name,atomic?policy:undefined)));
+  await read(approved=>approved?.exactRanges?batchGetExactSheetValues(env,ranges,'EFFECTIVE',approved):
+   batchGetSheetEffectiveSerialValues(env,atomic?ranges:[ranges[0]!],approved));
+ const after=snapshot?grids:await Promise.all(names.map(name=>read(approved=>getSheetGridInfo(env,name,approved))));
  if(formula.length!==names.length||effective.length!==(atomic?names.length:1)||JSON.stringify(grids)!==JSON.stringify(after)||formula.some((rows,i)=>rows.length>grids[i]!.rowCount||rows.some(row=>!Array.isArray(row)||row.length>grids[i]!.columnCount))||effective.some((rows,i)=>rows.length>grids[i]!.rowCount||rows.some(row=>!Array.isArray(row)||row.length>grids[i]!.columnCount)))throw Error('STABLE_FINAL_READ');
  const d=formula[0]!,v=effective[0]!,e=source.expense,date=/^(\d{4})-(\d{2})-(\d{2})$/.exec(String(e.transaction_date||''));if(!date)throw Error('STABLE_FINAL_DATE');let legacy:LegacyDailySnapshot|undefined;
  if(atomic){
   if(!dailyJournal)throw Error('STABLE_FINAL_DAILY_TARGET');
   const payment=resolvePayment(d.slice(0,3),plan.record.paymentKey,Number(date[1]),Number(date[2]),Number(date[3]));
   legacy=await readLegacyDailyCoverage(env,payment.postingYear,payment.postingMonth,daily,atomic?policy:undefined,snapshot);
-  if(exact&&!snapshot&&!await readVerifiedLegacyDailyIds(env,`'${env.SHEET_EXPENSE_DAILY.replaceAll("'","''")}'!X1:X${legacy.grid.rowCount}`,
-   legacy.grid.rowCount,job.entityKey,policy))throw Error('STABLE_FINAL_LEGACY_ID');
+  if(exact&&!snapshot){
+   const legacyRows=legacy.grid.rowCount;
+   if(!await read(approved=>readVerifiedLegacyDailyIds(env,`'${env.SHEET_EXPENSE_DAILY.replaceAll("'","''")}'!X1:X${legacyRows}`,
+    legacyRows,job.entityKey,approved)))throw Error('STABLE_FINAL_LEGACY_ID');
+  }
   await verifyInsertedDailyFinalSnapshot(env,job,source,daily,grids[0]!.sheetId,grids[0]!,{formula:d,effective:v},dailyJournal,legacy.coverage,publicationCopy,policy);
  }else{
  const payment=resolvePayment(d.slice(0,3),plan.record.paymentKey,Number(date[1]),Number(date[2]),Number(date[3])),blocks=findMonthBlocks(d).filter(b=>b.month===payment.postingMonth),key=stableDailyExpenseKey(job.entityKey),found=d.flatMap((row,i)=>row[23]===key?[i+1]:[]);

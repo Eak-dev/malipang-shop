@@ -6,6 +6,17 @@ export interface UndoInput{
   actorEmployeeId:string|null;branchId:string|null;
 }
 
+interface UndoOptions {
+  auditId:string;
+  pendingRequestId?:string;
+  expectedVersion?:number;
+  uatAuthority?:{
+    valid:()=>boolean;
+    before:()=>D1PreparedStatement[];
+    after:()=>D1PreparedStatement[];
+  };
+}
+
 /**
  * Reserve the transition with a private audit token inside one D1 transaction.
  * An admin correction may already have consumed v2 (or later), so fixed Undo
@@ -13,12 +24,19 @@ export interface UndoInput{
  * business version and the existing outbox high-water mark while holding the
  * transaction. A failed audit/document/outbox statement rolls everything back.
  */
-export async function undoConfirmedExpense(env:Env,input:UndoInput,options?:{auditId:string;pendingRequestId?:string;expectedVersion?:number}):Promise<number|null>{
+export async function undoConfirmedExpense(env:Env,input:UndoInput,options?:UndoOptions):Promise<number|null>{
   const scopeDb=env.DB,scopeFlag=env.SERIAL_JOB_PROVENANCE_ENABLED,scopeBook=env.GOOGLE_SPREADSHEET_ID,scopeSync=env.SHEETS_SYNC_ENABLED;
-  const stable=()=>env.DB===scopeDb&&env.SERIAL_JOB_PROVENANCE_ENABLED===scopeFlag&&env.GOOGLE_SPREADSHEET_ID===scopeBook&&env.SHEETS_SYNC_ENABLED===scopeSync;
+  const authority=options?.uatAuthority;
+  const uatReady=()=>env.APP_ENV==='uat'&&env.RUNTIME_MODE==='shadow'&&Boolean(scopeBook)&&scopeSync==='true'&&
+    options?.expectedVersion===1&&!options.pendingRequestId&&authority?.valid()===true;
+  if(authority&&!uatReady())throw Error('EXPENSE_UNDO_UAT_NOT_READY');
+  const stable=()=>env.DB===scopeDb&&env.SERIAL_JOB_PROVENANCE_ENABLED===scopeFlag&&env.GOOGLE_SPREADSHEET_ID===scopeBook&&
+    env.SHEETS_SYNC_ENABLED===scopeSync&&(!authority||uatReady());
   const now=new Date().toISOString(),auditId=options?.auditId??randomId("exp_audit");
   if(options?.pendingRequestId&&env.SHEETS_SYNC_ENABLED!=="true")throw Error("DEFERRED_UNDO_SYNC_DISABLED");
+  const before=authority?.before()??[];
   const statements=[
+    ...before,
     scopeDb.prepare(`INSERT INTO expense_audit_log(audit_id,actor_employee_id,action,expense_id,branch_id,reason,before_json,after_json,created_at)
       SELECT ?,?,'UNDO',expense_id,?,'',json_object('status',status,'version',version),
         json_object('status','CANCELLED','version',MAX(version,COALESCE((SELECT MAX(entity_version) FROM sync_jobs WHERE entity_type='EXPENSE' AND entity_key=expense_events.expense_id),0))+1),?
@@ -38,7 +56,7 @@ export async function undoConfirmedExpense(env:Env,input:UndoInput,options?:{aud
       .bind(now,input.expenseId,auditId)
   ];
   if(options?.pendingRequestId){
-    statements.splice(1,0,scopeDb.prepare("INSERT INTO continuous_pending_undo_apply_auth(request_id,audit_id,created_at) SELECT ?,?,? WHERE changes()=1").bind(options.pendingRequestId,auditId,now));
+    statements.splice(before.length+1,0,scopeDb.prepare("INSERT INTO continuous_pending_undo_apply_auth(request_id,audit_id,created_at) SELECT ?,?,? WHERE changes()=1").bind(options.pendingRequestId,auditId,now));
   }
   if(env.SHEETS_SYNC_ENABLED==="true")statements.push(
     scopeDb.prepare(`INSERT INTO sync_jobs(job_id,entity_type,entity_key,entity_version,trace_id,status,attempt_count,updated_at,next_attempt_at,lease_until,lease_token)
@@ -56,15 +74,18 @@ export async function undoConfirmedExpense(env:Env,input:UndoInput,options?:{aud
   }
   statements.push(scopeDb.prepare(`SELECT e.version FROM expense_events e JOIN expense_audit_log a ON a.expense_id=e.expense_id
     WHERE a.audit_id=? AND a.action='UNDO' AND e.status='CANCELLED' AND e.version=json_extract(a.after_json,'$.version')`).bind(auditId));
+  // Keep the isolated marker in the same transaction as the audit and outbox.
+  const proofIndex=statements.length-1;
+  if(authority)statements.push(...authority.after());
   if(!stable())throw new Error('EXPENSE_UNDO_OUTCOME_UNCERTAIN');
   const results=await scopeDb.batch<{version:number}>(statements);
   if(!stable()||results.length!==statements.length||results.some(result=>result.success!==true))throw new Error('EXPENSE_UNDO_OUTCOME_UNCERTAIN');
-  const updated=results[options?.pendingRequestId?2:1];
+  const updated=results[before.length+(options?.pendingRequestId?2:1)];
   if(updated?.success!==true||!Array.isArray(updated.results)||updated.results.length>1)throw new Error('EXPENSE_UNDO_OUTCOME_UNCERTAIN');
   if(updated.results.length===0)return null;
   const row=updated.results[0] as {expense_id?:unknown;version?:unknown};
   if(row.expense_id!==input.expenseId||!Number.isSafeInteger(row.version)||Number(row.version)<1)throw new Error('EXPENSE_UNDO_OUTCOME_UNCERTAIN');
-  const version=Number(results[results.length-1]?.results?.[0]?.version);
+  const version=Number(results[proofIndex]?.results?.[0]?.version);
   if(!Number.isSafeInteger(version)||version<1||version!==row.version)throw new Error("Expense Undo committed without a valid sync version");
   return version;
 }

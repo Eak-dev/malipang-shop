@@ -2,10 +2,10 @@
  * Sheets may remove optional quotes around these exact ASCII sheet names.
  * Reconstruct only those bounded quote variants, never text inside literals.
  * A variant is useful only when its complete SHA-256 matches the manifest. */
-const names=['V52_EXPENSE_RAW_ALL','V52_PURCHASE_DETAIL_ALL','V52_EXPENSE_RAW'] as const;
+const names=['V52_EXPENSE_RAW_ALL','V52_PURCHASE_DETAIL_ALL','V52_EXPENSE_RAW','RAW','DETAIL'] as const;
 
 function quoteUnquotedReference(formula:string,name:string):string{
- const pattern=new RegExp(`(^|[=,(+*/^<> \\t:;\\-])(${name})!`,'g');
+ const pattern=new RegExp(`(^|[=,(+*/^<>& \\t:;\\-])(${name})!`,'g');
  let result='',outside='',inString=false,inSheet=false;
  const flush=()=>{result+=outside.replace(pattern,"$1'$2'!");outside='';};
  for(let i=0;i<formula.length;i++){

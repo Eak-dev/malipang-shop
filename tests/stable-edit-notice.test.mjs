@@ -1,14 +1,48 @@
 import test from 'node:test';import assert from 'node:assert/strict';import {createRequire} from 'node:module';import {expenseSqlite} from './helpers/expense-sqlite.mjs';
 import {releaseSchemaOnly} from './helpers/migration-files.mjs';
 const require=createRequire(import.meta.url),client=require('../dist/sheets/client.js'),auth=require('../dist/sheets/google-auth.js'),notice=require('../dist/sheets/stable-edit-notice.js'),{withStableWorkbookClaim}=require('../dist/sheets/stable-workbook-claim.js');
-function fixture(pilot=false){
- const sheetId=pilot?1815870717:9,first=pilot?1:23;let format;
- const h=expenseSqlite(),prepare=h.DB.prepare,oldFetch=globalThis.fetch,oldAuth=auth.getGoogleAccessToken,oldWrite=client.batchWriteValues,oldBegin=notice.beginStableNotice;let status='พร้อมแก้ไข',time='old',writes=0,lose=false,waited=0,statusId='s',rebindOnData=false;
+function fixture(pilot=false,fixtureSheetId){
+ const sheetId=fixtureSheetId??(pilot?1815870717:9);let first=pilot?1:23,format;
+ const h=expenseSqlite(),prepare=h.DB.prepare,oldFetch=globalThis.fetch,oldAuth=auth.getGoogleAccessToken,oldWrite=client.batchWriteValues,oldBoundedWrite=client.batchWriteContinuousNoticeValues,oldExactWrite=client.batchUpdateSpreadsheetWithReply,oldBegin=notice.beginStableNotice;let status='พร้อมแก้ไข',time='old',writes=0,exactWrites=0,lose=false,waited=0,statusId='s',rebindOnData=false,shiftAtDispatch=false;
  h.DB.prepare=function(sql){const s=prepare.call(this,sql),run=s.run;s.run=async function(){return{...await run.call(this),success:true};};return s;};Object.assign(h.env,{GOOGLE_SPREADSHEET_ID:'book',SHEET_EXPENSE_DAILY:'daily',STABLE_PHASE1_ENABLED:'true'});auth.getGoogleAccessToken=async()=> 'fixture';
  globalThis.fetch=async input=>{const u=new URL(String(input)),sheet={properties:{sheetId,title:'daily',gridProperties:{rowCount:100,columnCount:25,frozenRowCount:3}}};if(u.searchParams.has('ranges')){if(rebindOnData)statusId='rebound';sheet.data=[{startRow:0,startColumn:first,rowData:[{values:[{userEnteredValue:{stringValue:status},userEnteredFormat:format}]}]},{startRow:0,startColumn:first+1,rowData:[{values:[{userEnteredValue:{stringValue:time}}]}]}];}return new Response(JSON.stringify({spreadsheetId:'book',namedRanges:[{namedRangeId:statusId,name:'MLP_DAILY_STATUS',range:{sheetId,startRowIndex:0,endRowIndex:1,startColumnIndex:first,endColumnIndex:first+1}},{namedRangeId:'t',name:'MLP_DAILY_STATUS_TIME',range:{sheetId,startRowIndex:0,endRowIndex:1,startColumnIndex:first+1,endColumnIndex:first+2}}],sheets:[sheet]}));};
- client.batchWriteValues=async(_env,data,before)=>{await before();writes++;status=data[0].values[0][0];time=data[1].values[0][0];if(lose)throw Error('lost response');};notice.beginStableNotice=(env,token,_wait,onMutationAuthorized)=>oldBegin(env,token,async ms=>{waited=ms;},onMutationAuthorized);
- return{...h,restyle(){format={textFormat:{bold:true}};},get status(){return status;},get writes(){return writes;},get waited(){return waited;},lose(){lose=true;},rebind(){statusId='rebound';},rebindDuringRead(){rebindOnData=true;},pause(){status='พักแก้ไฟล์';},setStatus(v){status=v;},close(){globalThis.fetch=oldFetch;auth.getGoogleAccessToken=oldAuth;client.batchWriteValues=oldWrite;notice.beginStableNotice=oldBegin;h.close();}};
+ client.batchWriteValues=async(_env,data,before)=>{await before();writes++;status=data[0].values[0][0];time=data[1].values[0][0];if(lose)throw Error('lost response');};
+ if(fixtureSheetId!==undefined){
+  client.batchWriteContinuousNoticeValues=client.batchWriteValues;
+  client.batchUpdateSpreadsheetWithReply=async(_env,requests,before)=>{
+   await before();
+   if(shiftAtDispatch)first++;
+   assert.equal(requests.length,1);
+   const cells=requests[0].updateCells;
+   assert.deepEqual(cells.range,{sheetId,startRowIndex:0,endRowIndex:1,startColumnIndex:1,endColumnIndex:3});
+   assert.equal(cells.fields,'userEnteredValue');
+   assert.equal(cells.rows.length,1);
+   assert.equal(cells.rows[0].values.length,2);
+   [status,time]=cells.rows[0].values.map(cell=>cell.userEnteredValue.stringValue);
+   writes++;exactWrites++;
+   return {replies:[{}]};
+  };
+  notice.beginStableNotice=(env,token,_wait,...rest)=>oldBegin(env,token,async ms=>{waited=ms;},...rest);
+ }
+ else notice.beginStableNotice=(env,token,_wait,onMutationAuthorized)=>oldBegin(env,token,async ms=>{waited=ms;},onMutationAuthorized);
+ return{...h,restyle(){format={textFormat:{bold:true}};},shift(){first++;},shiftOnDispatch(){shiftAtDispatch=true;},get status(){return status;},get writes(){return writes;},get exactWrites(){return exactWrites;},get waited(){return waited;},lose(){lose=true;},rebind(){statusId='rebound';},rebindDuringRead(){rebindOnData=true;},pause(){status='พักแก้ไฟล์';},setStatus(v){status=v;},close(){globalThis.fetch=oldFetch;auth.getGoogleAccessToken=oldAuth;client.batchWriteValues=oldWrite;client.batchWriteContinuousNoticeValues=oldBoundedWrite;client.batchUpdateSpreadsheetWithReply=oldExactWrite;notice.beginStableNotice=oldBegin;h.close();}};
 }
+test('scoped UAT origin uses the retained claim token and exact notice cells, and holds on interrupted readback',async()=>{
+ const h=fixture(true,17),{ReviewRequestBudget}=require('../dist/sheets/review-request-budget.js');
+ try{
+  Object.assign(h.env,{APP_ENV:'uat',STABLE_SHEETS_PACING_ENABLED:'true',CONTINUOUS_DAILY_ENABLED:'true'});
+  const job={kind:'SHEETS_SYNC',entityType:'EXPENSE',entityKey:'synthetic',entityVersion:1,traceId:'fixture'};
+  const claim='c0b97655-d604-45c1-ac70-20e92f98daaf';
+  const scope={operationToken:claim,admitGuards:[h.DB.prepare('SELECT 1 AS ok')],notice:{sheetId:17,authorize:async()=>true}};
+  await assert.rejects(withStableWorkbookClaim(h.env,async token=>{
+   assert.equal(token,claim);assert.equal(h.status,'พักแก้ไฟล์');
+   throw Error('INSERT_DAILY_SNAPSHOT_UNVERIFIED');
+  },job,undefined,new ReviewRequestBudget(36,'invocation'),{job,lease:'lease'},undefined,scope),/INSERT_DAILY_SNAPSHOT_UNVERIFIED/);
+  assert.equal(h.writes,1);assert.equal(h.exactWrites,1);
+  assert.deepEqual({...h.sqlite.prepare("SELECT state,phase,review_reason FROM stable_workbook_claims WHERE operation_token=?").get(claim)},
+   {state:'REVIEW',phase:'OPERATION',review_reason:'INSERT_DAILY_SNAPSHOT_UNVERIFIED'});
+ }finally{h.close();}
+});
 test('reserved and taken pilots cannot authorize a provider write; adopted legacy pilot can',async()=>{
  const h=fixture(),{stableWorkbookClaimOwned}=require('../dist/sheets/stable-workbook-claim.js');try{
   await withStableWorkbookClaim(h.env,async token=>{
@@ -108,6 +142,39 @@ test('rebinding the named status range holds the claim even if values match',asy
 test('read-only readiness requires a valid ready notice',async()=>{const h=fixture();try{assert.equal(await notice.stableNoticeReady(h.env),true);h.pause();assert.equal(await notice.stableNoticeReady(h.env),false);}finally{h.close();}});
 test('a named range changed between metadata and cell reads fails closed',async()=>{const h=fixture();try{h.rebindDuringRead();assert.equal(await notice.stableNoticeReady(h.env),false);assert.equal(h.writes,0);}finally{h.close();}});
 function reads(plan){const inner=globalThis.fetch,waits=[],wait=client.sheetsReadRetryTiming.wait;let gets=0;globalThis.fetch=async(input,init)=>{gets++;const r=plan(gets);return r?new Response('{}',{status:r.status,headers:r.headers||{}}):inner(input,init);};client.sheetsReadRetryTiming.wait=async ms=>{waits.push(ms);};return{waits,get gets(){return gets;},reset(){gets=0;},restore(){client.sheetsReadRetryTiming.wait=wait;}};}
+
+test('scoped cutover notice verifies authority and exact UAT B1:C1 before a single pause',async()=>{
+ for(const mode of ['allowed','wrong-coordinates','wrong-id','revoked-before','revoked-during-preimage','revoked-after-pause','moved-during-quiet','moved-at-dispatch']){
+  const h=fixture(mode!=='wrong-coordinates',9);
+  let authorized=mode!=='revoked-before';
+  const r=reads(n=>{
+   if((n===2&&mode==='revoked-during-preimage')||(n===4&&mode==='revoked-after-pause'))authorized=false;
+   if(n===5&&mode==='moved-during-quiet')h.shift();
+   return null;
+  });
+  try{
+   h.env.STABLE_SHEETS_PACING_ENABLED='true';
+   if(mode==='moved-at-dispatch')h.shiftOnDispatch();
+   h.sqlite.exec("INSERT INTO stable_workbook_claims(spreadsheet_id,operation_token,state,created_at,updated_at) VALUES('book','operation','HELD','now','now')");
+   const scoped={sheetId:mode==='wrong-id'?10:9,authorize:async()=>authorized};
+   const start=notice.beginStableNotice(h.env,'operation',undefined,undefined,true,undefined,scoped);
+   if(mode==='allowed'){
+    await start;
+    assert.equal(h.writes,1);
+    assert.equal(h.exactWrites,1);
+    assert.equal(h.status,'พักแก้ไฟล์');
+    assert.equal(h.waited,15000);
+    assert.ok(h.sqlite.prepare('SELECT notice_identity FROM stable_workbook_claims').get().notice_identity);
+   }else{
+    await assert.rejects(start,/STABLE_NOTICE_(?:PREIMAGE|UNVERIFIED|AUTHORITY_EXPIRED)|SHEETS_READ_AUTHORITY_EXPIRED/);
+    assert.equal(h.writes,['revoked-after-pause','moved-during-quiet','moved-at-dispatch'].includes(mode)?1:0,mode);
+    assert.equal(h.exactWrites,h.writes);
+    assert.equal(!!h.sqlite.prepare('SELECT notice_identity FROM stable_workbook_claims').get().notice_identity,mode==='moved-during-quiet');
+    if(mode==='revoked-before')assert.equal(r.gets,0);
+   }
+  }finally{r.restore();h.close();}
+ }
+});
 const claimRow=h=>({...h.sqlite.prepare('SELECT state,phase,review_reason FROM stable_workbook_claims').get()});
 test('notice pause and ready use six and four provider reads',async()=>{const h=fixture(),r=reads(()=>null);try{let begin=0;await withStableWorkbookClaim(h.env,async()=>{begin=r.gets;r.reset();});assert.equal(begin,6);assert.equal(r.gets,4);assert.equal(h.writes,2);}finally{r.restore();h.close();}});
 test('a persistent rate limit before the pause write records the phase and cause and writes nothing',async()=>{const h=fixture(),r=reads(n=>n<=2?{status:429}:null);try{let entered=false;await assert.rejects(withStableWorkbookClaim(h.env,async()=>{entered=true;}),/STABLE_NOTICE_READ/);

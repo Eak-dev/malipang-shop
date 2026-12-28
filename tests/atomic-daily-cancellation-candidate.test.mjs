@@ -1,6 +1,8 @@
 import test from 'node:test';import assert from 'node:assert/strict';import {createRequire} from 'node:module';import {createHash} from 'node:crypto';import {expenseSqlite} from './helpers/expense-sqlite.mjs';
 import {cutoverReadySql} from './helpers/cutover-ready.mjs';
 const require=createRequire(import.meta.url),client=require('../dist/sheets/client.js'),notice=require('../dist/sheets/stable-edit-notice.js'),route=require('../dist/sheets/continuous-daily-route.js'),legacy=require('../dist/sheets/legacy-daily-coverage.js'),health=require('../dist/sheets/continuous-report-health.js'),{cancelAtomicDailyCandidateUnderClaim}=require('../dist/sheets/atomic-daily-cancellation-candidate.js'),{verifyStableCancellationFinal}=require('../dist/sheets/stable-cancellation-final-check.js'),{atomicDailyRowFormulas,atomicDailyMarker,encodeAtomicDailyPayload}=require('../dist/sheets/atomic-daily-template.js'),{appendDailyRowFormulas}=require('../dist/sheets/append-daily-template.js'),{continuousDailyHelperFormulas}=require('../dist/sheets/continuous-daily-plan.js');
+const {ReviewRequestBudget}=require('../dist/sheets/review-request-budget.js');
+const {GoogleOAuthLease}=require('../dist/sheets/google-auth.js');
 const {verifyReviewedDailyCancellation}=require('../dist/sheets/continuous-daily-cancel-positive-recovery.js');
 // Test-only stub: lifecycle tests simulate an already admitted readiness gate.
 // The real, currently fail-closed gate is covered in continuous-notice-readiness.test.mjs.
@@ -26,9 +28,9 @@ function fixture(mixed=false){
  INSERT INTO stable_expense_projection_preimages(spreadsheet_id,entity_type,entity_id,projection,sheet_id,sheet_name,source_version,source_digest,preimage_width,preimage_digest,created_at) VALUES('book','EXPENSE','exp_test','DAILY',9,'carrier',1,'${sourceDigest}',29,'${digest}','now');
  INSERT INTO atomic_daily_marker_reservations(spreadsheet_id,sheet_id,marker,entity_id,source_version,operation_token,created_at) VALUES('book',9,'original-marker','exp_test',1,'original-token','now');`);
  let writes=0,mode='ok';client.getSheetGridInfo=async()=>({sheetId:9,rowCount:len,columnCount:29});client.batchGetSheetFormulaValues=async()=>[f.map(r=>r.slice())];client.batchGetSheetEffectiveSerialValues=async()=>[e.map(r=>r.slice())];
- client.batchUpdateSpreadsheetWithReply=async(_env,requests,before)=>{if(mode==='pre-dispatch')f[4][3]='changed';await before();const x=requests[0].findReplace;assert.equal(x.find,payload);assert.equal(x.matchEntireCell,true);assert.equal(x.includeFormulas,false);if(f[3][24]!==x.find)return{replies:[{findReplace:{}}]};writes++;f[3][24]=e[3][24]=x.replacement;for(const c of [0,1,2,3,5,6,7,8,9,10,11,12,13,14,15,16,17,18,20,21,22,23])e[3][c]='';if(mode==='stale-helper')e[3][9]=900;if(mode==='timeout')throw Error('lost response');return{replies:[{findReplace:{valuesChanged:1,occurrencesChanged:1}}]};};
+ client.batchUpdateSpreadsheetWithReply=async(_env,requests,before)=>{if(mode==='pre-dispatch')f[4][3]='changed';if(mode==='review-intent')h.sqlite.exec("UPDATE stable_expense_cancellation_writes SET state='REVIEW'");await before();const x=requests[0].findReplace;assert.equal(x.find,payload);assert.equal(x.matchEntireCell,true);assert.equal(x.includeFormulas,false);if(f[3][24]!==x.find)return{replies:[{findReplace:{}}]};writes++;f[3][24]=e[3][24]=x.replacement;for(const c of [0,1,2,3,5,6,7,8,9,10,11,12,13,14,15,16,17,18,20,21,22,23])e[3][c]='';if(mode==='stale-helper')e[3][9]=900;if(mode==='timeout')throw Error('lost response');return{replies:[{findReplace:{valuesChanged:1,occurrencesChanged:1}}]};};
  const job={kind:'SHEETS_SYNC',entityType:'EXPENSE',entityKey:'exp_test',entityVersion:2,traceId:'trace'};
- return {...h,f,e,unmockGate(){route.continuousDailyTarget=old.target;route.assertContinuousDailyActivated=old.activated;h.env.CONTINUOUS_RAW_SHEET_ID='999'},run:()=>cancelAtomicDailyCandidateUnderClaim(h.env,job,'lease','claim-token-123','carrier',9),finalCheck:(policy)=>verifyStableCancellationFinal(h.env,job,h.sqlite.prepare('SELECT entity_id,projection,sheet_id,sheet_name,source_version,source_digest,state FROM stable_projection_writes').all(),h.sqlite.prepare('SELECT entity_id,projection,cancellation_version,previous_version,preimage_digest,operation_token,state FROM stable_expense_cancellation_writes').all(),'2026-11-15T00:00:00.000Z','claim-token-123',undefined,policy),writes:()=>writes,setMode:x=>{mode=x},close(){Object.assign(client,{getSheetGridInfo:old.getSheetGridInfo,batchGetSheetFormulaValues:old.batchGetSheetFormulaValues,batchGetSheetEffectiveSerialValues:old.batchGetSheetEffectiveSerialValues,batchUpdateSpreadsheetWithReply:old.batchUpdateSpreadsheetWithReply});notice.stableNoticePaused=old.notice;notice.readStablePausedNotice=old.readPaused;route.continuousDailyTarget=old.target;route.assertContinuousDailyActivated=old.activated;legacy.readLegacyDailyCoverage=old.legacy;health.readContinuousReportHealth=old.health;h.close()}};
+ return {...h,f,e,unmockGate(){route.continuousDailyTarget=old.target;route.assertContinuousDailyActivated=old.activated;h.env.CONTINUOUS_RAW_SHEET_ID='999'},run:(scoped,budget)=>cancelAtomicDailyCandidateUnderClaim(h.env,job,'lease','claim-token-123','carrier',9,undefined,budget,scoped),finalCheck:(policy)=>verifyStableCancellationFinal(h.env,job,h.sqlite.prepare('SELECT entity_id,projection,sheet_id,sheet_name,source_version,source_digest,state FROM stable_projection_writes').all(),h.sqlite.prepare('SELECT entity_id,projection,cancellation_version,previous_version,preimage_digest,operation_token,state FROM stable_expense_cancellation_writes').all(),'2026-11-15T00:00:00.000Z','claim-token-123',undefined,policy),writes:()=>writes,setMode:x=>{mode=x},close(){Object.assign(client,{getSheetGridInfo:old.getSheetGridInfo,batchGetSheetFormulaValues:old.batchGetSheetFormulaValues,batchGetSheetEffectiveSerialValues:old.batchGetSheetEffectiveSerialValues,batchUpdateSpreadsheetWithReply:old.batchUpdateSpreadsheetWithReply});notice.stableNoticePaused=old.notice;notice.readStablePausedNotice=old.readPaused;route.continuousDailyTarget=old.target;route.assertContinuousDailyActivated=old.activated;legacy.readLegacyDailyCoverage=old.legacy;health.readContinuousReportHealth=old.health;h.close()}};
 }
 test('exact carrier cancellation writes one cell, preserves formulas and verifies version journal',async()=>{const h=fixture();try{
  await h.run();assert.equal(h.writes(),1);assert.match(h.f[3][24],/^MPD1_CANCELLED_[0-9a-f]{64}$/);assert.doesNotMatch(h.f[3][24],/claim-token/);assert.equal(h.e[3][7],'');assert.equal(h.e[3][23],'');assert.equal(h.f[3][9],atomicDailyRowFormulas(4)[9]);
@@ -54,6 +56,38 @@ async function reviewedLostUndo(setup){
 }
 function addLinkedCancelEvidence(h){h.sqlite.exec("INSERT INTO expense_documents(document_id,message_id,line_user_id,document_type,status,created_at) VALUES('doc_linked','doc_message','owner','RECEIPT','CANCELLED','now'); INSERT INTO expense_document_links(link_id,expense_id,document_id,relation_type,match_method,created_at) VALUES('link_1','exp_test','doc_linked','SUPPORTING_DOCUMENT','MANUAL','now'); INSERT INTO expense_document_items(item_id,document_id,description,created_at,updated_at) VALUES('item_linked','doc_linked','before','now','now')");}
 function addOtherExpense(h){h.sqlite.exec("INSERT INTO expense_events(expense_id,message_id,line_user_id,description,amount_satang,payment_key,source_wallet,category,transaction_date,status,created_at,version) VALUES('exp_other','other_message','owner','other',100,'transfer','SHOP_BANK','ingredients','2026-10-09','CONFIRMED','now',1)");}
+test('Undo FINAL stops further provider GETs after its pinned grant is revoked',async()=>{
+ const env={GOOGLE_SPREADSHEET_ID:'book',GOOGLE_SERVICE_ACCOUNT_EMAIL:'synthetic-writer',
+  GOOGLE_PRIVATE_KEY_BASE64:'fixture-key',STABLE_SHEETS_PACING_ENABLED:'true'};
+ const job={kind:'SHEETS_SYNC',entityType:'EXPENSE',entityKey:'exp_test',entityVersion:2,traceId:'trace'};
+ const projections=[['DAILY',9,'carrier'],['EXPENSE_RAW',10,'raw_helper']].map(([projection,sheet_id,sheet_name])=>({
+  entity_id:job.entityKey,projection,sheet_id,sheet_name,source_version:1,source_digest:'a'.repeat(64),state:'VERIFIED',
+ }));
+ const writes=projections.map(({entity_id,projection})=>({entity_id,projection,cancellation_version:2,
+  previous_version:1,preimage_digest:'b'.repeat(64),operation_token:'operation',state:'VERIFIED'}));
+ const now=Date.now(),token='synthetic-pinned-token';
+ const oauthLease=new GoogleOAuthLease(token,env.GOOGLE_SERVICE_ACCOUNT_EMAIL,env.GOOGLE_PRIVATE_KEY_BASE64,
+  env.GOOGLE_SPREADSHEET_ID,now+3600000,now+60000);
+ let grantLive=true,providerGets=0;
+ const policy={kind:'continuous-expense',budget:new ReviewRequestBudget(40,'invocation'),oauthLease,
+  authorizeOnceWithOAuthLease:true,authorizeRead:async()=>grantLive};
+ const originalFetch=globalThis.fetch;
+ globalThis.fetch=async(url,options)=>{
+  assert.equal(options.method,'GET');
+  assert.equal(new Headers(options.headers).get('Authorization'),`Bearer ${token}`);
+  assert.match(String(url),/^https:\/\/sheets\.googleapis\.com\//);
+  providerGets++;
+  grantLive=false;
+  return Response.json({spreadsheetId:'book',sheets:projections.map(({sheet_id,sheet_name})=>({properties:{
+   sheetId:sheet_id,title:sheet_name,gridProperties:{rowCount:10,columnCount:29},
+  }}))});
+ };
+ try{
+  await assert.rejects(verifyStableCancellationFinal(env,job,projections,writes,'now','claim',undefined,policy),
+   /SHEETS_READ_AUTHORITY_EXPIRED/);
+  assert.equal(providerGets,1);
+ }finally{globalThis.fetch=originalFetch;}
+});
 test('Undo positive recovery forwards its request policy to every nested reader',async()=>{const h=await reviewedLostUndo();try{
  const budget={},policy={kind:'continuous-expense',budget},seen=new Set();
  for(const name of ['getSheetGridInfo','batchGetSheetFormulaValues','batchGetSheetEffectiveSerialValues']){const next=client[name];client[name]=async(...args)=>{assert.equal(args[2],policy,name);seen.add(name);return next(...args);};}
@@ -146,3 +180,112 @@ test('opt-in actual daily Undo atomically commits verified handoff',async()=>{co
 
 test('Undo FINAL reverify passes one explicit budget policy to provider and report reads',async()=>{const h=fixture(true);try{await h.run();const budget={},policy={kind:'continuous-expense',budget},seen=new Set();for(const name of ['getSheetGridInfo','batchGetSheetFormulaValues','batchGetSheetEffectiveSerialValues']){const old=client[name];client[name]=async(...args)=>{assert.equal(args.at(-1),policy);seen.add(name);return old(...args);};}const oldLegacy=legacy.readLegacyDailyCoverage;legacy.readLegacyDailyCoverage=async(...args)=>{assert.equal(args[4],policy);seen.add('legacy');return oldLegacy(...args);};const oldHealth=health.readContinuousReportHealth;health.readContinuousReportHealth=async(...args)=>{assert.equal(args[3],policy);seen.add('report');return oldHealth(...args);};await h.finalCheck(policy);assert.deepEqual([...seen].sort(),['getSheetGridInfo','batchGetSheetFormulaValues','batchGetSheetEffectiveSerialValues','legacy','report'].sort());}finally{h.close();}});
 test('opt-in Undo FINAL saves exact provider-verified manifest and pending handoff',async()=>{const h=fixture(true),claimApi=require('../dist/sheets/stable-workbook-claim.js'),oldWithClaim=claimApi.withStableWorkbookClaim,oldStyle=notice.stableNoticeStyleFingerprint;try{h.sqlite.exec("UPDATE expense_events SET updated_at='2026-11-15T00:00:00.000Z' WHERE expense_id='exp_test'");await h.run();h.sqlite.exec("UPDATE stable_workbook_claims SET operation_token='claim-token-final' WHERE operation_token='claim-token-123'; INSERT INTO stable_recovery_epochs(epoch_id,spreadsheet_id,state,target_type,target_key,target_version,created_at,updated_at) VALUES('epoch-final','book','ARMED','EXPENSE','exp_test',2,'now','now'); INSERT INTO stable_recovery_operations(operation_token,epoch_id,state,admitted_at) VALUES('claim-token-final','epoch-final','ADMITTED','now')");Object.assign(h.env,{STABLE_RECOVERY_GATE_ENABLED:'true',STABLE_SHEETS_PACING_ENABLED:'true',CONTINUOUS_REVIEW_CLOSE_ENABLED:'true',CONTINUOUS_NORMAL_NOTICE_HANDOFF_ENABLED:'true',CONTINUOUS_NOTICE_DISPATCH_ENABLED:'true'});claimApi.withStableWorkbookClaim=async(_env,fn)=>fn('claim-token-final');const {runStableExpenseCancellationJob}=require('../dist/sheets/stable-expense-cancellation-job.js'),job={kind:'SHEETS_SYNC',entityType:'EXPENSE',entityKey:'exp_test',entityVersion:2,traceId:'trace'};assert.equal(await runStableExpenseCancellationJob(h.env,job,'lease'),'CONTINUE');const proof=h.sqlite.prepare('SELECT operation_kind,journal_manifest FROM continuous_final_notice_evidence').get();assert.equal(proof.operation_kind,'CANCEL');assert.equal(JSON.parse(proof.journal_manifest).length,1);assert.equal(h.sqlite.prepare('SELECT projection FROM continuous_normal_notice_handoffs').get().projection,'FINAL');assert.equal(h.sqlite.prepare('SELECT status FROM sync_jobs').get().status,'PENDING');const {verifyFinalHandoff}=require('../dist/sheets/continuous-final-positive-recovery.js');assert.equal(await verifyFinalHandoff(h.env,job,'claim-token-final','PAUSED',{kind:'continuous-expense'}),true);const priorFormula=h.f[3][9];h.f[3][9]='=0';await assert.rejects(verifyFinalHandoff(h.env,job,'claim-token-final','PAUSED',{kind:'continuous-expense'}),/CANCEL_FINAL_DAILY_ACCOUNTING/);h.f[3][9]=priorFormula;h.sqlite.exec("UPDATE expense_events SET description='changed' WHERE expense_id='exp_test'");assert.equal(await verifyFinalHandoff(h.env,job,'claim-token-final','PAUSED',{kind:'continuous-expense'}),false);h.sqlite.exec("UPDATE expense_events SET description='supplier' WHERE expense_id='exp_test'");assert.equal(await verifyFinalHandoff(h.env,job,'claim-token-final','PAUSED',{kind:'continuous-expense'}),true);h.env.SHEET_EXPENSE_DAILY='รายวัน';let status='พักแก้ไฟล์',time='stamp',noticeWrites=0;notice.stableNoticePaused=async(_env,t,i)=>status==='พักแก้ไฟล์'&&time===t&&i==='notice';notice.stableNoticeStyleFingerprint=async(_env,i,s,t)=>i==='notice'&&status===s&&time===t?'b'.repeat(64):null;client.batchUpdateSpreadsheetWithReply=async(_env,req,before)=>{await before();noticeWrites++;const f=req[0].findReplace;if(f.range.startColumnIndex===2){assert.equal(time,f.find);time=f.replacement;}else{assert.equal(status,f.find);status=f.replacement;}return {replies:[{findReplace:{valuesChanged:1,occurrencesChanged:1}}]};};let d1Calls=0;const originalPrepare=h.DB.prepare,originalBatch=h.DB.batch;h.DB.prepare=function(sql){const stmt=originalPrepare.call(this,sql);for(const key of ['first','run','all']){const fn=stmt[key];stmt[key]=async function(...args){d1Calls++;return fn.apply(this,args);};}return stmt;};let lostFinalAck=false;h.DB.batch=async function(stmts){d1Calls++;const result=await originalBatch.call(this,stmts);if(!lostFinalAck&&stmts.some(x=>x.sql.includes("SET state='FINAL_COMMITTED'"))){lostFinalAck=true;throw Error('synthetic final commit ACK lost');}return result;};const counts=[],worker=require('../dist/continuous-notice-worker.js').default;let acks=0;for(let i=0;i<6;i++){const pending=h.sqlite.prepare("SELECT dispatch_id FROM continuous_notice_dispatches WHERE state='PENDING'").get();assert.ok(pending);d1Calls=0;await worker.queue({queue:'malipang-continuous-notice-phases',messages:[{body:{dispatchId:pending.dispatch_id},ack(){acks++;},retry(){assert.fail('unexpected retry');}}]},h.env);counts.push(d1Calls);}assert.equal(acks,6);assert.equal(lostFinalAck,true);assert.ok(counts.every(n=>n<=30),`D1 calls by Undo FINAL phase including dispatch: ${counts}`);assert.equal(status,'พร้อมแก้ไข');assert.equal(noticeWrites,3);assert.equal(h.sqlite.prepare('SELECT count(*) n FROM stable_workbook_claims').get().n,0);assert.equal(h.sqlite.prepare('SELECT status FROM sync_jobs').get().status,'COMPLETED');}finally{claimApi.withStableWorkbookClaim=oldWithClaim;notice.stableNoticeStyleFingerprint=oldStyle;h.close();}});
+
+test('isolated DAILY cancellation separates the one accepted provider write from positive proof',async()=>{
+ const h=fixture(true);
+ try{
+  Object.assign(h.env,{APP_ENV:'uat',RUNTIME_MODE:'shadow',STABLE_SHEETS_PACING_ENABLED:'true'});
+  const budget=new ReviewRequestBudget(48,'invocation');
+  let live=false,accepted=0,readApprovals=0;
+  const scoped={
+    authorize:async (...statements)=>{
+      if(!live)return false;
+      for(const statement of statements){if((await statement.first())?.ok!==1)return false;}
+      return true;
+    },
+    paused:async()=>live,
+    policy:{kind:'continuous-expense',budget,oauthLease:{},authorizeOnceWithOAuthLease:true,authorizeRead:async()=>{readApprovals++;return live;}},
+    guards:()=>[h.DB.prepare('SELECT 1')],
+    accepted:async()=>{accepted++;},
+  };
+  await assert.rejects(h.run(scoped,budget),/ATOMIC_CANCEL_SOURCE_UNVERIFIED/);
+  assert.equal(h.writes(),0);
+  assert.equal(h.sqlite.prepare("SELECT COUNT(*) AS n FROM stable_expense_cancellation_writes").get().n,0);
+  live=true;
+  await h.run(scoped,budget);
+  assert.equal(h.writes(),1);
+  assert.equal(accepted,1);
+  assert.ok(readApprovals>=5);
+  assert.equal(h.sqlite.prepare("SELECT state FROM stable_expense_cancellation_writes").get().state,'IN_FLIGHT');
+  await assert.rejects(h.run(scoped,budget),/ATOMIC_CANCEL_PRIOR_INTENT_REVIEW/);
+  assert.equal(h.writes(),1);
+ }finally{h.close();}
+});
+
+test('isolated DAILY cancellation refuses dispatch when its canonical intent has moved to REVIEW',async()=>{
+ const h=fixture(true);
+ try{
+  Object.assign(h.env,{APP_ENV:'uat',RUNTIME_MODE:'shadow',STABLE_SHEETS_PACING_ENABLED:'true'});
+  const budget=new ReviewRequestBudget(48,'invocation');
+  const scoped={
+    authorize:async (...statements)=>{
+      for(const statement of statements){if((await statement.first())?.ok!==1)return false;}
+      return true;
+    },
+    paused:async()=>true,
+    policy:{kind:'continuous-expense',budget,oauthLease:{},authorizeOnceWithOAuthLease:true,authorizeRead:async()=>true},
+    guards:()=>[h.DB.prepare('SELECT 1')],
+    accepted:async()=>assert.fail('a reviewed intent must not be accepted'),
+  };
+  h.setMode('review-intent');
+  await assert.rejects(h.run(scoped,budget),/ATOMIC_CANCEL_PRE_DISPATCH_CHANGED/);
+  assert.equal(h.writes(),0);
+  assert.equal(h.sqlite.prepare('SELECT state FROM stable_expense_cancellation_writes').get().state,'REVIEW');
+ }finally{h.close();}
+});
+
+test('isolated cancellation proof refuses a different source revision from the recorded Undo',async()=>{
+ const h=await reviewedLostUndo();
+ try{
+  h.env.APP_ENV='uat';
+  const revision=h.sqlite.prepare('SELECT revision FROM stable_source_revision').get().revision;
+  addOtherExpense(h);
+  const budget=new ReviewRequestBudget(48,'invocation');
+  const policy={kind:'continuous-expense',budget,oauthLease:{},authorizeRead:async()=>true,authorizeOnceWithOAuthLease:true};
+  const scoped={sourceRevision:revision,authorize:async()=>true,paused:async()=>true,guards:()=>[h.DB.prepare('SELECT 1')]};
+  assert.equal(await verifyReviewedDailyCancellation(h.env,h.job,'claim-token-123','PAUSED',policy,'REVIEW',scoped),false);
+  assert.equal(h.sqlite.prepare('SELECT state FROM stable_expense_cancellation_writes').get().state,'IN_FLIGHT');
+  assert.equal(h.writes(),1);
+ }finally{h.close();}
+});
+
+test('isolated cancellation proof applies the scoped transaction guard with its final journal mutation',async()=>{
+ const h=await reviewedLostUndo();
+ try{
+  h.env.APP_ENV='uat';
+  const revision=h.sqlite.prepare('SELECT revision FROM stable_source_revision').get().revision;
+  const budget=new ReviewRequestBudget(48,'invocation');
+  let readApprovals=0;
+  const policy={kind:'continuous-expense',budget,oauthLease:{},authorizeRead:async()=>{readApprovals++;return true;},authorizeOnceWithOAuthLease:true};
+  const scoped={sourceRevision:revision,authorize:async()=>true,paused:async()=>true,
+    guards:()=>[h.DB.prepare("SELECT json_extract('invalid','$')")]};
+  await assert.rejects(verifyReviewedDailyCancellation(h.env,h.job,'claim-token-123','PAUSED',policy,'REVIEW',scoped),/malformed JSON/);
+  assert.ok(readApprovals>=8);
+  assert.equal(h.sqlite.prepare('SELECT state FROM stable_expense_cancellation_writes').get().state,'IN_FLIGHT');
+  scoped.guards=()=>[h.DB.prepare('SELECT 1')];
+  assert.equal(await verifyReviewedDailyCancellation(h.env,h.job,'claim-token-123','PAUSED',policy,'REVIEW',scoped),true);
+  assert.equal(h.sqlite.prepare('SELECT state FROM stable_expense_cancellation_writes').get().state,'VERIFIED');
+  assert.equal(h.writes(),1);
+ }finally{h.close();}
+});
+
+test('isolated cancellation proof rolls the verified journal back if its receipt fails',async()=>{
+ const h=await reviewedLostUndo();
+ try{
+  h.env.APP_ENV='uat';
+  const revision=h.sqlite.prepare('SELECT revision FROM stable_source_revision').get().revision;
+  const budget=new ReviewRequestBudget(48,'invocation');
+  const policy={kind:'continuous-expense',budget,oauthLease:{},authorizeRead:async()=>true,authorizeOnceWithOAuthLease:true};
+  const scoped={sourceRevision:revision,authorize:async()=>true,paused:async()=>true,
+    guards:()=>[h.DB.prepare('SELECT 1')],
+    receipt:()=>[h.DB.prepare("SELECT json_extract('invalid','$')")]};
+  await assert.rejects(verifyReviewedDailyCancellation(h.env,h.job,'claim-token-123','PAUSED',policy,'REVIEW',scoped),/malformed JSON/);
+  assert.equal(h.sqlite.prepare('SELECT state FROM stable_expense_cancellation_writes').get().state,'IN_FLIGHT');
+  h.sqlite.exec('CREATE TABLE fixture_undo_proof (operation_token TEXT PRIMARY KEY)');
+  scoped.receipt=()=>[h.DB.prepare(`INSERT INTO fixture_undo_proof
+    SELECT operation_token FROM stable_expense_cancellation_writes WHERE state='VERIFIED' AND entity_id='exp_test'`)];
+  assert.equal(await verifyReviewedDailyCancellation(h.env,h.job,'claim-token-123','PAUSED',policy,'REVIEW',scoped),true);
+  assert.equal(h.sqlite.prepare('SELECT operation_token FROM fixture_undo_proof').get().operation_token,'claim-token-123');
+  assert.equal(h.writes(),1);
+ }finally{h.close();}
+});

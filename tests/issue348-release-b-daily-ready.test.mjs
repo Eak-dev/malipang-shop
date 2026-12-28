@@ -9188,6 +9188,11 @@ for(const [parked,nonempty] of [[true,false],[false,true]])test('protected C DET
   const hash=value=>createHash('sha256').update(value).digest('hex');
   const cJob={kind:'SHEETS_SYNC',entityType:'EXPENSE',entityKey:'exp_c',entityVersion:1,traceId:'trace-c'};
   Object.assign(h.env,{APP_ENV:'production',RUNTIME_MODE:'production',ISSUE348_ROUND_READ_ENABLED:'true'});
+  if(nonempty){
+    const {group,stages}=require('../scripts/issue348-detail-profile.cjs');
+    for(const stage of stages)delete h.env[stage];
+    h.env[group]='true';
+  }
   const origin=cDetailAdmissionOrigin(source,true);
   assert.equal((await h.db.prepare(origin.sql).bind(...origin.args).first())?.ok,1);
   const scope={round_id:round,spreadsheet_id:'book'};

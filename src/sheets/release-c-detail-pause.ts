@@ -1,3 +1,4 @@
+import { detailStageEnabled } from '../../scripts/issue348-detail-profile.cjs';
 import { isPilotJobId, pilotUuid } from '../admin/serial-pilot-identity';
 import { sha256Hex } from '../shared/ids';
 import type { Env, SheetsSyncJob } from '../types';
@@ -183,12 +184,12 @@ export async function transitionReleaseCDetailPause(env:PauseEnv,job:SheetsSyncJ
     if(!key||!version||!pilotUuid.test(version)||!email||!/^[a-z0-9-]+@[a-z0-9-]+\.iam\.gserviceaccount\.com$/.test(email)||
       (mode!=='DISPATCH'&&mode!=='OBSERVE'))return reconcile;
     const profile=captureReleaseBAdoptionProfile(env);
-    if(!profile||env.ISSUE348_ROUND_C_DETAIL_PAUSE_ENABLED!=='true')return reconcile;
+    if(!profile||!detailStageEnabled(env, 'ISSUE348_ROUND_C_DETAIL_PAUSE_ENABLED'))return reconcile;
     const bound=await bindReleaseBLeaseScope(env,job);
     if(!bound)return reconcile;
     const production=productionScope(env);
     const stable=()=>bound.stable()&&profile()&&env.CF_VERSION_METADATA?.id===version&&productionScope(env)===production&&
-      env.GOOGLE_SERVICE_ACCOUNT_EMAIL===email&&env.ISSUE348_ROUND_C_DETAIL_PAUSE_ENABLED==='true';
+      env.GOOGLE_SERVICE_ACCOUNT_EMAIL===email&&detailStageEnabled(env, 'ISSUE348_ROUND_C_DETAIL_PAUSE_ENABLED');
     const [,,,...physical]=bound.args;
     const sheets={...env,DB:new InvocationBindingBudget({d1:50,queue:1}).wrapD1(bound.db)};
     const {DB:db,GOOGLE_SPREADSHEET_ID:book}=sheets,reader=await releaseCDetailPauseReaderDigest(email,mode);

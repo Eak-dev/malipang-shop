@@ -1,3 +1,4 @@
+import { detailStageEnabled } from '../../scripts/issue348-detail-profile.cjs';
 import { loadCRecurringDetailAdmissionOrigin } from './release-c-detail-recurring-continuation';
 import { loadReleaseCRecurringDetailReadyCheckpoint } from './release-c-detail-recurring-ready';
 import { isPilotJobId, pilotUuid } from '../admin/serial-pilot-identity';
@@ -248,11 +249,11 @@ export async function transitionReleaseCRecurringDetailPause(env:PauseEnv,job:Sh
     if(!key||!version||!pilotUuid.test(version)||!email||!/^[a-z0-9-]+@[a-z0-9-]+\.iam\.gserviceaccount\.com$/.test(email)||
       (mode!=='DISPATCH'&&mode!=='OBSERVE'))return reconcile;
     const profile=captureReleaseBAdoptionProfile(env);
-    if(!profile||env.ISSUE348_ROUND_C_DETAIL_RECURRING_PAUSE_ENABLED!=='true')return reconcile;
+    if(!profile||!detailStageEnabled(env, 'ISSUE348_ROUND_C_DETAIL_RECURRING_PAUSE_ENABLED'))return reconcile;
     const bound=await bindReleaseBLeaseScope(env,job);
     if(!bound)return reconcile;
     const production=productionScope(env);
-    const unchanged=()=>bound.stable()&&profile()&&env.CF_VERSION_METADATA?.id===version&&env.GOOGLE_SERVICE_ACCOUNT_EMAIL===email&&env.ISSUE348_ROUND_C_DETAIL_RECURRING_PAUSE_ENABLED==='true'&&productionScope(env)===production;
+    const unchanged=()=>bound.stable()&&profile()&&env.CF_VERSION_METADATA?.id===version&&env.GOOGLE_SERVICE_ACCOUNT_EMAIL===email&&detailStageEnabled(env, 'ISSUE348_ROUND_C_DETAIL_RECURRING_PAUSE_ENABLED')&&productionScope(env)===production;
     const [,,,...physical]=bound.args;
     const sheets={...env,DB:new InvocationBindingBudget({d1:49,queue:1}).wrapD1(bound.db)};
     const {DB:db,GOOGLE_SPREADSHEET_ID:book}=sheets,reader=await releaseCRecurringDetailPauseReaderDigest(email,mode);

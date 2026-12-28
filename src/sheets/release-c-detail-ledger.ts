@@ -1,3 +1,4 @@
+import { detailStageEnabled } from '../../scripts/issue348-detail-profile.cjs';
 import { isPilotJobId, pilotUuid } from '../admin/serial-pilot-identity';
 import { sha256Hex } from '../shared/ids';
 import type { Env, SheetsSyncJob } from '../types';
@@ -161,12 +162,12 @@ export async function dispatchReleaseCDetailLedger(env:DetailEnv,job:SheetsSyncJ
     const request={...selection},key=selectionKey(request),version=env.CF_VERSION_METADATA?.id,email=env.GOOGLE_SERVICE_ACCOUNT_EMAIL;
     if(!key||!version||!pilotUuid.test(version)||!email||!/^[a-z0-9-]+@[a-z0-9-]+\.iam\.gserviceaccount\.com$/.test(email))return reconcile;
     const profile=captureReleaseBAdoptionProfile(env);
-    if(!profile||env.ISSUE348_ROUND_C_DETAIL_LEDGER_ENABLED!=='true')return reconcile;
+    if(!profile||!detailStageEnabled(env, 'ISSUE348_ROUND_C_DETAIL_LEDGER_ENABLED'))return reconcile;
     const bound=await bindReleaseBLeaseScope(env,job);
     if(!bound)return reconcile;
     const production=productionScope(env);
     const unchanged=()=>bound.stable()&&profile()&&env.CF_VERSION_METADATA?.id===version&&
-      env.ISSUE348_ROUND_C_DETAIL_LEDGER_ENABLED==='true'&&productionScope(env)===production;
+      detailStageEnabled(env, 'ISSUE348_ROUND_C_DETAIL_LEDGER_ENABLED')&&productionScope(env)===production;
     const [,,,...physical]=bound.args;
     const sheets={...env,DB:new InvocationBindingBudget({d1:50,queue:1}).wrapD1(bound.db)};
     const {DB:db,GOOGLE_SPREADSHEET_ID:book}=sheets,writer=await releaseCDetailLedgerWriterDigest(email);

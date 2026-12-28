@@ -1,3 +1,4 @@
+import detailProfile from './issue348-detail-profile.cjs';
 // Production release operations for .github/workflows/prod-release-migrate-deploy.yml
 // (#299). One operation per run, each confirmed by an exact text that is
 // derived from the live state, so a stale or mistyped request stops before it
@@ -62,16 +63,7 @@ const issue348RoundFlags={
   ISSUE348_ROUND_C_DAILY_ENABLED:'true',
   ISSUE348_ROUND_C_DAILY_PROOF_ENABLED:'true',
   ISSUE348_ROUND_C_DAILY_READY_ENABLED:'true',
-  ISSUE348_ROUND_C_DETAIL_ADMISSION_ENABLED:'true',
-  ISSUE348_ROUND_C_DETAIL_CONTINUATION_ENABLED:'true',
-  ISSUE348_ROUND_C_DETAIL_LEDGER_ENABLED:'true',
-  ISSUE348_ROUND_C_DETAIL_PAUSE_ENABLED:'true',
-  ISSUE348_ROUND_C_DETAIL_PROOF_ENABLED:'true',
-  ISSUE348_ROUND_C_DETAIL_READY_ENABLED:'true',
-  ISSUE348_ROUND_C_DETAIL_RECURRING_CONTINUATION_ENABLED:'true',
-  ISSUE348_ROUND_C_DETAIL_RECURRING_LEDGER_ENABLED:'true',
-  ISSUE348_ROUND_C_DETAIL_RECURRING_PAUSE_ENABLED:'true',
-  ISSUE348_ROUND_C_DETAIL_RECURRING_READY_ENABLED:'true',
+  [detailProfile.group]:'true',
   ISSUE348_ROUND_C_FINAL_ADMISSION_ENABLED:'true',
   ISSUE348_ROUND_C_FINAL_NOTICE_ENABLED:'true',
   ISSUE348_ROUND_C_FROM_PARK_ENABLED:'true',
@@ -506,6 +498,11 @@ export async function liveVars(api,version,activation){
     isExpenseAdmission(activation)?EXPENSE_ADMISSION_PIN:null;
   if(forbidden&&bindings.some(binding=>binding?.name===forbidden))stop(activationError(activation,'CONFIG_DRIFT'));
   if(isIssue348Round(activation)){
+    // Cloudflare Workers permits at most 128 text variables plus secrets
+    // on the paid plan. Include proposed additions before any upload.
+    const variableNames=new Set(bindings.filter(b=>b.type==='plain_text'||b.type==='secret_text').map(b=>b.name));
+    for(const name of Object.keys(issue348RoundFlags))variableNames.add(name);
+    if(variableNames.size>128)stop(activationError(activation,'VARIABLE_LIMIT'));
     const databases=bindings.filter(binding=>binding?.name==='DB');
     const names=new Set();
     if(databases.length!==1||databases[0].type!=='d1'||(databases[0].database_id??databases[0].id)!==activation.databaseId||

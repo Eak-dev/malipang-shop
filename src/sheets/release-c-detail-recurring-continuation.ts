@@ -1,3 +1,4 @@
+import { detailStageEnabled } from '../../scripts/issue348-detail-profile.cjs';
 import { isPilotJobId, pilotUuid } from '../admin/serial-pilot-identity';
 import { sha256Hex } from '../shared/ids';
 import type { Env, SheetsSyncJob } from '../types';
@@ -201,12 +202,12 @@ export async function continueReleaseCRecurringDetail(env:ContinuationEnv,job:Sh
     const request={...selection},key=selectionKey(request),version=env.CF_VERSION_METADATA?.id,email=env.GOOGLE_SERVICE_ACCOUNT_EMAIL;
     if(!key||!version||!pilotUuid.test(version)||!email||!/^[a-z0-9-]+@[a-z0-9-]+\.iam\.gserviceaccount\.com$/.test(email))return reconcile;
     const profile=captureReleaseBAdoptionProfile(env);
-    if(!profile||env.ISSUE348_ROUND_C_DETAIL_RECURRING_CONTINUATION_ENABLED!=='true')return reconcile;
+    if(!profile||!detailStageEnabled(env, 'ISSUE348_ROUND_C_DETAIL_RECURRING_CONTINUATION_ENABLED'))return reconcile;
     const bound=await bindReleaseBLeaseScope(env,job);
     if(!bound)return reconcile;
     const production=productionScope(env);
     const stable=()=>productionScope(env)===production&&bound.stable()&&profile()&&env.CF_VERSION_METADATA?.id===version&&env.GOOGLE_SERVICE_ACCOUNT_EMAIL===email&&
-      env.ISSUE348_ROUND_C_DETAIL_RECURRING_CONTINUATION_ENABLED==='true';
+      detailStageEnabled(env, 'ISSUE348_ROUND_C_DETAIL_RECURRING_CONTINUATION_ENABLED');
     const [,,,...physical]=bound.args;
     const sheets={...env,DB:new InvocationBindingBudget({d1:49,queue:1}).wrapD1(bound.db)};
     const {DB:db,GOOGLE_SPREADSHEET_ID:book}=sheets,reader=await releaseCRecurringDetailContinuationReaderDigest(email);

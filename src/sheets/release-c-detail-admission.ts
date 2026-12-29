@@ -1,3 +1,4 @@
+import { detailStageEnabled } from '../../scripts/issue348-detail-profile.cjs';
 import { isPilotJobId, pilotUuid } from '../admin/serial-pilot-identity';
 import { sha256Hex } from '../shared/ids';
 import type { Env, SheetsSyncJob } from '../types';
@@ -154,12 +155,12 @@ export async function admitReleaseCDetail(env:DetailEnv,job:SheetsSyncJob,select
     const request={...selection},key=selectionKey(request),version=env.CF_VERSION_METADATA?.id,email=env.GOOGLE_SERVICE_ACCOUNT_EMAIL;
     if(!key||!version||!pilotUuid.test(version)||!email||!/^[a-z0-9-]+@[a-z0-9-]+\.iam\.gserviceaccount\.com$/.test(email))return unverified;
     const profile=captureReleaseBAdoptionProfile(env);
-    if(!profile||env.ISSUE348_ROUND_C_DETAIL_ADMISSION_ENABLED!=='true')return unverified;
+    if(!profile||!detailStageEnabled(env, 'ISSUE348_ROUND_C_DETAIL_ADMISSION_ENABLED'))return unverified;
     const bound=await bindReleaseBLeaseScope(env,job);
     if(!bound)return unverified;
     const production=protectedProfile(env);
     const boundProfile=()=>bound.stable()&&profile()&&env.CF_VERSION_METADATA?.id===version&&protectedProfile(env)===production&&
-      env.ISSUE348_ROUND_C_DETAIL_ADMISSION_ENABLED==='true';
+      detailStageEnabled(env, 'ISSUE348_ROUND_C_DETAIL_ADMISSION_ENABLED');
     const [,,,...physical]=bound.args;
     const sheets={...env,DB:new InvocationBindingBudget({d1:50,queue:1}).wrapD1(bound.db)};
     const {DB:db,GOOGLE_SPREADSHEET_ID:book}=sheets,reader=await releaseCDetailAdmissionReaderDigest(email);

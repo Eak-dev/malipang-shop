@@ -1,3 +1,4 @@
+import { detailStageEnabled } from '../../scripts/issue348-detail-profile.cjs';
 import { isPilotJobId, pilotUuid } from '../admin/serial-pilot-identity';
 import { sha256Hex } from '../shared/ids';
 import type { Env, SheetsSyncJob } from '../types';
@@ -229,11 +230,11 @@ async function bindLedgerScope(env:LedgerEnv,job:SheetsSyncJob,request:Selection
   const key=selectionKey(request),version=env.CF_VERSION_METADATA?.id,email=env.GOOGLE_SERVICE_ACCOUNT_EMAIL;
   if(!key||!version||!pilotUuid.test(version)||!email||!/^[a-z0-9-]+@[a-z0-9-]+\.iam\.gserviceaccount\.com$/.test(email))return null;
   const protectedStage=productionScope(env),profile=captureReleaseBAdoptionProfile(env);
-  if(!profile||env.ISSUE348_ROUND_C_DETAIL_RECURRING_LEDGER_ENABLED!=='true')return null;
+  if(!profile||!detailStageEnabled(env, 'ISSUE348_ROUND_C_DETAIL_RECURRING_LEDGER_ENABLED'))return null;
   const bound=await bindReleaseBLeaseScope(env,job);
   if(!bound)return null;
   const captured=()=>bound.stable()&&profile()&&env.CF_VERSION_METADATA?.id===version&&env.GOOGLE_SERVICE_ACCOUNT_EMAIL===email&&
-    env.ISSUE348_ROUND_C_DETAIL_RECURRING_LEDGER_ENABLED==='true'&&protectedStage===productionScope(env);
+    detailStageEnabled(env, 'ISSUE348_ROUND_C_DETAIL_RECURRING_LEDGER_ENABLED')&&protectedStage===productionScope(env);
   const sheets={...env,DB:new InvocationBindingBudget({d1:49,queue:1}).wrapD1(bound.db)};
   const {DB:db,GOOGLE_SPREADSHEET_ID:book}=sheets,[,,,...physical]=bound.args;
   const actor=await releaseCRecurringDetailLedgerAuthorityDigest(email,mode);

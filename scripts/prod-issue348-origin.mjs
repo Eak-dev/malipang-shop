@@ -1,3 +1,4 @@
+import detailProfile from './issue348-detail-profile.cjs';
 import {createHash,randomUUID} from 'node:crypto';
 import {readFileSync,readdirSync} from 'node:fs';
 import {pathToFileURL} from 'node:url';
@@ -292,7 +293,9 @@ export async function runOrigin(env,send=fetch){
     if(data.success!==true||data.result?.id!==version||!Array.isArray(bindings)||db?.length!==1||
        db[0].type!=='d1'||(db[0].database_id??db[0].id)!==database.database_id||
        Object.entries(expected).some(([name,value])=>{
-      const found=bindings.filter(binding=>binding.name===name);
+      const key=detailProfile.stageBindingName(bindings,name);
+      if(key===null)return true;
+      const found=bindings.filter(binding=>binding.name===key);
       return found.length!==1||found[0].type!=='plain_text'||found[0].text!==value;
     }))fail('PROFILE_DRIFT');
   };

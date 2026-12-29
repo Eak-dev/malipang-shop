@@ -907,7 +907,7 @@ const issue348Flags=[
   'ISSUE348_ROUND_B_RAW_ADMISSION_ENABLED','ISSUE348_ROUND_B_RAW_LEDGER_ENABLED',
   'ISSUE348_ROUND_B_RAW_PAUSE_ENABLED','ISSUE348_ROUND_B_RAW_PROOF_ENABLED','ISSUE348_ROUND_B_RAW_READY_ENABLED',
   'ISSUE348_ROUND_B_RESERVATION_ENABLED',
-  'ISSUE348_ROUND_CLOSE_ENABLED','ISSUE348_ROUND_C_AFTER_B_ADOPTION_ENABLED','ISSUE348_ROUND_C_AFTER_B_ENABLED','ISSUE348_ROUND_C_DAILY_ENABLED','ISSUE348_ROUND_C_DAILY_PROOF_ENABLED','ISSUE348_ROUND_C_DAILY_READY_ENABLED','ISSUE348_ROUND_C_DETAIL_ADMISSION_ENABLED','ISSUE348_ROUND_C_DETAIL_CONTINUATION_ENABLED','ISSUE348_ROUND_C_DETAIL_LEDGER_ENABLED','ISSUE348_ROUND_C_DETAIL_PAUSE_ENABLED','ISSUE348_ROUND_C_DETAIL_PROOF_ENABLED','ISSUE348_ROUND_C_DETAIL_READY_ENABLED','ISSUE348_ROUND_C_DETAIL_RECURRING_CONTINUATION_ENABLED','ISSUE348_ROUND_C_DETAIL_RECURRING_LEDGER_ENABLED','ISSUE348_ROUND_C_DETAIL_RECURRING_PAUSE_ENABLED','ISSUE348_ROUND_C_DETAIL_RECURRING_READY_ENABLED','ISSUE348_ROUND_C_FINAL_ADMISSION_ENABLED','ISSUE348_ROUND_C_FINAL_NOTICE_ENABLED','ISSUE348_ROUND_C_FROM_PARK_ENABLED','ISSUE348_ROUND_C_PARK_ADOPTION_ENABLED','ISSUE348_ROUND_C_PARK_BRIDGE_ENABLED','ISSUE348_ROUND_C_PAUSE_ENABLED','ISSUE348_ROUND_C_RAW_ADMISSION_ENABLED',
+  'ISSUE348_ROUND_CLOSE_ENABLED','ISSUE348_ROUND_C_AFTER_B_ADOPTION_ENABLED','ISSUE348_ROUND_C_AFTER_B_ENABLED','ISSUE348_ROUND_C_DAILY_ENABLED','ISSUE348_ROUND_C_DAILY_PROOF_ENABLED','ISSUE348_ROUND_C_DAILY_READY_ENABLED','ISSUE348_ROUND_C_DETAIL_STAGES_V1_ENABLED','ISSUE348_ROUND_C_FINAL_ADMISSION_ENABLED','ISSUE348_ROUND_C_FINAL_NOTICE_ENABLED','ISSUE348_ROUND_C_FROM_PARK_ENABLED','ISSUE348_ROUND_C_PARK_ADOPTION_ENABLED','ISSUE348_ROUND_C_PARK_BRIDGE_ENABLED','ISSUE348_ROUND_C_PAUSE_ENABLED','ISSUE348_ROUND_C_RAW_ADMISSION_ENABLED',
   'ISSUE348_ROUND_C_RAW_LEDGER_ENABLED','ISSUE348_ROUND_C_RAW_PAUSE_ENABLED','ISSUE348_ROUND_C_RAW_PROOF_ENABLED','ISSUE348_ROUND_C_RAW_READY_ENABLED',
   'ISSUE348_ROUND_MIXED_CLOSE_ENABLED',
   'ISSUE348_ROUND_OPEN_ENABLED','ISSUE348_ROUND_ORIGIN_ENABLED','ISSUE348_ROUND_READ_ENABLED',
@@ -954,6 +954,27 @@ test('#348 round profile is opt-in and deploys only the approved early round bin
   assert.match(w.text(),/issue348_round_bindings: MATCH/);
   assert.match(w.text(),new RegExp(`- deployed_version_sha256: ${sha256Hex(V1)}\n- deploy: PASS`));
   for(const value of [V0,V1,issue348D1])assert.ok(!w.text().includes(value));
+});
+
+test('#348 refuses to mix the grouped profile with a configured individual DETAIL switch',async()=>{
+  const config={...issue348Config,vars:{...issue348Config.vars,ISSUE348_ROUND_C_DETAIL_READY_ENABLED:'false'}};
+  const w=issue348World({liveVars:{...config.vars}});
+  assert.equal(await w.go('preflight',`PREFLIGHT ${S}`,{...issue348Options,config}),1);
+  assert.match(w.text(),/ISSUE348_ROUND_CONFIG_DRIFT/);
+  assert.equal(w.deployed,false);
+});
+
+test('#348 preflight counts proposed text variables and retained secrets before deploying',async()=>{
+  const count=128-issue348Flags.length-Object.keys(issue348Config.vars).length-1;
+  const secrets=Array.from({length:count},(_,i)=>({name:'TEST_SECRET_'+i,type:'secret_text'}));
+  for(const excess of [false,true]){
+    const bindings=[{type:'d1',name:'DB',database_id:issue348D1},...secrets];
+    if(excess)bindings.push({type:'secret_text',name:'ONE_TOO_MANY'});
+    const w=issue348World({extraBindings:bindings});
+    assert.equal(await w.go('preflight',`PREFLIGHT ${S}`,issue348Options),excess?1:0,w.text());
+    if(excess)assert.match(w.text(),/ISSUE348_ROUND_VARIABLE_LIMIT/);
+    assert.equal(w.deployed,false);
+  }
 });
 
 test('#348 round profile stops before Worker deployment on wrong authority, evidence, or config',async()=>{

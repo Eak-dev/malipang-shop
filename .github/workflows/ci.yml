@@ -15,7 +15,11 @@ jobs:
         run: npm run typecheck
       - name: Unit tests
         run: npm test
-  release_schema:
+  schema_partition:
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [round, other]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -23,7 +27,26 @@ jobs:
         with: { node-version: 22, cache: npm }
       - run: npm ci
       - name: Release schema (migrations/ only, what Production applies)
-        run: npm run test:release-schema
+        run: npm run test:release-schema -- --part ${{ matrix.part }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-schema-${{ matrix.part }}
+          path: release-schema-${{ matrix.part }}.json
+          if-no-files-found: error
+          overwrite: true
+  release_schema:
+    needs: schema_partition
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 22 }
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: release-schema-*
+          merge-multiple: true
+      - name: Verify full inventory and reviewed failures
+        run: node scripts/release-schema-check.mjs --combine
   d1_and_worker:
     runs-on: ubuntu-latest
     steps:

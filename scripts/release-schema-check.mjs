@@ -2,7 +2,7 @@
 // applies) and compares the failing tests with a reviewed list. Any failure not on
 // the list, or a listed test that now passes, fails the check: nothing is skipped.
 import {spawnSync} from 'node:child_process';
-import {readFileSync,readdirSync} from 'node:fs';
+import {readFileSync,readdirSync,writeFileSync} from 'node:fs';
 import {pathToFileURL} from 'node:url';
 
 const LIST=new URL('../tests/release-schema-expected-failures.json',import.meta.url);
@@ -50,16 +50,51 @@ export function judge({error,signal,status,tap},expected){
   return{problems,totals,unexpected,stale};
 }
 
+const roundFile='tests/issue348-release-b-daily-ready.test.mjs';
+const parts=['round','other'];
+
+export function partitionFiles(files,part){
+  if(!parts.includes(part)||!files.includes(roundFile))throw Error('invalid release-schema partition');
+  const selected=files.filter(file=>(file===roundFile)===(part==='round'));
+  if(!selected.length)throw Error('empty release-schema partition');
+  return selected;
+}
+
 if(import.meta.url===pathToFileURL(process.argv[1]??'').href){
   const expected=JSON.parse(readFileSync(LIST,'utf8')).failures;
   for(const [name,reason] of Object.entries(expected))if(typeof reason!=='string'||reason.length<10)throw Error(`reason required for: ${name}`);
   const files=readdirSync(new URL('../tests/',import.meta.url)).filter(n=>n.endsWith('.test.mjs')).sort().map(n=>`tests/${n}`);
-  const run=spawnSync(process.execPath,['--test','--test-reporter=tap',...files],{env:{...process.env,MALIPANG_TEST_SCHEMA:'release'},encoding:'utf8',maxBuffer:512*1024*1024});
-  const result=judge({error:run.error,signal:run.signal,status:run.status,tap:run.stdout||''},expected);
-  console.log(TOTALS.map(key=>`# ${key} ${result.totals[key]??'?'}`).join('\n'));
-  console.log(`runner: status=${run.status} signal=${run.signal??'none'} error=${run.error?.code??'none'}`);
-  for(const name of result.unexpected)console.log(`UNEXPECTED failure on release schema: ${name}`);
-  for(const name of result.stale)console.log(`STALE expected failure (now passes; remove it from the list): ${name}`);
-  if(result.problems.length){console.log(`release schema check failed: ${result.problems.join(', ')}`);process.exitCode=1;}
-  else console.log(`release schema: ${Object.keys(expected).length} reviewed expected failures, no other failure`);
+  const args=process.argv.slice(2);
+  const [mode,part]=args;
+  if(args.length && !(mode==='--combine'&&args.length===1) && !(mode==='--part'&&args.length===2)){
+    throw Error('use --part round, --part other, --combine, or no arguments');
+  }
+  if(mode==='--combine'){
+    const observed=new Set();
+    for(const name of parts){
+      const report=JSON.parse(readFileSync(`release-schema-${name}.json`,'utf8'));
+      if(report.part!==name||JSON.stringify(report.files)!==JSON.stringify(partitionFiles(files,name))||
+          !Array.isArray(report.failures))throw Error('incomplete release-schema report: '+name);
+      for(const failure of report.failures)observed.add(failure);
+    }
+    const {unexpected,stale}=compare(observed,expected);
+    if(unexpected.length||stale.length)throw Error(JSON.stringify({unexpected,stale}));
+    console.log(`release schema: ${files.length} files, ${observed.size} reviewed expected failures`);
+  }else{
+    const selected=mode?partitionFiles(files,part):files;
+    const run=spawnSync(process.execPath,['--test','--test-reporter=tap',...selected],{env:{...process.env,MALIPANG_TEST_SCHEMA:'release'},encoding:'utf8',maxBuffer:512*1024*1024});
+    const tap=run.stdout||'';
+    const failures=[...failingNames(tap)];
+    // A missing expected failure is judged across both partitions after they finish.
+    const required=mode?Object.fromEntries(failures.filter(name=>Object.hasOwn(expected,name)).map(name=>[name,expected[name]])):expected;
+    const result=judge({error:run.error,signal:run.signal,status:run.status,tap},required);
+    if(!result.totals.tests)result.problems.push('EMPTY_RUN');
+    console.log(TOTALS.map(key=>`# ${key} ${result.totals[key]??'?'}`).join('\n'));
+    console.log(`runner: status=${run.status} signal=${run.signal??'none'} error=${run.error?.code??'none'}`);
+    for(const name of result.unexpected)console.log(`UNEXPECTED failure on release schema: ${name}`);
+    for(const name of result.stale)console.log(`STALE expected failure (now passes; remove it from the list): ${name}`);
+    if(result.problems.length){console.log(`release schema check failed: ${result.problems.join(', ')}`);process.exitCode=1;}
+    else if(mode)writeFileSync(`release-schema-${part}.json`,JSON.stringify({part,files:selected,failures}));
+    else console.log(`release schema: ${Object.keys(expected).length} reviewed expected failures, no other failure`);
+  }
 }

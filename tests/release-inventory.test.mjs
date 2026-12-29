@@ -1,6 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {readFileSync} from 'node:fs';
+import {copyFileSync,mkdirSync,mkdtempSync,readFileSync,realpathSync,rmSync,writeFileSync} from 'node:fs';
+import {tmpdir} from 'node:os';
+import {join} from 'node:path';
+import {spawnSync} from 'node:child_process';
 import {localMigrations,pendingMigrations} from '../scripts/prod-ops-snapshot.mjs';
 import {migrationFiles} from './helpers/migration-files.mjs';
 
@@ -123,4 +126,38 @@ test('release-schema check fails when the runner did not finish normally, even i
   assert.deepEqual(judge({...clean,tap:tap({fail:2,tests:4})},expected).problems,['FAIL_COUNT_MISMATCH']);
   assert.deepEqual(judge({...clean,tap:tap().replace('ok 2 - b','not ok 2 - b'),status:1},expected).problems,['FAIL_COUNT_MISMATCH','UNEXPECTED_FAILURES'],'an unlisted failure is caught');
   assert.deepEqual(judge({...clean,tap:tap({fail:0,pass:3}).replace('not ok 3','ok 3'),status:0},expected).problems,['STALE_EXPECTED_FAILURES']);
+});
+
+test('release-schema partitions require complete inventory and compare reviewed failures across jobs',t=>{
+  const root=realpathSync(mkdtempSync(join(tmpdir(),'release-schema-parts-')));
+  t.after(()=>rmSync(root,{recursive:true,force:true}));
+  mkdirSync(join(root,'scripts'));
+  mkdirSync(join(root,'tests'));
+  const script=join(root,'scripts/release-schema-check.mjs');
+  copyFileSync(new URL('../scripts/release-schema-check.mjs',import.meta.url),script);
+  const heavy='issue348-release-b-daily-ready.test.mjs';
+  const fixture=name=>`import test from 'node:test'; test('${name}',()=>{throw Error('fixture');});`;
+  writeFileSync(join(root,'tests',heavy),fixture('expected round failure'));
+  writeFileSync(join(root,'tests/another.test.mjs'),fixture('expected other failure'));
+  const list=join(root,'tests/release-schema-expected-failures.json');
+  const expected={'expected round failure':'reviewed round fixture','expected other failure':'reviewed other fixture'};
+  writeFileSync(list,JSON.stringify({failures:expected}));
+  const env={...process.env};
+  delete env.NODE_TEST_CONTEXT;
+  const run=(...args)=>spawnSync(process.execPath,[script,...args],{cwd:root,env,encoding:'utf8'});
+  for(const part of ['round','other']){
+    const child=run('--part',part);
+    assert.equal(child.status,0,child.stderr+child.stdout);
+  }
+  assert.equal(run('--combine').status,0);
+  assert.notEqual(run('--combine','extra').status,0);
+  writeFileSync(join(root,'tests/new.test.mjs'),fixture('new test'));
+  assert.match(run('--combine').stderr,/incomplete release-schema report/);
+  rmSync(join(root,'tests/new.test.mjs'));
+  writeFileSync(list,JSON.stringify({failures:{...expected,'missing':'stale expected failure'}}));
+  assert.match(run('--combine').stderr,/missing/);
+  writeFileSync(list,JSON.stringify({failures:{}}));
+  assert.notEqual(run('--part','round').status,0);
+  rmSync(join(root,'release-schema-round.json'));
+  assert.notEqual(run('--combine').status,0);
 });

@@ -31,6 +31,8 @@ query group ตาม `legal_vendor_name,document_number` ภายใต้ pre
 และ forward-fix; ห้ามลบ/เปลี่ยนหลักฐานเพื่อบังคับ rollback schema. Old Worker จะไม่สร้าง
 ยอดใหม่ให้ exact order เดิม แต่อาจกลับไปปฏิเสธเอกสารชนิดใหม่ จึงต้องแจ้งข้อจำกัดนี้.
 
+CI ทดสอบ release schema บน runner สองเครื่อง เครื่องหนึ่งทดสอบลำดับ B/C ใน `issue348-release-b-daily-ready.test.mjs` อีกเครื่องทดสอบไฟล์ที่เหลือ งาน `release_schema` ตรวจรายชื่อไฟล์ทั้งสองชุดและเทียบผลรวมกับรายการข้อทดสอบที่อนุญาตให้ล้มเหลว คำสั่ง `npm run test:release-schema` ในเครื่องยังรันครบทุกไฟล์
+
 ## Live test แบบเลือกเปิด
 
 CI สาธารณะและ `npm test` รันเฉพาะ regression และ fixture contract ในเครื่อง ไม่ใช้ไฟล์ส่วนตัวหรือคีย์ Production ส่วน live test ที่เรียก Worker จริงหรือใช้ภาพส่วนตัวจะรันเฉพาะเมื่อตั้ง `MALIPANG_LIVE_TESTS` เป็นชื่อชุดที่ต้องการ (คั่นด้วย comma): `clock-photos`, `bank-slips`, `expense-text`, `online-order-images` หรือ `all` ชุดที่ไม่ได้เลือกจะแสดง SKIP พร้อมเหตุผล ชุดที่เลือกแล้วแต่ขาด URL, token หรือ manifest ต้อง fail ไม่ skip ส่วนชื่อชุดที่พิมพ์ผิดจะทำให้ไฟล์ทดสอบล้ม

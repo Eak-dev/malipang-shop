@@ -223,6 +223,12 @@ POST /admin/ot/finalize
 
 เทียบ `payroll_attendance_d1_projection_sha256` กับ D1 โดยอ่าน `attendance_daily` ในช่วงเดียวกันเฉพาะพนักงานที่อยู่ใน `employees` เรียงตาม `employee_id, work_date` แล้วคำนวณ SHA-256 ของ JSON แบบกระชับของแถวตามลำดับนี้ `employee_id, work_date, time_in, time_out, daily_wage_snapshot_satang` (ใช้ `daily_wage_satang` เมื่อไม่มี snapshot), `confirmed_wage_satang, pending_wage_satang, late_deduction_applied_satang, missing_punch_deduction_satang, net_pay_satang, pay_status, version` ค่าจำนวนเงินที่ว่างใช้ 0 เก็บผลเฉพาะจำนวนแถวและลายนิ้วมือ
 
+### ตรวจรายงานซ้ำบน Worker ที่ใช้งานอยู่
+
+1. เปิด Production Change ของรุ่นที่ต้องการตรวจ ใช้ค่า `deployed_version_sha256` จากผล `Release operation` ที่แสดง `deploy: PASS` แล้วเทียบกับผล snapshot ของ Production ว่ารุ่นนั้นรับงาน 100% ค่านี้คือ SHA-256 ของรหัสรุ่น Worker ที่ Cloudflare ออกให้ มี 64 ตัวอักษร
+2. ใน GitHub Actions เปิด [MalisPang Runtime Audit](../.github/workflows/runtime-audit.yml) เลือก **Run workflow** บน `main` กรอก `AUDIT-RUNTIME-READONLY` ในช่อง `confirmation` และใส่ค่าที่ตรวจแล้วใน `payroll_worker_version_sha256` การเว้นช่องรหัสรุ่นจะรันเฉพาะการตรวจระบบตามปกติ
+3. ตรวจ SHA และอนุมัติ run ตามขั้นตอนของ environment `production` ดูผลขั้น **Verify payroll attendance on the pinned live Worker** ระบบอ่าน JSON และ CSV ตรวจรุ่นที่ตอบกลับทั้งสองครั้ง และเทียบแถวของรายงาน เมื่อสำเร็จจะขึ้น `Pinned payroll JSON and CSV verification passed.` บันทึกลิงก์ run ลงใน Production Change หากขั้นนี้ล้มเหลว ให้ตรวจ readiness และรุ่นที่รับงานจริงก่อนตรวจซ้ำ
+
 ## 7. Google Sheets
 
 ### Input / master

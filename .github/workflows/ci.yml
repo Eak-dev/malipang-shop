@@ -5,6 +5,10 @@ on:
     branches: [main]
 jobs:
   unit:
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -14,7 +18,11 @@ jobs:
       - name: TypeScript
         run: npm run typecheck
       - name: Unit tests
-        run: npm test
+        env:
+          UNIT_SHARD: ${{ matrix.shard }}/2
+        run: |
+          npm run build:test
+          node --test --test-shard="$UNIT_SHARD" tests/*.test.mjs
   schema_partition:
     strategy:
       fail-fast: false

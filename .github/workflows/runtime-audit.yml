@@ -8,6 +8,11 @@ on:
         required: true
         type: string
 
+      payroll_worker_version_sha256:
+        description: Optional deployed Worker version SHA-256 for read-only attendance report verification
+        required: false
+        type: string
+
 permissions:
   contents: read
 
@@ -144,6 +149,31 @@ jobs:
             process.exitCode=1;
           }
           NODE
+
+      - name: Verify payroll attendance on the pinned live Worker
+        if: inputs.payroll_worker_version_sha256 != ''
+        env:
+          EXPECTED_VERSION_SHA256: ${{ inputs.payroll_worker_version_sha256 }}
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REF" = refs/heads/main
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          node --input-type=module <<'NODE'
+          import { verifyPayrollAttendanceReport } from './scripts/verify-prod-payroll-attendance-report.mjs';
+          const workerUrl = 'https://malipang-backend-v5-2.eakkachai-dev.workers.dev';
+          try {
+            if (new URL(process.env.MALIPANG_WORKER_URL).origin !== workerUrl) throw new Error();
+            await verifyPayrollAttendanceReport({
+              workerUrl,
+              token: process.env.MALIPANG_ADMIN_TOKEN,
+              expectedWorkerVersionSha256: process.env.EXPECTED_VERSION_SHA256,
+            });
+          } catch {
+            console.error('Pinned payroll verification failed.');
+            process.exitCode = 1;
+          }
+          NODE
+          echo 'Pinned payroll JSON and CSV verification passed.'
 
       - name: Validate and summarize evidence
         shell: bash

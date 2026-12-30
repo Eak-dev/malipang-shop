@@ -654,6 +654,10 @@ test('protected B reserve requires the round, exact proof, writer and external f
 
 test('workflow guards main and serializes with the protected production operations',()=>{
   const workflow=readFileSync(new URL('../.github/workflows/prod-issue348-origin.yml',import.meta.url),'utf8');
+  const release=readFileSync(new URL('../.github/workflows/prod-release-migrate-deploy.yml',import.meta.url),'utf8');
+  const setupNodePin=/uses: actions\/setup-node@([a-f0-9]{40})\s/;
+  assert.match(workflow,setupNodePin);
+  assert.equal(workflow.match(setupNodePin)[1],release.match(setupNodePin)[1]);
   assert.match(workflow,/environment: production/);
   assert.match(workflow,/group: malipang-release-control/);
   assert.match(workflow,/cancel-in-progress: false/);

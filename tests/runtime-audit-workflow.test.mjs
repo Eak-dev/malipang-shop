@@ -106,3 +106,13 @@ test('actual workflow refuses token forwarding to another origin or URL credenti
     assert.deepEqual(result.report.artifacts,{});
   }
 });
+
+test('payroll readback is optional and checks the requested version on protected main',()=>{
+  const step=workflow.split('      - name: Verify payroll attendance on the pinned live Worker')[1].split('      - name:')[0];
+  assert.match(step,/if: inputs\.payroll_worker_version_sha256 != ''/);
+  assert.match(step,/test "\$GITHUB_REF" = refs\/heads\/main/);
+  assert.match(step,/test "\$\(git rev-parse HEAD\)" = "\$GITHUB_SHA"/);
+  assert.match(step,/EXPECTED_VERSION_SHA256: \$\{\{ inputs\.payroll_worker_version_sha256 \}\}/);
+  assert.match(step,/expectedWorkerVersionSha256: process\.env\.EXPECTED_VERSION_SHA256/);
+  assert.match(step,/await verifyPayrollAttendanceReport\(/);
+});

@@ -4,48 +4,96 @@ on:
   push:
     branches: [main]
 jobs:
+  build:
+    runs-on: ubuntu-latest
+    outputs:
+      parts: ${{ steps.inventory.outputs.parts }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 22, cache: npm }
+      - run: npm ci
+      - run: npm run typecheck && npm run build:test
+      - id: inventory
+        run: echo "parts=$(node scripts/release-schema-check.mjs --list-parts)" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: test-build
+          path: dist/
+          if-no-files-found: error
+          overwrite: true
   unit:
+    name: unit (${{ matrix.part }})
+    needs: build
     strategy:
       fail-fast: false
       matrix:
-        round_group: [remaining, protected]
+        part: ${{ fromJSON(needs.build.outputs.parts) }}
     runs-on: ubuntu-latest
+    timeout-minutes: 240
+    env:
+      PART: ${{ matrix.part }}
+      TEST_PART_RESULTS: .part-results
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with: { node-version: 22, cache: npm }
       - run: npm ci
-      - name: TypeScript
-        run: npm run typecheck
-      - name: Unit tests
-        env:
-          ISSUE348_UNIT_ROUND_GROUP: ${{ matrix.round_group }}
-        run: |
-          npm run build:test
-          if [[ "$ISSUE348_UNIT_ROUND_GROUP" == protected ]]; then
-            node --test tests/issue348-release-b-daily-ready.test.mjs
-          else
-            node --test tests/*.test.mjs
-          fi
+      - uses: actions/download-artifact@v4
+        with: { name: test-build, path: dist }
+      - run: node scripts/release-schema-check.mjs --unit --part "$PART"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: unit-${{ matrix.part }}
+          path: .part-results/unit-${{ matrix.part }}.json
+          include-hidden-files: true
+          if-no-files-found: error
+          overwrite: true
+      - name: Retain failed test output
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: failed-unit-${{ matrix.part }}-${{ github.run_attempt }}
+          path: .part-results/unit-${{ matrix.part }}.tap
+          include-hidden-files: true
+          retention-days: 3
+          if-no-files-found: ignore
   schema_partition:
+    name: release-schema (${{ matrix.part }})
+    needs: build
     strategy:
       fail-fast: false
       matrix:
-        part: [round, other]
+        part: ${{ fromJSON(needs.build.outputs.parts) }}
     runs-on: ubuntu-latest
+    timeout-minutes: 240
+    env:
+      PART: ${{ matrix.part }}
+      TEST_PART_RESULTS: .part-results
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with: { node-version: 22, cache: npm }
       - run: npm ci
-      - name: Release schema (migrations/ only, what Production applies)
-        run: npm run test:release-schema -- --part ${{ matrix.part }}
+      - uses: actions/download-artifact@v4
+        with: { name: test-build, path: dist }
+      - run: node scripts/release-schema-check.mjs --part "$PART"
       - uses: actions/upload-artifact@v4
         with:
           name: release-schema-${{ matrix.part }}
-          path: release-schema-${{ matrix.part }}.json
+          path: .part-results/release-schema-${{ matrix.part }}.json
+          include-hidden-files: true
           if-no-files-found: error
           overwrite: true
+      - name: Retain failed test output
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: failed-release-schema-${{ matrix.part }}-${{ github.run_attempt }}
+          path: .part-results/release-schema-${{ matrix.part }}.tap
+          include-hidden-files: true
+          retention-days: 3
+          if-no-files-found: ignore
   release_schema:
     needs: schema_partition
     runs-on: ubuntu-latest
@@ -56,8 +104,10 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           pattern: release-schema-*
+          path: .part-results
           merge-multiple: true
       - name: Verify full inventory and reviewed failures
+        env: { TEST_PART_RESULTS: .part-results }
         run: node scripts/release-schema-check.mjs --combine
   d1_and_worker:
     runs-on: ubuntu-latest
@@ -92,3 +142,15 @@ jobs:
           [[ "$UNIT_RESULT" == success &&
              "$RELEASE_SCHEMA_RESULT" == success &&
              "$D1_AND_WORKER_RESULT" == success ]]
+
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 22 }
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: unit-*
+          path: .part-results
+          merge-multiple: true
+      - name: Verify all unit part reports
+        env: { TEST_PART_RESULTS: .part-results }
+        run: node scripts/release-schema-check.mjs --unit --combine

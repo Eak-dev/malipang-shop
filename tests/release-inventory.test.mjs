@@ -135,29 +135,45 @@ test('release-schema partitions require complete inventory and compare reviewed 
   mkdirSync(join(root,'tests'));
   const script=join(root,'scripts/release-schema-check.mjs');
   copyFileSync(new URL('../scripts/release-schema-check.mjs',import.meta.url),script);
-  const heavy='issue348-release-b-daily-ready.test.mjs';
-  const fixture=name=>`import test from 'node:test'; test('${name}',()=>{throw Error('fixture');});`;
-  writeFileSync(join(root,'tests',heavy),fixture('expected round failure'));
-  writeFileSync(join(root,'tests/another.test.mjs'),fixture('expected other failure'));
-  const list=join(root,'tests/release-schema-expected-failures.json');
-  const expected={'expected round failure':'reviewed round fixture','expected other failure':'reviewed other fixture'};
-  writeFileSync(list,JSON.stringify({failures:expected}));
-  const env={...process.env};
+  const env={...process.env,TEST_PART_RESULTS:root,GITHUB_RUN_ID:'123',GITHUB_SHA:'fixture-sha'};
   delete env.NODE_TEST_CONTEXT;
   const run=(...args)=>spawnSync(process.execPath,[script,...args],{cwd:root,env,encoding:'utf8'});
-  for(const part of ['round','other']){
-    const child=run('--part',part);
+  const success=(...args)=>{
+    const child=run(...args);
     assert.equal(child.status,0,child.stderr+child.stdout);
+  };
+  const parts=JSON.parse(run('--list-parts').stdout);
+  assert.deepEqual(parts,['b-daily-raw','b-detail-close','c-handoff-raw','c-detail','c-recurring','c-final',
+    'protected-c-raw-detail','protected-c-recurring-final','other']);
+  const filename=part=>join(root,'tests',part==='other'?'another.test.mjs':`issue348-round-${part}.test.mjs`);
+  const expected={'c-detail':'reviewed round fixture','other':'reviewed other fixture'};
+  for(const part of parts){
+    const condition=Object.hasOwn(expected,part)?"if(process.env.MALIPANG_TEST_SCHEMA==='release') throw Error('fixture')":'';
+    writeFileSync(filename(part),`import test from 'node:test'; test('${part}',()=>{${condition}});`);
   }
-  assert.equal(run('--combine').status,0);
+  const list=join(root,'tests/release-schema-expected-failures.json');
+  writeFileSync(list,JSON.stringify({failures:expected}));
+  for(const mode of [[],['--unit']]){
+    for(const part of parts) success(...mode,'--part',part);
+    success(...mode,'--combine');
+  }
+  // Poison another part to prove the narrow retry does not execute it.
+  writeFileSync(filename('other'),"throw Error('unrelated part was executed')");
+  success('--part','c-detail');
+  success('--combine');
+  env.GITHUB_SHA='different';
+  assert.match(run('--combine').stderr,/incomplete release-schema report/);
+  env.GITHUB_SHA='fixture-sha';
+  env.GITHUB_RUN_ID='456';
+  assert.match(run('--unit','--combine').stderr,/incomplete unit report/);
+  env.GITHUB_RUN_ID='123';
   assert.notEqual(run('--combine','extra').status,0);
-  writeFileSync(join(root,'tests/new.test.mjs'),fixture('new test'));
+  writeFileSync(join(root,'tests/new.test.mjs'),'');
   assert.match(run('--combine').stderr,/incomplete release-schema report/);
   rmSync(join(root,'tests/new.test.mjs'));
-  writeFileSync(list,JSON.stringify({failures:{...expected,'missing':'stale expected failure'}}));
+  writeFileSync(list,JSON.stringify({failures:{...expected,missing:'stale expected failure'}}));
   assert.match(run('--combine').stderr,/missing/);
   writeFileSync(list,JSON.stringify({failures:{}}));
-  assert.notEqual(run('--part','round').status,0);
-  rmSync(join(root,'release-schema-round.json'));
-  assert.notEqual(run('--combine').status,0);
+  assert.notEqual(run('--part','c-detail').status,0);
+  assert.match(run('--combine').stderr,/ENOENT/);
 });

@@ -2,7 +2,8 @@
 // applies) and compares the failing tests with a reviewed list. Any failure not on
 // the list, or a listed test that now passes, fails the check: nothing is skipped.
 import {spawnSync} from 'node:child_process';
-import {readFileSync,readdirSync,writeFileSync} from 'node:fs';
+import {closeSync,mkdirSync,openSync,readFileSync,readdirSync,renameSync,rmSync,writeFileSync} from 'node:fs';
+import {join} from 'node:path';
 import {pathToFileURL} from 'node:url';
 
 const LIST=new URL('../tests/release-schema-expected-failures.json',import.meta.url);
@@ -50,51 +51,114 @@ export function judge({error,signal,status,tap},expected){
   return{problems,totals,unexpected,stale};
 }
 
-const roundFile='tests/issue348-release-b-daily-ready.test.mjs';
-const parts=['round','other'];
+const roundParts = [
+  'b-daily-raw', 'b-detail-close', 'c-handoff-raw', 'c-detail', 'c-recurring', 'c-final',
+  'protected-c-raw-detail', 'protected-c-recurring-final',
+];
+const parts = [...roundParts, 'other'];
+const roundFiles = new Map(roundParts.map(part => [part, `tests/issue348-round-${part}.test.mjs`]));
 
-export function partitionFiles(files,part){
-  if(!parts.includes(part)||!files.includes(roundFile))throw Error('invalid release-schema partition');
-  const selected=files.filter(file=>(file===roundFile)===(part==='round'));
-  if(!selected.length)throw Error('empty release-schema partition');
+export function partitionFiles(files, part) {
+  if (!parts.includes(part)) throw Error('unknown test part: ' + part);
+  const remaining = new Set(files);
+  for (const file of roundFiles.values()) {
+    if (!remaining.delete(file)) throw Error('missing round test file: ' + file);
+  }
+  const selected = part === 'other' ? [...remaining] : [roundFiles.get(part)];
+  if (!selected.length) throw Error('empty test part: ' + part);
   return selected;
 }
 
-if(import.meta.url===pathToFileURL(process.argv[1]??'').href){
-  const expected=JSON.parse(readFileSync(LIST,'utf8')).failures;
-  for(const [name,reason] of Object.entries(expected))if(typeof reason!=='string'||reason.length<10)throw Error(`reason required for: ${name}`);
-  const files=readdirSync(new URL('../tests/',import.meta.url)).filter(n=>n.endsWith('.test.mjs')).sort().map(n=>`tests/${n}`);
-  const args=process.argv.slice(2);
-  const [mode,part]=args;
-  if(args.length && !(mode==='--combine'&&args.length===1) && !(mode==='--part'&&args.length===2)){
-    throw Error('use --part round, --part other, --combine, or no arguments');
-  }
-  if(mode==='--combine'){
-    const observed=new Set();
-    for(const name of parts){
-      const report=JSON.parse(readFileSync(`release-schema-${name}.json`,'utf8'));
-      if(report.part!==name||JSON.stringify(report.files)!==JSON.stringify(partitionFiles(files,name))||
-          !Array.isArray(report.failures))throw Error('incomplete release-schema report: '+name);
-      for(const failure of report.failures)observed.add(failure);
+function combine({suite, files, directory, identity, expected}) {
+  const observed = new Set();
+  for (const part of parts) {
+    const report = JSON.parse(readFileSync(join(directory, `${suite}-${part}.json`), 'utf8'));
+    if (report.part !== part || report.suite !== suite || report.identity !== identity ||
+        JSON.stringify(report.files) !== JSON.stringify(partitionFiles(files, part)) ||
+        !Number.isSafeInteger(report.tests) || report.tests < 1 || !Array.isArray(report.failures)) {
+      throw Error('incomplete ' + suite + ' report: ' + part);
     }
-    const {unexpected,stale}=compare(observed,expected);
-    if(unexpected.length||stale.length)throw Error(JSON.stringify({unexpected,stale}));
-    console.log(`release schema: ${files.length} files, ${observed.size} reviewed expected failures`);
-  }else{
-    const selected=mode?partitionFiles(files,part):files;
-    const run=spawnSync(process.execPath,['--test','--test-reporter=tap',...selected],{env:{...process.env,MALIPANG_TEST_SCHEMA:'release'},encoding:'utf8',maxBuffer:512*1024*1024});
-    const tap=run.stdout||'';
-    const failures=[...failingNames(tap)];
-    // A missing expected failure is judged across both partitions after they finish.
-    const required=mode?Object.fromEntries(failures.filter(name=>Object.hasOwn(expected,name)).map(name=>[name,expected[name]])):expected;
-    const result=judge({error:run.error,signal:run.signal,status:run.status,tap},required);
-    if(!result.totals.tests)result.problems.push('EMPTY_RUN');
-    console.log(TOTALS.map(key=>`# ${key} ${result.totals[key]??'?'}`).join('\n'));
-    console.log(`runner: status=${run.status} signal=${run.signal??'none'} error=${run.error?.code??'none'}`);
-    for(const name of result.unexpected)console.log(`UNEXPECTED failure on release schema: ${name}`);
-    for(const name of result.stale)console.log(`STALE expected failure (now passes; remove it from the list): ${name}`);
-    if(result.problems.length){console.log(`release schema check failed: ${result.problems.join(', ')}`);process.exitCode=1;}
-    else if(mode)writeFileSync(`release-schema-${part}.json`,JSON.stringify({part,files:selected,failures}));
-    else console.log(`release schema: ${Object.keys(expected).length} reviewed expected failures, no other failure`);
+    for (const name of report.failures) observed.add(name);
+  }
+  const {unexpected, stale} = compare(observed, expected);
+  if (unexpected.length || stale.length) throw Error(JSON.stringify({unexpected, stale}));
+  console.log(`${suite}: ${parts.length} parts, ${files.length} files, ${observed.size} reviewed expected failures`);
+}
+
+function runPart({suite, files, directory, identity, expected}, part) {
+  const selected = part ? partitionFiles(files, part) : files;
+  const label = `${suite}-${part ?? 'all'}`;
+  const report = join(directory, label + '.json');
+  const log = join(directory, label + '.tap');
+  mkdirSync(directory, {recursive:true});
+  rmSync(report, {force:true});
+  console.log(`Running ${label}: ${selected.length} file(s). TAP log: ${log}`);
+  const fd = openSync(log, 'w', 0o600);
+  const env = {...process.env};
+  if (suite === 'release-schema') env.MALIPANG_TEST_SCHEMA = 'release';
+  else delete env.MALIPANG_TEST_SCHEMA;
+  let run;
+  try {
+    run = spawnSync(process.execPath, ['--test', '--test-reporter=tap', ...selected], {
+      env, stdio:['ignore', fd, 'inherit'],
+    });
+  } finally {
+    closeSync(fd);
+  }
+  const tap = readFileSync(log, 'utf8');
+  const failures = [...failingNames(tap)];
+  // Only the combined result can tell that an expected failure disappeared.
+  const required = part ? Object.fromEntries(failures.filter(name => Object.hasOwn(expected, name))
+    .map(name => [name, expected[name]])) : expected;
+  const result = judge({...run, tap}, required);
+  if (!result.totals.tests) result.problems.push('EMPTY_RUN');
+  console.log(TOTALS.map(key => `# ${key} ${result.totals[key] ?? '?'}`).join('\n'));
+  if (result.problems.length) {
+    for (const name of result.unexpected) console.error('UNEXPECTED failure: ' + name);
+    for (const name of result.stale) console.error('STALE expected failure: ' + name);
+    throw Error(label + ': ' + result.problems.join(', '));
+  }
+  if (part) {
+    const temporary = report + '.' + process.pid + '.tmp';
+    writeFileSync(temporary, JSON.stringify({suite, part, identity, files:selected, tests:result.totals.tests, failures}));
+    renameSync(temporary, report);
+  }
+}
+
+if (import.meta.url === pathToFileURL(process.argv[1] ?? '').href) {
+  const args = process.argv.slice(2);
+  const unit = args[0] === '--unit';
+  if (unit) args.shift();
+  const suite = unit ? 'unit' : 'release-schema';
+  const [mode, part] = args;
+  if (args.length === 1 && mode === '--list-parts') {
+    console.log(JSON.stringify(parts));
+  } else {
+    if (args.length && !(mode === '--combine' && args.length === 1) &&
+        !(mode === '--part' && args.length === 2 && (parts.includes(part) || part === 'round'))) {
+      throw Error('use --list-parts, --combine, --part <name>, or no arguments');
+    }
+    const files = readdirSync(new URL('../tests/', import.meta.url)).filter(n => n.endsWith('.test.mjs'))
+      .sort().map(n => 'tests/' + n);
+    const expected = suite === 'unit' ? {} : JSON.parse(readFileSync(LIST, 'utf8')).failures;
+    for (const [name, reason] of Object.entries(expected)) {
+      if (typeof reason !== 'string' || reason.length < 10) throw Error('reason required for: ' + name);
+    }
+    let identity;
+    if (process.env.GITHUB_RUN_ID) {
+      if (!process.env.GITHUB_SHA) throw Error('GITHUB_SHA required for CI reports');
+      identity = `${process.env.GITHUB_RUN_ID}/${process.env.GITHUB_SHA}`;
+    } else {
+      const revision = spawnSync('git', ['rev-parse', 'HEAD'], {encoding:'utf8'});
+      if (revision.status !== 0) throw Error('cannot identify the revision for test results');
+      identity = revision.stdout.trim();
+    }
+    const context = {
+      suite, files, expected, identity,
+      directory:process.env.TEST_PART_RESULTS || join('.wrangler', 'test-parts', identity),
+    };
+    if (mode === '--combine') combine(context);
+    else if (part === 'round') for (const name of roundParts) runPart(context, name);
+    else runPart(context, part);
   }
 }

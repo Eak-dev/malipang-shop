@@ -43,7 +43,7 @@ CI คอมไพล์ครั้งเดียว แล้วทดสอ�
 
 ถ้างานหนึ่งล้ม ให้เปิดรอบนั้นใน Actions แล้วเลือก **Re-run failed jobs** ส่วนที่ผ่านแล้วเก็บผลไว้ใช้ต่อ งานสรุปตรวจว่าได้ผลจากทุกไฟล์ของรอบและ commit เดียวกัน แล้วเทียบข้อผิดพลาดของ release schema กับรายการที่ผ่านการทบทวน แต่ละงานทดสอบมีเวลาสูงสุด 4 ชั่วโมง เมื่อ push commit ใหม่ CI ตรวจทุกรายการของรุ่นใหม่
 
-ในเครื่องให้รัน `npm run build:test` ก่อน แล้วเลือกส่วน เช่น `npm run test:unit-part -- c-final` หรือ `npm run test:schema-part -- c-final` ผลและ TAP อยู่ใน `.wrangler/test-parts/<commit>/` เมื่อครบทุกส่วน ตรวจผลรวมด้วย `node scripts/release-schema-check.mjs --unit --combine` หรือ `node scripts/release-schema-check.mjs --combine` ใช้ผลสะสมจาก checkout ที่สะอาดและ commit เดียวกัน หากแก้ไฟล์ระหว่างทดสอบ ให้ commit และ build รุ่นใหม่ก่อนใช้ผลเพื่อรับรองรุ่น คำสั่ง `npm run check` ยังคงตรวจเต็มชุด
+ในเครื่องให้รัน `npm run build:test` ก่อน แล้วเลือกส่วน เช่น `npm run test:unit-part -- c-final` หรือ `npm run test:schema-part -- c-final` ผลและ TAP อยู่ใน `.wrangler/test-parts/<commit>/` เมื่อครบทุกส่วน ตรวจผลรวมด้วย `node scripts/release-schema-check.mjs --unit --combine` หรือ `node scripts/release-schema-check.mjs --combine` ใช้ผลสะสมจาก checkout ที่สะอาดและ commit เดียวกัน หากแก้ไฟล์ระหว่างทดสอบ ให้ commit และ build รุ่นใหม่ก่อนใช้ผลเพื่อรับรองรุ่น คำสั่ง `npm run check` ตรวจเต็มชุด โดยให้ Node รันพร้อมกันสูงสุดสองไฟล์เพื่อลดการแย่งทรัพยากรระหว่างชุด Workerd บนเครื่อง
 
 ## Live test แบบเลือกเปิด
 

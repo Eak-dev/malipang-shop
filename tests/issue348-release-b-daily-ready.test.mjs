@@ -3,9 +3,19 @@ import {createHash} from 'node:crypto';
 import {createRequire} from 'node:module';
 import {readFileSync} from 'node:fs';
 import {DatabaseSync} from 'node:sqlite';
-import test from 'node:test';
+import registerTest from 'node:test';
 import {releaseBFixture,claim,email,epoch,identity,job,jobId,successorJobId,round,stamp,worker,workerdFixture} from './helpers/issue348-release-b-fixture.mjs';
 import {migrationFiles} from './helpers/migration-files.mjs';
+
+// Filter only top-level registrations. Each selected case runs all its nested tests.
+const roundGroup = process.env.ISSUE348_UNIT_ROUND_GROUP;
+if (roundGroup !== undefined && !['protected', 'remaining'].includes(roundGroup)) {
+  throw new Error('Unexpected ISSUE348_UNIT_ROUND_GROUP');
+}
+function test(name, ...args) {
+  const group = name.startsWith('protected ') ? 'protected' : 'remaining';
+  if (roundGroup === undefined || roundGroup === group) return registerTest(name, ...args);
+}
 
 const require=createRequire(import.meta.url);
 const digest=value=>createHash('sha256').update(JSON.stringify(value)).digest('hex');

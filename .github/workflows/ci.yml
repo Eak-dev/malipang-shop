@@ -8,7 +8,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2]
+        round_group: [remaining, protected]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -19,10 +19,14 @@ jobs:
         run: npm run typecheck
       - name: Unit tests
         env:
-          UNIT_SHARD: ${{ matrix.shard }}/2
+          ISSUE348_UNIT_ROUND_GROUP: ${{ matrix.round_group }}
         run: |
           npm run build:test
-          node --test --test-shard="$UNIT_SHARD" tests/*.test.mjs
+          if [[ "$ISSUE348_UNIT_ROUND_GROUP" == protected ]]; then
+            node --test tests/issue348-release-b-daily-ready.test.mjs
+          else
+            node --test tests/*.test.mjs
+          fi
   schema_partition:
     strategy:
       fail-fast: false

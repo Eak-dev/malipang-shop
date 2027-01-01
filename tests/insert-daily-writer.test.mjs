@@ -1721,19 +1721,26 @@ for(const [kind,make,code] of [
  const outbox=JSON.parse(h.sqlite.prepare("SELECT payload_json FROM failed_jobs WHERE error='SYNC_AUTO_CANCEL_AWAITING_RECIPIENT'").get().payload_json);assert.equal(outbox.reason,'SHEETS_READ');assert.equal(outbox.errorCode,code);assert.doesNotMatch(JSON.stringify(outbox),/private provider body/);
  }finally{client.getSheetGridInfo=oldGrid;claimApi.withStableWorkbookClaim=oldClaim;h.close()}});
 
-test('stalled continuous Sheets bodies distinguish before intent from after reservation and write',{timeout:5000},async()=>{
+test('stalled continuous Sheets bodies distinguish before intent from after reservation and write',{timeout:60000},async()=>{
  const auth=require('../dist/sheets/google-auth.js'),originalToken=auth.getGoogleAccessToken,originalFetch=globalThis.fetch,realGrid=client.getSheetGridInfo;
+ // The five-second bound covers the three stalled reads, excluding SQLite fixture setup.
+ let stalledReadMs=0;
  for(const phase of ['preflight','reserved','written']){
   const h=await fixture(),mockGrid=client.getSheetGridInfo;let stalled=0;
   try{
    h.env.EXTERNAL_API_TIMEOUT_MS='20';h.env.STABLE_SHEETS_PACING_ENABLED='true';auth.getGoogleAccessToken=async()=> 'synthetic';
    globalThis.fetch=async()=>{stalled++;return new Response(new ReadableStream({start(){},cancel(){return new Promise(()=>{});}}));};
-   client.getSheetGridInfo=async(...args)=>{const intents=h.sqlite.prepare("SELECT count(*) n FROM stable_projection_writes").get().n,hit=phase==='preflight'?!intents:phase==='reserved'?intents>0&&h.writes()===0:h.writes()>0;return hit?realGrid(...args):mockGrid(...args);};
+   client.getSheetGridInfo=async(...args)=>{const intents=h.sqlite.prepare("SELECT count(*) n FROM stable_projection_writes").get().n,hit=phase==='preflight'?!intents:phase==='reserved'?intents>0&&h.writes()===0:h.writes()>0;if(!hit)return mockGrid(...args);
+    const started=performance.now();
+    try{return await realGrid(...args);}
+    finally{stalledReadMs+=performance.now()-started;}
+   };
    await assert.rejects(h.run(),error=>phase==='preflight'?error instanceof insertWriter.InsertDailyPreflightReviewError&&error.reason==='SHEETS_READ_TIMEOUT':error.name==='OperationTimeoutError');
    assert.equal(stalled,1);assert.equal(h.writes(),phase==='written'?1:0);
    const row=h.sqlite.prepare("SELECT state FROM stable_projection_writes").get();assert.equal(row?.state,phase==='preflight'?undefined:'IN_FLIGHT');
   }finally{h.close();auth.getGoogleAccessToken=originalToken;globalThis.fetch=originalFetch;}
  }
+ assert.ok(stalledReadMs<5000,`stalled reads took ${stalledReadMs}ms`);
 });
 
 test('a real pre-intent stalled read cancels only a provably unwritten expense and records the error',{timeout:5000},async()=>{

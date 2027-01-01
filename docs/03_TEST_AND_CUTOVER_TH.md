@@ -31,7 +31,19 @@ query group ตาม `legal_vendor_name,document_number` ภายใต้ pre
 และ forward-fix; ห้ามลบ/เปลี่ยนหลักฐานเพื่อบังคับ rollback schema. Old Worker จะไม่สร้าง
 ยอดใหม่ให้ exact order เดิม แต่อาจกลับไปปฏิเสธเอกสารชนิดใหม่ จึงต้องแจ้งข้อจำกัดนี้.
 
-CI ทดสอบ release schema บน runner สองเครื่อง เครื่องหนึ่งทดสอบลำดับ B/C ใน `issue348-release-b-daily-ready.test.mjs` อีกเครื่องทดสอบไฟล์ที่เหลือ งาน `release_schema` ตรวจรายชื่อไฟล์ทั้งสองชุดและเทียบผลรวมกับรายการข้อทดสอบที่อนุญาตให้ล้มเหลว คำสั่ง `npm run test:release-schema` ในเครื่องยังรันครบทุกไฟล์
+CI คอมไพล์ครั้งเดียว แล้วทดสอบ 9 ส่วนแยกกันในแต่ละโหมด (`unit` และ `release-schema`)
+
+| งานที่ตรวจ | ชื่อส่วนใน CI |
+| --- | --- |
+| B รายวันและข้อมูลดิบ / รายละเอียดและปิดรอบ | `b-daily-raw` / `b-detail-close` |
+| C รับงานและข้อมูลดิบ / รายละเอียด | `c-handoff-raw` / `c-detail` |
+| C งานประจำ / ปิดรอบ | `c-recurring` / `c-final` |
+| C ผ่านขั้นควบคุมสิทธิ์ ข้อมูลดิบและรายละเอียด / งานประจำและปิดรอบ | `protected-c-raw-detail` / `protected-c-recurring-final` |
+| ไฟล์ทดสอบอื่นทั้งหมด รวมไฟล์ใหม่ที่เพิ่มเข้ามา | `other` |
+
+ถ้างานหนึ่งล้ม ให้เปิดรอบนั้นใน Actions แล้วเลือก **Re-run failed jobs** ส่วนที่ผ่านแล้วเก็บผลไว้ใช้ต่อ งานสรุปตรวจว่าได้ผลจากทุกไฟล์ของรอบและ commit เดียวกัน แล้วเทียบข้อผิดพลาดของ release schema กับรายการที่ผ่านการทบทวน แต่ละงานทดสอบมีเวลาสูงสุด 4 ชั่วโมง เมื่อ push commit ใหม่ CI ตรวจทุกรายการของรุ่นใหม่
+
+ในเครื่องให้รัน `npm run build:test` ก่อน แล้วเลือกส่วน เช่น `npm run test:unit-part -- c-final` หรือ `npm run test:schema-part -- c-final` ผลและ TAP อยู่ใน `.wrangler/test-parts/<commit>/` เมื่อครบทุกส่วน ตรวจผลรวมด้วย `node scripts/release-schema-check.mjs --unit --combine` หรือ `node scripts/release-schema-check.mjs --combine` ใช้ผลสะสมจาก checkout ที่สะอาดและ commit เดียวกัน หากแก้ไฟล์ระหว่างทดสอบ ให้ commit และ build รุ่นใหม่ก่อนใช้ผลเพื่อรับรองรุ่น คำสั่ง `npm run check` ตรวจเต็มชุด โดยให้ Node รันพร้อมกันสูงสุดสองไฟล์เพื่อลดการแย่งทรัพยากรระหว่างชุด Workerd บนเครื่อง
 
 ## Live test แบบเลือกเปิด
 

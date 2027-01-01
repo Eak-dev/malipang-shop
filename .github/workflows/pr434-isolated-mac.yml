@@ -1,0 +1,83 @@
+name: PR 434 isolated Mac verification
+on:
+  push:
+    branches: [codex/434-isolated-mac]
+    paths: [.github/workflows/pr434-isolated-mac.yml]
+
+permissions:
+  contents: read
+
+env:
+  CANDIDATE: 6f4170bfc86cfb1890ccb0c74e168bfa9b5e3fac
+  CI: 'true'
+
+jobs:
+  focused:
+    name: Workerd (${{ matrix.part }})
+    runs-on: macos-15
+    timeout-minutes: 55
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - part: C FINAL
+            file: tests/issue348-round-c-final.test.mjs
+            pattern: '^release C FINAL admission independently verifies singleton DETAIL \(Workerd\)$'
+          - part: protected 0113
+            file: tests/issue348-round-protected-c-recurring-final.test.mjs
+            pattern: '^protected 0113 hands off exactly once despite lost replies DETAIL$'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 6f4170bfc86cfb1890ccb0c74e168bfa9b5e3fac
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with: { node-version: '22' }
+      - run: |
+          test "$(git rev-parse HEAD)" = "$CANDIDATE"
+          npm ci
+          npm run build:test
+      - name: Run the named Workerd case
+        env:
+          FILE: ${{ matrix.file }}
+          PATTERN: ${{ matrix.pattern }}
+        run: |
+          report="$RUNNER_TEMP/focused.tap"
+          rc=0
+          node --test --test-concurrency=1 --test-reporter=tap --test-name-pattern "$PATTERN" "$FILE" > "$report" 2>&1 || rc=$?
+          tail -45 "$report"
+          test "$rc" = 0
+          grep -qx '# tests 1' "$report"
+          grep -qx '# pass 1' "$report"
+          grep -qx '# skipped 0' "$report"
+
+  full:
+    name: Complete npm check and Wrangler dry-run
+    needs: focused
+    runs-on: macos-15
+    timeout-minutes: 330
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 6f4170bfc86cfb1890ccb0c74e168bfa9b5e3fac
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with: { node-version: '22' }
+      - run: |
+          test "$(git rev-parse HEAD)" = "$CANDIDATE"
+          npm ci
+      - name: Run complete npm run check
+        run: |
+          report="$RUNNER_TEMP/full-check.tap"
+          rc=0
+          npm run check > "$report" 2>&1 || rc=$?
+          grep '^not ok ' "$report" || true
+          tail -12 "$report"
+          test "$rc" = 0
+          grep -qx '# tests 3815' "$report"
+          grep -qx '# pass 3809' "$report"
+          grep -qx '# skipped 6' "$report"
+          grep -qx '# fail 0' "$report"
+          grep -qx '# cancelled 0' "$report"
+      - name: Verify the Worker bundle
+        run: npx --no-install wrangler deploy --dry-run --outdir "$RUNNER_TEMP/worker"

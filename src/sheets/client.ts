@@ -103,7 +103,7 @@ export async function batchGetSheetFormulaMasks(env:Env,ranges:string[],readPoli
   if(!sheet||!record(sheet))throw Error('SHEETS_VALUES_IDENTITY_UNVERIFIED');
   const grids=sheet.data;
   if(!Array.isArray(grids))throw Error('SHEETS_VALUES_IDENTITY_UNVERIFIED');
-  const grid=grids.find(candidate=>record(candidate)&&candidate.startRow===address!.row&&candidate.startColumn===address!.column);
+  const grid=grids.find(candidate=>record(candidate)&&(candidate.startRow??0)===address!.row&&(candidate.startColumn??0)===address!.column);
   if(!grid||!record(grid))throw Error('SHEETS_VALUES_IDENTITY_UNVERIFIED');
   const rowData=grid.rowData;
   if(rowData===undefined)return[];

@@ -130,13 +130,37 @@ test('mapped formula masks batch ranges in one typed-grid request and accept omi
     gridCalls++;
     assert.deepEqual(u.searchParams.getAll('ranges'),["'physical_current'!A1:A1","'physical_archive'!B2:B2"]);
     return Response.json({spreadsheetId:'book',sheets:[
-     {properties:{sheetId:7,title:'physical_current'}},
-     {properties:{sheetId:9,title:'physical_archive'}}
+     {properties:{sheetId:7,title:'physical_current'},data:[{startRow:0,startColumn:0}]},
+     {properties:{sheetId:9,title:'physical_archive'},data:[{startRow:1,startColumn:1}]}
     ]});
    }
    throw Error('unexpected synthetic request');
   };
   const masks=await client.batchGetSheetFormulaMasks(env,["'รายวันต่อเนื่อง_แบบร่าง'!A1:A1","'archive-logical'!B2:B2"],{kind:'continuous-expense'});
   assert.equal(gridCalls,1);assert.deepEqual(masks,[[],[]]);
+ }finally{globalThis.fetch=oldFetch;auth.getGoogleAccessToken=oldAuth;}
+});
+
+test('mapped formula masks match multiple same-sheet grids by start coordinates',async()=>{
+ const oldFetch=globalThis.fetch,oldAuth=auth.getGoogleAccessToken;
+ try{
+  auth.getGoogleAccessToken=async()=> 'synthetic-token';
+  const env={DB:{},GOOGLE_SPREADSHEET_ID:'book',SHEET_EXPENSE_DAILY:'archive-logical',
+   CONTINUOUS_DAILY_SHEET:'รายวันต่อเนื่อง_แบบร่าง',CONTINUOUS_DAILY_SHEET_ID:'7',
+   DAILY_TAB_MAPPING:JSON.stringify({book:'book',current:{id:7,title:'physical_current'},archive:{id:9,title:'physical_archive'}}),
+   STABLE_SHEETS_PACING_ENABLED:'true'};
+  globalThis.fetch=async(url)=>{
+   const u=new URL(url);
+   if(u.searchParams.get('includeGridData')==='true')return Response.json({spreadsheetId:'book',sheets:[{
+    properties:{sheetId:7,title:'physical_current'},
+    data:[
+     {startRow:0,startColumn:0,rowData:[{values:[{userEnteredValue:{formulaValue:'=A1'}}]}]},
+     {startRow:4,startColumn:1}
+    ]
+   }]});
+   throw Error('unexpected synthetic request');
+  };
+  const masks=await client.batchGetSheetFormulaMasks(env,["'รายวันต่อเนื่อง_แบบร่าง'!A1:A1","'รายวันต่อเนื่อง_แบบร่าง'!B5:B5"],{kind:'continuous-expense'});
+  assert.deepEqual(masks,[[[true]],[]]);
  }finally{globalThis.fetch=oldFetch;auth.getGoogleAccessToken=oldAuth;}
 });

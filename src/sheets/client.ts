@@ -77,6 +77,13 @@ async function sheetsFetch(env:Env,path:string,init:RequestInit,mutation=false,b
   }finally{ticket?.release();}
 }
 const record=(value:unknown):value is Record<string,unknown>=>!!value&&typeof value==='object'&&!Array.isArray(value);
+function formulaMaskRange(range:string):{sheet:string;row:number;column:number}|null{
+ const boundary=range.lastIndexOf('!');if(boundary<1)return null;
+ const raw=range.slice(0,boundary),sheet=raw.startsWith("'")&&raw.endsWith("'")?raw.slice(1,-1).replaceAll("''","'"):raw;
+ const cell=range.slice(boundary+1).split(':',1)[0]!,match=/^([A-Z]+)([1-9]\d*)$/.exec(cell);
+ if(!match)return null;let column=0;for(const ch of match[1]!)column=column*26+ch.charCodeAt(0)-64;
+ return{sheet,row:Number(match[2])-1,column:column-1};
+}
 /** Read typed user-entered formula cells for mapped formula responses. A
  * FORMULA-rendered values response cannot distinguish a formula from a
  * literal string beginning with '=', so the provider grid is the authority
@@ -89,14 +96,16 @@ export async function batchGetSheetFormulaMasks(env:Env,ranges:string[],readPoli
  const data=await sheetsFetch(env,`?${query.toString()}`,{method:'GET'},false,undefined,false,readPolicy).then(r=>r.json()).then(value=>tabs.metadata(value)) as Record<string,unknown>;
  if(data.spreadsheetId!==env.GOOGLE_SPREADSHEET_ID||!Array.isArray(data.sheets))throw Error('SHEETS_VALUES_IDENTITY_UNVERIFIED');
  const sheets=data.sheets as unknown[];
- return ranges.map((_,index)=>{
-  const sheet=sheets[index];
-  if(sheet===undefined)return[];
-  if(!record(sheet))throw Error('SHEETS_VALUES_IDENTITY_UNVERIFIED');
+ const addresses=ranges.map(formulaMaskRange);
+ if(addresses.some(address=>!address))throw Error('SHEETS_VALUES_IDENTITY_UNVERIFIED');
+ return addresses.map(address=>{
+  const sheet=sheets.find(candidate=>record(candidate)&&record(candidate.properties)&&candidate.properties.title===address!.sheet);
+  if(!sheet||!record(sheet))throw Error('SHEETS_VALUES_IDENTITY_UNVERIFIED');
   const grids=sheet.data;
-  if(grids===undefined)return[];
-  if(!Array.isArray(grids)||grids.length!==1||!record(grids[0]))throw Error('SHEETS_VALUES_IDENTITY_UNVERIFIED');
-  const rowData=grids[0].rowData;
+  if(!Array.isArray(grids))throw Error('SHEETS_VALUES_IDENTITY_UNVERIFIED');
+  const grid=grids.find(candidate=>record(candidate)&&candidate.startRow===address!.row&&candidate.startColumn===address!.column);
+  if(!grid||!record(grid))throw Error('SHEETS_VALUES_IDENTITY_UNVERIFIED');
+  const rowData=grid.rowData;
   if(rowData===undefined)return[];
   if(!Array.isArray(rowData))throw Error('SHEETS_VALUES_IDENTITY_UNVERIFIED');
   return rowData.map((row:unknown)=>{

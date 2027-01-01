@@ -129,7 +129,10 @@ test('mapped formula masks batch ranges in one typed-grid request and accept omi
    if(u.searchParams.get('includeGridData')==='true'){
     gridCalls++;
     assert.deepEqual(u.searchParams.getAll('ranges'),["'physical_current'!A1:A1","'ย้อนหลัง_2569'!B2:B2"]);
-    return Response.json({spreadsheetId:'book',sheets:[{},{}]});
+    return Response.json({spreadsheetId:'book',sheets:[
+     {properties:{sheetId:7,title:'physical_current'}},
+     {properties:{sheetId:9,title:'ย้อนหลัง_2569'}}
+    ]});
    }
    throw Error('unexpected synthetic request');
   };

@@ -4,7 +4,7 @@ import {tmpdir} from 'node:os';
 import {join,resolve} from 'node:path';
 import {spawnSync} from 'node:child_process';
 import {pathToFileURL} from 'node:url';
-export const REVIEWED_BUNDLE_SHA256='ed282b271b9558577541bced30e31a4b94e9cc936ed7aa609f1998389978f143';
+export const REVIEWED_BUNDLE_SHA256='3cd9626f872cc7da14a7f49fcffc5f8e2a132c61e7542c0f80a4f29df473de81';
 const fail=x=>{throw Error(x)},hex=(x,n)=>new RegExp(`^[a-f0-9]{${n}}$`).test(x),sha=x=>createHash('sha256').update(x).digest('hex');
 export function targetConfig(text,now=Date.now()){
  let x;try{x=JSON.parse(text)}catch{fail('PROBE_TARGET_INVALID')}

@@ -20,11 +20,12 @@ export function parseMonthlyReportGrid(payload:unknown,book:string,sheetId:numbe
  const rows=Number(rowCount),columns=Number(columnCount),data=array(sheet.data);if(data.length!==1||!object(data[0]))throw Error('MONTHLY_GRID_INVALID');
  const g=data[0];if(Number(g.startRow??0)!==0||Number(g.startColumn??0)!==0)throw Error('MONTHLY_GRID_INVALID');
  const rowData=array(g.rowData);if(rowData.length>rows)throw Error('MONTHLY_GRID_INVALID');
- const formula:unknown[][]=[],effective:unknown[][]=[],notes:unknown[][]=[],formats:unknown[][]=[],validations:unknown[][]=[],extras:unknown[][]=[];
+ const formula:unknown[][]=[],formulaCells:boolean[][]=[],effective:unknown[][]=[],notes:unknown[][]=[],formats:unknown[][]=[],validations:unknown[][]=[],extras:unknown[][]=[];
  for(const [i,raw] of rowData.entries()){
   if(!object(raw))throw Error('MONTHLY_GRID_INVALID');const values=array(raw.values);if(values.length>columns)throw Error('MONTHLY_GRID_INVALID');
   for(const [j,cell] of values.entries()){
-   if(!object(cell))throw Error('MONTHLY_GRID_INVALID');for(const matrix of [formula,effective,notes,formats,validations,extras])matrix[i]??=[];
+   if(!object(cell))throw Error('MONTHLY_GRID_INVALID');for(const matrix of [formula,formulaCells,effective,notes,formats,validations,extras])matrix[i]??=[];
+   formulaCells[i]![j]=object(cell.userEnteredValue)&&Object.prototype.hasOwnProperty.call(cell.userEnteredValue,'formulaValue');
    formula[i]![j]=scalar(cell.userEnteredValue,true);effective[i]![j]=scalar(cell.effectiveValue,false);
    if(cell.note!==undefined&&typeof cell.note!=='string'||cell.userEnteredFormat!==undefined&&!object(cell.userEnteredFormat)||cell.dataValidation!==undefined&&!object(cell.dataValidation))throw Error('MONTHLY_GRID_INVALID');
    notes[i]![j]=cell.note??null;formats[i]![j]=cell.userEnteredFormat??null;validations[i]![j]=cell.dataValidation??null;

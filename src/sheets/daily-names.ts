@@ -74,9 +74,12 @@ export function dailyNames(env: Scope) {
     if (Array.isArray(data)) for (const row of data)
       if (object(row) && Array.isArray(row.values)) for (const v of row.values) cell(v, map);
   }
-  function formulas<T>(matrix: T): T {
-    if (tabs.length && Array.isArray(matrix)) for (const row of matrix)
-      if (Array.isArray(row)) for (let i=0; i<row.length; i++) row[i] = formula(row[i],to);
+  function formulas<T>(matrix: T, formulaMask?: readonly (readonly boolean[])[]): T {
+    if (tabs.length && Array.isArray(matrix) && formulaMask) for (let r=0; r<matrix.length; r++) {
+      const row = matrix[r], mask = formulaMask[r];
+      if (Array.isArray(row) && mask) for (let i=0; i<row.length; i++)
+        if (mask[i] === true) row[i] = formula(row[i],to);
+    }
     return matrix;
   }
   function metadata<T>(payload: T, fullInventory=false): T {

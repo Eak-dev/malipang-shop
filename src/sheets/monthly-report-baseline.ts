@@ -3,7 +3,7 @@
 /** Row metadata must be normalized to the original baseline extent by the
  * provider reader; grid rowCount is tracked separately and may grow. */
 export type ReportStructure={sheetId:number;title:string;properties:Record<string,unknown>;mergedRanges:unknown[];protectedRanges:unknown[];conditionalFormats:unknown[];filterViews:unknown[];basicFilter:Record<string,unknown>|null;rowMetadata:unknown[];columnMetadata:unknown[]};
-export type ReportGrid={rows:number;columns:number;formula:unknown[][];effective:unknown[][];notes:unknown[][];formats:unknown[][];validations:unknown[][];extras:unknown[][];structure:ReportStructure};
+export type ReportGrid={rows:number;columns:number;formula:unknown[][];formulaCells?:boolean[][];effective:unknown[][];notes:unknown[][];formats:unknown[][];validations:unknown[][];extras:unknown[][];structure:ReportStructure};
 export type ReportReceipt={row:number;marker:string;formulaDigest:string;effectiveDigest:string;notesDigest:string;formatDigest:string;validationDigest:string;extrasDigest:string;spareFormulaDigest:string;spareEffectiveDigest:string;spareNotesDigest:string;spareFormatDigest:string;spareValidationDigest:string;spareExtrasDigest:string};
 const blank=(v:unknown)=>v===undefined||v===null||v==='';
 const same=(a:unknown,b:unknown)=>blank(a)&&blank(b)||a===b;

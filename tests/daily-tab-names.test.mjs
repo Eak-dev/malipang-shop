@@ -48,7 +48,8 @@ test('formula updates, repeat and exact compare-and-set keep payloads and quoted
  assert.deepEqual(result[0].updateCells.rows[0].values,[{userEnteredValue:{formulaValue:mapped}},literal]);
  assert.equal(result[1].repeatCell.cell.userEnteredValue.formulaValue,mapped);
  assert.equal(result[2].findReplace.find,mapped);assert.equal(result[3].findReplace.replacement,original);
- assert.equal(names.formulas([[mapped]])[0][0],normalized);
+ assert.equal(names.formulas([[mapped]],[[true]])[0][0],normalized);
+ assert.equal(names.formulas([['=' + "'บันทึกใหม่'!A1"]],[[false]])[0][0],"='บันทึกใหม่'!A1");
 });
 test('the real sheet ID and title are required together; do not synthesize missing tabs',()=>{
  const make=(sheetId,title)=>({properties:{sheetId,title}});
@@ -102,7 +103,7 @@ test('reject name collisions, old physical references and tab creation with rese
   assert.throws(()=>dailyNames({...env,...collision}),/IDENTITY/);
  for(const properties of [{title:'บันทึกใหม่'},{title:'สะสม'},{title:'other',sheetId:9}])
   assert.throws(()=>post({requests:[{addSheet:{properties}}]}),/IDENTITY/);
- assert.throws(()=>names.formulas([["='สะสม'!B1"]]),/IDENTITY/);
+ assert.throws(()=>names.formulas([["='สะสม'!B1"]],[[true]]),/IDENTITY/);
  assert.equal(names.formulas([['=N("สะสม!B1")']])[0][0],'=N("สะสม!B1")');
 });
 test('a changed target during an asynchronous request invalidates dispatch',()=>{

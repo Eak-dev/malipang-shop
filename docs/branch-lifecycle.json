@@ -7,6 +7,14 @@
   "coverage": "Scoped remote observations, older registry records, and issue248 heads in one separately observed handoff clone. Other clones and live writer state are not fully inventoried. Selected #248 staging primary and preserved/excluded source disposition recorded incrementally; observations do not certify writer quiescence. Registry refresh time is top-level observed_at; per-record timestamps preserve older observations for sources not re-audited in this task.",
   "work_items": [
     {
+      "issue": 435,
+      "mode": "MANAGED",
+      "primary_branch": "codex/fix-daily-tab-identity-435",
+      "target_branch": "main",
+      "coordination_chat": "Daily tab identity and report verification (#435)",
+      "reason": "DEV_OWNED L0–L1. Keep the reporting change isolated from the #431 release and its pinned checks."
+    },
+    {
       "issue": 427,
       "mode": "MANAGED",
       "primary_branch": "codex/payroll-attendance-report-427",
@@ -118,6 +126,19 @@
     }
   ],
   "branches": [
+    {
+      "scope": "remote",
+      "source": "canonical-github",
+      "branch": "codex/fix-daily-tab-identity-435",
+      "source_sha": "8b6a3ecf37c0cde3c9023be01d396582bbaf8546",
+      "issues": [
+        435
+      ],
+      "pull_requests": [],
+      "status": "ACTIVE",
+      "observed_at": "2027-01-01T02:56:43Z",
+      "reason": "Observed at branch creation from canonical main, before the implementation commit and PR. Follow #435 for the current head."
+    },
     {
       "scope": "local",
       "source": "issue348-round-close-2fe2cfb",

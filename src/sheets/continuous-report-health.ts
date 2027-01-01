@@ -1,3 +1,4 @@
+import {bindLayout,parentFormula,validateLayout} from './daily-layout';
 import {continuousSheetsReadPolicy,type ContinuousSheetsReadPolicy} from './client';
 import {withProviderReadAuthority} from './approved-sheet-read';
 import type {Env} from '../types';
@@ -24,7 +25,7 @@ function readReportValues(env:Env,ranges:string[],mode:'FORMULA'|'EFFECTIVE',pol
 }
 export type SheetProperty={sheetId:number;title:string;rowCount:number;columnCount:number};
 type ReportManifestEntry={sheetId:number;sheetName:string;row:number;column:number;after:string};
-export type FormulaGroup={sheet:SheetProperty;minRow:number;maxRow:number;minColumn:number;maxColumn:number;entries:ReportManifestEntry[]};
+export type FormulaGroup={layout2027?:string;sheet:SheetProperty;minRow:number;maxRow:number;minColumn:number;maxColumn:number;entries:ReportManifestEntry[]};
 
 /** Check every exact formula installed by the REPORTS cutover against its
  * durable manifest. DAILY_J is deliberately excluded: row insertions in the
@@ -44,14 +45,17 @@ export async function planInstalledReportFormulas(env:Env,allSheets:SheetPropert
   else groups.set(e.sheetId,{sheet:found[0]!,minRow:e.row,maxRow:e.row,minColumn:e.column,maxColumn:e.column,entries:[e]});
  }
  const grouped=[...groups.values()];if(grouped.length>10)throw Error('REPORT_HEALTH_MANIFEST');
- if(env.DB!==db||env.GOOGLE_SPREADSHEET_ID!==book)throw Error('REPORT_HEALTH_READ');return grouped;
+ if(env.DB!==db||env.GOOGLE_SPREADSHEET_ID!==book)throw Error('REPORT_HEALTH_READ');bindLayout(env,record.manifest_digest,grouped);return grouped;
 }
 export async function verifyInstalledReportFormulas(env:Env,allSheets:SheetProperty[],policy:ContinuousReportReadPolicy=continuousSheetsReadPolicy,snapshot?:PublicationBatchSnapshot):Promise<SheetProperty[]>{
+ const layout=env.DAILY_REPORT_2027,mapping=env.DAILY_TAB_MAPPING;
  const db=env.DB,book=env.GOOGLE_SPREADSHEET_ID,grouped=await planInstalledReportFormulas(env,allSheets);
  if(snapshot)await verifyInstalledReportFormulaSnapshot(grouped,snapshot);
  else await verifyInstalledReportFormulaValues(grouped,await readReportValues(env,grouped.map(g=>
   `${quote(g.sheet.title)}!${columnName(g.minColumn)}${g.minRow}:${columnName(g.maxColumn)}${g.maxRow}`),'FORMULA',policy));
- if(env.DB!==db||env.GOOGLE_SPREADSHEET_ID!==book)throw Error('REPORT_HEALTH_READ');return grouped.map(g=>g.sheet);
+ if(env.DB!==db||env.GOOGLE_SPREADSHEET_ID!==book)throw Error('REPORT_HEALTH_READ');
+ if(layout!==env.DAILY_REPORT_2027||mapping!==env.DAILY_TAB_MAPPING)throw Error('REPORT_HEALTH_READ');
+ return grouped.map(g=>g.sheet);
 }
 
 /** Add any manifest rectangles that the existing grouped capture does not already cover. */
@@ -71,10 +75,11 @@ export async function verifyInstalledReportFormulaSnapshot(grouped:readonly Form
 
 async function verifyInstalledReportFormulaValues(grouped:readonly FormulaGroup[],values:unknown[][][]) {
  if(values.length!==grouped.length)throw Error('REPORT_HEALTH_READ');
+ await validateLayout(grouped,values,sha256);
  for(let i=0;i<grouped.length;i++){
   const g=grouped[i]!,rows=values[i];if(!Array.isArray(rows)||rows.length>g.maxRow-g.minRow+1||rows.some(r=>!Array.isArray(r)||r.length>g.maxColumn-g.minColumn+1))throw Error('REPORT_HEALTH_READ');
   for(const e of g.entries){
-   const value=rows[e.row-g.minRow]?.[e.column-g.minColumn];
+   const value=parentFormula(g,e,rows[e.row-g.minRow]?.[e.column-g.minColumn]);
    if(typeof value!=='string'||!value.startsWith('='))throw Error('REPORT_HEALTH_FORMULA');
    let matched=false;for(const candidate of knownProviderFormulaVariants(value)){if(await sha256(candidate)===e.after){matched=true;break;}}
    if(!matched)throw Error('REPORT_HEALTH_FORMULA');

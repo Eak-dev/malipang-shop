@@ -1,3 +1,4 @@
+import {dailyNames} from './daily-names';
 import type { Env } from "../types";
 import type {ReviewRequestBudget} from "./review-request-budget";
 import { getGoogleAccessToken,type GoogleOAuthLease } from "./google-auth";
@@ -53,6 +54,8 @@ async function readContinuousSheetsBody(response:Response,remainingMs:number,lab
   try{return await readSheetsBody(response,remainingMs,label);}catch(error){if(error instanceof TypeError)throw new SheetsReadNetworkError();throw error;}
 }
 async function sheetsFetch(env:Env,path:string,init:RequestInit,mutation=false,beforeMutationDispatch?:BeforeSheetsMutationDispatch,readMutationReply=false,readPolicy?:ContinuousSheetsReadPolicy | (Omit<ContinuousSheetsReadPolicy, 'kind'> & {readonly kind:'payroll-preflight'}),boundedMutationError=false,mutationBudget?:ReviewRequestBudget,mutationLease?:GoogleOAuthLease):Promise<Response>{
+  const tabs=dailyNames(env);
+  [path,init]=tabs.request(path,init);
   const budget=readPolicy?.budget??mutationBudget;
   const token=await getGoogleAccessToken(env,budget,readPolicy?.oauthLease??mutationLease),headers=new Headers(init.headers);headers.set("Authorization",`Bearer ${token}`);if(init.body)headers.set("content-type","application/json");
   const ticket=mutation?budget?.claimMutation():undefined;
@@ -64,9 +67,10 @@ async function sheetsFetch(env:Env,path:string,init:RequestInit,mutation=false,b
   const baseTimeout=numberEnv(env.EXTERNAL_API_TIMEOUT_MS,15000),timeout=!mutation&&readPolicy?.postWriteRead===true?Math.max(baseTimeout,45000):baseTimeout,label=`Google Sheets ${init.method||"GET"}`;let deadline=0;
   // Manual prevents redirect forwarding and is supported by Workers; every
   // 3xx is non-OK and follows the ordinary fail-closed error path below.
-  const send=()=>{(readPolicy?.oauthLease??mutationLease)?.tokenFor(env);if(ticket)ticket.consume();else budget?.consumeRead();deadline=Date.now()+timeout;return fetchWithTimeout(`https://sheets.googleapis.com/v4/spreadsheets/${env.GOOGLE_SPREADSHEET_ID}${path}`,{...init,headers,...(budget?{redirect:"manual" as RequestRedirect}:{})},timeout,label);};
+  const send=()=>{tabs.assertStable();(readPolicy?.oauthLease??mutationLease)?.tokenFor(env);if(ticket)ticket.consume();else budget?.consumeRead();deadline=Date.now()+timeout;return fetchWithTimeout(`https://sheets.googleapis.com/v4/spreadsheets/${env.GOOGLE_SPREADSHEET_ID}${path}`,{...init,headers,...(budget?{redirect:"manual" as RequestRedirect}:{})},timeout,label);};
   const idempotentRead=!mutation&&(init.method||"GET")==="GET";
   let res:Response;try{res=idempotentRead?await retryIdempotentRead(send,env.STABLE_SHEETS_PACING_ENABLED!=='true',!!readPolicy):await send();}catch(error){if(mutation)throw new SheetsMutationOutcomeUnknownError(error);if(readPolicy&&error instanceof TypeError)throw new SheetsReadNetworkError();throw error;}
+  if(!mutation)tabs.assertStable();
   if(!res.ok){let body="";try{body=readPolicy?new TextDecoder().decode(await readContinuousSheetsBody(res,deadline-Date.now(),label)):readMutationReply||boundedMutationError?new TextDecoder().decode(await readSheetsBody(res,deadline-Date.now(),label)):await res.text();}catch(error){if(readMutationReply||boundedMutationError)throw new SheetsMutationOutcomeUnknownError(error);if(readPolicy)throw error;}const httpError=new SheetsHttpError(res.status,`Sheets HTTP ${res.status}${body?`: ${body}`:""}`,parseRetryAfterSeconds(res.headers.get("Retry-After")));if(mutation&&isAmbiguousSheetsMutationStatus(res.status))throw new SheetsMutationOutcomeUnknownError(httpError);throw httpError;}
   if(readMutationReply){try{const body=await readSheetsBody(res,deadline-Date.now(),label);return new Response(body,{status:res.status,statusText:res.statusText,headers:res.headers});}catch(error){throw new SheetsMutationOutcomeUnknownError(error);}}
   if(readPolicy){const body=await readContinuousSheetsBody(res,deadline-Date.now(),label);return new Response(body,{status:res.status,statusText:res.statusText,headers:res.headers});}return res;
@@ -97,11 +101,11 @@ export async function batchGetSheetEffectiveSerialValues(env:Env,ranges:string[]
 }
 export async function batchGetSheetFormulaValues(env:Env,ranges:string[],readPolicy?:ContinuousSheetsReadPolicy):Promise<unknown[][][]>{
   if(!ranges.length)return[];const query=new URLSearchParams({valueRenderOption:"FORMULA",dateTimeRenderOption:"FORMATTED_STRING"});for(const range of ranges)query.append("ranges",range);
-  const data=await sheetsFetch(env,`/values:batchGet?${query.toString()}`,{method:"GET"},false,undefined,false,readPolicy).then(r=>r.json()) as{valueRanges?:Array<{values?:unknown[][]}>};return(data.valueRanges||[]).map(item=>item.values||[]);
+  const data=await sheetsFetch(env,`/values:batchGet?${query.toString()}`,{method:"GET"},false,undefined,false,readPolicy).then(r=>r.json()) as{valueRanges?:Array<{values?:unknown[][]}>};return(data.valueRanges||[]).map(item=>dailyNames(env).formulas(item.values||[]));
 }
 export async function getSpreadsheetMetadata(env:Env):Promise<{spreadsheetId:string;title:string;timeZone:string}>{const data=await sheetsFetch(env,"?fields=spreadsheetId,properties(title,timeZone)",{method:"GET"}).then(r=>r.json()) as{spreadsheetId:string;properties?:{title?:string;timeZone?:string}};return{spreadsheetId:data.spreadsheetId,title:String(data.properties?.title||""),timeZone:String(data.properties?.timeZone||"")};}
 export async function getSheetId(env:Env,title:string):Promise<number>{
-  const data=await sheetsFetch(env,"?fields=sheets.properties(sheetId,title)",{method:"GET"}).then(r=>r.json()) as{sheets?:Array<{properties?:{sheetId?:number;title?:string}}>};
+  const data=await sheetsFetch(env,"?fields=sheets.properties(sheetId,title)",{method:"GET"}).then(r=>r.json()).then(data=>dailyNames(env).metadata(data,true)) as{sheets?:Array<{properties?:{sheetId?:number;title?:string}}>};
   const found=(data.sheets||[]).find(sheet=>sheet.properties?.title===title)?.properties?.sheetId;
   if(!Number.isInteger(found))throw new Error(`Google Sheet tab not found: ${title}`);
   return Number(found);
@@ -109,7 +113,7 @@ export async function getSheetId(env:Env,title:string):Promise<number>{
 /** Read sheet identities without disclosing cell data. Used to ensure a
  * bootstrap cannot collide with an existing sheet title or ID. */
 export async function getSpreadsheetSheetProperties(env:Env,readPolicy?:ContinuousSheetsReadPolicy):Promise<Array<{sheetId:number;title:string;rowCount:number;columnCount:number}>>{
-  const data=await sheetsFetch(env,'?fields=spreadsheetId,sheets.properties(sheetId,title,gridProperties(rowCount,columnCount))',{method:'GET'},false,undefined,false,readPolicy).then(r=>r.json()) as {spreadsheetId?:unknown;sheets?:Array<{properties?:{sheetId?:unknown;title?:unknown;gridProperties?:{rowCount?:unknown;columnCount?:unknown}}}>};
+  const data=await sheetsFetch(env,'?fields=spreadsheetId,sheets.properties(sheetId,title,gridProperties(rowCount,columnCount))',{method:'GET'},false,undefined,false,readPolicy).then(r=>r.json()).then(data=>dailyNames(env).metadata(data,true)) as {spreadsheetId?:unknown;sheets?:Array<{properties?:{sheetId?:unknown;title?:unknown;gridProperties?:{rowCount?:unknown;columnCount?:unknown}}}>};
   if(data.spreadsheetId!==env.GOOGLE_SPREADSHEET_ID||!Array.isArray(data.sheets))throw Error('SHEET_PROPERTIES_UNVERIFIED');
   const result=data.sheets.map(sheet=>{const p=sheet.properties,g=p?.gridProperties;if(!p||!g||!Number.isSafeInteger(p.sheetId)||Number(p.sheetId)<0||typeof p.title!=='string'||!p.title||!Number.isSafeInteger(g.rowCount)||Number(g.rowCount)<1||!Number.isSafeInteger(g.columnCount)||Number(g.columnCount)<1)throw Error('SHEET_PROPERTIES_UNVERIFIED');return{sheetId:Number(p.sheetId),title:p.title,rowCount:Number(g.rowCount),columnCount:Number(g.columnCount)};});
   if(new Set(result.map(s=>s.sheetId)).size!==result.length||new Set(result.map(s=>s.title)).size!==result.length)throw Error('SHEET_PROPERTIES_UNVERIFIED');
@@ -117,7 +121,7 @@ export async function getSpreadsheetSheetProperties(env:Env,readPolicy?:Continuo
 }
 /** Grid bounds are used to read every possible identity before appending. */
 export async function getSheetGridInfo(env:Env,title:string,readPolicy?:ContinuousSheetsReadPolicy):Promise<{sheetId:number;rowCount:number;columnCount:number}>{
-  const data=await sheetsFetch(env,"?fields=sheets.properties(sheetId,title,gridProperties(rowCount,columnCount))",{method:"GET"},false,undefined,false,readPolicy).then(r=>r.json()) as {sheets?:Array<{properties?:{sheetId?:number;title?:string;gridProperties?:{rowCount?:number;columnCount?:number}}}>};
+  const data=await sheetsFetch(env,"?fields=sheets.properties(sheetId,title,gridProperties(rowCount,columnCount))",{method:"GET"},false,undefined,false,readPolicy).then(r=>r.json()).then(data=>dailyNames(env).metadata(data,true)) as {sheets?:Array<{properties?:{sheetId?:number;title?:string;gridProperties?:{rowCount?:number;columnCount?:number}}}>};
   const found=(data.sheets||[]).filter(sheet=>sheet.properties?.title===title);
   const p=found[0]?.properties,g=p?.gridProperties;
   if(found.length!==1||!Number.isSafeInteger(p?.sheetId)||Number(p?.sheetId)<0||!Number.isSafeInteger(g?.rowCount)||!Number.isSafeInteger(g?.columnCount)||Number(g?.rowCount)<1||Number(g?.columnCount)<1)throw Error('SHEET_GRID_UNVERIFIED');
@@ -129,13 +133,13 @@ export async function readMonthlyReportGrid(env:Env,sheetId:number,baseRows:numb
  const title='รายวันต่อเนื่อง_แบบร่าง',db=env.DB,book=env.GOOGLE_SPREADSHEET_ID,initial=await monthlyGridRead(diagnostic,'GRID_METADATA_INITIAL',()=>getSheetGridInfo(env,title,policy));
  if(!book||initial.sheetId!==sheetId||!Number.isSafeInteger(baseRows)||baseRows<4||baseRows>initial.rowCount||initial.rowCount>5000||initial.columnCount<29||initial.columnCount>100)throw Error('MONTHLY_GRID_DIMENSIONS');
  const range=`'${title}'!A1:${columnName(initial.columnCount)}${initial.rowCount}`,query=new URLSearchParams({includeGridData:'true',fields:'spreadsheetId,properties,namedRanges,developerMetadata,dataSources,dataSourceSchedules,sheets(properties,merges,protectedRanges,conditionalFormats,filterViews,basicFilter,bandedRanges,charts,slicers,developerMetadata,tables,rowGroups,columnGroups,commentAnchors,data(startRow,startColumn,rowMetadata,columnMetadata,rowData(values(userEnteredValue,effectiveValue,formattedValue,note,userEnteredFormat,effectiveFormat,hyperlink,textFormatRuns,dataValidation,pivotTable,dataSourceTable,dataSourceFormula,chipRuns))))'});query.append('ranges',range);
- const raw=await monthlyGridRead(diagnostic,'GRID_FULL_INITIAL',()=>sheetsFetch(env,`?${query.toString()}`,{method:'GET'},false,undefined,false,policy).then(r=>r.json()));
+ const raw=await monthlyGridRead(diagnostic,'GRID_FULL_INITIAL',()=>sheetsFetch(env,`?${query.toString()}`,{method:'GET'},false,undefined,false,policy).then(r=>r.json()).then(data=>dailyNames(env).metadata(data)));
  const grid=parseMonthlyReportGrid(raw,book,sheetId,baseRows);if(grid.rows!==initial.rowCount||grid.columns!==initial.columnCount)throw Error('MONTHLY_GRID_DIMENSIONS');
  const [formula,effective]=await Promise.all([monthlyGridRead(diagnostic,'GRID_VALUES_FORMULA',()=>batchGetSheetFormulaValues(env,[range],policy)),monthlyGridRead(diagnostic,'GRID_VALUES_EFFECTIVE',()=>batchGetSheetEffectiveSerialValues(env,[range],policy))]);
  const same=(a:unknown,b:unknown)=>((a===undefined||a===null||a==='')&&(b===undefined||b===null||b===''))||a===b;
  if(formula.length!==1||effective.length!==1||!Array.isArray(formula[0])||!Array.isArray(effective[0])||formula[0]!.length>grid.rows||effective[0]!.length>grid.rows||![...formula[0]!,...effective[0]!].every(row=>Array.isArray(row)&&row.length<=grid.columns))throw Error('MONTHLY_GRID_VALUES_UNVERIFIED');
  for(let r=0;r<grid.rows;r++)for(let c=0;c<grid.columns;c++)if(!same(grid.formula[r]?.[c],formula[0]![r]?.[c])||!same(grid.effective[r]?.[c],effective[0]![r]?.[c]))throw Error('MONTHLY_GRID_VALUES_UNVERIFIED');
- const rawAgain=await monthlyGridRead(diagnostic,'GRID_FULL_REPEAT',()=>sheetsFetch(env,`?${query.toString()}`,{method:'GET'},false,undefined,false,policy).then(r=>r.json())),again=parseMonthlyReportGrid(rawAgain,book,sheetId,baseRows);
+ const rawAgain=await monthlyGridRead(diagnostic,'GRID_FULL_REPEAT',()=>sheetsFetch(env,`?${query.toString()}`,{method:'GET'},false,undefined,false,policy).then(r=>r.json()).then(data=>dailyNames(env).metadata(data))),again=parseMonthlyReportGrid(rawAgain,book,sheetId,baseRows);
  if(await reportBaselineDigest(grid)!==await reportBaselineDigest(again))throw Error('MONTHLY_GRID_CHANGED');
  const end=await monthlyGridRead(diagnostic,'GRID_METADATA_FINAL',()=>getSheetGridInfo(env,title,policy));if(env.DB!==db||env.GOOGLE_SPREADSHEET_ID!==book||JSON.stringify(end)!==JSON.stringify(initial))throw Error('MONTHLY_GRID_CHANGED');
  return grid;
@@ -144,13 +148,13 @@ export async function readMonthlyReportGrid(env:Env,sheetId:number,baseRows:numb
 export async function getSheetCellNumberFormats(env:Env,title:string,sheetId:number,row:number,readPolicy?:ContinuousSheetsReadPolicy):Promise<Array<{type?:string;pattern?:string}|null>>{
  if(!title||!Number.isSafeInteger(sheetId)||sheetId<0||!Number.isSafeInteger(row)||row<1)throw Error('SHEET_FORMAT_RANGE_INVALID');
  const query=new URLSearchParams({includeGridData:'true',fields:'sheets(properties(sheetId,title),data(startRow,startColumn,rowData(values(userEnteredFormat(numberFormat)))))'});query.append('ranges',`'${title.replace(/'/g,"''")}'!E${row}:U${row}`);
- const data=await sheetsFetch(env,`?${query.toString()}`,{method:'GET'},false,undefined,false,readPolicy).then(r=>r.json()) as {sheets?:Array<{properties?:{sheetId?:number;title?:string};data?:Array<{startRow?:number;startColumn?:number;rowData?:Array<{values?:Array<{userEnteredFormat?:{numberFormat?:{type?:string;pattern?:string}}}>}>}>}>};
+ const data=await sheetsFetch(env,`?${query.toString()}`,{method:'GET'},false,undefined,false,readPolicy).then(r=>r.json()).then(data=>dailyNames(env).metadata(data)) as {sheets?:Array<{properties?:{sheetId?:number;title?:string};data?:Array<{startRow?:number;startColumn?:number;rowData?:Array<{values?:Array<{userEnteredFormat?:{numberFormat?:{type?:string;pattern?:string}}}>}>}>}>};
  const matches=(data.sheets||[]).filter(s=>s.properties?.sheetId===sheetId&&s.properties?.title===title),grid=matches[0]?.data?.[0];
  if(matches.length!==1||matches[0]!.data?.length!==1||grid?.startRow!==row-1||grid.startColumn!==4||!Array.isArray(grid.rowData)||grid.rowData.length!==1||!Array.isArray(grid.rowData[0]?.values)||grid.rowData[0]!.values!.length>17)throw Error('SHEET_FORMAT_READ_UNVERIFIED');
  return Array.from({length:17},(_,i)=>grid.rowData![0]!.values![i]?.userEnteredFormat?.numberFormat??null);
 }
 export async function bootstrapSheets(env:Env):Promise<void>{
-  const meta=await sheetsFetch(env,"?fields=sheets.properties",{method:"GET"}).then(r=>r.json()) as{sheets?:Array<{properties:{title:string}}>},existing=new Set((meta.sheets||[]).map(s=>s.properties.title));
+  const meta=await sheetsFetch(env,"?fields=sheets.properties",{method:"GET"}).then(r=>r.json()).then(data=>dailyNames(env).metadata(data,true)) as{sheets?:Array<{properties:{title:string}}>},existing=new Set((meta.sheets||[]).map(s=>s.properties.title));
   const definitions=[
     [env.SHEET_ATTENDANCE_RAW,["Event_ID","Received_At","Work_Date","Employee_ID","Staff_Name","Punch_Type","Official_Time","LINE_Time","Diff_Min","Status","Confidence","Image_Key","Note","Validation_Code","Message_ID","Trace_ID","Version","Attendance_Source","Photo_DateTime","GPS_Lat","GPS_Lng","Distance_M","Clock_Evidence","Clock_Confidence","Overlay_Raw_Text","Image_SHA256"]],
     [env.SHEET_DAILY_PAYROLL,["Work_Date","Employee_ID","Staff_Name","Scheduled_In","Scheduled_Out","Time_In","Time_Out","Work_Hours","Late_Min","Early_Out_Min","Daily_Wage_Baht","Confirmed_Wage_Baht","Pending_Review_Wage_Baht","Pay_Status","Review_Flag","Version","Wage_Source_ID","Daily_Wage_Snapshot_Baht","Late_Deduction_Baht","Missing_Punch_Type","Missing_Punch_Deduction_Baht","OT_Approved_Baht","Other_Adjustment_Baht","Net_Pay_Baht","Payroll_Policy_Code","Finalized_At"]],

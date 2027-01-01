@@ -91,6 +91,10 @@ export interface Env {
   SERIAL_MOCK_CONTINUATION_ENABLED?: string;
   SERIAL_MOCK_FINAL_COMPLETION_ENABLED?: string;
   SERIAL_MOCK_CLASSIFICATION_ENABLED?: string;
+  /** Optional private mapping of logical DAILY names to physical tab IDs and titles. */
+  DAILY_TAB_MAPPING?: string;
+  /** Independent opt-in pin for the reviewed 2027 formula revision. */
+  DAILY_REPORT_2027?: string;
   CONTINUOUS_DAILY_SHEET?: string;
   CONTINUOUS_DAILY_SHEET_ID?: string;
   CONTINUOUS_RAW_SHEET?: string;

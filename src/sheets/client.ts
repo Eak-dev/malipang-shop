@@ -76,6 +76,31 @@ async function sheetsFetch(env:Env,path:string,init:RequestInit,mutation=false,b
   if(readPolicy){const body=await readContinuousSheetsBody(res,deadline-Date.now(),label);return new Response(body,{status:res.status,statusText:res.statusText,headers:res.headers});}return res;
   }finally{ticket?.release();}
 }
+const record=(value:unknown):value is Record<string,unknown>=>!!value&&typeof value==='object'&&!Array.isArray(value);
+/** Read typed user-entered formula cells for mapped formula responses. A
+ * FORMULA-rendered values response cannot distinguish a formula from a
+ * literal string beginning with '=', so the provider grid is the authority
+ * for the per-cell mask. */
+export async function batchGetSheetFormulaMasks(env:Env,ranges:string[],readPolicy?:ContinuousSheetsReadPolicy):Promise<boolean[][][]>{
+ if(!ranges.length)return[];
+ if(env.DAILY_TAB_MAPPING===undefined)return ranges.map(()=>[]);
+ const tabs=dailyNames(env);
+ return Promise.all(ranges.map(async range=>{
+  const query=new URLSearchParams({includeGridData:'true',fields:'spreadsheetId,sheets(properties(sheetId,title),data(startRow,startColumn,rowData(values(userEnteredValue))))'});
+  query.append('ranges',range);
+  const data=await sheetsFetch(env,"?"+query.toString(),{method:'GET'},false,undefined,false,readPolicy).then(r=>r.json()).then(value=>tabs.metadata(value)) as Record<string,unknown>;
+  if(data.spreadsheetId!==env.GOOGLE_SPREADSHEET_ID||!Array.isArray(data.sheets)||data.sheets.length!==1||!record(data.sheets[0]))throw Error('SHEETS_VALUES_IDENTITY_UNVERIFIED');
+  const grids=data.sheets[0].data;
+  if(!Array.isArray(grids)||grids.length!==1||!record(grids[0])||!Array.isArray(grids[0].rowData))throw Error('SHEETS_VALUES_IDENTITY_UNVERIFIED');
+  return grids[0].rowData.map((row:unknown)=>{
+   if(!record(row))throw Error('SHEETS_VALUES_IDENTITY_UNVERIFIED');
+   const values=row.values;
+   if(values===undefined)return[];
+   if(!Array.isArray(values))throw Error('SHEETS_VALUES_IDENTITY_UNVERIFIED');
+   return values.map((cell:unknown)=>record(cell)&&record(cell.userEnteredValue)&&Object.prototype.hasOwnProperty.call(cell.userEnteredValue,'formulaValue'));
+  });
+ }));
+}
 export async function batchWriteValues(env:Env,data:Array<{range:string;values:unknown[][]}>,beforeMutationDispatch?:BeforeSheetsMutationDispatch):Promise<void>{if(!data.length)return;await sheetsFetch(env,"/values:batchUpdate",{method:"POST",body:JSON.stringify({valueInputOption:"RAW",data})},true,beforeMutationDispatch);}
 /** Used only by continuous-expense/cutover notice writes. */
 export async function batchWriteContinuousNoticeValues(env:Env,data:Array<{range:string;values:unknown[][]}>,beforeMutationDispatch?:BeforeSheetsMutationDispatch,budget?:ReviewRequestBudget):Promise<void>{if(!data.length)return;await sheetsFetch(env,"/values:batchUpdate",{method:"POST",body:JSON.stringify({valueInputOption:"RAW",data})},true,beforeMutationDispatch,false,undefined,true,budget);}
@@ -101,7 +126,8 @@ export async function batchGetSheetEffectiveSerialValues(env:Env,ranges:string[]
 }
 export async function batchGetSheetFormulaValues(env:Env,ranges:string[],readPolicy?:ContinuousSheetsReadPolicy,formulaMasks?:readonly (readonly (readonly boolean[])[])[]):Promise<unknown[][][]>{
   if(!ranges.length)return[];const query=new URLSearchParams({valueRenderOption:"FORMULA",dateTimeRenderOption:"FORMATTED_STRING"});for(const range of ranges)query.append("ranges",range);
-  const data=await sheetsFetch(env,`/values:batchGet?${query.toString()}`,{method:"GET"},false,undefined,false,readPolicy).then(r=>r.json()) as{valueRanges?:Array<{values?:unknown[][]}>};return(data.valueRanges||[]).map((item,i)=>dailyNames(env).formulas(item.values||[],formulaMasks?.[i]));
+  const masks=formulaMasks??(env.DAILY_TAB_MAPPING===undefined?undefined:await batchGetSheetFormulaMasks(env,ranges,readPolicy));
+ const data=await sheetsFetch(env,`/values:batchGet?${query.toString()}`,{method:"GET"},false,undefined,false,readPolicy).then(r=>r.json()) as{valueRanges?:Array<{values?:unknown[][]}>};return(data.valueRanges||[]).map((item,i)=>dailyNames(env).formulas(item.values||[],masks?.[i]));
 }
 export async function getSpreadsheetMetadata(env:Env):Promise<{spreadsheetId:string;title:string;timeZone:string}>{const data=await sheetsFetch(env,"?fields=spreadsheetId,properties(title,timeZone)",{method:"GET"}).then(r=>r.json()) as{spreadsheetId:string;properties?:{title?:string;timeZone?:string}};return{spreadsheetId:data.spreadsheetId,title:String(data.properties?.title||""),timeZone:String(data.properties?.timeZone||"")};}
 export async function getSheetId(env:Env,title:string):Promise<number>{

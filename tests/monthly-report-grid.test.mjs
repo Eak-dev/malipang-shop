@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {createRequire} from 'node:module';
 const require=createRequire(import.meta.url),{parseMonthlyReportGrid}=require('../dist/sheets/monthly-report-grid.js'),{reportBaselineDigest}=require('../dist/sheets/monthly-report-baseline.js');
-const client=require('../dist/sheets/client.js'),auth=require('../dist/sheets/google-auth.js');
+const client=require('../dist/sheets/client.js'),exact=require('../dist/sheets/exact-range-read.js'),auth=require('../dist/sheets/google-auth.js');
 function payload(rows=5){return {spreadsheetId:'book',sheets:[{properties:{sheetId:7,title:'รายวันต่อเนื่อง_แบบร่าง',gridProperties:{rowCount:rows,columnCount:29,frozenRowCount:3}},data:[{rowData:[{values:[{userEnteredValue:{stringValue:'=literal'},effectiveValue:{stringValue:'=literal'},note:'test note',userEnteredFormat:{textFormat:{bold:true}}}]}]}]}]};}
 test('normalizes typed grid fields and retains original row metadata extent',async()=>{
  const base=parseMonthlyReportGrid(payload(),'book',7,5),expanded=parseMonthlyReportGrid(payload(7),'book',7,5);assert.equal(base.formula[0][0],'=literal');assert.equal(base.effective[0][0],'=literal');assert.equal(base.notes[0][0],'test note');assert.equal(base.structure.rowMetadata.length,5);assert.deepEqual(base.structure,expanded.structure);assert.equal((await reportBaselineDigest(base)).length,64);
@@ -64,6 +64,35 @@ test('mapped reader normalizes typed formulas but preserves literal formula-like
   assert.equal(result.effective[0][0],'typed-result');
   assert.equal(result.effective[0][1],literal);
   assert.equal(fullReads,2);
+ }finally{globalThis.fetch=oldFetch;auth.getGoogleAccessToken=oldAuth;}
+});
+
+test('mapped formula and exact-range readers obtain typed masks before normalizing',async()=>{
+ const oldFetch=globalThis.fetch,oldAuth=auth.getGoogleAccessToken;
+ try{
+  auth.getGoogleAccessToken=async()=> 'synthetic-token';
+  const env={
+   DB:{},GOOGLE_SPREADSHEET_ID:'book',SHEET_EXPENSE_DAILY:'archive-logical',
+   CONTINUOUS_DAILY_SHEET:'รายวันต่อเนื่อง_แบบร่าง',CONTINUOUS_DAILY_SHEET_ID:'7',
+   DAILY_TAB_MAPPING:JSON.stringify({book:'book',current:{id:7,title:'physical_current'},archive:{id:9,title:'physical_archive'}}),
+   STABLE_SHEETS_PACING_ENABLED:'true'
+  };
+  const literal="='physical_current'!A1",metadata={spreadsheetId:'book',sheets:[{properties:{sheetId:7,title:'physical_current'},data:[{startRow:0,startColumn:0,rowData:[{values:[
+   {userEnteredValue:{formulaValue:literal}},{userEnteredValue:{stringValue:literal}}
+  ]}]}]}]};
+  globalThis.fetch=async(url)=>{
+   const u=new URL(url);
+   if(u.searchParams.get('includeGridData')==='true')return Response.json(metadata);
+   if(u.pathname.includes('/values:batchGet'))return Response.json({spreadsheetId:'book',valueRanges:[{range:"'physical_current'!A1:B1",majorDimension:'ROWS',values:[[literal,literal]]}]});
+   throw Error('unexpected synthetic request');
+  };
+  const range="'รายวันต่อเนื่อง_แบบร่าง'!A1:B1",policy={kind:'continuous-expense'};
+  const regular=await client.batchGetSheetFormulaValues(env,[range],policy);
+  assert.equal(regular[0][0][0],"='รายวันต่อเนื่อง_แบบร่าง'!A1");
+  assert.equal(regular[0][0][1],literal);
+  const evidence=await exact.batchGetExactSheetValues(env,[range],'FORMULA',policy);
+  assert.equal(evidence[0][0][0],"='รายวันต่อเนื่อง_แบบร่าง'!A1");
+  assert.equal(evidence[0][0][1],literal);
  }finally{globalThis.fetch=oldFetch;auth.getGoogleAccessToken=oldAuth;}
 });
 test('PREVIEW-only diagnostics identify the exact failed grid GET without serializing provider details',async()=>{

@@ -3,7 +3,7 @@ import type {Env} from '../types';
 import {fetchWithTimeout} from '../shared/async';
 import {numberEnv} from '../shared/env';
 import {readSheetsBody} from './bounded-response';
-import {batchGetSheetEffectiveSerialValues,batchGetSheetFormulaValues,type ContinuousSheetsReadPolicy} from './client';
+import {batchGetSheetEffectiveSerialValues,batchGetSheetFormulaMasks,batchGetSheetFormulaValues,type ContinuousSheetsReadPolicy} from './client';
 import {getGoogleAccessToken} from './google-auth';
 
 type BatchSheetValues={spreadsheetId?:string;valueRanges?:Array<{range?:string;majorDimension?:string;values?:unknown[][]}>};
@@ -61,5 +61,6 @@ export async function batchGetExactSheetValues(env:Env,ranges:string[],mode:'FOR
  if(env.DB!==db||env.GOOGLE_SPREADSHEET_ID!==book)throw Error('SHEETS_VALUES_IDENTITY_UNVERIFIED');
  tabs.assertStable();
  const rows=exactBatchSheetValues(book,physical,JSON.parse(new TextDecoder().decode(body)) as BatchSheetValues);
- return mode==='FORMULA'?rows.map(matrix=>tabs.formulas(matrix)):rows;
+ const masks=mode==='FORMULA'?await batchGetSheetFormulaMasks(env,ranges,policy):undefined;
+ return mode==='FORMULA'?rows.map((matrix,i)=>tabs.formulas(matrix,masks?.[i])):rows;
 }

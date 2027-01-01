@@ -27,7 +27,6 @@ test('provider reader independently crosschecks values and sheet dimensions',asy
  }finally{globalThis.fetch=oldFetch;auth.getGoogleAccessToken=oldAuth;}
  }});
 
-
 test('mapped reader normalizes typed formulas but preserves literal formula-like text',async()=>{
  const oldFetch=globalThis.fetch,oldAuth=auth.getGoogleAccessToken;
  try{
@@ -95,6 +94,7 @@ test('mapped formula and exact-range readers obtain typed masks before normalizi
   assert.equal(evidence[0][0][1],literal);
  }finally{globalThis.fetch=oldFetch;auth.getGoogleAccessToken=oldAuth;}
 });
+
 test('PREVIEW-only diagnostics identify the exact failed grid GET without serializing provider details',async()=>{
  const modes=['GRID_METADATA_INITIAL','GRID_FULL_INITIAL','GRID_VALUES_FORMULA','GRID_VALUES_EFFECTIVE','GRID_FULL_REPEAT','GRID_METADATA_FINAL'];
  for(const mode of modes){const oldFetch=globalThis.fetch,oldAuth=auth.getGoogleAccessToken;let metadataReads=0,fullReads=0;
@@ -113,4 +113,27 @@ test('PREVIEW-only diagnostics identify the exact failed grid GET without serial
    metadataReads=0;fullReads=0;await assert.rejects(run(false),error=>error instanceof client.SheetsHttpError&&error.status===400);
   }finally{globalThis.fetch=oldFetch;auth.getGoogleAccessToken=oldAuth;}
  }
+});
+
+test('mapped formula masks batch ranges in one typed-grid request and accept omitted blank rowData',async()=>{
+ const oldFetch=globalThis.fetch,oldAuth=auth.getGoogleAccessToken;
+ try{
+  auth.getGoogleAccessToken=async()=> 'synthetic-token';
+  const env={DB:{},GOOGLE_SPREADSHEET_ID:'book',SHEET_EXPENSE_DAILY:'archive-logical',
+   CONTINUOUS_DAILY_SHEET:'รายวันต่อเนื่อง_แบบร่าง',CONTINUOUS_DAILY_SHEET_ID:'7',
+   DAILY_TAB_MAPPING:JSON.stringify({book:'book',current:{id:7,title:'physical_current'},archive:{id:9,title:'physical_archive'}}),
+   STABLE_SHEETS_PACING_ENABLED:'true'};
+  let gridCalls=0;
+  globalThis.fetch=async(url)=>{
+   const u=new URL(url);
+   if(u.searchParams.get('includeGridData')==='true'){
+    gridCalls++;
+    assert.deepEqual(u.searchParams.getAll('ranges'),["'physical_current'!A1:A1","'ย้อนหลัง_2569'!B2:B2"]);
+    return Response.json({spreadsheetId:'book',sheets:[{},{}]});
+   }
+   throw Error('unexpected synthetic request');
+  };
+  const masks=await client.batchGetSheetFormulaMasks(env,["'รายวันต่อเนื่อง_แบบร่าง'!A1:A1","'ย้อนหลัง_2569'!B2:B2"],{kind:'continuous-expense'});
+  assert.equal(gridCalls,1);assert.deepEqual(masks,[[],[]]);
+ }finally{globalThis.fetch=oldFetch;auth.getGoogleAccessToken=oldAuth;}
 });

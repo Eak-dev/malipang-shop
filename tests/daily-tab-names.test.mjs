@@ -114,3 +114,33 @@ test('a changed target during an asynchronous request invalidates dispatch',()=>
    assert.throws(()=>guard.assertStable(),/IDENTITY/);
  }
 });
+
+test('synthetic year boundary and reverse rename preserve IDs, budget, history and RAW cells',()=>{
+ const config={GOOGLE_SPREADSHEET_ID:'sample',SHEET_EXPENSE_DAILY:'old_log',CONTINUOUS_DAILY_SHEET:'live_log',CONTINUOUS_DAILY_SHEET_ID:'3'};
+ const mapping={book:'sample',current:{id:3,title:'next_year'},archive:{id:4,title:'previous_year'}};
+ const forward=dailyNames({...config,DAILY_TAB_MAPPING:JSON.stringify(mapping)});
+ const formula="=SUM('old_log'!B2,'live_log'!B2)";
+ const sample={spreadsheetId:'sample',sheets:[
+  {properties:{sheetId:3,title:'live_log'},data:[{rowData:[{values:[
+   {userEnteredValue:{formulaValue:formula}},{userEnteredValue:{stringValue:formula}},{userEnteredValue:{numberValue:0}}
+  ]},{values:[{userEnteredValue:{stringValue:'2027-01-01'}},{userEnteredValue:{numberValue:7}}]}]}]},
+  {properties:{sheetId:4,title:'old_log'},data:[{rowData:[{},{values:[
+   {userEnteredValue:{stringValue:'2026-12-31'}},{userEnteredValue:{numberValue:3}}
+  ]}]}]}
+ ]};
+ const copy=structuredClone(sample);
+ const edit={requests:[{updateCells:{rows:copy.sheets[0].data[0].rowData}}]};
+ const moved=JSON.parse(forward.request(':batchUpdate',{body:JSON.stringify(edit)})[1].body);
+ copy.sheets[0].data[0].rowData=moved.requests[0].updateCells.rows;
+ copy.sheets[0].properties.title=mapping.current.title;
+ assert.throws(()=>forward.metadata(structuredClone(copy),true),/IDENTITY/);
+ copy.sheets[1].properties.title=mapping.archive.title;
+ const cells=copy.sheets[0].data[0].rowData[0].values;
+ assert.equal(cells[0].userEnteredValue.formulaValue,"=SUM('previous_year'!B2,'next_year'!B2)");
+ assert.equal(cells[1].userEnteredValue.stringValue,formula);
+ assert.equal(forward.range("'live_log'!B2"),"'next_year'!B2");
+ assert.deepEqual(copy.sheets[1].data,sample.sheets[1].data);
+ const restored=forward.metadata(structuredClone(copy),true);
+ assert.deepEqual(restored,sample);
+ assert.deepEqual(dailyNames(config).metadata(restored,true),sample);
+});

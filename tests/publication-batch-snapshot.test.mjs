@@ -39,3 +39,56 @@ test('snapshot slices bounded ranges and rejects disagreement in overlapping evi
 test('postimage read slots remain inaccessible until the mutation has finished',()=>{
  const budget=new ReviewRequestBudget(5);assert.equal(budget.reservePost(2),true);assert.equal(budget.reserveMutation(),true);budget.consumeRead();budget.consumeRead();assert.throws(()=>budget.consumeRead(),/BUDGET_EXHAUSTED/);const ticket=budget.claimMutation();ticket.consume();assert.equal(budget.postReserved,2);assert.throws(()=>budget.consumeRead(),/BUDGET_EXHAUSTED/);budget.releasePost();budget.consumeRead();budget.consumeRead();assert.equal(budget.used,5);
 });
+
+test('mapped snapshot pairs typed cells and independent formulas in four authorized reads',async()=>{
+ const token=auth.getGoogleAccessToken,fetcher=globalThis.fetch;
+ const env={DB:{},GOOGLE_SPREADSHEET_ID:'book',STABLE_SHEETS_PACING_ENABLED:'true',
+  CONTINUOUS_DAILY_SHEET:'current',CONTINUOUS_DAILY_SHEET_ID:'1',SHEET_EXPENSE_DAILY:'history',
+  DAILY_TAB_MAPPING:JSON.stringify({book:'book',current:{id:1,title:'new_current'},archive:{id:2,title:'old_data'}})};
+ const props=['new_current','old_data'].map((title,i)=>({sheetId:i+1,title,gridProperties:{rowCount:4,columnCount:2}}));
+ const spec={sheetId:1,sheetName:'current',rows:4,columns:2};
+ const specs=[{...spec,endRow:1},{...spec,startRow:3,endRow:3},{...spec,sheetId:2,sheetName:'history',endRow:1}];
+ const literal="='old_data'!A1";
+ const ranges=["'new_current'!A1:B1","'new_current'!A3:B3","'old_data'!A1:B1"];
+ try{
+  auth.getGoogleAccessToken=async()=> 'synthetic';
+  for(const mode of ['ok','exact','429','duplicate','shift','missing','error','drift','wrong-range']){
+   let calls=0,authorized=0;
+   const exact=mode==='exact'||mode==='wrong-range';
+   globalThis.fetch=async(url,init)=>{
+    calls++;assert.equal(init.method,'GET');
+    const u=new URL(url),q=u.searchParams;
+    if(!q.has('ranges'))return Response.json({spreadsheetId:'book',sheets:props.map(properties=>({properties}))});
+    assert.deepEqual(q.getAll('ranges'),ranges);
+    if(q.has('includeGridData')){
+     assert.match(q.get('fields'),/effectiveValue/);
+     if(mode==='429')return new Response('{}',{status:429});
+     const cells=[{userEnteredValue:{formulaValue:literal},effectiveValue:{numberValue:0}},{effectiveValue:{stringValue:literal}}];
+     if(mode==='error')cells[0].effectiveValue={errorValue:{type:'REF'}};
+     const data=[{startRow:2},{rowData:[{values:cells}]}];
+     if(mode==='duplicate')data.push({});
+     if(mode==='shift')data[0].startRow++;
+     if(mode==='missing')data.pop();
+     const history={rowData:[{values:[{effectiveValue:{boolValue:false}},{effectiveValue:{numberValue:45678}}]}]};
+     return Response.json({spreadsheetId:'book',sheets:[{properties:props[1],data:[history]},{properties:props[0],data}]});
+    }
+    assert.equal(q.get('valueRenderOption'),'FORMULA');
+    const values=[[[mode==='drift'?'=1':literal,literal]],[],[[false,'synthetic-date']]];
+    return Response.json({spreadsheetId:'book',valueRanges:ranges.map((range,i)=>({
+     range:mode==='wrong-range'?ranges[0]:range,majorDimension:'ROWS',values:values[i]}))});
+   };
+   const budget=new ReviewRequestBudget(4),lease={tokenFor:()=> 'synthetic'};
+   const read=()=>capturePublicationBatchSnapshot(env,specs,budget,lease,exact?async()=>{authorized++;return true}:undefined);
+   if(mode==='ok'||mode==='exact'){
+    const out=await read();
+    assert.deepEqual(out.formula,[[["='history'!A1",literal]],[],[[false,'synthetic-date']]]);
+    assert.deepEqual(out.effective,[[[0,literal]],[],[[false,45678]]]);
+    assert.equal(authorized,exact?4:0);assert.equal(calls,4);
+   }else if(mode==='429'){
+    await assert.rejects(read(),e=>e instanceof client.SheetsHttpError&&e.status===429);
+    assert.equal(calls,2);
+   }else await assert.rejects(read(),/IDENTITY_UNVERIFIED|SNAPSHOT_CHANGED/);
+   assert.equal(budget.used,calls);
+  }
+ }finally{auth.getGoogleAccessToken=token;globalThis.fetch=fetcher;}
+});

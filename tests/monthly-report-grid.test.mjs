@@ -33,7 +33,7 @@ test('mapped reader normalizes typed formulas but preserves literal formula-like
   auth.getGoogleAccessToken=async()=> 'synthetic-token';
   const env={
    DB:{},GOOGLE_SPREADSHEET_ID:'book',SHEET_EXPENSE_DAILY:'archive-logical',
-   CONTINUOUS_DAILY_SHEET:'รายวันต่อเนื่อง_แบบร่าง',CONTINUOUS_DAILY_SHEET_ID:'7',
+   CONTINUOUS_DAILY_SHEET:payload().sheets[0].properties.title,CONTINUOUS_DAILY_SHEET_ID:'7',
    DAILY_TAB_MAPPING:JSON.stringify({book:'book',current:{id:7,title:'physical_current'},archive:{id:9,title:'physical_archive'}}),
    STABLE_SHEETS_PACING_ENABLED:'true'
   };
@@ -57,9 +57,13 @@ test('mapped reader normalizes typed formulas but preserves literal formula-like
    if(fields.includes('gridProperties'))return Response.json(metadata());
    throw Error('unexpected synthetic request');
   };
+  const parsed=payload();
+  parsed.sheets[0].data=grid().sheets[0].data;
+  assert.deepEqual(parseMonthlyReportGrid(parsed,'book',7,5).formulaCells[0].slice(0,2),[true,false]);
   const result=await client.readMonthlyReportGrid(env,7,5,{kind:'continuous-expense'});
-  assert.equal(result.formula[0][0],"='รายวันต่อเนื่อง_แบบร่าง'!A1");
+  assert.equal(result.formula[0][0],`='${env.CONTINUOUS_DAILY_SHEET}'!A1`);
   assert.equal(result.formula[0][1],literal);
+  assert.deepEqual(result.formulaCells[0].slice(0,2),[true,false]);
   assert.equal(result.effective[0][0],'typed-result');
   assert.equal(result.effective[0][1],literal);
   assert.equal(fullReads,2);
@@ -72,7 +76,7 @@ test('mapped formula and exact-range readers obtain typed masks before normalizi
   auth.getGoogleAccessToken=async()=> 'synthetic-token';
   const env={
    DB:{},GOOGLE_SPREADSHEET_ID:'book',SHEET_EXPENSE_DAILY:'archive-logical',
-   CONTINUOUS_DAILY_SHEET:'รายวันต่อเนื่อง_แบบร่าง',CONTINUOUS_DAILY_SHEET_ID:'7',
+   CONTINUOUS_DAILY_SHEET:'current_logical',CONTINUOUS_DAILY_SHEET_ID:'7',
    DAILY_TAB_MAPPING:JSON.stringify({book:'book',current:{id:7,title:'physical_current'},archive:{id:9,title:'physical_archive'}}),
    STABLE_SHEETS_PACING_ENABLED:'true'
   };
@@ -85,12 +89,12 @@ test('mapped formula and exact-range readers obtain typed masks before normalizi
    if(u.pathname.includes('/values:batchGet'))return Response.json({spreadsheetId:'book',valueRanges:[{range:"'physical_current'!A1:B1",majorDimension:'ROWS',values:[[literal,literal]]}]});
    throw Error('unexpected synthetic request');
   };
-  const range="'รายวันต่อเนื่อง_แบบร่าง'!A1:B1",policy={kind:'continuous-expense'};
+  const range="'current_logical'!A1:B1",policy={kind:'continuous-expense'};
   const regular=await client.batchGetSheetFormulaValues(env,[range],policy);
-  assert.equal(regular[0][0][0],"='รายวันต่อเนื่อง_แบบร่าง'!A1");
+  assert.equal(regular[0][0][0],"='current_logical'!A1");
   assert.equal(regular[0][0][1],literal);
   const evidence=await exact.batchGetExactSheetValues(env,[range],'FORMULA',policy);
-  assert.equal(evidence[0][0][0],"='รายวันต่อเนื่อง_แบบร่าง'!A1");
+  assert.equal(evidence[0][0][0],"='current_logical'!A1");
   assert.equal(evidence[0][0][1],literal);
  }finally{globalThis.fetch=oldFetch;auth.getGoogleAccessToken=oldAuth;}
 });
@@ -120,7 +124,7 @@ test('mapped formula masks batch ranges in one typed-grid request and accept omi
  try{
   auth.getGoogleAccessToken=async()=> 'synthetic-token';
   const env={DB:{},GOOGLE_SPREADSHEET_ID:'book',SHEET_EXPENSE_DAILY:'archive-logical',
-   CONTINUOUS_DAILY_SHEET:'รายวันต่อเนื่อง_แบบร่าง',CONTINUOUS_DAILY_SHEET_ID:'7',
+   CONTINUOUS_DAILY_SHEET:'current_logical',CONTINUOUS_DAILY_SHEET_ID:'7',
    DAILY_TAB_MAPPING:JSON.stringify({book:'book',current:{id:7,title:'physical_current'},archive:{id:9,title:'physical_archive'}}),
    STABLE_SHEETS_PACING_ENABLED:'true'};
   let gridCalls=0;
@@ -136,7 +140,7 @@ test('mapped formula masks batch ranges in one typed-grid request and accept omi
    }
    throw Error('unexpected synthetic request');
   };
-  const masks=await client.batchGetSheetFormulaMasks(env,["'รายวันต่อเนื่อง_แบบร่าง'!A1:A1","'archive-logical'!B2:B2"],{kind:'continuous-expense'});
+  const masks=await client.batchGetSheetFormulaMasks(env,["'current_logical'!A1:A1","'archive-logical'!B2:B2"],{kind:'continuous-expense'});
   assert.equal(gridCalls,1);assert.deepEqual(masks,[[],[]]);
  }finally{globalThis.fetch=oldFetch;auth.getGoogleAccessToken=oldAuth;}
 });
@@ -146,7 +150,7 @@ test('mapped formula masks match multiple same-sheet grids by start coordinates'
  try{
   auth.getGoogleAccessToken=async()=> 'synthetic-token';
   const env={DB:{},GOOGLE_SPREADSHEET_ID:'book',SHEET_EXPENSE_DAILY:'archive-logical',
-   CONTINUOUS_DAILY_SHEET:'รายวันต่อเนื่อง_แบบร่าง',CONTINUOUS_DAILY_SHEET_ID:'7',
+   CONTINUOUS_DAILY_SHEET:'current_logical',CONTINUOUS_DAILY_SHEET_ID:'7',
    DAILY_TAB_MAPPING:JSON.stringify({book:'book',current:{id:7,title:'physical_current'},archive:{id:9,title:'physical_archive'}}),
    STABLE_SHEETS_PACING_ENABLED:'true'};
   globalThis.fetch=async(url)=>{
@@ -160,7 +164,7 @@ test('mapped formula masks match multiple same-sheet grids by start coordinates'
    }]});
    throw Error('unexpected synthetic request');
   };
-  const masks=await client.batchGetSheetFormulaMasks(env,["'รายวันต่อเนื่อง_แบบร่าง'!A1:A1","'รายวันต่อเนื่อง_แบบร่าง'!B5:B5"],{kind:'continuous-expense'});
+  const masks=await client.batchGetSheetFormulaMasks(env,["'current_logical'!A1:A1","'current_logical'!B5:B5"],{kind:'continuous-expense'});
   assert.deepEqual(masks,[[[true]],[]]);
  }finally{globalThis.fetch=oldFetch;auth.getGoogleAccessToken=oldAuth;}
 });
@@ -170,7 +174,7 @@ test('mapped formula masks treat omitted zero grid offsets as A1',async()=>{
  try{
   auth.getGoogleAccessToken=async()=> 'synthetic-token';
   const env={DB:{},GOOGLE_SPREADSHEET_ID:'book',SHEET_EXPENSE_DAILY:'archive-logical',
-   CONTINUOUS_DAILY_SHEET:'รายวันต่อเนื่อง_แบบร่าง',CONTINUOUS_DAILY_SHEET_ID:'7',
+   CONTINUOUS_DAILY_SHEET:'current_logical',CONTINUOUS_DAILY_SHEET_ID:'7',
    DAILY_TAB_MAPPING:JSON.stringify({book:'book',current:{id:7,title:'physical_current'},archive:{id:9,title:'physical_archive'}}),
    STABLE_SHEETS_PACING_ENABLED:'true'};
   globalThis.fetch=async(url)=>{
@@ -181,7 +185,7 @@ test('mapped formula masks treat omitted zero grid offsets as A1',async()=>{
    }]});
    throw Error('unexpected synthetic request');
   };
-  const masks=await client.batchGetSheetFormulaMasks(env,["'รายวันต่อเนื่อง_แบบร่าง'!A1:A1"],{kind:'continuous-expense'});
+  const masks=await client.batchGetSheetFormulaMasks(env,["'current_logical'!A1:A1"],{kind:'continuous-expense'});
   assert.deepEqual(masks,[[[true]]]);
  }finally{globalThis.fetch=oldFetch;auth.getGoogleAccessToken=oldAuth;}
 });

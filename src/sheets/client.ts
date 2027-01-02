@@ -223,3 +223,15 @@ export async function bootstrapSheets(env:Env):Promise<void>{
 function columnName(index:number):string{let n=index,result="";while(n>0){n--;result=String.fromCharCode(65+n%26)+result;n=Math.floor(n/26);}return result;}
 
 export {sheetsFetch};
+
+/** A publication phase has room for two data reads. Include the formula
+ * discriminator with serial effective values, leaving the independent
+ * FORMULA read and both metadata fences intact. */
+export async function readPublicationGrid(env:Env,ranges:string[],policy:ContinuousSheetsReadPolicy):Promise<unknown>{
+ const tabs=dailyNames(env);
+ const query=new URLSearchParams({includeGridData:'true',
+  fields:'spreadsheetId,sheets(properties(sheetId,title),data(startRow,startColumn,rowData(values(userEnteredValue(formulaValue),effectiveValue))))'});
+ for(const range of ranges)query.append('ranges',range);
+ const response=await sheetsFetch(env,`?${query}`,{method:'GET'},false,undefined,false,policy);
+ return tabs.metadata(await response.json());
+}

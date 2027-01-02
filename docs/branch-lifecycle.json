@@ -7,6 +7,14 @@
   "coverage": "Scoped remote observations, older registry records, and issue248 heads in one separately observed handoff clone. Other clones and live writer state are not fully inventoried. Selected #248 staging primary and preserved/excluded source disposition recorded incrementally; observations do not certify writer quiescence. Registry refresh time is top-level observed_at; per-record timestamps preserve older observations for sources not re-audited in this task.",
   "work_items": [
     {
+      "issue": 440,
+      "mode": "MANAGED",
+      "primary_branch": "codex/verify-report-2027",
+      "target_branch": "main",
+      "coordination_chat": "ดำเนิน AUTO_RELEASE #348 ต่อ (Codex)",
+      "reason": "DEV_OWNED only. Verify the reviewed 2027 formula set for #437 separately from the tab naming work in #435."
+    },
+    {
       "issue": 437,
       "mode": "MANAGED",
       "primary_branch": "codex/fix-end-notice-431",
@@ -126,6 +134,17 @@
     }
   ],
   "branches": [
+    {
+      "scope": "remote",
+      "source": "canonical-github",
+      "branch": "codex/verify-report-2027",
+      "source_sha": "2fedf0b1e136cd7dfb8aa52a5cc3879f390a06c5",
+      "issues": [440],
+      "pull_requests": [],
+      "status": "ACTIVE",
+      "observed_at": "2027-01-02T10:19:10Z",
+      "reason": "Observed the implementation on GitHub before the registry commit and opening the PR."
+    },
     {
       "scope": "local",
       "source": "issue348-round-close-2fe2cfb",

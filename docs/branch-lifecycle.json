@@ -7,6 +7,14 @@
   "coverage": "Scoped remote observations, older registry records, and issue248 heads in one separately observed handoff clone. Other clones and live writer state are not fully inventoried. Selected #248 staging primary and preserved/excluded source disposition recorded incrementally; observations do not certify writer quiescence. Registry refresh time is top-level observed_at; per-record timestamps preserve older observations for sources not re-audited in this task.",
   "work_items": [
     {
+      "issue": 437,
+      "mode": "MANAGED",
+      "primary_branch": "codex/fix-end-notice-431",
+      "target_branch": "main",
+      "coordination_chat": "ดำเนิน AUTO_RELEASE #348 ต่อ (Codex)",
+      "reason": "Eak approved gated AUTO_RELEASE for END_NOTICE recovery. Keep a single writer for the #431 dependency."
+    },
+    {
       "issue": 427,
       "mode": "MANAGED",
       "primary_branch": "codex/payroll-attendance-report-427",
@@ -161,6 +169,21 @@
       "status": "PENDING_INTEGRATION",
       "observed_at": "2026-11-30T09:47:23Z",
       "reason": "Verified canonical base and replayed the isolated UAT branch after PR #390. Earlier worktrees retain the prior commits and evidence."
+    },
+    {
+      "scope": "remote",
+      "source": "canonical-github",
+      "branch": "codex/fix-end-notice-431",
+      "source_sha": "9dea46801cb520b2483e123368435270106aa7ac",
+      "issues": [
+        437
+      ],
+      "pull_requests": [
+        438
+      ],
+      "status": "ACTIVE",
+      "observed_at": "2027-01-02T02:18:07Z",
+      "reason": "Observed the implementation head of PR #438 before this registry update."
     },
     {
       "scope": "remote",

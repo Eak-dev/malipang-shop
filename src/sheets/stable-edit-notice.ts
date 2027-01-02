@@ -1,3 +1,4 @@
+import {dailyNames} from './daily-names';
 import type {Env} from '../types';
 import type {ReviewRequestBudget} from './review-request-budget';
 import type {GoogleOAuthLease} from './google-auth';
@@ -14,20 +15,21 @@ type Cell={value:unknown;note:unknown;validation:unknown;format:unknown;textRuns
 type Snapshot={ranges:[Range,Range];cells:[Cell,Cell]};
 const integer=(v:unknown):v is number=>Number.isSafeInteger(v)&&Number(v)>=0;
 const encode=(v:unknown)=>JSON.stringify(v);
-const scope=(e:Env)=>encode([e.GOOGLE_SPREADSHEET_ID,e.SHEET_EXPENSE_DAILY,e.GOOGLE_SERVICE_ACCOUNT_EMAIL,e.GOOGLE_PRIVATE_KEY_BASE64,e.EXTERNAL_API_TIMEOUT_MS,e.STABLE_PHASE1_ENABLED]);
+const scope=(e:Env)=>encode([e.GOOGLE_SPREADSHEET_ID,e.SHEET_EXPENSE_DAILY,e.GOOGLE_SERVICE_ACCOUNT_EMAIL,e.GOOGLE_PRIVATE_KEY_BASE64,e.EXTERNAL_API_TIMEOUT_MS,e.STABLE_PHASE1_ENABLED,e.DAILY_TAB_MAPPING,e.CONTINUOUS_DAILY_SHEET_ID]);
 function overlaps(a:Range,r:Record<string,unknown>):boolean{
  const sr=r.startRowIndex??0,sc=r.startColumnIndex??0,er=r.endRowIndex??Number.MAX_SAFE_INTEGER,ec=r.endColumnIndex??Number.MAX_SAFE_INTEGER;
  if(!integer(sr)||!integer(sc)||!integer(er)||!integer(ec)||sr>=er||sc>=ec)throw Error('STABLE_NOTICE_STRUCTURE');
  return a.row>=sr&&a.row<er&&a.column>=sc&&a.column<ec;
 }
 async function get(env:Env,path:string,budget?:ReviewRequestBudget,oauthLease?:GoogleOAuthLease,authorizeRead?:()=>Promise<boolean>):Promise<unknown>{
+ const tabs=dailyNames(env);
  const token=await getGoogleAccessToken(env,budget,oauthLease),timeout=numberEnv(env.EXTERNAL_API_TIMEOUT_MS,15000);let deadline=0,res:Response;
  try{res=await retryIdempotentRead(async()=>{if(authorizeRead&&!await authorizeRead())throw Error('SHEETS_READ_AUTHORITY_EXPIRED');
-  oauthLease?.tokenFor(env);budget?.consumeRead();deadline=Date.now()+timeout;return fetchWithTimeout(`https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(env.GOOGLE_SPREADSHEET_ID)}${path}`,{headers:{authorization:`Bearer ${token}`},...(budget?{redirect:'manual' as RequestRedirect}:{})},timeout,'Stable notice read');},env.STABLE_SHEETS_PACING_ENABLED!=='true',true);}
+  tabs.assertStable();oauthLease?.tokenFor(env);budget?.consumeRead();deadline=Date.now()+timeout;return fetchWithTimeout(`https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(env.GOOGLE_SPREADSHEET_ID)}${path}`,{headers:{authorization:`Bearer ${token}`},...(budget?{redirect:'manual' as RequestRedirect}:{})},timeout,'Stable notice read');},env.STABLE_SHEETS_PACING_ENABLED!=='true',true);}
  catch(error){if(error instanceof TypeError)throw new SheetsReadNetworkError();throw error;}
  // Keep the HTTP status for diagnostics; the message stays a stable code.
  if(!res.ok){try{await Promise.race([res.body?.cancel().catch(()=>{}),new Promise<void>(resolve=>setTimeout(resolve,0))]);}catch{}throw new SheetsHttpError(res.status,'STABLE_NOTICE_READ',parseRetryAfterSeconds(res.headers.get('Retry-After')));}
- try{return JSON.parse(new TextDecoder().decode(await readSheetsBody(res,deadline-Date.now(),'Stable notice read'))) as unknown;}catch(error){if(error instanceof TypeError)throw new SheetsReadNetworkError();throw error;}
+ try{return tabs.metadata(JSON.parse(new TextDecoder().decode(await readSheetsBody(res,deadline-Date.now(),'Stable notice read'))) as unknown,!path.includes('ranges='));}catch(error){if(error instanceof TypeError)throw new SheetsReadNetworkError();throw error;}
 }
 type Structure={spreadsheetId?:unknown;namedRanges?:Array<{namedRangeId?:unknown;name?:unknown;range?:Record<string,unknown>}>;sheets?:Array<{properties?:{sheetId?:unknown;title?:unknown;gridProperties?:{rowCount?:unknown;columnCount?:unknown;frozenRowCount?:unknown}};merges?:Array<Record<string,unknown>>;protectedRanges?:Array<{range?:Record<string,unknown>;unprotectedRanges?:unknown}>;data?:Array<{startRow?:unknown;startColumn?:unknown;rowData?:Array<{values?:Array<Record<string,unknown>>}>}>}>};
 type NoticeSheetTarget={sheetId:number;title:string;ledger?:boolean;rows?:number;columns?:number};

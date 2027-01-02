@@ -15,6 +15,14 @@
       "reason": "Eak approved gated AUTO_RELEASE for END_NOTICE recovery. Keep a single writer for the #431 dependency."
     },
     {
+      "issue": 435,
+      "mode": "MANAGED",
+      "primary_branch": "codex/fix-daily-tab-identity-435",
+      "target_branch": "main",
+      "coordination_chat": "Daily tab identity and report verification (#435)",
+      "reason": "DEV_OWNED L0–L1. Keep the reporting change isolated from the #431 release and its pinned checks."
+    },
+    {
       "issue": 427,
       "mode": "MANAGED",
       "primary_branch": "codex/payroll-attendance-report-427",
@@ -126,6 +134,19 @@
     }
   ],
   "branches": [
+    {
+      "scope": "remote",
+      "source": "canonical-github",
+      "branch": "codex/fix-daily-tab-identity-435",
+      "source_sha": "97d8232d8219d4d60886d8000670592ce62d324c",
+      "issues": [
+        435
+      ],
+      "pull_requests": [436],
+      "status": "ACTIVE",
+      "observed_at": "2027-01-01T03:14:58Z",
+      "reason": "Observed on open PR #436 before the isolated probe review follow-up. Keep rollout coordinated with #431."
+    },
     {
       "scope": "local",
       "source": "issue348-round-close-2fe2cfb",

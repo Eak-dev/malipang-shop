@@ -28,6 +28,40 @@ test('each installed report formula must match its verified manifest and sheet i
   const duplicate=[entries[0],entries[0],entries[2]];manifest=JSON.stringify(duplicate);digest=sha(manifest);await assert.rejects(()=>verifyInstalledReportFormulas(env,sheets),/REPORT_HEALTH_TARGET/);
  }finally{client.batchGetSheetFormulaValues=old;}
 });
+
+test('mapped report health accepts the installed formula but rejects identical RAW text',async()=>{
+ const auth=require('../dist/sheets/google-auth.js'),token=auth.getGoogleAccessToken,fetcher=globalThis.fetch;
+ const sha=x=>createHash('sha256').update(x).digest('hex');
+ const manifest=JSON.stringify([{sheetId:3,sheetName:'result',row:1,column:1,after:sha("='current'!A1")}]);
+ const env={GOOGLE_SPREADSHEET_ID:'book',CONTINUOUS_DAILY_SHEET:'current',CONTINUOUS_DAILY_SHEET_ID:'1',
+  SHEET_EXPENSE_DAILY:'history',DAILY_TAB_MAPPING:JSON.stringify({book:'book',current:{id:1,title:'mapped_current'},archive:{id:2,title:'mapped_history'}}),
+  DB:{prepare(){return{bind(){return this},async first(){return{manifest_json:manifest,manifest_digest:sha(manifest),cell_count:1}}}}}};
+ const sheets=[{sheetId:3,title:'result',rowCount:1,columnCount:1}],value="='mapped_current'!A1";
+ try{
+  auth.getGoogleAccessToken=async()=> 'synthetic';
+  for(const [key,text] of [['formulaValue',value],['stringValue',value],['stringValue',"='current'!A1"]]){
+   let calls=0;
+   globalThis.fetch=async url=>{
+    calls++;
+    if(new URL(url).searchParams.has('includeGridData')){
+     const rowData=[{values:[{userEnteredValue:{[key]:text}}]}];
+     return Response.json({spreadsheetId:'book',sheets:[{properties:sheets[0],data:[{rowData}]}]});
+    }
+    return Response.json({valueRanges:[{values:[[text]]}]});
+   };
+   const verify=()=>verifyInstalledReportFormulas(env,sheets);
+   if(key==='formulaValue')assert.deepEqual(await verify(),sheets);
+   else await assert.rejects(verify(),/REPORT_HEALTH_FORMULA/);
+   assert.equal(calls,2);
+   const snapshot={specs:[{sheetId:3,sheetName:'result',rows:1,columns:1}],
+    formula:[[["='current'!A1"]]],formulaCells:[[[key==='formulaValue']]]};
+   const grouped=()=>verifyInstalledReportFormulas(env,sheets,undefined,snapshot);
+   if(key==='formulaValue')assert.deepEqual(await grouped(),sheets);
+   else await assert.rejects(grouped(),/REPORT_HEALTH_FORMULA/);
+   assert.equal(calls,2);
+  }
+ }finally{auth.getGoogleAccessToken=token;globalThis.fetch=fetcher;}
+});
 test('installed report digest accepts only known provider quote normalization',async()=>{
  const old=client.batchGetSheetFormulaValues,sha=x=>createHash('sha256').update(x).digest('hex');
  const sheets=[{sheetId:1,title:'97_EXPENSE_CLEAN',rowCount:4500,columnCount:8}];

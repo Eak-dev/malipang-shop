@@ -1,11 +1,11 @@
 import test from 'node:test';import assert from 'node:assert/strict';import {createRequire} from 'node:module';import {expenseSqlite} from './helpers/expense-sqlite.mjs';
 import {releaseSchemaOnly} from './helpers/migration-files.mjs';
 const require=createRequire(import.meta.url),client=require('../dist/sheets/client.js'),auth=require('../dist/sheets/google-auth.js'),notice=require('../dist/sheets/stable-edit-notice.js'),{withStableWorkbookClaim}=require('../dist/sheets/stable-workbook-claim.js');
-function fixture(pilot=false,fixtureSheetId){
+function fixture(pilot=false,fixtureSheetId,mapped=false){
  const sheetId=fixtureSheetId??(pilot?1815870717:9);let first=pilot?1:23,format;
  const h=expenseSqlite(),prepare=h.DB.prepare,oldFetch=globalThis.fetch,oldAuth=auth.getGoogleAccessToken,oldWrite=client.batchWriteValues,oldBoundedWrite=client.batchWriteContinuousNoticeValues,oldExactWrite=client.batchUpdateSpreadsheetWithReply,oldBegin=notice.beginStableNotice;let status='พร้อมแก้ไข',time='old',writes=0,exactWrites=0,lose=false,waited=0,statusId='s',rebindOnData=false,shiftAtDispatch=false;
  h.DB.prepare=function(sql){const s=prepare.call(this,sql),run=s.run;s.run=async function(){return{...await run.call(this),success:true};};return s;};Object.assign(h.env,{GOOGLE_SPREADSHEET_ID:'book',SHEET_EXPENSE_DAILY:'daily',STABLE_PHASE1_ENABLED:'true'});auth.getGoogleAccessToken=async()=> 'fixture';
- globalThis.fetch=async input=>{const u=new URL(String(input)),sheet={properties:{sheetId,title:'daily',gridProperties:{rowCount:100,columnCount:25,frozenRowCount:3}}};if(u.searchParams.has('ranges')){if(rebindOnData)statusId='rebound';sheet.data=[{startRow:0,startColumn:first,rowData:[{values:[{userEnteredValue:{stringValue:status},userEnteredFormat:format}]}]},{startRow:0,startColumn:first+1,rowData:[{values:[{userEnteredValue:{stringValue:time}}]}]}];}return new Response(JSON.stringify({spreadsheetId:'book',namedRanges:[{namedRangeId:statusId,name:'MLP_DAILY_STATUS',range:{sheetId,startRowIndex:0,endRowIndex:1,startColumnIndex:first,endColumnIndex:first+1}},{namedRangeId:'t',name:'MLP_DAILY_STATUS_TIME',range:{sheetId,startRowIndex:0,endRowIndex:1,startColumnIndex:first+1,endColumnIndex:first+2}}],sheets:[sheet]}));};
+ globalThis.fetch=async input=>{const u=new URL(String(input)),sheet={properties:{sheetId,title:mapped?'Archive':'daily',gridProperties:{rowCount:100,columnCount:25,frozenRowCount:3}}};if(u.searchParams.has('ranges')){if(rebindOnData)statusId='rebound';sheet.data=[{startRow:0,startColumn:first,rowData:[{values:[{userEnteredValue:{stringValue:status},userEnteredFormat:format}]}]},{startRow:0,startColumn:first+1,rowData:[{values:[{userEnteredValue:{stringValue:time}}]}]}];}return new Response(JSON.stringify({spreadsheetId:'book',namedRanges:[{namedRangeId:statusId,name:'MLP_DAILY_STATUS',range:{sheetId,startRowIndex:0,endRowIndex:1,startColumnIndex:first,endColumnIndex:first+1}},{namedRangeId:'t',name:'MLP_DAILY_STATUS_TIME',range:{sheetId,startRowIndex:0,endRowIndex:1,startColumnIndex:first+1,endColumnIndex:first+2}}],sheets:mapped&&!u.searchParams.has('ranges')?[sheet,{properties:{sheetId:22,title:'Current',gridProperties:{rowCount:100,columnCount:29,frozenRowCount:3}}}]:[sheet]}));};
  client.batchWriteValues=async(_env,data,before)=>{await before();writes++;status=data[0].values[0][0];time=data[1].values[0][0];if(lose)throw Error('lost response');};
  if(fixtureSheetId!==undefined){
   client.batchWriteContinuousNoticeValues=client.batchWriteValues;
@@ -320,3 +320,30 @@ test('the exact READY notice receipt can recover a lost acknowledgement and reje
   assert.equal(h.writes,2);
  }finally{h.close();}
 });
+
+const {stableWorkbookInReview}=require('../dist/sheets/stable-workbook-claim.js');
+for (const mapped of [false,true])for(const failAt of [0,1,2,3,4]){
+test('END_NOTICE retains the claim on 429: '+(mapped?'renamed':'original')+' notice read failure '+failAt,async()=>{
+ const h=fixture(true,9,mapped);let r;
+ try{
+  Object.assign(h.env,{STABLE_SHEETS_PACING_ENABLED:'true',STABLE_SHEETS_READ_BUDGET_PER_MINUTE:'55',CONTINUOUS_DAILY_SHEET:'ledger',CONTINUOUS_DAILY_SHEET_ID:'22'});
+  if(mapped) h.env.DAILY_TAB_MAPPING=JSON.stringify({book:'book',current:{id:22,title:'Current'},archive:{id:9,title:'Archive'}});
+  let calls=0;
+  const operation=()=>withStableWorkbookClaim(h.env,async()=>{calls++;r=reads(n=>n===failAt?{status:429}:null)},{entityType:'EXPENSE',entityKey:'synthetic',entityVersion:1})
+  if(failAt===0)await operation();
+  else await assert.rejects(operation(),/STABLE_NOTICE_READ/);
+  assert.equal(calls,1);assert.equal(h.writes,failAt&&failAt<3?1:2);
+  assert.equal(h.status,failAt&&failAt<3?'พักแก้ไฟล์':'พร้อมแก้ไข');
+  assert.deepEqual(r.waits,[]);
+  assert.equal(await stableWorkbookInReview(h.env),failAt>0);
+  if(failAt){
+   assert.deepEqual(claimRow(h),{state:'REVIEW',phase:'END_NOTICE',review_reason:'STABLE_NOTICE_READ:HTTP_429'});
+   const writes=h.writes;
+   await assert.rejects(operation(),/STABLE_WORKBOOK_REVIEW/);
+   assert.equal(calls,1);
+   assert.equal(h.writes,writes);
+   assert.equal(r.gets,failAt);
+  }
+ }finally{r?.restore();h.close();}
+});
+}

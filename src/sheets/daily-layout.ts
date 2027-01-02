@@ -1,5 +1,10 @@
 import type { Env } from '../types';
 
+// The report upgrade and the display-name change can be enabled separately.
+export function requiresTypedReports(env: Pick<Env,'DAILY_REPORT_2027'|'DAILY_TAB_MAPPING'>) {
+  return env.DAILY_REPORT_2027!==undefined || env.DAILY_TAB_MAPPING!==undefined;
+}
+
 type Location = {sheetName:string; sheetId:number; row:number; column:number};
 type LedgerGroup = { entries: Location[]; layout2027?: string };
 type Digest = (text:string)=>Promise<string>;

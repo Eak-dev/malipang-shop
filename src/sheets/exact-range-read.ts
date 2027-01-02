@@ -61,6 +61,6 @@ export async function batchGetExactSheetValues(env:Env,ranges:string[],mode:'FOR
  if(env.DB!==db||env.GOOGLE_SPREADSHEET_ID!==book)throw Error('SHEETS_VALUES_IDENTITY_UNVERIFIED');
  tabs.assertStable();
  const rows=exactBatchSheetValues(book,physical,JSON.parse(new TextDecoder().decode(body)) as BatchSheetValues);
- const masks=mode==='FORMULA'?(formulaMasks??await batchGetSheetFormulaMasks(env,ranges,policy)):undefined;
+ const masks=mode==='FORMULA'?(formulaMasks??(env.DAILY_TAB_MAPPING===undefined?undefined:await batchGetSheetFormulaMasks(env,ranges,policy))):undefined;
  return mode==='FORMULA'?rows.map((matrix,i)=>tabs.formulas(matrix,masks?.[i])):rows;
 }

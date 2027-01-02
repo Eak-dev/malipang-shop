@@ -1,4 +1,5 @@
 import type {Env} from '../types';
+import {requiresTypedReports} from './daily-layout';
 import {dailyNames} from './daily-names';
 import {batchGetSheetFormulaValues,readPublicationGrid,getSpreadsheetSheetProperties,type ContinuousSheetsReadPolicy} from './client';
 import {columnName} from './daily-expense';
@@ -18,9 +19,9 @@ export async function capturePublicationBatchSnapshot(env:Env,specs:readonly Pub
  if(!(budget instanceof ReviewRequestBudget)||!Array.isArray(specs)||specs.length<1||specs.length>64||specs.some(s=>!s||!Number.isSafeInteger(s.sheetId)||s.sheetId<0||typeof s.sheetName!=='string'||!s.sheetName||s.sheetName!==s.sheetName.trim()||s.sheetName.length>80||!Number.isSafeInteger(s.rows)||s.rows<1||s.rows>10000||!Number.isSafeInteger(s.columns)||s.columns<1||s.columns>100||![s.startRow??1,s.endRow??s.rows,s.startColumn??1,s.endColumn??s.columns].every(Number.isSafeInteger)||(s.startRow??1)<1||(s.endRow??s.rows)>(s.rows)||(s.startRow??1)>(s.endRow??s.rows)||(s.startColumn??1)<1||(s.endColumn??s.columns)>s.columns||(s.startColumn??1)>(s.endColumn??s.columns)))throw Error('PUBLICATION_SNAPSHOT_INVALID');
  const byId=new Map<number,string>(),byName=new Map<string,number>(),regions=new Set<string>();
  for(const s of specs){const identity=JSON.stringify([s.sheetName,s.rows,s.columns]),nameIdentity=byName.get(s.sheetName),idIdentity=byId.get(s.sheetId),region=JSON.stringify([s.sheetId,s.startRow??1,s.endRow??s.rows,s.startColumn??1,s.endColumn??s.columns]);if(idIdentity!==undefined&&idIdentity!==identity||nameIdentity!==undefined&&nameIdentity!==s.sheetId||regions.has(region))throw Error('PUBLICATION_SNAPSHOT_INVALID');byId.set(s.sheetId,identity);byName.set(s.sheetName,s.sheetId);regions.add(region);}
- const tabs=dailyNames(env),mapped=env.DAILY_TAB_MAPPING!==undefined;
+ const tabs=dailyNames(env),layout=env.DAILY_REPORT_2027,typedReports=requiresTypedReports(env);
  const db=env.DB,book=env.GOOGLE_SPREADSHEET_ID,policy:ContinuousSheetsReadPolicy={kind:'continuous-expense',budget,...oauthLease?{oauthLease}:{}};if(!book)throw Error('PUBLICATION_SNAPSHOT_INVALID');
- const stable=()=>{tabs.assertStable();return env.DB===db&&env.GOOGLE_SPREADSHEET_ID===book;};
+ const stable=()=>{tabs.assertStable();return env.DB===db&&env.GOOGLE_SPREADSHEET_ID===book&&env.DAILY_REPORT_2027===layout;};
  const read=<T>(request:(p:ContinuousSheetsReadPolicy)=>Promise<T>)=>withProviderReadAuthority(env,
   authorizeRead?{...policy,authorizeRead,authorizeOnceWithOAuthLease:true}:policy,request);
  const ranges=specs.map(s=>`'${s.sheetName.replace(/'/g,"''")}'!${columnName(s.startColumn??1)}${s.startRow??1}:${columnName(s.endColumn??s.columns)}${s.endRow??s.rows}`);
@@ -29,7 +30,7 @@ export async function capturePublicationBatchSnapshot(env:Env,specs:readonly Pub
  const match=(s:PublicationSnapshotSpec,metadata:typeof before)=>metadata.some(x=>x.sheetId===s.sheetId&&x.title===s.sheetName&&x.rowCount===s.rows&&x.columnCount===s.columns);
  if(!stable()||specs.some(s=>!match(s,before)))throw Error('PUBLICATION_SNAPSHOT_TARGET');
  let formula:unknown[][][],effective:unknown[][][],formulaCells:boolean[][][]|undefined;
- if(mapped){
+ if(typedReports){
   const grid=await read(p=>readPublicationGrid(env,ranges,p));
   if(!stable())throw Error('PUBLICATION_SNAPSHOT_CHANGED');
   const typed=publicationCells(grid,book,specs);

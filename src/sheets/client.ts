@@ -84,13 +84,13 @@ function formulaMaskRange(range:string):{sheet:string;row:number;column:number}|
  if(!match)return null;let column=0;for(const ch of match[1]!)column=column*26+ch.charCodeAt(0)-64;
  return{sheet,row:Number(match[2])-1,column:column-1};
 }
-/** Read typed user-entered formula cells for mapped formula responses. A
+/** Read typed user-entered formula cells for report or mapped responses. A
  * FORMULA-rendered values response cannot distinguish a formula from a
  * literal string beginning with '=', so the provider grid is the authority
  * for the per-cell mask. */
 export async function batchGetSheetFormulaMasks(env:Env,ranges:string[],readPolicy?:ContinuousSheetsReadPolicy):Promise<boolean[][][]>{
  if(!ranges.length)return[];
- if(env.DAILY_TAB_MAPPING===undefined)return ranges.map(()=>[]);
+
  const tabs=dailyNames(env),query=new URLSearchParams({includeGridData:'true',fields:'spreadsheetId,sheets(properties(sheetId,title),data(startRow,startColumn,rowData(values(userEnteredValue))))'});
  for(const range of ranges)query.append('ranges',range);
  const data=await sheetsFetch(env,`?${query.toString()}`,{method:'GET'},false,undefined,false,readPolicy).then(r=>r.json()).then(value=>tabs.metadata(value)) as Record<string,unknown>;

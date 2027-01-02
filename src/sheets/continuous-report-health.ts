@@ -29,8 +29,12 @@ async function readReportValues(env:Env,ranges:string[],mode:'FORMULA'|'EFFECTIV
  const masks=mode==='FORMULA'&&env.DAILY_TAB_MAPPING!==undefined
   ?await withProviderReadAuthority(env,policy,p=>batchGetSheetFormulaMasks(env,ranges,p)):undefined;
  const values=await withProviderReadAuthority(env,policy,approved=>{
-  if(approved.exactRanges)return batchGetExactSheetValues(env,ranges,mode,approved,masks);
-  return mode==='FORMULA'?batchGetSheetFormulaValues(env,ranges,approved,masks):batchGetSheetEffectiveSerialValues(env,ranges,approved);
+  // Keep the approved policy last on reads without a typed formula mask.
+  if(masks!==undefined)return approved.exactRanges
+   ?batchGetExactSheetValues(env,ranges,mode,approved,masks)
+   :batchGetSheetFormulaValues(env,ranges,approved,masks);
+  if(approved.exactRanges)return batchGetExactSheetValues(env,ranges,mode,approved);
+  return mode==='FORMULA'?batchGetSheetFormulaValues(env,ranges,approved):batchGetSheetEffectiveSerialValues(env,ranges,approved);
  });
  return masks?values.map((rows,i)=>reportFormulas(rows,masks[i]??[])):values;
 }

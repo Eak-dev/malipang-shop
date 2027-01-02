@@ -1,3 +1,4 @@
+import {endNoticePhases,runEndNotice} from './prod-end-notice-437.mjs';
 import detailProfile from './issue348-detail-profile.cjs';
 import {createHash,randomUUID} from 'node:crypto';
 import {readFileSync,readdirSync} from 'node:fs';
@@ -80,8 +81,8 @@ const roundOperators=[...bPhases,...cAfterBPhases,...cInitialPausePhases,...cFro
   ...cDetailRecurringSendPhases,...cDetailRecurringProofPhases,...cDetailRecurringReadyPhases,...cDetailRecurringContinuationPhases,
   ...cFinalAdmissionPhases,...cFinalNoticePhases];
 const protectedOperators=roundOperators.filter(phase=>!phase.endsWith('_READ'));
-const protectedPhases=[...originPhases,'ROUND_PREPARE_CLOSE','ROUND_CLOSE','ROUND_PREPARE_OPEN','ROUND_OPEN',...protectedOperators];
-const writes=['SETTLE','ROUND_CLOSE','ROUND_OPEN',...protectedOperators.filter(phase=>!/^[BC]_PREPARE_/.test(phase))];
+const protectedPhases=['END_NOTICE_RELEASE',...originPhases,'ROUND_PREPARE_CLOSE','ROUND_CLOSE','ROUND_PREPARE_OPEN','ROUND_OPEN',...protectedOperators];
+const writes=['END_NOTICE_RELEASE','SETTLE','ROUND_CLOSE','ROUND_OPEN',...protectedOperators.filter(phase=>!/^[BC]_PREPARE_/.test(phase))];
 
 function scopedRoundId(workbook,fingerprint,preimage){
   const bits=hash(JSON.stringify(['malipang-348-round-open-id-v1',workbook,fingerprint,preimage])).slice(0,32);
@@ -96,9 +97,12 @@ export function originApprovalDigest(env,databaseId,workbookSha256){
 
 export function validateOriginInputs(env){
   const {ORIGIN_PHASE:phase,EXPECTED_SHA:sha}=env;
-  if(!['INSPECT','READBACK',...originPhases,...roundPhases,...openPhases,...roundOperators].includes(phase)||!/^[a-f0-9]{40}$/.test(sha)||
+  if(!['INSPECT','READBACK',...endNoticePhases,...originPhases,...roundPhases,...openPhases,...roundOperators].includes(phase)||!/^[a-f0-9]{40}$/.test(sha)||
      sha!==env.GITHUB_SHA||env.GITHUB_REF!=='refs/heads/main'||env.GITHUB_REPOSITORY?.toLowerCase()!==repository||
      env.GITHUB_RUN_ATTEMPT!=='1'||!digest.test(env.EXPECTED_WORKER_VERSION_SHA256))fail('PIN_REQUIRED');
+  if(endNoticePhases.includes(phase)&&!(env.MALIPANG_ADMIN_TOKEN?.length>=32))fail('AUTH_UNAVAILABLE');
+  if(phase==='END_NOTICE_RELEASE'&&(env.EXTERNAL_WRITERS_FENCED!=='true'||
+     ![env.ORIGIN_PREIMAGE_SHA256,env.ORIGIN_FENCE_SHA256].every(value=>digest.test(value))))fail('APPROVAL_REQUIRED');
   if(phase!=='INSPECT'&&!digest.test(env.ORIGIN_FINGERPRINT))fail('FINGERPRINT_REQUIRED');
   if([...roundPhases,...roundOperators].includes(phase)&&!digest.test(env.ROUND_ID_SHA256))fail('ROUND_PIN_REQUIRED');
   if(protectedPhases.includes(phase)&&(!number.test(env.PRODUCTION_CHANGE)||!number.test(env.DEPLOY_RUN_ID)||
@@ -315,6 +319,7 @@ export async function runOrigin(env,send=fetch){
        !change.title?.startsWith('[Production]')||
        !/(^|[^0-9])#348\b/.test((change.title||'')+'\n'+(change.body||''))||
        !approvedSha.test(change.body||''))fail('CHANGE_UNVERIFIED');
+    if(phase==='END_NOTICE_RELEASE'&&!/(^|[^0-9])#437\b/.test(change.body))fail('CHANGE_UNVERIFIED');
     const deployment=await readProductionJobEvidence(env,send,env.DEPLOY_RUN_ID,'release').catch(()=>fail('DEPLOYMENT_UNVERIFIED'));
     const deployedHashes=[...deployment.log.matchAll(/- deployed_version_sha256: ([a-f0-9]{64})(?:\r?\n|$)/g)];
     if(deployment.run.path!=='.github/workflows/prod-release-migrate-deploy.yml'||
@@ -361,6 +366,9 @@ export async function runOrigin(env,send=fetch){
     if(!historicalBackupFresh(backupCreatedAt))fail('BACKUP_EXPIRED');
   };
 
+  if(endNoticePhases.includes(phase)){
+    return runEndNotice({env,version,base,send,d1,verifyProfile,requireOwnerApproval,preflightWrite,backupCreatedAt});
+  }
   if([...roundPhases,...roundOperators].includes(phase)){
     const matches=await d1(`SELECT s.round_id, s.spreadsheet_id, r.state FROM serial_pilot_release_round_scopes s
       JOIN serial_pilot_rounds r ON r.round_id=s.round_id AND r.state IN ('OPEN','CLOSED')
@@ -666,6 +674,7 @@ if(process.argv[1]&&pathToFileURL(process.argv[1]).href===import.meta.url){
   try{
     const result=await runOrigin(process.env);
     console.log('ISSUE348_'+result.status);
+    if(result.noticeProof)console.log('END_NOTICE proof SHA-256: '+result.noticeProof);
     if(result.approvalSha256)console.log('Approval SHA-256: '+result.approvalSha256);
     if(result.adoptionApprovalSha256)console.log('B adoption approval SHA-256: '+result.adoptionApprovalSha256);
     if(result.fingerprintSha256)console.log('Original A fingerprint: '+result.fingerprintSha256);

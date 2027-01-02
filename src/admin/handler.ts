@@ -1,3 +1,4 @@
+import {operateEndNotice} from './end-notice-recovery';
 import {verifyNormalPilotRow} from './normal-pilot-readback';
 import {parseHistoricalPilotReadback,verifyHistoricalPilotReadback,verifyHistoricalRootDailyReadback} from './historical-pilot-readback';
 import {isPilotJobId} from './serial-pilot-identity';
@@ -70,12 +71,17 @@ export async function handleAdmin(request:Request,env:Env,_ctx:ExecutionContext)
   const guardedMutation=request.method==='POST'&&['/admin/stable-sync/continuous-cutover','/admin/stable-sync/continuous-canary','/admin/stable-sync/provider-canary','/admin/stable-sync/canary-unwritten-recovery','/admin/stable-sync/canary-daily-incident','/admin/stable-sync/canary-raw-incident','/admin/stable-sync/canary-completed-incident','/admin/stable-sync/canary-raw-undo-incident','/admin/stable-sync/monthly-report','/admin/stable-sync/normal-expense-pilot','/admin/stable-sync/exact-daily-settlement','/admin/stable-sync/normal-pilot-readback','/admin/stable-sync/serial-round-recovery',serialHeldRawPath,exactUndoRecoveryPath,preDispatchDailyRecoveryPath,historicalExpenseRecoveryPath,historicalAnchorRawPath].includes(url.pathname);
   const versionPattern=/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
   const served=typeof env.CF_VERSION_METADATA?.id==='string'&&versionPattern.test(env.CF_VERSION_METADATA.id)?env.CF_VERSION_METADATA.id:null;
-  if(guardedMutation){
+  const endNotice=request.method==='POST'&&url.pathname==='/admin/stable-sync/end-notice-437';
+  if(guardedMutation||endNotice){
     if(!served)return Response.json({ok:false,error:'WORKER_VERSION_UNAVAILABLE',servedVersion:null},{status:503,headers:{'cache-control':'no-store'}});
     const expected=request.headers.get('x-malipang-expected-worker-version');
     if(!expected||!versionPattern.test(expected)||expected!==served)return Response.json({ok:false,error:'WORKER_VERSION_MISMATCH',servedVersion:served},{status:409,headers:{'cache-control':'no-store'}});
   }
   try{
+    if(endNotice&&served){
+      const result=await operateEndNotice(env,await request.json(),served).catch(()=>({ok:false,outcome:'UNVERIFIED'}));
+      return Response.json({...result,servedVersion:served},{status:result.ok?200:409,headers:{'cache-control':'no-store'}});
+    }
     if(request.method==="GET"&&url.pathname==="/admin/status"){
       const[inbound,sync,failed,lineAuth,lineQuota]=await Promise.all([env.DB.prepare(`SELECT status,COUNT(*) count FROM inbound_events GROUP BY status`).all(),env.DB.prepare(`SELECT status,COUNT(*) count FROM sync_jobs GROUP BY status`).all(),env.DB.prepare(`SELECT COUNT(*) count FROM failed_jobs WHERE status='OPEN'`).first<{count:number}>(),getLineBotInfo(env).then(()=>true).catch(()=>false),getLineMessageQuota(env).catch(error=>({pushCapacity:"UNKNOWN",warning:String(error instanceof Error?error.message:error)}))]);return Response.json({ok:true,mode:env.RUNTIME_MODE,inbound:inbound.results,sync:sync.results,openFailedJobs:Number(failed?.count||0),line:{auth:lineAuth?"PASS":"FAIL",replyCapability:lineAuth?"PASS":"FAIL",push:lineQuota},now:new Date().toISOString()});
     }

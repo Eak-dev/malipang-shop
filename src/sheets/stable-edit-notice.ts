@@ -102,6 +102,15 @@ async function noticeStyleDigest(x:Snapshot):Promise<string>{
 const originalNoticeCells=(x:Snapshot,sheetId=1815870717)=>x.ranges[0].sheetId===sheetId&&x.ranges[0].row===0&&x.ranges[0].column===1&&
  x.ranges[1].sheetId===sheetId&&x.ranges[1].row===0&&x.ranges[1].column===2;
 
+/** #437: observe only the original named cells. A visible READY alone proves nothing. */
+export async function readEndNoticeReady(env:Env,expectedIdentity:string,budget:ReviewRequestBudget){
+ const x=await snapshot(env,budget);
+ const stamp=text(x.cells[1]);
+ if(!originalNoticeCells(x)||identity(x)!==expectedIdentity||text(x.cells[0])!=='พร้อมแก้ไข • มีรายการรอตรวจ'||
+    !stamp||!/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/.test(stamp))return null;
+ return {stamp,digest:await stableNoticePostimageDigest(x)};
+}
+
 /** Read an unrecorded pause only at the original cells and within the exact
  * claim/acquisition window. The caller still owns the D1 admission guard. */
 export async function readOriginalPauseInWindow(env:Env,earliest:string,latest:string,budget?:ReviewRequestBudget):Promise<{stamp:string;identity:string;style:string}|null>{

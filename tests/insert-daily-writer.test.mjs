@@ -6664,3 +6664,98 @@ test('scoped origin binds the live workbook and writer to the authenticated Work
  assert.equal(f.provider(),0);
  assert.deepEqual(await f.state(),f.held);
 });
+test('#437 END_NOTICE verifies the original READY and DAILY, rejects drift and releases once without another write',async()=>{
+ const h=await fixture(),exact=require('../dist/sheets/exact-range-read.js');
+ const {operateEndNotice}=require('../dist/admin/end-notice-recovery.js');
+ const {endNoticeSql}=require('../dist/admin/end-notice-evidence.js');
+ const savedExact=exact.batchGetExactSheetValues,savedEvidence=exact.readEvidenceRange;
+ const oldFetch=globalThis.fetch,oldAuth=googleAuth.getGoogleAccessToken;
+ const version=crypto.randomUUID(),hash=s=>createHash('sha256').update(s).digest('hex');
+ const created=Date.now()-3600000,iso=ms=>new Date(ms).toISOString(),stamp=ms=>iso(ms+7*3600000).slice(0,19).replace('T',' ');
+ const sheetId=1815870717,names=['MLP_DAILY_STATUS','MLP_DAILY_STATUS_TIME'];
+ const namedRanges=names.map((name,i)=>({name,namedRangeId:'fixture-'+i,range:{sheetId,startRowIndex:0,endRowIndex:1,startColumnIndex:i+1,endColumnIndex:i+2}}));
+ const grantId='end-notice-437-grant:'+crypto.randomUUID(),nonce='1'.repeat(64);
+ let ready='พร้อมแก้ไข • มีรายการรอตรวจ',time=stamp(created+42000),reads=0,raw=false,drift=false;
+ try{
+  await h.run();
+  const writes=h.writes();
+  const identity=JSON.stringify([sheetId,...namedRanges.map(n=>n.namedRangeId)]);
+  h.sqlite.prepare(`UPDATE stable_workbook_claims SET state='REVIEW',phase='END_NOTICE',review_reason='STABLE_NOTICE_READ:HTTP_429',
+    created_at=?,updated_at=?,notice_stamp=?,notice_identity=?`).run(iso(created),iso(created+43500),stamp(created+1000),identity);
+  h.sqlite.prepare("UPDATE sync_jobs SET status='PENDING',last_error='STABLE_STAGE_CONTINUE',attempt_count=1,updated_at=?,lease_token=NULL,lease_until=NULL,next_attempt_at=NULL").run(iso(created+37000));
+  h.sqlite.prepare("INSERT INTO stable_sheet_pacing VALUES('book',?,52,?,1)").run(Math.floor(created/60000),created);
+  h.sqlite.exec("INSERT INTO sync_jobs(job_id,entity_type,entity_key,entity_version,trace_id,status,updated_at) VALUES('earlier','EXPENSE','exp_other',1,'elsewhere','REVIEW','now')");
+  const row=h.sqlite.prepare(endNoticeSql).get('book');
+  assert.ok(row,'exactly the original held operation is eligible');
+  const pin=hash(row.identity);
+  Object.assign(h.env,{APP_ENV:'production',RUNTIME_MODE:'production',CF_VERSION_METADATA:{id:version},
+   ISSUE348_ROUND_ORIGIN_ENABLED:'true',STABLE_SHEETS_PACING_ENABLED:'true',STABLE_REDRIVE_HOLD_ENABLED:'true',
+   SHEETS_SYNC_ENABLED:'true',STABLE_RECOVERY_GATE_ENABLED:'false',JOB_QUEUE:{async send(){assert.fail('no replay')}}});
+  const run=(action,extra={})=>operateEndNotice(h.env,{action,pin,...extra},version);
+  googleAuth.getGoogleAccessToken=async()=> 'synthetic';
+  globalThis.fetch=async(_url,req)=>{
+   assert.equal(req.method??'GET','GET');reads++;
+   const data=[ready,time].map((value,i)=>({startRow:0,startColumn:i+1,rowData:[{values:[{userEnteredValue:{stringValue:value}}]}]}));
+   if(drift&&reads===4)h.sqlite.exec("UPDATE sync_jobs SET attempt_count=2");
+   return Response.json({spreadsheetId:'book',namedRanges,sheets:[{properties:{sheetId,title:h.env.SHEET_EXPENSE_DAILY,gridProperties:{rowCount:10,columnCount:25,frozenRowCount:1}},data}]});
+  };
+  exact.batchGetExactSheetValues=async(env,ranges,mode,policy)=>{
+   const reader=mode==='FORMULA'?client.batchGetSheetFormulaValues:client.batchGetSheetEffectiveSerialValues;
+   return Promise.all(ranges.map(async range=>{
+    if([env.SHEET_EXPENSE_RAW,env.SHEET_PURCHASE_DETAILS].some(n=>range.startsWith("'"+n+"'!")))return [];
+    const match=/^'(?:raw_new|detail_new)'!([ABZ])1:/.exec(range);
+    if(raw&&range.startsWith("'raw_new'!Z1:"))return [['carrier:'+h.job.entityKey]];
+    const [values]=await reader(env,[range],policy);
+    return match?values.map(r=>[r[match[1].charCodeAt(0)-65]]):values;
+   }));
+  };
+  exact.readEvidenceRange=exact.batchGetExactSheetValues;
+  assert.equal((await run('INSPECT',{pin:'0'.repeat(64)})).outcome,'HELD');
+  assert.equal(reads,0);
+  const proofResult=await run('INSPECT');
+  assert.equal(proofResult.outcome,'PROVED');
+  const proof=proofResult.proof,permit={proof,grantId,nonce};
+  assert.equal((await run('RELEASE',permit)).outcome,'HELD');
+  const issue=expires=>h.sqlite.prepare("INSERT INTO admin_audit(id,action,entity_key,reason,after_json,created_at) VALUES(?,'END_NOTICE_437_GRANT',?,?,?,?)")
+   .run(grantId,pin,hash(nonce),JSON.stringify({worker:version,proof,expires}),iso(Date.now()-1000));
+  h.sqlite.exec('SAVEPOINT expired');issue(iso(Date.now()-5000));
+  assert.equal((await run('RELEASE',permit)).outcome,'HELD');
+  h.sqlite.exec('ROLLBACK TO expired; RELEASE expired');
+  issue(iso(Date.now()+60000));
+  assert.equal((await run('RELEASE',{...permit,nonce:'2'.repeat(64)})).outcome,'HELD');
+  const savedReady=ready;ready='พักแก้ไฟล์';
+  assert.equal((await run('RELEASE',permit)).outcome,'HELD');ready=savedReady;
+  time=stamp(created+90000);assert.equal((await run('RELEASE',permit)).outcome,'HELD');time=stamp(created+42000);
+  namedRanges[0].namedRangeId='changed';assert.equal((await run('RELEASE',permit)).outcome,'HELD');namedRanges[0].namedRangeId='fixture-0';
+  raw=true;assert.equal((await run('RELEASE',permit)).outcome,'HELD');raw=false;
+  h.sqlite.exec('SAVEPOINT drift');drift=true;reads=0;
+  assert.equal((await run('RELEASE',permit)).outcome,'HELD');
+  h.sqlite.exec('ROLLBACK TO drift; RELEASE drift');drift=false;
+  assert.equal((await run('READBACK')).outcome,'NO_RECEIPT');
+  assert.equal(h.sqlite.prepare('SELECT count(*) n FROM stable_workbook_claims').get().n,1);
+  const prior=h.sqlite.prepare('SELECT * FROM sync_jobs').all();
+  const batch=h.env.DB.batch;
+  let fail='before';
+  h.env.DB.batch=async function(statements){
+   if(!statements[0].sql.includes('END_NOTICE_437_RELEASED'))return batch.call(this,statements);
+   this.failAt=fail==='before'?5:null;this.failAfterCommit=fail==='after';
+   try{return await batch.call(this,statements);}finally{this.failAt=null;this.failAfterCommit=false;}
+  };
+  await assert.rejects(run('RELEASE',permit),/fixture batch failure/);
+  assert.equal((await run('READBACK')).outcome,'NO_RECEIPT');
+  assert.equal(h.sqlite.prepare("SELECT count(*) n FROM stable_workbook_claims WHERE state='REVIEW'").get().n,1);
+  assert.equal(h.sqlite.prepare('SELECT last_admission_ms FROM stable_sheet_pacing').get().last_admission_ms,created);
+  fail='after';
+  await assert.rejects(run('RELEASE',permit),/after commit/);
+  h.env.DB.batch=batch;
+  const after=reads;
+  assert.equal((await run('READBACK')).outcome,'RECEIPT');
+  assert.equal((await run('RELEASE',permit)).outcome,'RECEIPT');
+  assert.equal(reads,after);assert.equal(h.writes(),writes);
+  assert.deepEqual(h.sqlite.prepare('SELECT * FROM sync_jobs').all(),prior);
+  assert.equal(h.sqlite.prepare('SELECT count(*) n FROM stable_workbook_claims').get().n,0);
+  assert.equal(h.sqlite.prepare("SELECT count(*) n FROM admin_audit WHERE action='END_NOTICE_437_RELEASED'").get().n,1);
+  assert.equal(h.sqlite.prepare("SELECT count(*) n FROM sync_alert_incidents WHERE kind='WORKBOOK' AND state='OPEN'").get().n,0);
+  assert.ok(h.sqlite.prepare('SELECT last_admission_ms FROM stable_sheet_pacing').get().last_admission_ms>Date.now()-2000);
+ }finally{globalThis.fetch=oldFetch;googleAuth.getGoogleAccessToken=oldAuth;exact.batchGetExactSheetValues=savedExact;exact.readEvidenceRange=savedEvidence;h.close();}
+});

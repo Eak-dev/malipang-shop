@@ -6,6 +6,7 @@ import {columnName} from './daily-expense';
 import {combinedLedgerSpillFormulas} from '../../scripts/combined-ledger-report-formulas.mjs';
 import {publicationSnapshotRange,type PublicationBatchSnapshot,type PublicationSnapshotSpec} from './publication-batch-snapshot';
 import {knownProviderFormulaEquivalent,knownProviderFormulaVariants} from './provider-formula-variants';
+import {reportPreimage2027,reviewedReportsDigest} from './report-formulas-2027';
 import {batchGetExactSheetValues} from './exact-range-read';
 
 const rawView='V52_EXPENSE_RAW_ALL',detailView='V52_PURCHASE_DETAIL_ALL',clean='97_EXPENSE_CLEAN';
@@ -24,7 +25,7 @@ function readReportValues(env:Env,ranges:string[],mode:'FORMULA'|'EFFECTIVE',pol
 }
 export type SheetProperty={sheetId:number;title:string;rowCount:number;columnCount:number};
 type ReportManifestEntry={sheetId:number;sheetName:string;row:number;column:number;after:string};
-export type FormulaGroup={sheet:SheetProperty;minRow:number;maxRow:number;minColumn:number;maxColumn:number;entries:ReportManifestEntry[]};
+export type FormulaGroup={reviewed2027:boolean;sheet:SheetProperty;minRow:number;maxRow:number;minColumn:number;maxColumn:number;entries:ReportManifestEntry[]};
 
 /** Check every exact formula installed by the REPORTS cutover against its
  * durable manifest. DAILY_J is deliberately excluded: row insertions in the
@@ -41,7 +42,7 @@ export async function planInstalledReportFormulas(env:Env,allSheets:SheetPropert
   const found=allSheets.filter(s=>s.sheetId===e.sheetId&&s.title===e.sheetName),key=`${e.sheetId}:${e.row}:${e.column}`;
   if(found.length!==1||e.row>found[0]!.rowCount||e.column>found[0]!.columnCount||seen.has(key))throw Error('REPORT_HEALTH_TARGET');seen.add(key);
   const g=groups.get(e.sheetId);if(g){if(g.sheet.title!==e.sheetName)throw Error('REPORT_HEALTH_TARGET');g.minRow=Math.min(g.minRow,e.row);g.maxRow=Math.max(g.maxRow,e.row);g.minColumn=Math.min(g.minColumn,e.column);g.maxColumn=Math.max(g.maxColumn,e.column);g.entries.push(e);}
-  else groups.set(e.sheetId,{sheet:found[0]!,minRow:e.row,maxRow:e.row,minColumn:e.column,maxColumn:e.column,entries:[e]});
+  else groups.set(e.sheetId,{reviewed2027:record.manifest_digest===reviewedReportsDigest,sheet:found[0]!,minRow:e.row,maxRow:e.row,minColumn:e.column,maxColumn:e.column,entries:[e]});
  }
  const grouped=[...groups.values()];if(grouped.length>10)throw Error('REPORT_HEALTH_MANIFEST');
  if(env.DB!==db||env.GOOGLE_SPREADSHEET_ID!==book)throw Error('REPORT_HEALTH_READ');return grouped;
@@ -76,7 +77,8 @@ async function verifyInstalledReportFormulaValues(grouped:readonly FormulaGroup[
   for(const e of g.entries){
    const value=rows[e.row-g.minRow]?.[e.column-g.minColumn];
    if(typeof value!=='string'||!value.startsWith('='))throw Error('REPORT_HEALTH_FORMULA');
-   let matched=false;for(const candidate of knownProviderFormulaVariants(value)){if(await sha256(candidate)===e.after){matched=true;break;}}
+   const preimage=g.reviewed2027?reportPreimage2027(e,value):value;
+   let matched=false;for(const candidate of knownProviderFormulaVariants(preimage)){if(await sha256(candidate)===e.after){matched=true;break;}}
    if(!matched)throw Error('REPORT_HEALTH_FORMULA');
   }
  }

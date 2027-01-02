@@ -1,3 +1,4 @@
+import {withProviderReadAuthority} from './approved-sheet-read';
 import {dailyNames} from './daily-names';
 import type {Env} from '../types';
 import {fetchWithTimeout} from '../shared/async';
@@ -34,7 +35,7 @@ export function exactBatchSheetValues(book:string,ranges:string[],response:Batch
  });
 }
 
-/** One paced read for recovery evidence with verified response identity. */
+/** Read exact evidence, renewing authority for any additional mask GET. */
 export async function batchGetExactSheetValues(env:Env,ranges:string[],mode:'FORMULA'|'EFFECTIVE',policy:ContinuousSheetsReadPolicy,formulaMasks?:boolean[][][]):Promise<unknown[][][]>{
  if(!ranges.length)return [];
  const tabs=dailyNames(env),book=env.GOOGLE_SPREADSHEET_ID,db=env.DB;
@@ -61,6 +62,14 @@ export async function batchGetExactSheetValues(env:Env,ranges:string[],mode:'FOR
  if(env.DB!==db||env.GOOGLE_SPREADSHEET_ID!==book)throw Error('SHEETS_VALUES_IDENTITY_UNVERIFIED');
  tabs.assertStable();
  const rows=exactBatchSheetValues(book,physical,JSON.parse(new TextDecoder().decode(body)) as BatchSheetValues);
- const masks=mode==='FORMULA'?(formulaMasks??(env.DAILY_TAB_MAPPING===undefined?undefined:await batchGetSheetFormulaMasks(env,ranges,policy))):undefined;
- return mode==='FORMULA'?rows.map((matrix,i)=>tabs.formulas(matrix,masks?.[i])):rows;
+ if(mode!=='FORMULA')return rows;
+ let masks=formulaMasks;
+ if(masks===undefined&&env.DAILY_TAB_MAPPING!==undefined){
+  masks=await withProviderReadAuthority(env,policy,approved=>{
+   tabs.assertStable();
+   return batchGetSheetFormulaMasks(env,ranges,approved);
+  });
+  tabs.assertStable();
+ }
+ return rows.map((matrix,i)=>tabs.formulas(matrix,masks?.[i]));
 }

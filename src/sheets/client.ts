@@ -1,3 +1,4 @@
+import {withProviderReadAuthority} from './approved-sheet-read';
 import {dailyNames} from './daily-names';
 import type { Env } from "../types";
 import type {ReviewRequestBudget} from "./review-request-budget";
@@ -142,8 +143,18 @@ export async function batchGetSheetEffectiveSerialValues(env:Env,ranges:string[]
 }
 export async function batchGetSheetFormulaValues(env:Env,ranges:string[],readPolicy?:ContinuousSheetsReadPolicy,formulaMasks?:readonly (readonly (readonly boolean[])[])[]):Promise<unknown[][][]>{
   if(!ranges.length)return[];const query=new URLSearchParams({valueRenderOption:"FORMULA",dateTimeRenderOption:"FORMATTED_STRING"});for(const range of ranges)query.append("ranges",range);
- const masks=formulaMasks??(env.DAILY_TAB_MAPPING===undefined?undefined:await batchGetSheetFormulaMasks(env,ranges,readPolicy));
- const data=await sheetsFetch(env,`/values:batchGet?${query.toString()}`,{method:"GET"},false,undefined,false,readPolicy).then(r=>r.json()) as{valueRanges?:Array<{values?:unknown[][]}>};return(data.valueRanges||[]).map((item,i)=>dailyNames(env).formulas(item.values||[],masks?.[i]));
+ const tabs=dailyNames(env);
+ const implicit=formulaMasks===undefined&&env.DAILY_TAB_MAPPING!==undefined;
+ const masks=implicit?await batchGetSheetFormulaMasks(env,ranges,readPolicy):formulaMasks;
+ const values=async(policy?:ContinuousSheetsReadPolicy)=>{
+  tabs.assertStable();
+  const response=await sheetsFetch(env,`/values:batchGet?${query.toString()}`,{method:"GET"},false,undefined,false,policy);
+  const data=await response.json() as{valueRanges?:Array<{values?:unknown[][]}>};
+  tabs.assertStable();
+  return(data.valueRanges||[]).map((item,i)=>tabs.formulas(item.values||[],masks?.[i]));
+ };
+ // The caller's approval covered the implicit grid GET, not the values GET.
+ return implicit?withProviderReadAuthority(env,readPolicy,values):values(readPolicy);
 }
 export async function getSpreadsheetMetadata(env:Env):Promise<{spreadsheetId:string;title:string;timeZone:string}>{const data=await sheetsFetch(env,"?fields=spreadsheetId,properties(title,timeZone)",{method:"GET"}).then(r=>r.json()) as{spreadsheetId:string;properties?:{title?:string;timeZone?:string}};return{spreadsheetId:data.spreadsheetId,title:String(data.properties?.title||""),timeZone:String(data.properties?.timeZone||"")};}
 export async function getSheetId(env:Env,title:string):Promise<number>{

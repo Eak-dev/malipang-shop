@@ -210,7 +210,7 @@ async function release(env:Env,incident:Incident,e:RecoveryEvidence,pin:string,v
 
 const quote=(name:string)=>`'${name.replaceAll("'","''")}'`;
 
-async function verifyDaily(env:Env,e:NormalDailyEvidence,job:SheetsSyncJob,source:StableExpenseSource,budget:ReviewRequestBudget,allowDetails=false):Promise<boolean>{
+export async function verifyDaily(env:Env,e:NormalDailyEvidence,job:SheetsSyncJob,source:StableExpenseSource,budget:ReviewRequestBudget,allowDetails=false):Promise<boolean>{
  const target=await assertContinuousDailyActivated(env);
  if(source.revision!==e.revision||target?.sheet!==e.sheet_name||target.sheetId!==e.sheet_id)return false;
  const policy={...continuousSheetsReadPolicy,budget,exactRanges:true as const};
@@ -230,7 +230,7 @@ async function verifyDaily(env:Env,e:NormalDailyEvidence,job:SheetsSyncJob,sourc
  return true;
 }
 
-async function verifyAbsentLedgers(env:Env,e:RecoveryEvidence,budget:ReviewRequestBudget,rawAlreadyWritten:boolean,itemIds:string[]=[]):Promise<boolean>{
+export async function verifyAbsentLedgers(env:Env,e:Pick<NormalDailyEvidence,'entity_id'>,budget:ReviewRequestBudget,rawAlreadyWritten:boolean,itemIds:string[]=[]):Promise<boolean>{
  const policy={...continuousSheetsReadPolicy,budget,exactRanges:true as const};
  if(!rawAlreadyWritten&&await readContinuousReportHealth(env,{expenseId:e.entity_id,absent:true,absentFromViews:true,
   ...(itemIds.length?{itemIds}:{})},undefined,policy)!=='OK')return false;
